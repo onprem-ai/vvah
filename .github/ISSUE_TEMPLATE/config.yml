@@ -14,8 +14,8 @@
 
 blank_issues_enabled: false
 contact_links:
-  - name: "🔒 Report a security vulnerability"
-    url: "https://github.com/visa/visa-vulnerability-agentic-harness/blob/main/SECURITY.md"
+  - name: "🔒 Report"
+    url: "https://github.com/visa/visa-vulnerability-agentic-harness/blob/main/docs"
     about: "Do not open security issues here. Email vvaharness@visa.com or use the Visa Vulnerability Disclosure Program."
   - name: "📘 Setup and user guide"
     url: "https://github.com/visa/visa-vulnerability-agentic-harness/tree/main/docs"
