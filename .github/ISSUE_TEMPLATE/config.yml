@@ -14,7 +14,7 @@
 
 blank_issues_enabled: false
 contact_links:
-  - name: "🔒 Report a security vulnerability (Bug Bounty)"
+  - name: "🔒 Report a security vulnerability"
     url: "https://github.com/visa/visa-vulnerability-agentic-harness/blob/main/SECURITY.md"
     about: "Do not open security issues here. Email vvaharness@visa.com or use the Visa Vulnerability Disclosure Program; see SECURITY.md."
   - name: "📘 Setup and user guide"
