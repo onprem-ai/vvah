@@ -16,8 +16,8 @@
 
 from __future__ import annotations
 
-import os
 import shutil
+from collections.abc import Sequence
 from pathlib import Path
 
 from vvaharness.validation.constants.artifacts import (
@@ -42,21 +42,15 @@ _IGNORE = shutil.ignore_patterns(
 
 
 def stage_workspace(repo: Path, workspace: Path, diff: str) -> None:
-    """Copy the repo into the workspace (hardlinking when possible) and drop the diff."""
+    """Copy the repo into the workspace by value (never hardlinks); drop the diff at its root."""
     if workspace.exists():
         shutil.rmtree(workspace)
-    try:
-        shutil.copytree(repo, workspace, ignore=_IGNORE, copy_function=os.link)
-    except (OSError, NotImplementedError):
-        shutil.copytree(repo, workspace, ignore=_IGNORE)
-    (workspace / DIFF_FILENAME).write_text(diff, encoding="utf-8")
+    shutil.copytree(repo, workspace, ignore=_IGNORE)
+    (workspace / DIFF_FILENAME).write_text(diff, encoding="utf-8", newline="")
 
 
 def _under_repo(repo: Path, candidate: Path) -> Path | None:
-    """Return the resolved *candidate* iff it stays within *repo*, else None (fail closed).
-
-    Resolving follows symlinks, so an in-repo symlink that points outside is rejected too.
-    """
+    """Return *candidate* resolved iff within *repo* (fail closed); reject symlink escapes."""
     try:
         resolved = candidate.resolve()
         resolved.relative_to(repo.resolve())
@@ -66,11 +60,7 @@ def _under_repo(repo: Path, candidate: Path) -> Path | None:
 
 
 def _resolve_touched(repo: Path, touched: str) -> Path | None:
-    """Resolve a touched path under the repo, trying the ``app/`` prefix fallback.
-
-    Absolute paths and any ``..``/symlink escape outside the repo root are rejected (CWE-22):
-    such a path must never satisfy the remediation-applied marker by pointing at a host file.
-    """
+    """Resolve a touched path under repo (``app/`` fallback); reject an escape (CWE-22)."""
     if Path(touched).is_absolute():
         return None
     for base in (repo / touched, repo / APP_DIRNAME / touched):
@@ -80,16 +70,12 @@ def _resolve_touched(repo: Path, touched: str) -> Path | None:
     return None
 
 
-def _any_touched_exists(repo: Path, files_touched: list[str]) -> bool:
+def _any_touched_exists(repo: Path, files_touched: Sequence[str]) -> bool:
     """Return True if at least one declared touched file resolves on disk under *repo*."""
     return any(_resolve_touched(repo, touched) is not None for touched in files_touched)
 
 
-def assert_remediation_applied(repo: Path, files_touched: list[str]) -> None:
-    """Refuse validation only when the fix didn't land — i.e. no touched file exists.
-
-    The patch's ``files_touched`` must point at real files in the staged repo; an empty
-    list or paths that don't resolve mean there is nothing to validate.
-    """
+def assert_remediation_applied(repo: Path, files_touched: Sequence[str]) -> None:
+    """Refuse validation when the fix didn't land: no touched file resolves in the staged repo."""
     if not _any_touched_exists(repo, files_touched):
         raise IngestError(f"no touched files found under {repo}: {files_touched}")

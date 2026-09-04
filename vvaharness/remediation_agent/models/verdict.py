@@ -12,23 +12,26 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""remediation_agent.models.verdict — the per-finding ``RemediationVerdict`` contract.
-
-A single Pydantic model defines exactly what the remediation agent must return
-per finding. Its JSON schema is embedded in the prompt (see
-:mod:`vvaharness.remediation_agent.prompts`) and the runner validates the agent's response
-with ``model_validate`` — the same structured-output pattern the scan pipeline
-uses for ThreatModel / TaskManifest / Finding.
-"""
+"""remediation_agent.models.verdict — the per-finding ``RemediationVerdict`` contract; frozen prompt schema, translated by :func:`to_evidence`."""
 from __future__ import annotations
 
 import json
-from typing import Literal
+from typing import Final, Literal
 
 from pydantic import BaseModel, Field
 
-from vvaharness.remediation_agent.models.gates import Gates
+from vvaharness.models import (
+    FileChange,
+    GateAssessment,
+    GateStatus,
+    Provenance,
+    RemediationEvidence,
+    RemediationOutcome,
+)
 from vvaharness.remediation_agent.models.change import Change
+from vvaharness.remediation_agent.models.gates import Gates
+
+__all__ = ["RemediationVerdict", "Verdict", "to_evidence"]
 
 Verdict = Literal["Fixed", "Partially Fixed", "Not Fixed",
                   "False Positive", "Needs Review", "Denied"]
@@ -62,14 +65,7 @@ class RemediationVerdict(BaseModel):
 
     @classmethod
     def coerce(cls, data, *, finding_index: int) -> "RemediationVerdict":
-        """Build a verdict from a (possibly imperfect) agent payload, preserving
-        as much real content as possible.
-
-        Strategy: try strict validation first; on failure, salvage by keeping
-        only recognised keys, normalising an unknown/missing ``verdict`` to a
-        valid value, and letting field defaults fill the rest. Always returns a
-        verdict (never raises) and pins ``finding_index`` to the known value so
-        one off-schema field can't discard an otherwise-useful response."""
+        """Build a verdict from a possibly-imperfect agent payload, salvaging recognised fields rather than raising."""
         if not isinstance(data, dict):
             return cls(finding_index=finding_index, verdict="Needs Review",
                        summary="agent response was not a JSON object")
@@ -97,3 +93,41 @@ class RemediationVerdict(BaseModel):
                     pass
         v.finding_index = finding_index
         return v
+
+
+# Prompt phrase -> outcome vocabulary; total over the Verdict Literal, so an unmapped phrase raises rather than guessing.
+_OUTCOMES: Final[dict[str, RemediationOutcome]] = {
+    "Fixed": RemediationOutcome.FIXED,
+    "Partially Fixed": RemediationOutcome.PARTIALLY_FIXED,
+    "Not Fixed": RemediationOutcome.NOT_FIXED,
+    "False Positive": RemediationOutcome.FALSE_POSITIVE,
+    "Needs Review": RemediationOutcome.NEEDS_REVIEW,
+    "Denied": RemediationOutcome.DENIED,
+}
+
+# The prompt asks for exactly these three evidence gates, in this order.
+_GATE_FIELDS: Final[tuple[str, ...]] = ("source", "sink", "missing_control")
+
+
+def _gate_assessments(gates: Gates) -> tuple[GateAssessment, ...]:
+    """Widen the three named gate fields into the open-vocabulary gate list."""
+    return tuple(
+        GateAssessment(name=name, status=GateStatus(getattr(gates, name)))
+        for name in _GATE_FIELDS
+    )
+
+
+def to_evidence(verdict: RemediationVerdict, *,
+                provenance: Provenance) -> RemediationEvidence:
+    """Translate this engine's prompt verdict into the shared evidence contract; this is what makes the bundled engine substitutable."""
+    return RemediationEvidence(
+        outcome=_OUTCOMES[verdict.verdict],
+        summary=verdict.summary,
+        root_cause=verdict.root_cause,
+        changes=tuple(FileChange(file=c.file, summary=c.summary)
+                      for c in verdict.changes if c.file),
+        gates=_gate_assessments(verdict.gates),
+        remaining_risks=tuple(verdict.remaining_risks),
+        recommendations=tuple(verdict.recommendations),
+        produced_by=provenance,
+    )

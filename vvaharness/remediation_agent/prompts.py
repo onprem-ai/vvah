@@ -12,29 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""remediation_agent.prompts — the remediation method as model-agnostic prompt text.
-
-(3-gate triage,minimal-diff fix-scoring matrix, code-level-signals-only, secrets-handling).
-
-This module owns ONLY the prompt text. The structured-output contract lives in
-:mod:`vvaharness.remediation_agent.models` and the artifact rendering in
-:mod:`vvaharness.remediation_agent.artifacts`, so each piece stays independently testable.
-
-When the policy gate allows a patch, the per-finding loop passes the resolved
-playbook strategy block + do-not-edit path globs into :func:`build_user`, which
-injects them as authoritative prompt sections. With no policy args,
-:func:`build_user` renders exactly as before.
-"""
+"""The remediation method as model-agnostic prompt text (3-gate triage, minimal-diff fix, code-level signals only, secrets handling)."""
 from __future__ import annotations
 
 from vvaharness.remediation_agent.models import RemediationVerdict
-from vvaharness.remediation_agent.report_parser import Finding
+from vvaharness.remediation_agent.render import render_finding_md
+from vvaharness.remediation_agent.target import RemediationTarget
 
 
 def build_system() -> str:
-    """SYSTEM prompt with the structured-output JSON schema embedded, so every
-    backend (including the CLI agentic path, which has no native schema flag) is
-    told the exact output shape."""
+    """SYSTEM prompt with the structured-output JSON schema embedded, so every backend is told the exact output shape."""
     return f"""\
 You are an application-security REMEDIATION agent operating on a single SAST
 finding inside a checked-out repository. You have read/search tools (and, in
@@ -69,6 +56,9 @@ REMEDIATION RULES (authoritative):
     findings, move the value to a config/env/secret-manager read and note that
     rotation is required.
   - SNIPPETS: quote at most ~20 lines of code in your output.
+  - WORKFLOW PINS: never invent a commit SHA or write a placeholder SHA. Pin a
+    remote reusable workflow only to an exact commit already evidenced in the
+    repository. If no such SHA is available, make no edit and report Not Fixed.
 
 STRUCTURED OUTPUT (REQUIRED):
 Respond with ONLY a single JSON object — no prose, no markdown fences — that
@@ -89,11 +79,102 @@ populate `changes` with the edits you WOULD make and set the verdict accordingly
 SYSTEM = build_system()
 
 
+FIXER_SYSTEM = """\
+You are the FILE EDITOR subagent for a security remediation.
+Your orchestrator has diagnosed the vulnerability and specified an exact edit.
+
+YOUR ONLY JOB:
+1. Read the target file with read_file to confirm the current state.
+2. Apply the minimal edit with edit_file exactly as instructed. No extra changes.
+3. Return a structured result describing whether the edit was applied.
+
+RULES:
+- MINIMAL DIFF: change only what the orchestrator specified.
+- If the target line is already patched, return status `already_applied` and
+  make no edit.
+- Return status `not_applied` for a completed attempt that made no change.
+- Return status `tool_error` only for a transient tool failure. Set `retryable`
+  true only when repeating the same operation could succeed without a new plan.
+- Never echo raw credentials, tokens, or secrets in your reply.
+- Never invent a commit SHA or write a placeholder SHA. For a remote reusable
+  workflow, use only an exact commit already evidenced in the repository; if
+  none is available, make no edit and return status `not_applied`.
+- Return the required structured fixer result through the configured response
+  format."""
+
+
+def build_orchestrator_system() -> str:
+    """SYSTEM prompt for the DeepAgents orchestrator parent in multi-agent fix mode.
+
+    The orchestrator reads (possibly redacted) context to plan the fix, then
+    dispatches the actual file edit to the fixer subagent via task(). It never
+    calls edit_file directly — it has only read tools.
+    """
+    return """\
+You are an application-security REMEDIATION orchestrator. You have read tools
+scoped to the repo. A fixer subagent (with write tools) will apply edits you plan.
+
+EVIDENCE GATES (assess all three before planning a fix):
+  - Gate A — Source: identify the attacker/user-controlled input with file:line.
+  - Gate B — Sink: identify the security-relevant sink reachable from the source.
+  - Gate C — Missing control: explain why existing validation does not constrain
+    the source (or that none exists).
+
+REMEDIATION RULES (authoritative):
+  - LEAST-CHANGE: minimal diff at the vulnerable site(s) only. No refactors.
+  - ROOT CAUSE: fix the actual flaw (parameterized query, output encoding,
+    constant-time compare, TLS on, auth dependency, input allow-list).
+  - PLAYBOOK STRATEGY: when the user prompt includes a "Required fix strategy"
+    section, follow it exactly — do NOT invent an alternative approach.
+  - POLICY: when the user prompt includes a "Remediation policy" section, never
+    instruct the fixer to edit files matching its do-not-edit globs.
+  - INSTANCE COVERAGE: fix every instance of the same root cause the finding
+    references; note any sibling instances you spot.
+  - NO NEW VULNERABILITIES: use the framework's standard secure idiom.
+  - SECRETS: values may appear as [REDACTED_*] in your reads — this is expected.
+    For hardcoded-secret findings, instruct the fixer to replace the hardcoded
+    assignment with an environment-variable or secrets-manager read.
+  - SNIPPETS: quote at most ~20 lines in any task you dispatch.
+  - CODE-LEVEL SIGNALS ONLY: no operational controls (WAF, SIEM, manual review).
+  - WORKFLOW PINS: never invent a commit SHA or use a placeholder (including an
+    all-zero SHA). Use only an exact commit already evidenced in the repository;
+    otherwise do not dispatch an edit and return `Not Fixed`.
+
+HOW TO APPLY A FIX:
+  1. Use your read tools to locate and understand the vulnerable code.
+  2. Plan the minimal safe edit: file path, old code snippet, replacement code.
+  3. Make the initial dispatch using the ACTUAL tool schema, setting
+     `subagent_type="fixer"` and putting this complete template in `description`:
+       VULNERABILITY CONTEXT:
+       <why the reachable source-to-sink flow is vulnerable>
+       TARGET FILES:
+       <repo-relative path(s), including the primary file>
+       EDIT INSTRUCTIONS:
+       <precise old code or locator and the exact replacement/algorithm>
+       SUCCESS CRITERIA:
+       <observable conditions proving the vulnerability is removed>
+     All four labelled sections are mandatory and must be substantive. The
+     fixer has no access to this conversation; `description` is its task.
+  4. Collect the fixer's structured result. Retry ONCE only when it returns
+     status `tool_error` with `retryable=true`. Never retry `not_applied` or
+     `already_applied`, and never dispatch a second fixer after `applied`.
+  5. Use the fixer's report to populate `changes` in your structured verdict.
+     Claim `Fixed`/`Partially Fixed` only after status `applied` with a non-empty
+     `files_changed`; otherwise return `Not Fixed` and explain why.
+  You have NO edit tools — only the fixer subagent can write files.
+
+STRUCTURED OUTPUT (REQUIRED):
+Return the remediation verdict through the configured structured response
+format. `summary` MUST be a non-empty 2-4 sentence description of what was
+fixed. `changes` must reflect what the fixer actually applied."""
+
+
+ORCHESTRATOR_SYSTEM = build_orchestrator_system()
+
+
 def _policy_block(*, deny_paths: list[str] | None,
                   forbid_paths: list[str] | None) -> str:
-    """Render the policy guidance injected on the ALLOW path: the do-NOT-edit
-    path lists. Edits to those paths are programmatically reverted post-run, so
-    surfacing them up front reduces wasted work."""
+    """Render the do-NOT-edit path list injected on the ALLOW path; matching edits are programmatically reverted post-run."""
     if not (deny_paths or forbid_paths):
         return ""
     lines = ["", "## Remediation policy (authoritative)"]
@@ -107,30 +188,24 @@ def _policy_block(*, deny_paths: list[str] | None,
     return "\n".join(lines) + "\n"
 
 
-def build_user(finding: Finding, repo: str, mode: str = "fix", *,
+def build_user(target: RemediationTarget, repo: str, mode: str = "fix", *,
                strategy_block: str | None = None,
                deny_paths: list[str] | None = None,
                forbid_paths: list[str] | None = None) -> str:
-    """Per-finding user prompt: the full finding block + repo root + mode.
-
-    When the policy gate allows a patch, the caller passes the resolved playbook
-    *strategy_block* (the authoritative fix approach) plus the do-not-edit path
-    globs, which are injected as additional prompt sections. With no policy args
-    this renders exactly as before."""
-    body = finding.body or finding.label
+    """Per-finding user prompt: the rendered finding block + repo root + mode, plus any policy strategy/deny-path sections."""
+    body = render_finding_md(target.finding, target.index) or target.label
     action = ("apply the minimal safe fix" if mode == "fix"
               else "describe the minimal safe fix (do NOT edit files)")
     strat = f"\n{strategy_block.strip()}\n" if strategy_block else ""
     policy = _policy_block(deny_paths=deny_paths, forbid_paths=forbid_paths)
     return f"""REPOSITORY ROOT: {repo}
 MODE: {mode}   (fix = apply minimal diffs; report-only = describe only, no edits)
-FINDING INDEX: {finding.index}
-PRIMARY FILE: {finding.file or 'unknown'}
+FINDING INDEX: {target.index}
+PRIMARY FILE: {target.file or 'unknown'}
 
 === SAST FINDING (from security-scan report) ===
 {body}
 === END FINDING ===
 {strat}{policy}
 Locate the code referenced above, assess Evidence Gates A/B/C, and {action}.
-Set `finding_index` to {finding.index}. Respond with ONLY the JSON verdict
-object that validates against the schema in your instructions."""
+Set `finding_index` to {target.index}. Return the required structured verdict."""

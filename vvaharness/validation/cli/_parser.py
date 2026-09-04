@@ -18,12 +18,14 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+from typing import cast
 
-from vvaharness.validation.constants.artifacts import VALIDATABLE_STATUSES
+from vvaharness.config import Config as HarnessConfig
+from vvaharness.validation.config.overrides import ValidateOverrides
+from vvaharness.validation.constants.artifacts import VALIDATABLE_STATES
 
-# Human-readable list of validatable statuses, derived from the constant so the help text
-# can never drift from the actual selection set.
-_VALIDATABLE_HELP = " / ".join(VALIDATABLE_STATUSES)
+# States list derived from the constant so help text can never drift from the actual set.
+_VALIDATABLE_HELP = " / ".join(sorted(state.value for state in VALIDATABLE_STATES))
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -86,18 +88,14 @@ def _build_parser() -> argparse.ArgumentParser:
 _TUNABLE_ATTRS: tuple[str, ...] = ("effort", "max_turns", "max_budget_usd", "max_findings")
 
 
-def _tunable_overrides(cfg: object) -> dict[str, object]:
-    """Collect present ``step_validate`` knobs as typed config overrides.
-
-    Covers effort, turns, budget, and the findings cap; an absent block or unset value is
-    omitted so the env/default layer still wins.
-    """
+def _tunable_overrides(cfg: HarnessConfig) -> ValidateOverrides:
+    """Collect present ``step_validate`` knobs as overrides (getattr for a missing section)."""
     block = getattr(cfg, "step_validate", None)
     if block is None:
-        return {}
+        return ValidateOverrides()
     overrides: dict[str, object] = {}
     for attr in _TUNABLE_ATTRS:
         value = getattr(block, attr, None)
         if value is not None:
             overrides[attr] = value
-    return overrides
+    return cast("ValidateOverrides", overrides)

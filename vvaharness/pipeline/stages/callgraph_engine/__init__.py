@@ -40,25 +40,35 @@ from pathlib import Path
 
 _log = logging.getLogger(__name__)
 
+from vvaharness.backends.harness.contract.errors import is_halt_error
 from vvaharness.pipeline.stages.callgraph_engine._annotator import detect_specs
 from vvaharness.pipeline.stages.callgraph_engine._graph import (
     build_taint_paths,
 )
-from vvaharness.pipeline.stages.callgraph_engine._rules import MatchSpec
-from vvaharness.pipeline.stages.callgraph_engine._rules import load_rulepacks
+from vvaharness.pipeline.stages.callgraph_engine._rules import MatchSpec, load_rulepacks
 from vvaharness.pipeline.stages.callgraph_engine._scan import (
-    FileIndex,
     LANG_PLUGINS,
+    FileIndex,
     _build_spec_index,
     scan_file,
 )
+from vvaharness.util.counters import COUNTERS
 
 
 def run(repo_root: str, cfg, in_scope: set[str], langs: list[str]):
     """Public entry point invoked by s0_seed.run() when engine == 'callgraph'.
 
-    Returns a SeedPackage. Never raises — degrades to an empty package on any
-    failure so later pipeline stages can continue."""
+    Returns a SeedPackage, degrading to an empty package (or falling back
+    from llm detection to rules mode) on ordinary failure so later pipeline
+    stages can continue — with ONE deliberate exception: halt errors
+    (VVAH-E001 authentication, VVAH-E002 proxy/TLS) are re-raised by the
+    ``is_halt_error`` guard below. Those failures mean every later model call
+    in the scan will fail the same way, so "degrading" here would silently
+    downgrade an llm-detection scan to rules mode and spend the rest of the
+    run on a dead credential or broken proxy. Do not restore the old "never
+    raises" contract by wrapping the body in a blanket ``except Exception`` —
+    re-swallowing the halt error is exactly the regression the guard exists
+    to prevent."""
     # Deferred import keeps module import cost minimal until S0 actually runs.
     from vvaharness.pipeline.stages.s0_seed import SeedPackage
 
@@ -103,7 +113,8 @@ def run(repo_root: str, cfg, in_scope: set[str], langs: list[str]):
             detection_mode = "rules"
         else:
             try:
-                source_specs, sink_specs, rule_cwe = detect_specs(observed, active_langs, cfg)
+                source_specs, sink_specs, rule_cwe = detect_specs(
+                    observed, active_langs, cfg, repo_root=repo_root)
                 used_llm_specs = bool(source_specs or sink_specs)
                 if not used_llm_specs:
                     print("  [s0/callgraph] WARN: llm detection produced 0 specs; "
@@ -111,6 +122,8 @@ def run(repo_root: str, cfg, in_scope: set[str], langs: list[str]):
                           file=sys.stderr)
                     detection_mode = "rules"
             except Exception as e:  # noqa: BLE001
+                if is_halt_error(e):
+                    raise
                 print("  [s0/callgraph] WARN: llm detection failed "
                       f"({e}); falling back to configured rules YAML.",
                       file=sys.stderr)
@@ -178,8 +191,14 @@ def run(repo_root: str, cfg, in_scope: set[str], langs: list[str]):
                            rule_cwe=rule_cwe)
 
     try:
+        # Prefer step0.call_graph_max_targets; fall back to step1's value so
+        # both stages use the same fanout cap when only step1 is configured.
+        _s0 = getattr(cfg, "step0", None)
+        _s1 = getattr(cfg, "step1", None)
         max_targets = int(
-            getattr(getattr(cfg, "step1", None), "call_graph_max_targets", 3) or 3
+            getattr(_s0, "call_graph_max_targets", None)
+            or getattr(_s1, "call_graph_max_targets", 3)
+            or 3
         )
         seed = build_taint_paths(file_indices, rule_cwe, max_targets)
     except Exception as e:                                # noqa: BLE001
@@ -239,8 +258,8 @@ def _scan_repo(
             idx = scan_file(abs_p, rel, lang, source_specs, sink_specs,
                             collect_observed=collect_observed,
                             source_index=source_index, sink_index=sink_index)
-            parsed_files += 1
             if idx is not None:
+                parsed_files += 1
                 if idx.source_hits:
                     files_with_sources += 1
                 if idx.sink_hits:
@@ -248,9 +267,22 @@ def _scan_repo(
                 if idx.functions:
                     total_functions += len(idx.functions)
         except Exception as e:  # noqa: BLE001
-            _log.debug("callgraph: AST parse failed for file=%s: %s", rel, e)
-            print(f"  [s0/callgraph] scan failed for {rel}: {e}",
-                  file=sys.stderr)
+            # Outer safety net: a malformed file must never crash the scan.
+            # Reaching here drops the WHOLE file from the seed index —
+            # genuine coverage loss — so it is counted (the manifest dumps
+            # COUNTERS in full; note the report's own table renders only a
+            # whitelisted subset that excludes this one) and logged at warning,
+            # and the
+            # message says "file dropped" to distinguish it from the narrower
+            # per-fact / reflection-extraction containment inside scan_file,
+            # which keeps the file. A ReflectionFact schema mismatch once
+            # surfaced here and silently evicted the files holding a JS
+            # app's eval() sinks; fact-level failures no longer propagate
+            # this far.
+            COUNTERS.bump("s0_files_dropped_scan_error")
+            _log.warning("callgraph: AST scan failed for file=%s: %s", rel, e)
+            print(f"  [s0/callgraph] scan failed for {rel}: {e} — "
+                  f"whole file dropped from seed index", file=sys.stderr)
             continue
         if idx is not None and keep_predicate(idx):
             out.append(idx)

@@ -28,11 +28,15 @@ Cursor, Codex, etc.). Read it fully before doing anything in this repo.
 1. **Do NOT modify the product's source to make a scan run.** Files under
    `vvaharness/` are the shipped tool. If a scan won't start, that is an
    environment problem to fix (below) or a bug to report — never a reason to
-   edit `claude_cli.py`, a stage, or any package file. Hand-edited source =
-   non-reproducible, unsupported results.
+   edit `backends/llm/cli.py`, a stage, or any package file. Hand-edited
+   source = non-reproducible, unsupported results.
 2. **Do NOT hand-write config files.** Everything needed is in the shipped
    profiles (`vvaharness/config/profiles/*.yaml`). Pick a profile with
    `--config`; never create a bespoke `config-*.yaml` to work around an error.
+   The one sanctioned exception is the overlay the tool itself supports: a
+   git-ignored `config.local.yaml` next to the chosen config is deep-merged
+   over it on every command (logged as `config overlay: … applied`). Set
+   `VVAHARNESS_NO_LOCAL_CONFIG=1` to ignore it for a reproducible run.
 3. **When anything fails, run `vvaharness setup` (or `doctor`) and fix the
    environment it points to** — then re-run the same command. Do not improvise.
 
@@ -43,10 +47,18 @@ If the tool genuinely misbehaves after `setup` is green, report it as a bug
 
 ## What this tool does
 An S0–S9 detection pipeline plus remediation/validation. S0 is a configurable
-static seed stage (`step0`) enabled by the shipped `default` and `taint`
-profiles. Their rules-mode configuration needs operator-supplied generated
-source/sink YAML to produce a seed; no such rule pack is bundled. Without it,
-S0 returns an empty seed and S1 and the later stages continue. The core
+static seed stage (`step0`) enabled by the shipped `default`, `full` and `taint`
+profiles, which configure it in two modes. `default` and `full` set
+`callgraph_detection: llm`, so they build the seed from the model; if the
+annotator returns no usable specs or fails, they fall back to the same
+configured rule YAML as rules mode, so an empty seed is still possible.
+`taint` sets `callgraph_detection: rules`, and rules mode
+needs operator-supplied source/sink YAML that no shipped rule pack provides —
+with `sources_yaml`/`sinks_yaml` unset and both `build_kb`-generated rulepacks
+absent from `vvaharness/rules/` (the shipped state; `setup` prints the command
+to build them, and docs/SETUP_GUIDE.md gives the operator-owned-directory +
+`VVA_STEP0_SOURCES_YAML`/`VVA_STEP0_SINKS_YAML` route), S0 falls back to an
+empty seed and S1 and the later stages continue. The core
 detection flow is survey → threat-model →
 decompose → deep-dive → pre-filter → adversarial-verify → dedup → chain →
 SARIF. It emits a Markdown report + SARIF 2.1.0.
@@ -80,10 +92,10 @@ the current probe does not exercise that Agent-SDK launcher.
 ## Choosing a profile (`setup` recommends a starting point)
 | You have… | Use | How |
 |---|---|---|
-| Claude Code auth + an Anthropic provider key | `default` | default — no flag |
+| One Anthropic credential (`ANTHROPIC_SDK_API_KEY`, `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`) | `default` | default — no flag (a `config.yaml` in the invoking directory takes precedence over the packaged default; the effective path is printed as `config: …`) |
 | Anthropic SDK/API credential(s) | `sdk` | `--config vvaharness/config/profiles/sdk.yaml` |
-| Multi-provider (Claude auth + Anthropic SDK + OpenAI) | `full` | `--config vvaharness/config/profiles/full.yaml` |
-| Claude Code auth, detection only; external rules for an S0 seed | `taint` | `--config vvaharness/config/profiles/taint.yaml` |
+| One Anthropic credential as shipped; add `OPENAI_API_KEY` or Claude auth only if you uncomment those alternatives | `full` | `--config vvaharness/config/profiles/full.yaml` |
+| One Anthropic credential, detection only (S10/S11 disabled); external rules for an S0 seed | `taint` | `--config vvaharness/config/profiles/taint.yaml` |
 
 The recommendation is a starting point, not proof that every enabled post-scan
 stage is ready. Re-run `setup` with the chosen profile and resolve its warnings.
@@ -98,19 +110,23 @@ Agent SDK launcher does not translate that SDK-named key. S11 pins external
 use `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN`. A standard Anthropic
 credential alone can cover all stages because sole-SDK detection accepts it as
 a fallback; otherwise pair the SDK-named key with working Claude auth for S11.
-For `full.yaml`, the Claude auth already required by its CLI roles can also
-serve S11, so standard Anthropic auth is an alternative, not a fourth mandatory
-credential.
+`full.yaml` ships every role `via: deepagents` (Anthropic), so the one Anthropic
+credential above covers S11 too — no second or third credential is required
+unless you uncomment one of its `cli` / `sdk` / `openai` alternatives.
 
 ### Internal gateway note (common cause of 401)
 If `ANTHROPIC_API_KEY` is a JWT (`eyJ…`) you are using a gateway/Claude-Code
 token. It will **401 against the public API** unless you set the gateway:
 ```bash
 export ANTHROPIC_BASE_URL=https://<your-gateway>/
-export NODE_EXTRA_CA_CERTS=$HOME/cacerts.pem   # if it needs a private CA
+export SSL_CERT_FILE=$HOME/cacerts.pem         # if it needs a private CA
 export CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1 # if the gateway returns "400 invalid beta flag"
 ```
-`vvaharness setup` auto-detects this and prints the exact lines **when the active profile uses a `via: sdk` role** (e.g. `sdk`/`full`). The shipped default profile has no `via: sdk` roles (`via: cli` for S1-S9 and `via: deepagents` for S10-S11), so `setup` will not auto-print these — set them yourself if your gateway token needs them. Set them in
+`vvaharness setup` auto-detects the gateway URL regardless of profile, but only prints the fix block when the Anthropic endpoint check fails — that is, when `ANTHROPIC_BASE_URL` is unset while `ANTHROPIC_API_KEY` is JWT-shaped. The check reads only those two variables, never `sdk.base_url` / `ANTHROPIC_SDK_BASE_URL`. The shipped `default.yaml` routes S1–S11 `via: deepagents` (Anthropic), so it reads `ANTHROPIC_BASE_URL`. The CA line is route-scoped: `SSL_CERT_FILE` (or the profile's
+`sdk.ca_cert`, which the shipped profiles fill from `ANTHROPIC_SDK_CA_CERT`) is
+what `via: sdk` and Anthropic-routed `via: deepagents` read — they ignore
+`NODE_EXTRA_CA_CERTS`, which only reaches the Node-based paths (`via: cli`
+roles and the Agent-SDK S11 launcher). `taint.yaml` routes detection `via: deepagents` like `default.yaml`. Set them in
 your shell or `.env` — **do not** edit the package to work around it.
 
 ## Running a scan
@@ -118,15 +134,17 @@ your shell or `.env` — **do not** edit the package to work around it.
 vvaharness estimate --repo /path/to/target          # scope/cost preview, no spend
 vvaharness scan --repo /path/to/target --application-id <id> [--config <profile>]
 ```
-- Progress prints per stage (`▶ … / ✓ … (Ns)`). The default runs S0, S1–S9,
+- Progress prints per stage (`▶ … / ✓ … (Ns)`; `⚠` if the stage finished
+  but logged unrecovered errors, `✗` if it failed). The default runs S0, S1–S9,
   then enabled S10 remediation and S11 validation.
 - Output: `<target>/security-scan/*_report.md` and `*.sarif`; an
-  `*_errors.jsonl` file is created only when a recoverable error is logged.
+  `*_errors.jsonl` file is created whenever a stage logs a non-fatal error,
+  whether or not the pipeline recovered from it.
 - With the default profile, a successful S10 fix session with findings and
   credentials writes `<target>/security-remediation/` and can **edit source
   files in the target repo**, then S11 validates those fixes. Use
   `--stop-after s9` for detection only.
-- A `run_manifest.json` (written in the current working directory, not under `security-scan/`) records models/config/timing for the run.
+- A `run_manifest_*.json` (written in the current working directory, not under `security-scan/`) records models/config/timing for the run.
 - Findings are **triage candidates, not confirmed vulnerabilities** — say so
   when you summarize them.
 
@@ -156,8 +174,9 @@ vvaharness scan --repo /path/to/target --application-id <id> [--config <profile>
   detection and report-only remediation accept also works here. The panel reads
   the repo and writes only its
   own validation artifacts — there is no Docker, and nothing is applied to the
-  scanned repo. Re-runs are idempotent (already-`validated` DTOs are skipped;
-  `validation_failed` / `needs_review` stay re-validatable).
+  scanned repo. Re-runs are idempotent (already-`validated` cases are skipped;
+  `open` / `remediated` / `failed` cases stay validatable — an `inconclusive`
+  verdict re-opens the case).
 
 ## Do / Don't (quick reference)
 | ✅ Do | ❌ Don't |

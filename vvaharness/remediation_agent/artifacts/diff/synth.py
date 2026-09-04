@@ -23,7 +23,10 @@ import difflib
 import logging
 from pathlib import Path
 
-from vvaharness.remediation_agent.artifacts.diff.paths import _norm_path, _safe_repo_path
+from vvaharness.remediation_agent.artifacts.diff.paths import (
+    _norm_path,
+    _safe_repo_path,
+)
 
 log = logging.getLogger(__name__)
 

@@ -24,50 +24,49 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from langchain.agents.structured_output import ToolStrategy
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from pydantic import BaseModel
 
-from vvaharness.backends.harness.contract.messages import (
+from vvaharness.backends.harness import (
     HarnessAssistantText,
     HarnessResult,
     HarnessSessionInit,
     HarnessToolResult,
     HarnessToolUse,
+    PermissionsPolicy,
+    StreamingOptions,
+    SubagentDefinition,
 )
-from vvaharness.backends.harness.contract.options import StreamingOptions
-from vvaharness.backends.harness.contract.permissions import PermissionsPolicy
-from vvaharness.backends.harness.contract.subagents import SubagentDefinition
 from vvaharness.backends.harness.deepagents.client import DeepAgentHarness
-from vvaharness.backends.harness.deepagents.options import (
+from vvaharness.backends.harness.deepagents.options import build_model, get_subagent_specs
+from vvaharness.backends.harness.deepagents.options.filesystem import (
     _filesystem_permissions,
-    _pydantic_response_format,
     _session_backend,
     _skill_sources,
-    _subagent_tools,
-    build_model,
-    get_subagent_specs,
 )
-from langchain.agents.structured_output import ToolStrategy
-
+from vvaharness.backends.harness.deepagents.options.response_format import (
+    _pydantic_response_format,
+)
+from vvaharness.backends.harness.deepagents.options.subagents import _subagent_tools
 from vvaharness.backends.harness.deepagents.tools import build_tools
 from vvaharness.backends.harness.deepagents.translate import (
     make_terminal_result,
     translate_final_state,
     translate_stream_events,
 )
-from vvaharness.validation.tools.deep_tools import build_validation_tools
-from vvaharness.validation.constants.policy import VALIDATION_POLICY
-from vvaharness.validation.constants.tools import DEFAULT_FACT_TOOLS
+from vvaharness.models import Decision, GateStatus
 from vvaharness.validation.constants.artifacts import (
     SYNTHESIZED_GATES_FILENAME,
     VALIDATION_REPORT_FILENAME,
 )
+from vvaharness.validation.constants.policy import VALIDATION_POLICY
+from vvaharness.validation.constants.tools import DEFAULT_FACT_TOOLS
 from vvaharness.validation.io.persona_report_stash import extract_subagent_reports
 from vvaharness.validation.models.persona_report import PersonaGateEntry, PersonaReport
 from vvaharness.validation.session.launcher import (
@@ -77,9 +76,9 @@ from vvaharness.validation.session.launcher import (
     _write_validation_outputs,
 )
 from vvaharness.validation.synthesis._consensus import (
-    SynthesizedGate,
     synthesize_gates_for_finding,
 )
+from vvaharness.validation.tools.deep_tools import build_validation_tools
 from vvaharness.validation.tools.diff_facts import (
     build_diff_impact_map,
     diff_touched,
@@ -110,9 +109,7 @@ class _FakeChatModel:
         return "fake"
 
 
-# ---------------------------------------------------------------------------
 # Model resolution
-# ---------------------------------------------------------------------------
 
 
 def test_build_model_resolves_openai_provider() -> None:
@@ -139,13 +136,13 @@ def test_build_model_infers_openai_from_gpt_name() -> None:
 
 
 def test_openai_model_accepts_node_ca_bundle(monkeypatch: Any, tmp_path: Path) -> None:
-    from vvaharness.backends.harness.deepagents import options as deep_options
+    from vvaharness.backends.harness.deepagents.options import model_building as deep_options
 
     ca = tmp_path / "ca.pem"
     ca.write_text("certificate placeholder", encoding="utf-8")
     sentinel = object()
     monkeypatch.setattr(deep_options.httpx, "create_ssl_context", lambda **kwargs: sentinel)
-    assert deep_options._openai_ssl_context({"NODE_EXTRA_CA_CERTS": str(ca)}) is sentinel
+    assert deep_options._ssl_context({"NODE_EXTRA_CA_CERTS": str(ca)}) is sentinel
 
 
 def test_build_model_anthropic_no_base_url_when_unset() -> None:
@@ -170,9 +167,7 @@ def test_build_model_explicit_provider_anthropic_wins_over_nonclaude_name() -> N
     assert model._llm_type == "anthropic-chat"
 
 
-# ---------------------------------------------------------------------------
 # Permissioning and tool building
-# ---------------------------------------------------------------------------
 
 
 def _fresh_options(tmp_path: Path, **kwargs: Any) -> StreamingOptions:
@@ -231,7 +226,6 @@ def test_build_tools_exposes_read_grep_glob_fact_tools_and_no_write() -> None:
     )
 
 
-
 def test_build_tools_denies_bash_edit_notebook() -> None:
     """Unmapped logical names (Bash/NotebookEdit) resolve to no native tool."""
     from vvaharness.backends.harness.deepagents.tools import native_tool_names
@@ -240,7 +234,6 @@ def test_build_tools_denies_bash_edit_notebook() -> None:
     allowed = ("Bash", "Edit", "NotebookEdit", "Read")
     assert native_tool_names(options, allowed) == ("read_file", "edit_file")
     assert build_tools(options, allowed_tools=allowed) == []
-
 
 
 def test_read_tool_confined_to_cwd(tmp_path: Path) -> None:
@@ -255,11 +248,128 @@ def test_read_tool_confined_to_cwd(tmp_path: Path) -> None:
     assert Path(backend.cwd).resolve() == tmp_path.resolve()
 
 
+# Inventory scoping: the root jail alone still exposes .git/, the scanner's own
+# output, and operator-excluded directories. A DETECTION construction — the only
+# site that sets StreamingOptions.permitted_tool_calls (backends/llm/deepagents.py
+# agentic()) — gets a backend additionally confined to the file inventory
+# s1_preprocess registers (backends.llm.tools.set_scope). The frozen S10/S11
+# option builders never set the field, so their constructions keep the stock
+# FilesystemBackend and their full read/write reach — asserted below, because
+# those post-scan stages legitimately read and write across the whole target.
+
+_DETECTION_NATIVES = frozenset({"read_file", "grep", "glob"})
 
 
-# ---------------------------------------------------------------------------
+@pytest.fixture
+def scoped_repo(tmp_path: Path):
+    """A target with in-scope files, an operator-excluded answer key, VCS
+    metadata and scanner output; registers the inventory, always deregisters."""
+    from vvaharness.backends.llm import tools as lt
+
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "a.txt").write_text("alpha\nneedle here\n", encoding="utf-8")
+    (tmp_path / "sub" / "b.java").write_text("needle in java\n", encoding="utf-8")
+    (tmp_path / "answer-key").mkdir()
+    (tmp_path / "answer-key" / "answers.md").write_text(
+        "needle planted-vuln payload\n", encoding="utf-8")
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "config").write_text(
+        "url = https://user:tok@host/r.git\n", encoding="utf-8")
+    (tmp_path / "security-scan").mkdir()
+    (tmp_path / "security-scan" / "report.md").write_text(
+        "needle prior findings\n", encoding="utf-8")
+    lt.set_scope(tmp_path, ["a.txt", "sub/b.java"])
+    try:
+        yield tmp_path
+    finally:
+        lt._SCOPE.pop(str(tmp_path.resolve()), None)
+
+
+def _detection_backend(root: Path) -> Any:
+    return _session_backend(
+        _fresh_options(root, permitted_tool_calls=_DETECTION_NATIVES)
+    )
+
+
+def test_detection_read_outside_inventory_refused(scoped_repo: Path) -> None:
+    """The excluded-directory case: a real file the operator excluded from the
+    scan is refused, and none of its content leaves the backend."""
+    res = _detection_backend(scoped_repo).read("/answer-key/answers.md")
+    assert res.file_data is None
+    assert res.error is not None and "excluded from the scan scope" in res.error
+
+
+def test_detection_scope_refusal_before_existence(scoped_repo: Path) -> None:
+    """An excluded-but-missing path gets the scope error, not "not found" —
+    the refusal must not double as an existence oracle."""
+    res = _detection_backend(scoped_repo).read("/answer-key/nope.md")
+    assert res.error is not None and "excluded from the scan scope" in res.error
+    assert "not found" not in res.error
+
+
+def test_detection_in_scope_read_succeeds(scoped_repo: Path) -> None:
+    res = _detection_backend(scoped_repo).read("/a.txt")
+    assert res.error is None
+    assert res.file_data is not None and "alpha" in res.file_data["content"]
+
+
+def test_detection_grep_confined_to_inventory(scoped_repo: Path) -> None:
+    backend = _detection_backend(scoped_repo)
+    hits = backend.grep("needle")
+    assert {m["path"] for m in hits.matches} == {"/a.txt", "/sub/b.java"}
+    direct = backend.grep("needle", path="/answer-key/answers.md")
+    assert direct.matches == []
+    assert direct.error is not None and "excluded from the scan scope" in direct.error
+
+
+def test_detection_glob_and_ls_confined_to_inventory(scoped_repo: Path) -> None:
+    backend = _detection_backend(scoped_repo)
+    # "*.md" matches basenames at any depth; both hits are out of scope.
+    assert backend.glob("*.md").matches == []
+    listed = {e["path"] for e in backend.ls("/").entries}
+    assert listed == {"/a.txt", "/sub/"}
+
+
+def test_detection_vcs_and_scan_output_refused_without_scope(tmp_path: Path) -> None:
+    """No registered inventory (a stage before s1): version-control metadata and
+    the scanner's own output directory are still refused unconditionally."""
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "config").write_text("url = x\n", encoding="utf-8")
+    (tmp_path / "security-scan").mkdir()
+    (tmp_path / "security-scan" / "report.md").write_text("prior\n", encoding="utf-8")
+    (tmp_path / "a.txt").write_text("alpha\n", encoding="utf-8")
+    backend = _detection_backend(tmp_path)
+    for path in ("/.git/config", "/security-scan/report.md"):
+        res = backend.read(path)
+        assert res.error is not None and "excluded from the scan scope" in res.error
+    assert backend.grep("prior").matches == []
+    assert backend.read("/a.txt").error is None  # unscoped reads stay legal
+
+
+def test_frozen_construction_retains_full_reach(scoped_repo: Path) -> None:
+    """The constraint this whole seam protects: the frozen S10/S11 option
+    builders never set permitted_tool_calls, so — even with a scope registered
+    for the very same root, as happens in-process after s1 — their backend is
+    the stock FilesystemBackend and reads the operator-excluded directory,
+    VCS metadata and scanner output exactly as before."""
+    from deepagents.backends import FilesystemBackend
+
+    for kwargs in (
+        {"allow_writes": True, "writable_paths": (str(scoped_repo),)},  # S10 fix mode
+        {},  # S10 detect-only / S11 validation: read-only, no opt-in
+    ):
+        backend = _session_backend(_fresh_options(scoped_repo, **kwargs))
+        assert type(backend) is FilesystemBackend
+        res = backend.read("/answer-key/answers.md")
+        assert res.error is None
+        assert "planted-vuln" in res.file_data["content"]
+        assert backend.read("/.git/config").error is None
+        assert "/security-scan/report.md" in {
+            m["path"] for m in backend.grep("prior findings").matches
+        }
+
+
 # Subagent tool filtering
-# ---------------------------------------------------------------------------
 
 
 def test_subagent_tools_inherit_policy_and_strip_writes() -> None:
@@ -289,7 +399,77 @@ def test_subagent_tools_apply_frontmatter_denylist(tmp_path: Path) -> None:
     assert set(_subagent_tools(subagent, options)) == {"Read", "Grep", "Glob"}
 
 
-def test_get_subagent_specs_use_native_deepagents_response_format(tmp_path: Path) -> None:
+def test_get_subagent_specs_reader_gets_middleware_in_fix_mode(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Non-writer subagents must have RedactToolResults even when allow_writes=True (v3_37)."""
+    import vvaharness.backends.harness.deepagents.options.subagents as da_subagents
+    from vvaharness.backends.harness.deepagents.redaction import RedactToolResults
+    from vvaharness.backends.harness.models import ToolPolicy
+
+    monkeypatch.setattr(da_subagents, "build_model_cached", lambda *a, **kw: _FakeChatModel([]))
+    options = StreamingOptions(
+        model="gpt-test",
+        cwd=tmp_path,
+        env={},
+        allow_writes=True,
+        writable_paths=(str(tmp_path),),
+        tool_policy=ToolPolicy(allowed_tools=("Read", "Grep", "Glob")),
+        agents={
+            "analyzer": SubagentDefinition(
+                name="analyzer",
+                description="reads only",
+                prompt="p",
+            ),
+        },
+    )
+    specs = get_subagent_specs(options)
+    spec = next(s for s in specs if s["name"] == "analyzer")
+    middleware = spec.get("middleware", [])
+    assert any(isinstance(m, RedactToolResults) for m in middleware)
+
+
+def test_get_subagent_specs_writer_subagent_skips_middleware_in_fix_mode(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Writer subagents (with Edit) must NOT get RedactToolResults: edit_file needs unredacted reads."""
+    import vvaharness.backends.harness.deepagents.options.subagents as da_subagents
+    from vvaharness.backends.harness.deepagents.redaction import RedactToolResults
+    from vvaharness.backends.harness.models import ToolPolicy
+
+    monkeypatch.setattr(da_subagents, "build_model_cached", lambda *a, **kw: _FakeChatModel([]))
+    options = StreamingOptions(
+        model="gpt-test",
+        cwd=tmp_path,
+        env={},
+        allow_writes=True,
+        writable_paths=(str(tmp_path),),
+        tool_policy=ToolPolicy(allowed_tools=("Read", "Grep", "Glob", "Edit")),
+        agents={
+            "fixer": SubagentDefinition(
+                name="fixer",
+                description="applies edits",
+                prompt="p",
+                tools=("Read", "Grep", "Glob", "Edit"),
+            ),
+        },
+    )
+    specs = get_subagent_specs(options)
+    spec = next(s for s in specs if s["name"] == "fixer")
+    middleware = spec.get("middleware", [])
+    assert not any(isinstance(m, RedactToolResults) for m in middleware)
+
+
+def test_get_subagent_specs_use_native_deepagents_response_format(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    # get_subagent_specs resolves each subagent's chat model eagerly; stub the
+    # factory (as the sibling spec tests do) so no provider credential is needed.
+    # Patch the name subagents.py imported into ITS namespace — patching the
+    # options package attribute would leave the real factory in place.
+    import vvaharness.backends.harness.deepagents.options.subagents as da_subagents
+
+    monkeypatch.setattr(da_subagents, "build_model_cached", lambda *a, **kw: _FakeChatModel([]))
     options = _fresh_options(
         tmp_path,
         tool_builder=build_validation_tools,
@@ -304,22 +484,21 @@ def test_get_subagent_specs_use_native_deepagents_response_format(tmp_path: Path
         },
     )
     specs = get_subagent_specs(options)
-    assert len(specs) == 1
-    assert specs[0]["name"] == "security-architect"
+    # The configured persona plus the always-present general-purpose shadow.
+    assert {s["name"] for s in specs} == {"security-architect", "general-purpose"}
+    spec = next(s for s in specs if s["name"] == "security-architect")
     # Subagents use the same per-provider strategy as the parent (see
     # test_response_format_selects_strategy_per_provider). No provider set here, so
     # the bare schema is passed through for LangChain's auto-detection.
-    assert specs[0]["response_format"] is PersonaReport
+    assert spec["response_format"] is PersonaReport
     # Fact tools are appended to the default parent tool list.
-    tool_names = {t.name for t in specs[0]["tools"]}
+    tool_names = {t.name for t in spec["tools"]}
     assert {"DiffTouched", "PatternScan", "TestInventory"}.issubset(tool_names)
     assert "Bash" not in tool_names
     assert "Agent" not in tool_names
 
 
-# ---------------------------------------------------------------------------
 # Structured output / response format
-# ---------------------------------------------------------------------------
 
 
 def test_response_format_overrides_anthropic_only() -> None:
@@ -329,12 +508,25 @@ def test_response_format_overrides_anthropic_only() -> None:
     tools + structured output suppresses tool calling entirely, so only the
     Anthropic gateway quirk is overridden here.
     """
-    from vvaharness.backends.harness.deepagents.options import _response_format
+    from vvaharness.backends.harness.deepagents.options.response_format import _response_format
 
-    assert isinstance(_response_format(PersonaReport, "anthropic"), ToolStrategy)
-    assert _response_format(PersonaReport, "openai") is PersonaReport
-    assert _response_format(PersonaReport, None) is PersonaReport
-    assert _response_format(None, "openai") is None
+    assert isinstance(_response_format(PersonaReport, "gpt-test", "anthropic"), ToolStrategy)
+    assert _response_format(PersonaReport, "gpt-test", "openai") is PersonaReport
+    assert _response_format(PersonaReport, "gpt-test", None) is PersonaReport
+    assert _response_format(None, "gpt-test", "openai") is None
+
+
+def test_response_format_overrides_a_claude_model_with_no_explicit_provider() -> None:
+    """The route decides, not `provider` alone.
+
+    A claude-* id with no provider builds a ChatAnthropic, so it needs the same override an
+    explicit `provider: anthropic` gets. Testing provider alone skipped it and left that pair
+    on the gateway's native structured output, which returns invalid JSON.
+    """
+    from vvaharness.backends.harness.deepagents.options.response_format import _response_format
+
+    assert isinstance(_response_format(PersonaReport, "claude-opus-5", None), ToolStrategy)
+    assert _response_format(PersonaReport, "claude-opus-5", "openai") is PersonaReport
 
 
 def test_pydantic_response_format_builds_required_fields() -> None:
@@ -352,9 +544,7 @@ def test_pydantic_response_format_builds_required_fields() -> None:
     assert instance.score == 8  # type: ignore[attr-defined]
 
 
-# ---------------------------------------------------------------------------
 # Translation
-# ---------------------------------------------------------------------------
 
 
 def test_translate_final_state_prefers_structured_output() -> None:
@@ -465,17 +655,19 @@ def test_translate_stream_events_tags_subagent_by_persona() -> None:
 
 
 def test_read_only_harness_profile_excludes_write_tools() -> None:
-    from vvaharness.backends.harness.deepagents.options import _READ_ONLY_HARNESS_PROFILE
+    from vvaharness.backends.harness.deepagents.models import READ_ONLY_HARNESS_PROFILE
 
-    assert _READ_ONLY_HARNESS_PROFILE.excluded_tools == frozenset({"write_file", "edit_file"})
+    assert READ_ONLY_HARNESS_PROFILE.excluded_tools == frozenset({"write_file", "edit_file"})
 
 
 def test_write_permissions_are_scoped_to_workspace(tmp_path: Path) -> None:
+    from vvaharness.backends.harness.deepagents.models import GIT_INTERNALS_DENY
+
     writable = StreamingOptions(
         model="test", cwd=tmp_path, allow_writes=True,
         writable_paths=(str(tmp_path),),
     )
-    assert _filesystem_permissions(writable) == []
+    assert _filesystem_permissions(writable) == GIT_INTERNALS_DENY
 
     escaping = StreamingOptions(
         model="test", cwd=tmp_path, allow_writes=True,
@@ -483,6 +675,27 @@ def test_write_permissions_are_scoped_to_workspace(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="escapes harness cwd"):
         _filesystem_permissions(escaping)
+
+
+def test_fix_mode_still_denies_writes_into_git_internals(tmp_path: Path) -> None:
+    """S10 fix mode is opted into writes generally, but `.git/config` stays denied.
+
+    The harness itself later runs git in this tree, so a write there (e.g.
+    core.fsmonitor/core.sshCommand, a [url] rewrite) is remote code execution --
+    the same sharp case the read-only session test calls out, except here the
+    write tools are legitimately live, so path-level denial is the only guard.
+    """
+    from deepagents.middleware.filesystem import _check_fs_permission
+
+    options = StreamingOptions(
+        model="test", cwd=tmp_path, allow_writes=True,
+        writable_paths=(str(tmp_path),),
+    )
+    perms = _filesystem_permissions(options)
+    for path in ("/.git/config", "/.git/hooks/pre-commit", "/a/.git/config"):
+        assert _check_fs_permission(perms, "write", path) == "deny", path
+    for path in ("/src/app.py", "/fixed.py", "/.env"):
+        assert _check_fs_permission(perms, "write", path) == "allow", path
 
 
 def test_fix_mode_backend_writes_to_disk_and_confines_paths(tmp_path: Path) -> None:
@@ -566,9 +779,7 @@ def test_make_terminal_result_converts_pydantic_model_to_dict() -> None:
     assert terminal.structured == {"target_jira_status": "In Progress", "findings": [1]}
 
 
-# ---------------------------------------------------------------------------
 # Host-side report / gates writer
-# ---------------------------------------------------------------------------
 
 
 def test_write_validation_outputs_writes_report_and_gates(tmp_path: Path) -> None:
@@ -609,9 +820,7 @@ def test_write_validation_outputs_is_noop_for_missing_keys(tmp_path: Path) -> No
     assert not (tmp_path / SYNTHESIZED_GATES_FILENAME).exists()
 
 
-# ---------------------------------------------------------------------------
 # Env propagation
-# ---------------------------------------------------------------------------
 
 
 def test_build_env_propagates_configurable_env_vars(tmp_path: Path, monkeypatch: Any) -> None:
@@ -619,11 +828,8 @@ def test_build_env_propagates_configurable_env_vars(tmp_path: Path, monkeypatch:
 
     monkeypatch.setenv("OPENAI_API_KEY", "openai-secret")
     monkeypatch.setenv("OPENAI_BASE_URL", "https://api.example.com/v1")
-    cfg = SimpleNamespace(
-        ghe=SimpleNamespace(token=None, archived_token=None),
-        step_validate=SimpleNamespace(env=["OPENAI_API_KEY", "OPENAI_BASE_URL"]),
-    )
-    manifest = SimpleNamespace(jira_key="JIRA-1", session_id="s1")
+    cfg = SimpleNamespace(ghe=SimpleNamespace(token=None, archived_token=None))
+    manifest = SimpleNamespace(case_id="CASE-1", session_id="s1")
     env = _build_env(cfg, manifest, tmp_path, tmp_path / "out")  # type: ignore[arg-type]
     assert env["OPENAI_API_KEY"] == "openai-secret"
     assert env["OPENAI_BASE_URL"] == "https://api.example.com/v1"
@@ -652,9 +858,7 @@ def test_validation_config_cannot_carry_a_step_validate_override() -> None:
     assert Config.model_config.get("extra") == "forbid"
 
 
-# ---------------------------------------------------------------------------
 # Launcher: terminal result capture reaches host-side writer
-# ---------------------------------------------------------------------------
 
 
 def test_run_and_check_writes_outputs_from_terminal_result(tmp_path: Path) -> None:
@@ -769,9 +973,7 @@ def test_run_and_check_writes_no_outputs_when_session_fails(tmp_path: Path) -> N
     assert not (tmp_path / SYNTHESIZED_GATES_FILENAME).exists()
 
 
-# ---------------------------------------------------------------------------
 # CLI parity: registry accepts deepagents and it is an allowed validator backend
-# ---------------------------------------------------------------------------
 
 
 def test_get_harness_supports_deepagents() -> None:
@@ -781,9 +983,7 @@ def test_get_harness_supports_deepagents() -> None:
     assert isinstance(harness, DeepAgentHarness)
 
 
-# ---------------------------------------------------------------------------
 # CLI model env application
-# ---------------------------------------------------------------------------
 
 
 def test_apply_model_env_accepts_deepagents_backend(monkeypatch: Any, tmp_path: Path) -> None:
@@ -845,9 +1045,7 @@ def test_apply_model_env_exports_persona_models_without_openai_rejection(tmp_pat
     assert overrides["penetration_tester_model"] == "gpt-mini"
 
 
-# ---------------------------------------------------------------------------
 # WS-2: session_id propagation
-# ---------------------------------------------------------------------------
 
 
 def test_make_terminal_result_propagates_session_id() -> None:
@@ -896,9 +1094,7 @@ def test_run_and_check_receives_harness_session_init(tmp_path: Path) -> None:
     assert exit_code == 0
 
 
-# ---------------------------------------------------------------------------
 # WS-3: error wrapping
-# ---------------------------------------------------------------------------
 
 
 def test_translate_stream_events_error_tool_message(tmp_path: Path) -> None:
@@ -956,9 +1152,7 @@ def test_translate_stream_events_list_content_ai_message() -> None:
     assert texts[0].text == "from list"
 
 
-# ---------------------------------------------------------------------------
 # WS-6: extract_subagent_reports
-# ---------------------------------------------------------------------------
 
 def _make_persona_json(persona: str, tracking_id: str, gate_status: str = "pass") -> str:
     return json.dumps({
@@ -1027,10 +1221,13 @@ def test_extract_subagent_reports_list_content_uses_first_element() -> None:
 
 
 def test_extract_subagent_reports_drops_pydantic_validation_error() -> None:
+    # A gate entry with no ``gate_name`` cannot be attributed to any gate, so the whole
+    # persona report is unusable and pydantic rejects it. (An out-of-vocabulary *status*
+    # no longer reaches this path -- GateStatus folds it to INVALID; see the test below.)
     bad = json.dumps({
         "persona": "security-architect",
         "tracking_id": "t1",
-        "gates": [{"gate_name": "root_cause", "status": "INVALID_STATUS", "summary": "x"}],
+        "gates": [{"status": "pass", "summary": "x"}],
     })
     state = {
         "messages": [ToolMessage(content=bad, tool_call_id="tc1")],
@@ -1039,9 +1236,26 @@ def test_extract_subagent_reports_drops_pydantic_validation_error() -> None:
     assert reports == []
 
 
-# ---------------------------------------------------------------------------
+def test_extract_subagent_reports_folds_unknown_status_to_invalid() -> None:
+    """The status vocabulary fails closed instead of discarding the persona's whole report.
+
+    INVALID scores 0.0 and stays in the scoring denominator, so keeping the report is
+    strictly more conservative than dropping it (a dropped gate would be weight-neutral).
+    """
+    bad_status = json.dumps({
+        "persona": "security-architect",
+        "tracking_id": "t1",
+        "gates": [{"gate_name": "root_cause", "status": "INVALID_STATUS", "summary": "x"}],
+    })
+    state = {
+        "messages": [ToolMessage(content=bad_status, tool_call_id="tc1")],
+    }
+    reports = extract_subagent_reports(state)
+    assert len(reports) == 1
+    assert reports[0].gates[0].status is GateStatus.INVALID
+
+
 # WS-6: synthesize_gates_for_finding
-# ---------------------------------------------------------------------------
 
 def _make_report(persona: str, tracking_id: str, gate_name: str, status: str) -> PersonaReport:
     return PersonaReport(
@@ -1095,6 +1309,13 @@ def test_synthesize_gates_even_split_is_conservative_and_flagged() -> None:
 
 
 def test_score_fix_tolerates_unknown_gate_name() -> None:
+    """An unrecognised gate name must neither raise nor be silently swallowed.
+
+    Gate names are an OPEN vocabulary, so the name cannot be rejected at parse time; the
+    engine's shape check refuses the criteria set instead (INCONCLUSIVE, unscored). The
+    unknown gate is still carried on the result -- dropping it would hide the evidence for
+    that refusal, and would let a hallucinated gate look like a gate that was never emitted.
+    """
     from vvaharness.validation.scoring import score_fix
 
     gates = [
@@ -1105,12 +1326,16 @@ def test_score_fix_tolerates_unknown_gate_name() -> None:
         {"gate_name": "hallucinated_gate", "status": "pass", "summary": "s"},
     ]
     result = score_fix(gates)  # must not raise on the unknown name
-    assert {g.gate.value for g in result.gate_results} == {
+    assert {g.name for g in result.gates} == {
         "root_cause",
         "instance_coverage",
         "no_new_vulnerabilities",
         "security_best_practices",
+        "hallucinated_gate",
     }
+    # Four perfect passes must not score Fixed when a fifth, unknown gate came with them.
+    assert result.decision is Decision.INCONCLUSIVE
+    assert result.raw_score == 0.0
 
 
 def test_synthesize_gates_merges_evidence_from_multiple_personas() -> None:
@@ -1135,7 +1360,7 @@ def test_synthesize_gates_merges_evidence_from_multiple_personas() -> None:
         )],
     )
     gates = synthesize_gates_for_finding([r1, r2], "t1")
-    evidence_files = {e["file"] for e in gates[0].evidence}
+    evidence_files = {e.file for e in gates[0].evidence}
     assert evidence_files == {"a.py", "b.py"}
 
 
@@ -1149,9 +1374,7 @@ def test_synthesize_gates_ignores_non_matching_tracking_id() -> None:
     assert gates == []
 
 
-# ---------------------------------------------------------------------------
 # WS-6: _write_host_synthesized_gates
-# ---------------------------------------------------------------------------
 
 
 def test_write_host_synthesized_gates_non_dict_state_is_noop(
@@ -1205,9 +1428,7 @@ def test_write_host_synthesized_gates_writes_synthesized_gates_json(tmp_path: Pa
     assert gates[0]["gates"][0]["confidence"] == "HIGH"
 
 
-# ---------------------------------------------------------------------------
 # WS-7: diff_facts
-# ---------------------------------------------------------------------------
 
 _SIMPLE_DIFF = """\
 --- a/src/auth.py

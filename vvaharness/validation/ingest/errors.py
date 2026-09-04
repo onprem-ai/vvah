@@ -18,4 +18,4 @@ from __future__ import annotations
 
 
 class IngestError(Exception):
-    """Raised for any defensive ingest refusal (missing report or unapplied fix)."""
+    """Raised for any defensive ingest refusal (missing case, or an unapplied fix)."""

@@ -24,11 +24,10 @@ see [security.md](security.md); for config knobs see
 ## What it does
 
 `vvaharness validate` (alias `vvaharness s11`) runs two phases over the
-remediation DTOs under `<repo>/security-remediation/<NN_slug>/remediate_report.json`:
+remediation DTOs under `<repo>/security-remediation/<NN_slug>/finding_case.json`:
 
 1. **discover** *(deterministic, no model spend)* — locate DTOs in a
-   validatable state (`status` = `awaiting_validation`, `needs_review`, or
-   `validation_failed`).
+  validatable state (`state` = `open`, `remediated`, or `failed`).
 2. **s11 — panel** — an agentic adversarial panel scores each fix and writes
    the verdict back into the DTO. The default runtime is the DeepAgents backend
    (`via: deepagents`); the `cli` and `sdk` backends run the bundled Claude Agent
@@ -46,7 +45,7 @@ Three persona subagents (`vvaharness/validation/subagents/`):
 |---|---|---|
 | `security-architect` | always on | Reviews the fix design / root-cause coverage. |
 | `penetration-tester` | always on | Adversarial: tries to bypass the fix. (Per-CWE bypass cheatsheets from `./inputs/validator_hints.yaml` are injected into the shared session launch prompt's finding-details block, available to the whole panel — not scoped to this persona.) |
-| `cross-repo-analyzer` | only when a fix spans **2+ repositories** | Checks cross-repo coverage. |
+| `cross-repo-analyzer` | always on | Checks cross-repo consistency and coverage from a multi-repo perspective; returns `skip` for gates outside that scope. |
 
 All three inherit `models.validate.orchestrator` when unset. Override only their
 model IDs with the nested keys `models.validate.security_architect`,
@@ -122,13 +121,13 @@ which matters when you move S11 off the shipped `default.yaml` setting:
 
 Both paths then re-score deterministically from `synthesized_gates.json`
 (`validation/io/_host_score.py`). If that file is absent or unparseable the
-host **fails closed**: the verdict is `UNVERIFIABLE`, which maps to
-`needs_review` (re-validatable). This applies to both backends — a session that
-exits before returning persistable consensus gates is always `needs_review`.
+host **fails closed**: the verdict is `INCONCLUSIVE`, which maps to
+`open` state (re-validatable). This applies to both backends — a session that
+exits before returning persistable consensus gates is always inconclusive.
 
 **Operational implication:** moving S11 off `deepagents` shifts persona
 consensus from host code into model-authored JSON. Gate synthesis becomes
-subject to model output quality, increasing the probability of `needs_review`
+subject to model output quality, increasing the probability of inconclusive
 outcomes on ambiguous or complex fixes. The `deepagents` default is the
 recommended path for production use.
 
@@ -150,25 +149,34 @@ The weighted score maps to a verdict:
 | ≥ 0.80 | **Fixed** |
 | ≥ 0.50 | **Partially Fixed** |
 | < 0.50 | **Not Fixed** |
-| — | **UNVERIFIABLE** |
+| — | **Inconclusive** |
 
 **Critical-gate cap.** Two gates are load-bearing: `no_new_vulnerabilities` and
 `root_cause`. Even a score ≥ 0.80 is capped to **Partially Fixed** when either
 of those gates is `fail` or `partial` (neither can be out-weighted by the
 others).
 
-**UNVERIFIABLE is returned (not scored) when** the criteria set is malformed
-(a required gate is missing or duplicated), or either critical gate
-(`root_cause` or `no_new_vulnerabilities`) is `skip`/invalid. There is no
-aggregate coverage-floor rule. A `skip` is an abstention: excluded from persona
-consensus and from the score numerator/denominator; a gate stays `skip` only
-when every persona abstains.
+**Inconclusive is returned (not scored) when** the criteria set is malformed
+(a required gate is missing or duplicated), when either critical gate
+(`root_cause` or `no_new_vulnerabilities`) is `skip`/invalid, or when persona
+consensus on **any** gate — critical or not — is flagged. A gate is flagged
+when no status wins a two-persona majority (the panel split, or only one
+persona evaluated the gate) or when every persona abstains; on the
+`deepagents` default this synthesis is host code, so a split on any single
+gate deterministically yields Inconclusive. There is no aggregate
+coverage-floor rule. A `skip` is an abstention, excluded from persona
+consensus; a gate stays `skip` only when every persona abstains — and an
+all-abstain gate is itself flagged. Exclusion of a `skip` gate from the score
+numerator/denominator therefore applies only when its consensus is not
+flagged (in practice, the `cli`/`sdk` path, where the confidence marker is
+model-authored).
 
-The verdict is written into the DTO and `status` is set to one of:
+The verdict is written into the most recent attempt's validation block, and the
+case `state` is derived from it:
 
-- `validated` — fix passed
-- `validation_failed` — fix did not pass (re-validatable)
-- `needs_review` — the session could not produce a verdict
+- `validated` — the fix was judged fixed
+- `failed` — the fix was judged partially fixed or not fixed (re-validatable)
+- `open` — the session produced an inconclusive verdict (re-validatable)
 
 ## Running it standalone
 
@@ -180,23 +188,46 @@ vvaharness validate --repo /path/to/target
 | Flag | Effect |
 |---|---|
 | `--repo <path>` | Target repo whose `security-remediation/` DTOs are validated. **Required.** |
-| `--config <file>` | Config profile path; else the packaged `default.yaml`. |
+| `--config <file>` | Config profile path; else `./config.yaml` if present, else the packaged `default.yaml`. |
 | `--finding <id>` | Validate this finding id (repeatable); these exact ids only, no cap. |
-| `--all` | Validate every validatable finding (`awaiting_validation` / `needs_review` / `validation_failed`); bypasses the `max_findings` cap. |
+| `--all` | Validate every validatable finding (`open` / `remediated` / `failed`); bypasses the `max_findings` cap. |
 | `--max-findings <n>` | Cap to the top-N validatable findings by CVSS (overrides `step_validate.max_findings`). |
 | `--workspace <path>` | Staging root for per-finding copies. **Ephemeral** — removed on completion; a non-empty path is refused. Default `<repo>/security-remediation/validation`. |
-| `--resume` | Reuse a matching cached validation checkpoint for each selected validatable finding. Terminal `validated` DTOs are excluded by status with or without this flag. |
+| `--resume` | Reuse a matching cached validation checkpoint for each selected validatable finding. Terminal `validated` cases are excluded by state with or without this flag. |
 | `--scan-report <file>` | Combined report (`.md`) to enrich with validation results; defaults to the newest report under `<repo>/security-remediation/`. |
 
 Re-runs **re-validate by default**: terminal `validated` DTOs are excluded;
-`needs_review` and `validation_failed` remain validatable. `--resume` may reuse
-a matching validation checkpoint for selected validatable DTOs.
+`open`, `remediated`, and `failed` states remain validatable. `--resume` may
+reuse a matching validation checkpoint for selected validatable DTOs.
+
+### Exit codes
+
+Standalone `validate` writes no `run_manifest_*.json`, so its exit code is the
+only machine-readable outcome the invocation leaves behind — which is why the
+code matters more here than on the scan path, where the manifest records the
+same value as `exit_code`. The command follows the harness-wide contract
+published in [outputs.md → Exit codes](outputs.md#exit-codes). The value to
+know before scripting it is `3` — the run itself completed, but nothing it
+remediated validated as fixed. That is a verdict, not a malfunction: distinct
+from `1` (the pipeline broke) and from `2` (the invocation was refused before
+the work it guards).
+
+`3` is decided from the verdicts of the cases this run validated, not from the
+case files on disk, so a case an earlier run left behind cannot make a healthy
+run report a shortfall. The condition is narrow on purpose: nothing validated
+**and** at least one case failed. A run of only inconclusive cases exits `0` —
+it neither validated nor failed, and the answer to it is re-validation, not a
+red build. Any single validated fix clears the gate; per-case detail is in the
+manifest's `remediation` rollup for anyone who wants a stricter rule.
+
+A session or agent failure still outranks the verdicts and reports `1`: a run
+that broke is never reported as a run that merely failed to fix anything.
 
 ## Configuration (`step_validate:`)
 
 | Key | Default | Effect |
 |---|---|---|
-| `enabled` | `true` | Run the validator (also as Step 11 of a scan). |
+| `enabled` | `true` in the shipped `default`/`sdk`/`full` profiles; the built-in fallback when a config omits the key is `false` (`taint.yaml` also sets it `false` explicitly) | Run the validator (also as Step 11 of a scan). |
 | `effort` | `high` | Reasoning effort for each panel session; DeepAgents ignores it. |
 | `max_turns` | `50` | Per-finding panel-session turn cap; DeepAgents maps it to a recursion limit. |
 | `max_budget_usd` | `15.0` | Per-finding panel-session cap enforced by the Claude Agent SDK Harness; DeepAgents ignores it. |
@@ -214,7 +245,8 @@ temporary artifacts, recomputes the score, updates the DTO, and removes the
 workspace. It never applies a patch, mutates source, or runs target code. Per
 DTO the host produces:
 
-- the `validation` block merged back into `remediate_report.json` (with `status`)
+- the `validation` block merged into the most recent attempt in
+  `finding_case.json`; the case `state` is derived from that verdict
 - temporary `validation_report.json` — the panel's per-DTO findings
 - temporary `synthesized_gates.json` — qualitative consensus gate outcomes;
   host code applies the configured weights to compute the score and verdict

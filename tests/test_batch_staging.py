@@ -20,9 +20,16 @@ marker proves it was staged from THIS ref — never a stale, foreign, or
 pre-seeded dir. Markers live in $VVAHARNESS_STATE_DIR (operator-private), not in
 the shared workspace, so a workspace writer cannot forge one. Offline/local-only
 (no git/network)."""
-from vvaharness.orchestrator.batch import (
-    _assign_slugs, _stage_repo, _stage_dir_bound, _stage_marker_path)
+import os
+
 import pytest
+
+from vvaharness.orchestrator.batch import (
+    _assign_slugs,
+    _stage_dir_bound,
+    _stage_marker_path,
+    _stage_repo,
+)
 
 
 @pytest.fixture
@@ -38,8 +45,6 @@ def _mk_src(tmp_path, name, content="real"):
     (src / "app.py").write_text(content, encoding="utf-8")
     return src
 
-
-# ── slug disambiguation ──────────────────────────────────────────────────────
 
 def test_assign_slugs_disambiguates_same_tail():
     # org-a/service and org-b/service both tail to "service" — the old code
@@ -60,8 +65,6 @@ def test_assign_slugs_stable_per_repo():
     repos = [{"repo_name": "x/svc"}, {"repo_name": "y/svc"}]
     assert _assign_slugs(repos) == _assign_slugs(repos)   # deterministic re-runs
 
-
-# ── source-binding marker ────────────────────────────────────────────────────
 
 def test_stage_local_writes_marker_and_reuses_verified(tmp_path, state_dir):
     src = _mk_src(tmp_path, "src")
@@ -102,6 +105,23 @@ def test_stage_local_replaces_foreign_binding(tmp_path, state_dir):
     assert (dest / "app.py").read_text() == "B"
     assert _stage_dir_bound(dest, str(src_b))
     assert not _stage_dir_bound(dest, str(src_a))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX modes only")
+def test_stage_marker_dir_is_owner_only(tmp_path, state_dir):
+    """The stage marker is an integrity control -- it proves a staged dir came from
+    the ref it claims, so a workspace-only writer cannot forge reuse of a foreign
+    tree. Its directory was created at the umask default while every other directory
+    under the state root was owner-only."""
+    import stat as _stat
+
+    src = _mk_src(tmp_path, "src")
+    app_dir = tmp_path / "ws" / "app1"
+    _stage_repo(str(src), app_dir, "service", None)
+    markers = state_dir / "stage-markers"
+    assert markers.is_dir()
+    assert _stat.S_IMODE(markers.stat().st_mode) == 0o700
+    assert _stat.S_IMODE(state_dir.stat().st_mode) == 0o700
 
 
 def test_marker_lives_outside_workspace(tmp_path, state_dir):

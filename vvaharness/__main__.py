@@ -12,7 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from vvaharness.cli import main
 import sys
+
+from vvaharness.cli import main
+
 if __name__ == '__main__':
     sys.exit(main())

@@ -31,9 +31,7 @@ ALL_BLOCKS = {
 }
 
 
-# --------------------------------------------------------------------------
 # Generic invariants over every prompt block
-# --------------------------------------------------------------------------
 
 def test_all_blocks_are_nonempty_strings():
     for name, block in ALL_BLOCKS.items():
@@ -73,9 +71,7 @@ def test_blocks_are_immutable_constants_distinct_objects():
             assert a != b, "prompt blocks must be distinct content"
 
 
-# --------------------------------------------------------------------------
 # EXCLUSION_RULES — the A–E exclusion taxonomy
-# --------------------------------------------------------------------------
 
 def test_exclusion_rules_lists_all_five_groups():
     block = prompts.EXCLUSION_RULES
@@ -105,9 +101,7 @@ def test_exclusion_rules_sca_is_handled_elsewhere():
     assert "SCA" in block or "dependency" in block
 
 
-# --------------------------------------------------------------------------
 # SELF_VERIFICATION — the five-check evidence gate
-# --------------------------------------------------------------------------
 
 def test_self_verification_enumerates_five_checks():
     block = prompts.SELF_VERIFICATION
@@ -134,9 +128,7 @@ def test_self_verification_references_exclusion_groups():
     assert "exclusion" in prompts.SELF_VERIFICATION.lower()
 
 
-# --------------------------------------------------------------------------
 # SEVERITY_GUIDANCE — tiering rules
-# --------------------------------------------------------------------------
 
 def test_severity_guidance_defines_three_tiers():
     block = prompts.SEVERITY_GUIDANCE
@@ -159,9 +151,7 @@ def test_severity_guidance_downgrade_for_nonprod():
     assert "lower" in block
 
 
-# --------------------------------------------------------------------------
 # EXHAUSTIVENESS
-# --------------------------------------------------------------------------
 
 def test_exhaustiveness_mentions_full_scope_coverage():
     block = prompts.EXHAUSTIVENESS
@@ -169,9 +159,7 @@ def test_exhaustiveness_mentions_full_scope_coverage():
     assert "scope" in block.lower()
 
 
-# --------------------------------------------------------------------------
 # OSS hygiene — no internal-info disclosure in the public prompt text
-# --------------------------------------------------------------------------
 
 def test_prompt_text_contains_no_internal_hostnames_or_urls():
     # These are public OSS prompts; they must not embed internal gateways,

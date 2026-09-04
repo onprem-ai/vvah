@@ -24,7 +24,7 @@ import logging
 import subprocess
 from pathlib import Path
 
-from vvaharness.remediation_agent.artifacts.diff import _norm_path
+from vvaharness.remediation_agent.artifacts.diff import _norm_path, _safe_repo_path
 
 log = logging.getLogger(__name__)
 
@@ -46,23 +46,6 @@ def _is_tracked(repo: Path, rel: str) -> bool:
             capture_output=True, text=True, timeout=15)
         return r.returncode == 0
     except Exception:                                  # noqa: BLE001
-        return False
-
-
-def _within_repo(repo: Path, target: Path) -> bool:
-    """True iff *target* resolves at or under *repo* (both fully resolved,
-    following symlinks).
-
-    The post-gate reverts files named in ``verdict.changes[].file``, which is
-    LLM/plugin-controlled. An absolute path, a ``../`` traversal, or an in-repo
-    symlink pointing outside the tree would otherwise let :func:`revert_files`
-    ``unlink``/``write_text`` host or CI-workspace files under harness
-    privileges (CWE-22). Resolving both sides and requiring containment fails
-    closed on every such escape."""
-    try:
-        target.resolve().relative_to(repo.resolve())
-        return True
-    except (ValueError, OSError):
         return False
 
 
@@ -89,8 +72,9 @@ def revert_files(repo: Path, files: list[str],
         # `rel` is LLM/plugin-controlled, so an absolute path, a `../` traversal,
         # or an in-repo symlink resolving outside the tree must NEVER reach
         # unlink/write_text/git below — that would corrupt host or CI-workspace
-        # files under harness privileges. Confine the resolved target to repo.
-        if Path(rel).is_absolute() or not _within_repo(repo, repo / rel):
+        # files under harness privileges. Shared with the diff artifacts' own
+        # confinement check (mirrors `artifacts.diff.paths._safe_repo_path`).
+        if _safe_repo_path(repo, raw) is None:
             log.warning("refusing to revert out-of-repo path %r (escapes %s)",
                         raw, repo)
             continue

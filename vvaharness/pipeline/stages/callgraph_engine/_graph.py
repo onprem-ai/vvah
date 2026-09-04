@@ -33,13 +33,13 @@ Emits a :class:`SeedPackage` with:
 """
 from __future__ import annotations
 
+import logging
+import re
 from collections import defaultdict, deque
 from pathlib import Path
 
-import logging
-import re
-
 from vvaharness.models import (
+    BridgeUncertaintyEdge,
     ConditionTaintEdge,
     EntryPoint,
     ReflectionFact,
@@ -56,7 +56,6 @@ from vvaharness.rules.families import (
     PROTECTED_SEMANTIC_FAMILIES as _PROTECTED_SEMANTIC_FAMILIES,
 )
 
-
 _BASE_INTER_HOPS = 3
 _HIGH_RISK_INTER_HOPS = 5
 # Default fanout cap when a bare callee resolves to several def-sites. The
@@ -67,6 +66,7 @@ _DEFAULT_MAX_TARGETS_PER_CALL = 3
 _HIGH_RISK_CWE = {
     "22", "78", "79", "89", "90", "94", "95", "434", "502", "601", "611", "918",
 }
+_FUNCTION_BODY_MAX_CHARS = 1200
 _SOURCE_KIND_COMPAT: dict[str, set[str]] = {
     "network": {
         "cmd", "credentials", "deserialize", "dyn-eval", "el-injection",
@@ -96,7 +96,6 @@ _SOURCE_KIND_COMPAT: dict[str, set[str]] = {
     },
 }
 
-# ── Iterations A & G: Path Scoring and Budgeting ──────────────────────────────
 # Iteration A: Confidence-weighted path budget per source/sink.
 # Iteration G: Global path budget cap to fix quadratic path explosion.
 
@@ -173,7 +172,7 @@ def _filter_paths_by_budget(taint_paths: list[list[str]],
                            sources: dict[str, list[CallSite]],
                            sinks: dict[str, list[CallSite]],
                            fn_meta: dict[str, tuple[str, int, int]],
-                           rule_cwe: dict[str, list[str]]) -> list[list[str]]:
+                           rule_cwe: dict[str, list[str]]) -> tuple[list[list[str]], list[dict[str, object]]]:
     """Apply Iterations A & G: confidence-weighted ranking and global budget cap.
 
     1. Score each path by confidence × severity × hop_tightness (Iteration A).
@@ -182,12 +181,23 @@ def _filter_paths_by_budget(taint_paths: list[list[str]],
     4. Always keep at least one path per (source, sink_family) pair.
     """
     if not taint_paths:
-        return taint_paths
+        return taint_paths, []
 
-    # Map path to (score, source_fn, sink_family, original_path).
-    scored_paths: list[tuple[float, str, str, list[str]]] = []
+    # Map path to (score, source_fn, sink_family, src_qnode, dst_qnode, path, sort_idx).
+    scored_paths: list[tuple[float, str, str, str, str, list[str], int]] = []
 
-    for path in taint_paths:
+    def _uncertainty_record(src_qnode: str,
+                            dst_qnode: str,
+                            reason: str,
+                            confidence: float) -> dict[str, object]:
+        return {
+            "src_qnode": src_qnode,
+            "dst_qnode": dst_qnode,
+            "reason": reason,
+            "confidence": round(max(0.0, min(1.0, confidence)), 4),
+        }
+
+    for sort_idx, path in enumerate(taint_paths):
         if len(path) < 2:
             continue
         # Hops are encoded as "file:line". A target-repo filename may itself
@@ -202,7 +212,15 @@ def _filter_paths_by_budget(taint_paths: list[list[str]],
         except ValueError:
             # Malformed hop (no trailing line number) -> degrade gracefully via
             # the existing neutral-scoring fallback instead of raising.
-            scored_paths.append((0.5, src_file or path[0], "unknown", path))
+            scored_paths.append((
+                0.5,
+                src_file or path[0],
+                "unknown",
+                src_file or path[0],
+                snk_file or path[-1],
+                path,
+                sort_idx,
+            ))
             continue
 
         # Find source and sink CallSites by matching file:line.
@@ -221,16 +239,29 @@ def _filter_paths_by_budget(taint_paths: list[list[str]],
 
         if not src_cs or not snk_cs:
             # Fallback: keep path if we can't resolve sources.
-            scored_paths.append((0.5, src_file, "unknown", path))
+            scored_paths.append((
+                0.5,
+                src_file,
+                "unknown",
+                src_file or path[0],
+                snk_file or path[-1],
+                path,
+                sort_idx,
+            ))
             continue
 
         score = _score_path(path, src_cs, snk_cs, fn_meta)
         sink_family = _extract_sink_family(snk_cs)
         src_fn = src_cs.containing_fn or f"<{src_cs.file}:{src_cs.line}>"
-        scored_paths.append((score, src_fn, sink_family, path))
+        src_qnode = src_cs.containing_fn or f"{src_cs.file}:{src_cs.line}"
+        dst_qnode = snk_cs.containing_fn or f"{snk_cs.file}:{snk_cs.line}"
+        scored_paths.append((score, src_fn, sink_family, src_qnode, dst_qnode, path, sort_idx))
 
-    # Sort by score descending.
-    scored_paths.sort(key=lambda x: x[0], reverse=True)
+    if not scored_paths:
+        return [], []
+
+    # Sort by score descending with a stable tie-breaker.
+    scored_paths.sort(key=lambda x: (-x[0], x[6]))
 
     # Iteration A: Keep top paths per source (local budget).
     # Keep top 5 paths per source function.
@@ -239,39 +270,71 @@ def _filter_paths_by_budget(taint_paths: list[list[str]],
 
     # Iteration G/C: Apply global budget cap (adaptive bounded extension).
     global_budget = _effective_global_budget(taint_paths, sources, sinks)
-    kept_paths: list[list[str]] = []
-    kept_pairs: set[tuple[str, str]] = set()  # (source_fn, sink_family)
-    protected_family_kept: set[str] = set()
+    if global_budget <= 0:
+        return [], [
+            _uncertainty_record(sp[3], sp[4], "global_cap", sp[0])
+            for sp in scored_paths
+        ]
 
-    for score, src_fn, sink_family, path in scored_paths:
+    # Family floor before final cap: keep top path per sink family first.
+    family_best: dict[str, tuple[float, str, str, str, str, list[str], int]] = {}
+    for sp in scored_paths:
+        if sp[2] not in family_best:
+            family_best[sp[2]] = sp
+
+    floor_candidates = sorted(family_best.values(), key=lambda x: (-x[0], x[6]))
+    if len(floor_candidates) > global_budget:
+        # Preserve the protected-family guard when the family floor itself
+        # exceeds budget.
+        floor_candidates = sorted(
+            floor_candidates,
+            key=lambda x: (
+                0 if ((x[2].split(":", 1)[1] if ":" in x[2] else x[2]) in _PROTECTED_SEMANTIC_FAMILIES) else 1,
+                -x[0],
+                x[6],
+            ),
+        )
+
+    kept_paths: list[list[str]] = []
+    kept_indices: set[int] = set()
+    kept_pairs: set[tuple[str, str]] = set()
+    dropped_uncertainty: list[dict[str, object]] = []
+
+    for sp in floor_candidates:
+        if len(kept_paths) >= global_budget:
+            dropped_uncertainty.append(_uncertainty_record(sp[3], sp[4], "global_cap", sp[0]))
+            continue
+        kept_paths.append(sp[5])
+        kept_indices.add(sp[6])
+        kept_by_source[sp[1]] = kept_by_source.get(sp[1], 0) + 1
+        kept_pairs.add((sp[1], sp[2]))
+
+    for score, src_fn, sink_family, src_qnode, dst_qnode, path, sort_idx in scored_paths:
+        if sort_idx in kept_indices:
+            continue
+
+        pair = (src_fn, sink_family)
+        pair_is_new = pair not in kept_pairs
+
+        if len(kept_paths) >= global_budget:
+            if not pair_is_new:
+                dropped_uncertainty.append(_uncertainty_record(src_qnode, dst_qnode, "global_cap", score))
+                continue
+
         # Check per-source limit (Iteration A).
         if kept_by_source.get(src_fn, 0) >= per_source_limit:
-            # Allow override if it's the only path for this (src, sink) pair.
-            if (src_fn, sink_family) in kept_pairs:
+            if not pair_is_new:
+                dropped_uncertainty.append(
+                    _uncertainty_record(src_qnode, dst_qnode, "per_source_budget", score)
+                )
                 continue
-
-        # Check global budget (Iteration G/C).
-        if len(kept_paths) >= global_budget:
-            # Only keep if it's the only path for this (src, sink) pair.
-            if (src_fn, sink_family) in kept_pairs:
-                continue
-            # Recall-first guard: preserve at least one path per protected
-            # semantic family even when budget is exhausted.
-            sink_semantic = sink_family.split(":", 1)[1] if ":" in sink_family else sink_family
-            if sink_semantic in _PROTECTED_SEMANTIC_FAMILIES and sink_semantic not in protected_family_kept:
-                pass
-            else:
-                break
 
         # Keep this path.
         kept_paths.append(path)
         kept_by_source[src_fn] = kept_by_source.get(src_fn, 0) + 1
-        kept_pairs.add((src_fn, sink_family))
-        sink_semantic = sink_family.split(":", 1)[1] if ":" in sink_family else sink_family
-        if sink_semantic in _PROTECTED_SEMANTIC_FAMILIES:
-            protected_family_kept.add(sink_semantic)
+        kept_pairs.add(pair)
 
-    return kept_paths
+    return kept_paths, dropped_uncertainty
 
 
 def _cwe_num(cwe: str) -> str:
@@ -334,20 +397,60 @@ def _resolve_called_fids(caller_fid: str,
                          fn_meta: dict[str, tuple[str, int, int]],
                          file_index: dict[str, FileIndex],
                          max_targets: int = _DEFAULT_MAX_TARGETS_PER_CALL,
-                         receiver_class: str = "") -> list[str]:
+                         receiver_class: str = "",
+                         iface_method_index: dict[str, list[str]] | None = None) -> list[str]:
     """Resolve called_name to function definition(s).
-    
-    When receiver_class is provided (e.g., 'MyClass' for a receiver typed as MyClass),
-    prefer qualified-name matching (ClassName.method_name) before falling back to
-    bare-name resolution.
+
+    GAP-JAVA-02: when receiver resolves to an interface type, also check
+    iface_method_index for implementing class methods.
     """
+    idx = file_index.get(caller_file)
+    hinted_type = ""
+    hinted_simple = ""
+    if idx and receiver:
+        hinted_type = idx.imports.get(receiver, "")
+        hinted_simple = hinted_type.split(".")[-1] if hinted_type else ""
+
     # Try qualified match first if receiver_class is available
     cands = []
     if receiver_class:
         qual_name = f"{receiver_class}.{called_name}"
         cands = list(dict.fromkeys(fn_defs_by_qual.get(qual_name, [])))
+
+    # If the caller has a typed receiver variable, prefer owner-qualified
+    # resolution before falling back to bare-name matching across the repo.
+    if not cands and hinted_simple:
+        qual_name = f"{hinted_simple}.{called_name}"
+        cands = list(dict.fromkeys(fn_defs_by_qual.get(qual_name, [])))
     
     # Fall back to bare-name resolution if no qualified match
+    # GAP-JAVA-02: interface dispatch — if receiver resolves to an interface type,
+    # look up known implementations.
+    if not cands and receiver and iface_method_index:
+        if hinted_simple:
+            iface_key = f"{hinted_simple}.{called_name}"
+            impl_cands = iface_method_index.get(iface_key, [])
+            if impl_cands:
+                cands = list(dict.fromkeys(impl_cands))
+    # Typed receiver but no owner-qualified or interface match: do not fan out
+    # to unrelated bare-name methods such as logger.error() or e.getMessage().
+    if not cands and (receiver_class or hinted_simple):
+        return []
+    
+    # GAP-PYTHON-03: expand from X import * (wildcard) symbols
+    # If bare-name call is not matched and caller has wildcard imports,
+    # check those modules for the called_name definition.
+    if not cands and idx:
+        for wildcard_key, wildcard_val in (idx.imports or {}).items():
+            if wildcard_key.startswith("__wildcard__:"):
+                module_name = wildcard_key.split(":", 1)[1]  # Extract module from __wildcard__:module
+                # Build qualified name: if module is 'foo.bar', try 'foo.bar.called_name'
+                qual_name = f"{module_name}.{called_name}"
+                wildcard_cands = fn_defs_by_qual.get(qual_name, [])
+                if wildcard_cands:
+                    cands = list(dict.fromkeys(wildcard_cands))
+                    break  # Use first matching wildcard
+    
     if not cands:
         cands = list(dict.fromkeys(fn_defs_by_name.get(called_name, [])))
     if not cands:
@@ -361,16 +464,46 @@ def _resolve_called_fids(caller_fid: str,
         return same_file[:max_targets]
 
     # Receiver/type hint from file-level import/type map, if available.
-    hinted = ""
-    idx = file_index.get(caller_file)
-    if idx and receiver:
-        hinted = idx.imports.get(receiver, "")
+    hinted = hinted_type
     hint_parts = [p.lower() for p in hinted.split(".") if p]
 
-    # If we only have bare-name candidates and no receiver/import signal,
-    # ambiguity is too high: drop this edge instead of fanning out.
+    # C# extension-resolution hints:
+    # - '__using_static__:*' carries static owner imports in caller file.
+    # - '__cs_extension_method__:<name>' carries known extension owner classes
+    #   seen during scanning.
+    using_static_owners: list[str] = []
+    extension_owner_hints: list[str] = []
+    if idx:
+        for k, v in (idx.imports or {}).items():
+            if k.startswith("__using_static__:") and v:
+                using_static_owners.append(v)
+            if k == f"__cs_extension_method__:{called_name}" and v:
+                extension_owner_hints.append(v)
+
+    # GAP-GRAPH-03: bare-name no-receiver calls previously returned [] (silent drop).
+    # Now emit the top-scored candidates as LOW confidence rather than hard-dropping.
+    # Downstream stages see these as weaker edges; the WARNING is diagnostic.
     if not receiver_class and not receiver and not hint_parts:
-        return []
+        if len(cands) == 1:
+            return cands  # unambiguous bare-name: safe to return
+        # Multiple bare-name candidates: return proximity-scored subset at LOW confidence.
+        # We use the same scoring path below; just don't gate on hint_parts.
+        _log.debug(
+            "[graph] bare-name no-hint call to '%s' from '%s' — %d candidate(s); "
+            "returning top %d at LOW confidence",
+            called_name, caller_fid, len(cands), min(max_targets, len(cands)),
+        )
+        cp2 = caller_file.split("/")
+        def _score2(f: str) -> int:
+            n = 0
+            for a, b in zip(cp2, f.split("/")):
+                if a == b:
+                    n += 1
+                else:
+                    break
+            return n
+        ranked2 = sorted(cands, key=lambda fid: _score2(fn_meta.get(fid, ("", 0, 0))[0]), reverse=True)
+        return ranked2[:max_targets]
 
     scored: list[tuple[int, str]] = []
     for fid in cands:
@@ -379,17 +512,41 @@ def _resolve_called_fids(caller_fid: str,
         if hint_parts:
             low = f.lower()
             score += sum(1 for p in hint_parts if p in low)
+        # Prefer extension owners imported via 'using static Owner;'.
+        callee_name = _fid_name(fid)
+        callee_owner = callee_name.split(".")[0] if "." in callee_name else ""
+        if using_static_owners:
+            low_owner = callee_owner.lower()
+            for owner in using_static_owners:
+                owner_tail = owner.split(".")[-1].lower()
+                if owner_tail and owner_tail == low_owner:
+                    score += 3
+                    break
+        if extension_owner_hints:
+            low_owner = callee_owner.lower()
+            if any(low_owner == h.split(".")[-1].lower() for h in extension_owner_hints):
+                score += 2
         scored.append((score, fid))
-    scored.sort(key=lambda t: t[0], reverse=True)
+    scored.sort(key=lambda t: (-t[0], t[1]))
 
     # Keep only the top-ranked definitions to avoid implausible cross-file fanout.
     if not scored:
         return []
     top = scored[0][0]
     narrowed = [fid for score, fid in scored if score == top][: max_targets]
-    if narrowed:
-        return narrowed
-    return [fid for _score, fid in scored[:max_targets]]
+    result = narrowed if narrowed else [fid for _score, fid in scored[:max_targets]]
+    # GAP-GRAPH-02: emit WARNING when legitimate candidates are hard-dropped.
+    total_cands = len(scored)
+    if total_cands > max_targets:
+        dropped = [fid for _score, fid in scored[max_targets:]]
+        _log.warning(
+            "[graph] max_targets cap (%d): call to '%s' from '%s' dropped %d "
+            "candidate(s): %s — increase step1.call_graph_max_targets if these "
+            "are known sinks",
+            max_targets, called_name, caller_fid, len(dropped),
+            ", ".join(dropped[:3]) + (f" +{len(dropped)-3} more" if len(dropped) > 3 else ""),
+        )
+    return result
 
 
 def _edge_confidence(caller_fid: str,
@@ -444,6 +601,46 @@ def _fid_name(fid: str) -> str:
     return fid.split("::", 1)[1] if "::" in fid else fid
 
 
+def _bounded_function_body(file_path: str,
+                           start_line: int,
+                           end_line: int,
+                           file_index: dict[str, FileIndex]) -> str:
+    """Return a bounded function body snapshot for prompt context.
+
+    Reads the source file from disk once per signature emission path and clips
+    by both line count and char count to remain safe for prompt serialization.
+    """
+    if start_line <= 0 or end_line < start_line:
+        return ""
+    abs_path: str | None = None
+    idx = file_index.get(file_path)
+    if idx is not None:
+        # FileIndex only stores repo-relative path; keep this fallback resilient.
+        abs_path = None
+    try:
+        p = Path(file_path)
+        if p.is_file():
+            abs_path = str(p)
+    except Exception:
+        abs_path = None
+    if not abs_path:
+        # When we only have repo-relative paths, best-effort open directly.
+        abs_path = file_path
+    try:
+        with open(abs_path, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return ""
+    lo = max(0, start_line - 1)
+    hi = min(len(lines), end_line)
+    if lo >= hi:
+        return ""
+    body = "\n".join(lines[lo:hi])
+    if len(body) > _FUNCTION_BODY_MAX_CHARS:
+        return body[:_FUNCTION_BODY_MAX_CHARS].rstrip() + "\n[truncated body snapshot]"
+    return body
+
+
 def _param_symbol(slot: int) -> str:
     return f"__p{slot}"
 
@@ -461,6 +658,7 @@ def _call_targets_for_fact(
     fn_meta: dict[str, tuple[str, int, int]],
     file_index: dict[str, FileIndex],
     max_targets: int,
+    iface_method_index: dict[str, list[str]] | None = None,
 ) -> list[str]:
     return _resolve_called_fids(
         caller_fid,
@@ -472,6 +670,7 @@ def _call_targets_for_fact(
         fn_meta,
         file_index,
         max_targets,
+        iface_method_index=iface_method_index,
     )
 
 
@@ -533,13 +732,32 @@ def _seed_source_taint(src_fid: str,
     return tainted_locals, local_origin, edges
 
 
-# ── Sanitizer set ───────────────────────────────────────────────────────────────
-# Minimal built-in sanitizer function names. Extended via config.
-_SANITIZER_NAMES: frozenset[str] = frozenset({
-    "escape", "quote", "sanitize", "clean", "encode", "validate", "strip_tags",
-    "html_escape", "xml_escape", "quote_plus", "urlencode", "bleach_clean",
-    "prepared_statement", "parameterized", "to_int", "int", "float", "bool",
-})
+# CWE-aware sanitizer table. Keys are CWE numeric strings (without "CWE-" prefix).
+# "*" matches any CWE. Functions in the "*" bucket are true universal sanitizers.
+# Functions only in specific buckets do NOT neutralize unrelated CWEs.
+_SANITIZERS_BY_CWE: dict[str, frozenset[str]] = {
+    "*": frozenset({
+        "escape", "quote", "sanitize", "clean", "encode",
+        "validate", "strip_tags", "html_escape", "xml_escape",
+        "quote_plus", "urlencode", "bleach_clean",
+        "prepared_statement", "parameterized",
+    }),
+    # Integer cast: safe for integer-injection sinks but NOT for path/SSRF/xss
+    "89": frozenset({"to_int", "int", "float", "bool"}),   # SQLi only
+    "90": frozenset({"to_int", "int", "float", "bool"}),   # LDAPi
+}
+
+def _is_sanitizer_for_cwe(func_name: str, sink_cwe: str) -> bool:
+    """Return True only if func_name is a valid sanitizer for the given CWE."""
+    cwe_num = _cwe_num(sink_cwe) if sink_cwe else ""
+    universal = _SANITIZERS_BY_CWE.get("*", frozenset())
+    if func_name in universal:
+        return True
+    specific = _SANITIZERS_BY_CWE.get(cwe_num, frozenset())
+    return func_name in specific
+
+# Backward-compat flat set (used by existing callers that do not pass CWE context).
+_SANITIZER_NAMES: frozenset[str] = frozenset().union(*_SANITIZERS_BY_CWE.values())
 
 
 def _apply_field_writes(
@@ -643,12 +861,23 @@ def _apply_sanitizers(
     tainted_containers: set[str],
     sanitized_locals: set[str],
     sanitizer_names: frozenset[str] = _SANITIZER_NAMES,
+    sink_cwe: str = "",
 ) -> list[TaintTransferEdge]:
-    """Neutralize taint when data passes through a known sanitizer."""
+    """Neutralize taint when data passes through a known sanitizer.
+
+    GAP-GRAPH-01 residual fix: sanitizer only applies if it is valid for the
+    sink CWE (uses CWE-aware table). Symbols are marked in sanitized_locals,
+    but tainted state is not globally deleted here. Final suppression is done
+    at sink consumption time, which avoids cross-branch false negatives.
+    """
     edges: list[TaintTransferEdge] = []
     for cf in call_facts:
         callee = getattr(cf, "callee_name", "")
-        if callee not in sanitizer_names:
+        # CWE-aware check: if sink_cwe provided, use specific check; else flat set.
+        if sink_cwe:
+            if not _is_sanitizer_for_cwe(callee, sink_cwe):
+                continue
+        elif callee not in sanitizer_names:
             continue
         target = getattr(cf, "target_symbol", None)
         arg_syms = list(getattr(cf, "arg_symbols", []) or [])
@@ -659,7 +888,8 @@ def _apply_sanitizers(
         if not tainted_inputs and not tainted_cont_inputs:
             continue
         for s in tainted_inputs:
-            tainted_locals.discard(s)
+            # Mark only the sanitizer output symbol as sanitized. Keeping the
+            # input symbol unsanitized avoids branch-insensitive false drops.
             edges.append(TaintTransferEdge(
                 file=file,
                 line=line,
@@ -669,7 +899,7 @@ def _apply_sanitizers(
                 transfer_kind="sanitize",
             ))
         for s in tainted_cont_inputs:
-            tainted_containers.discard(s)
+            # Preserve container taint and only trust explicit output symbols.
             edges.append(TaintTransferEdge(
                 file=file,
                 line=line,
@@ -744,7 +974,13 @@ def _callee_may_return_tainted(callee_fid: str,
     if not tainted_arg_slots:
         return False
     rets = returns_by_fn.get(callee_fid, [])
-    return any(getattr(r, "symbol", None) for r in rets)
+    ret_syms = {getattr(r, "symbol", None) for r in rets} - {None}
+    if not ret_syms:
+        return False
+    tainted_param_syms = {_param_symbol(s) for s in tainted_arg_slots}
+    if ret_syms & tainted_param_syms:
+        return True
+    return False
 
 
 def _apply_return_to_local(
@@ -819,7 +1055,8 @@ def _transfer_closure(fid: str,
                       container_writes_by_fn: dict[str, list] | None = None,
                       tainted_fields: set[tuple[str, str]] | None = None,
                       tainted_containers: set[str] | None = None,
-                      sanitized_locals: set[str] | None = None) -> list[TaintTransferEdge]:
+                      sanitized_locals: set[str] | None = None,
+                      sink_cwe: str = "") -> list[TaintTransferEdge]:
     edges: list[TaintTransferEdge] = []
     # Use provided mutable sets or local no-op sets
     _tf: set[tuple[str, str]] = tainted_fields if tainted_fields is not None else set()
@@ -835,6 +1072,7 @@ def _transfer_closure(fid: str,
             fid, file,
             call_args_by_fn.get(fid, []),
             tainted_locals, _tc, _sl,
+            sink_cwe=sink_cwe,
         ))
         # 2. Field writes
         if field_writes_by_fn is not None:
@@ -946,6 +1184,7 @@ def _build_taint_evidence_for_path(
             tainted_fields=tainted_fields,
             tainted_containers=tainted_containers,
             sanitized_locals=sanitized_locals,
+            sink_cwe=sink.cwe,
         ))
 
         if idx == len(path_fids) - 1:
@@ -964,39 +1203,58 @@ def _build_taint_evidence_for_path(
                     tainted_containers,
                 )
                 if tainted_slots:
+                    unsanitized_slots: list[int] = []
                     for slot in sorted(tainted_slots):
                         sym = slot_symbol.get(slot, _param_symbol(slot))
                         kind = slot_kind.get(slot, "param")
-                        transfer = "local_to_sink"
-                        if kind == "local" and local_origin.get(sym) == "return":
-                            transfer = "return_to_sink"
-                        elif kind == "container":
-                            # Emit container_get edge then local_to_sink
-                            edges.append(TaintTransferEdge(
-                                file=sink.file,
-                                line=sink.line,
-                                function_qnode=fid,
-                                src=TaintSymbolRef(qnode=fid, symbol=sym, kind="container"),
-                                dst=TaintSymbolRef(qnode=fid, symbol=f"arg{slot}", kind="arg"),
-                                transfer_kind="container_get",
-                            ))
+                        is_sanitized = sym in sanitized_locals
+                        if kind == "container" and sym in sanitized_locals:
+                            is_sanitized = True
+                        if not is_sanitized:
+                            unsanitized_slots.append(slot)
+                    if unsanitized_slots:
+                        for slot in unsanitized_slots:
+                            sym = slot_symbol.get(slot, _param_symbol(slot))
+                            kind = slot_kind.get(slot, "param")
                             transfer = "local_to_sink"
-                        if kind != "container":
-                            edges.append(TaintTransferEdge(
-                                file=sink.file,
-                                line=sink.line,
-                                function_qnode=fid,
-                                src=TaintSymbolRef(qnode=fid, symbol=sym, kind=kind),
-                                dst=TaintSymbolRef(qnode=fid, symbol=f"arg{slot}", kind="arg"),
-                                transfer_kind=transfer,
-                            ))
+                            if kind == "local" and local_origin.get(sym) == "return":
+                                transfer = "return_to_sink"
+                            elif kind == "container":
+                                # Emit container_get edge then local_to_sink
+                                edges.append(TaintTransferEdge(
+                                    file=sink.file,
+                                    line=sink.line,
+                                    function_qnode=fid,
+                                    src=TaintSymbolRef(qnode=fid, symbol=sym, kind="container"),
+                                    dst=TaintSymbolRef(qnode=fid, symbol=f"arg{slot}", kind="arg"),
+                                    transfer_kind="container_get",
+                                ))
+                                transfer = "local_to_sink"
+                            if kind != "container":
+                                edges.append(TaintTransferEdge(
+                                    file=sink.file,
+                                    line=sink.line,
+                                    function_qnode=fid,
+                                    src=TaintSymbolRef(qnode=fid, symbol=sym, kind=kind),
+                                    dst=TaintSymbolRef(qnode=fid, symbol=f"arg{slot}", kind="arg"),
+                                    transfer_kind=transfer,
+                                ))
+                        return TaintEvidencePath(
+                            source_ref=src_ref,
+                            sink_ref=sink_ref,
+                            path_funcs=list(path_fids),
+                            edges=edges,
+                            sink_cwe=[sink.cwe] if sink.cwe else [],
+                            sanitized=False,
+                        )
+                    # All tainted sink args are sanitized on this path.
                     return TaintEvidencePath(
                         source_ref=src_ref,
                         sink_ref=sink_ref,
                         path_funcs=list(path_fids),
                         edges=edges,
                         sink_cwe=[sink.cwe] if sink.cwe else [],
-                        sanitized=False,
+                        sanitized=True,
                     )
                 # No tainted slots — check if any arg was sanitized (path
                 # reaches sink via a sanitized value → report but mark sanitized)
@@ -1065,8 +1323,6 @@ def _build_taint_evidence_for_path(
     return None
 
 
-# ── Path-Sensitive Taint Analysis ───────────────────────────────────────────────
-
 def _apply_condition_taint(
     taint_state: dict[str, bool],
     condition_text: str,
@@ -1108,10 +1364,14 @@ def _apply_condition_taint(
         # condition symbol only (conservative: other tainted symbols survive).
         result[cond_sym] = False
     else:
-        # No tainted condition symbol → neutralize all taint on the else path
-        # (the guard acts as a full implicit sanitizer on this arm).
-        for sym in list(result.keys()):
-            result[sym] = False
+        if cond_sym:
+            # Condition checks an untainted variable — tainted data can still
+            # flow on this branch.  Only clear the condition symbol itself.
+            result[cond_sym] = False
+        else:
+            # No parseable condition symbol — conservative: wipe all taint.
+            for sym in list(result.keys()):
+                result[sym] = False
     return result
 
 
@@ -1134,7 +1394,7 @@ def _condition_edge_confidence(condition_text: str, fid: str,
     param_syms = {getattr(a, "dst_symbol", "") for a in call_facts}
     if cond in param_syms:
         return "high"
-    return "high"  # Simple bare name → treat as param-level by default.
+    return "medium"  # Bare name not confirmed as a parameter — medium confidence.
 
 
 def _solve_with_cfgs(
@@ -1246,8 +1506,6 @@ def _solve_with_cfgs(
 
     return results
 
-
-# ── Reflection / Dynamic-Dispatch Taint Resolution ──────────────────────────────
 
 def _resolve_reflection_targets(
     reflection_fact: ReflectionFact,
@@ -1449,8 +1707,6 @@ def _build_symbol_table(file_indices: list[FileIndex]) -> dict[str, object]:
     return table
 
 
-# ── Framework-Level Taint Solving ───────────────────────────────────────────────
-
 def _build_framework_symbol_table(file_indices: list[FileIndex]) -> dict[str, list[str]]:
     """Extract framework markers and route facts into a parameter taint map.
     
@@ -1514,42 +1770,61 @@ def _apply_framework_markers(taint_state: dict[str, bool],
     return result
 
 
+# Marker names that signal an authentication/authorization guard on a function.
+# If ANY of these appears on a function alongside a route/source marker, the
+# function is auth-protected and should NOT be marked reachable_from_unauth.
+_AUTH_ANNOTATION_MARKERS: frozenset[str] = frozenset({
+    # Java Spring Security
+    "@PreAuthorize", "@PostAuthorize", "@Secured", "@DenyAll",
+    # Java JAX-RS / MicroProfile
+    "@RolesAllowed", "@PermitAll",
+    # Java Apache Shiro
+    "@RequiresAuthentication", "@RequiresUser",
+    "@RequiresRoles", "@RequiresPermissions",
+    # C# ASP.NET Core
+    "[Authorize]", "[RequireHttps]",
+    # Python Flask-Login / Django / Flask-Principal
+    "login_required", "permission_required", "requires_auth",
+})
+
+
 def _emit_framework_entry_points(file_indices: list[FileIndex]) -> list[EntryPoint]:
     """Emit synthetic entry points from framework markers.
-    
+
     Finds all FrameworkMarkerFact instances and creates corresponding EntryPoint
     records with kind="framework" to distinguish them from reachability-based
-    entry points. Framework entry points represent implicit sources (e.g., web
-    request parameters, route bindings).
-    
-    Args:
-        file_indices: All scanned file indices.
-        
-    Returns:
-        List of synthetic EntryPoint records.
+    entry points.  reachable_from_unauth is True for route handlers that carry
+    no auth-annotation marker, and False when an auth guard is detected on the
+    same function.
     """
-    entry_points: list[EntryPoint] = []
-    seen: set[tuple[str, str]] = set()  # (file::function, marker_name)
-    
+    # First pass: collect ALL marker names per (file, qnode) so we can see the
+    # complete annotation set before deciding reachable_from_unauth.
+    fn_markers: dict[tuple[str, str], list[str]] = {}
     for idx in file_indices:
         file = idx.file
         for marker in getattr(idx, "framework_markers", []) or []:
             qnode = getattr(marker, "function_qnode", "")
-            marker_name = getattr(marker, "marker_name", "unknown")
             if not qnode:
                 continue
-            key = (qnode, marker_name)
-            if key in seen:
-                continue
-            seen.add(key)
-            # Extract function name from qnode (strip file prefix if present)
-            fn_name = qnode.split("::")[-1] if "::" in qnode else qnode
-            entry_points.append(EntryPoint(
-                file=file,
-                function=fn_name,
-                kind="framework",  # Distinguish from reachability-based entry points
-            ))
-    
+            marker_name = getattr(marker, "marker_name", "unknown")
+            fn_markers.setdefault((file, qnode), []).append(marker_name)
+
+    # Second pass: emit one EntryPoint per unique qnode.
+    entry_points: list[EntryPoint] = []
+    seen: set[str] = set()  # qnode
+    for (file, qnode), marker_names in fn_markers.items():
+        if qnode in seen:
+            continue
+        seen.add(qnode)
+        fn_name = qnode.split("::")[-1] if "::" in qnode else qnode
+        has_auth_guard = bool(set(marker_names) & _AUTH_ANNOTATION_MARKERS)
+        entry_points.append(EntryPoint(
+            file=file,
+            function=fn_name,
+            kind="framework",
+            reachable_from_unauth=not has_auth_guard,
+        ))
+
     return entry_points
 
 
@@ -1614,6 +1889,70 @@ def _apply_response_dataflow(evidence_paths: list[TaintEvidencePath],
     return result
 
 
+# Standard-library utility classes whose API methods (get, format, join, etc.)
+# should NOT be classified as network-kind taint sources. They can still be
+# sinks (e.g. String.format → sql injection) but are not input ingress points.
+_STDLIB_UTIL_MODULES: frozenset[str] = frozenset({
+    # Java
+    "java.util", "java.util.properties", "java.util.map",
+    "java.util.list", "java.util.set", "java.lang.string",
+    "java.lang.stringbuilder", "java.lang.stringbuffer",
+    "string", "stringbuilder", "stringbuffer",
+    "optional", "collections", "arrays",
+    # Python
+    "str", "list", "dict", "set", "tuple",
+    # JavaScript/TypeScript
+    "array", "object", "map",
+    # C#
+    "system.string", "system.collections.generic",
+})
+
+_TEST_PATH_PATTERNS: tuple[str, ...] = (
+    "/test/", "/tests/", "/test-", "Test.java", "Tests.java",
+    "Spec.java", "spec.py", "_test.py", ".test.ts", ".spec.ts",
+    ".test.js", ".spec.js", "mock", "Mock", "stub", "Stub",
+    "__tests__",
+)
+
+
+def _is_test_file(file_path: str) -> bool:
+    """Return True if the file path looks like a test or mock file."""
+    for pat in _TEST_PATH_PATTERNS:
+        if pat in file_path:
+            return True
+    return False
+
+
+def _is_stdlib_util_source(cs: "CallSite") -> bool:
+    """Return True when a source CallSite matches a stdlib utility whose receiver
+    is not a real network ingress point (e.g. Properties.get, Map.get, String.format).
+    These are legitimate sinks but not entry-point sources.
+    """
+    if (cs.kind or "").strip().lower() != "network":
+        return False
+    receiver = (cs.receiver or "").lower()
+    method = (cs.method or "").lower()
+    # Must have an explicit receiver — bare-function calls without a receiver
+    # cannot be classified as stdlib-util without type information.
+    if not receiver:
+        return False
+    # Resolve import-qualified receiver to check against the stdlib table.
+    if method in {"get", "format", "join", "split", "substring", "tostring",
+                  "valueof", "contains", "put", "remove", "size", "isempty"}:
+        for mod in _STDLIB_UTIL_MODULES:
+            if receiver == mod or receiver.startswith(mod + "."):
+                return True
+        # If receiver is a non-request variable name and method is .get(),
+        # it is almost certainly a collection read, not a network source.
+        if method == "get":
+            _request_like = {"request", "response", "req", "res", "httprequest",
+                             "httpresponse", "servletrequest", "exchange",
+                             "ctx", "context", "session"}
+            if receiver not in _request_like and len(receiver) > 1:
+                return True
+    return False
+
+
 def build_taint_paths(indices: list[FileIndex],
                       rule_cwe: dict[str, list[str]],
                       max_targets: int = _DEFAULT_MAX_TARGETS_PER_CALL):
@@ -1631,16 +1970,21 @@ def build_taint_paths(indices: list[FileIndex],
     """
     from vvaharness.pipeline.stages.s0_seed import SeedPackage
 
-    # ── inventories ─────────────────────────────────────────────────────
     # fn_id → list[CallSite] for that function (source + sink hits)
     fn_source_hits: dict[str, list[CallSite]] = defaultdict(list)
     fn_sink_hits:   dict[str, list[CallSite]] = defaultdict(list)
     # fn_id → (file, start_line, end_line)
     fn_meta: dict[str, tuple[str, int, int]] = {}
+    fn_display_name: dict[str, str] = {}
+    function_signatures: dict[str, dict[str, object]] = {}
     # bare_name → list[fn_id] of definitions with that name (call resolution)
     fn_defs_by_name: dict[str, list[str]] = defaultdict(list)
     # qualified_name (e.g., "ClassName.method_name") → list[fn_id] (dual indexing)
     fn_defs_by_qual: dict[str, list[str]] = defaultdict(list)
+    # fn_id → list[bare_name] of called methods (edges)
+    # GAP-JAVA-02: interface method → implementing class method fids.
+    # Maps "InterfaceName.methodName" → list[fid] for all implementing classes.
+    iface_method_to_fids: dict[str, list[str]] = defaultdict(list)
     # fn_id → list[bare_name] of called methods (edges)
     fn_calls_out: dict[str, list[tuple[str, str]]] = defaultdict(list)
     file_index: dict[str, FileIndex] = {}
@@ -1655,14 +1999,58 @@ def build_taint_paths(indices: list[FileIndex],
     for idx in indices:
         file_index[idx.file] = idx
         for fd in idx.functions:
-            fid = _fn_id(idx.file, fd.name)
+            fn_key = getattr(fd, "qnode", "") or (
+                f"{fd.class_name}.{fd.name}" if getattr(fd, "class_name", "") else fd.name
+            )
+            fid = _fn_id(idx.file, fn_key)
             fn_meta[fid] = (idx.file, fd.start_line, fd.end_line)
+            fn_display_name[fid] = fd.name
+            function_signatures[fid] = {
+                "file": idx.file,
+                "name": fd.name,
+                "qnode": fn_key,
+                "class_name": fd.class_name,
+                "start_line": fd.start_line,
+                "end_line": fd.end_line,
+                "parameter_text": getattr(fd, "parameter_text", ""),
+                "parameter_names": list(getattr(fd, "parameter_names", ()) or ()),
+                "body_text": _bounded_function_body(idx.file, fd.start_line, fd.end_line, file_index),
+            }
             # Dual indexing: bare name + qualified name (if class context present)
             fn_defs_by_name[fd.name].append(fid)
             if fd.class_name:  # NEW: If this is a class method
                 qual_name = f"{fd.class_name}.{fd.name}"
                 fn_defs_by_qual[qual_name].append(fid)
+            # GAP-JAVA-02: register this method under all known base class / interface names.
+            # Primary path: use the __supertype__:<cls>:<iface> keys emitted by the
+            # Java extractor when it parses `implements` / `extends` clauses. These
+            # keys give us the exact declared supertypes, so every method on the
+            # implementing class is registered under each supertype.method key.
+            if fd.class_name and fd.name:
+                for imp_local, _imp_fq in (idx.imports or {}).items():
+                    if imp_local.startswith(f"__supertype__:{fd.class_name}:"):
+                        # key = __supertype__:ConcreteClass:InterfaceName
+                        iface_simple = imp_local.split(":")[-1]
+                        iface_key = f"{iface_simple}.{fd.name}"
+                        if fid not in iface_method_to_fids[iface_key]:
+                            iface_method_to_fids[iface_key].append(fid)
+                # Fallback heuristic for languages/files that don't emit
+                # __supertype__ keys: any import whose simple name != class_name.
+                # This retains backward compat while the primary path is preferred.
+                supertype_keys = {k for k in (idx.imports or {})
+                                  if k.startswith(f"__supertype__:{fd.class_name}:")}
+                if not supertype_keys:
+                    for imp_local, imp_fq in (idx.imports or {}).items():
+                        if (not imp_local.startswith("__")
+                                and imp_local != fd.class_name and imp_fq):
+                            iface_key = f"{imp_local}.{fd.name}"
+                            if fid not in iface_method_to_fids[iface_key]:
+                                iface_method_to_fids[iface_key].append(fid)
         for cs in idx.source_hits:
+            # Skip test/mock files and stdlib-utility false positives so they
+            # don't enter the BFS or inflate the entry-point count.
+            if _is_test_file(idx.file) or _is_stdlib_util_source(cs):
+                continue
             fid = _fn_id(idx.file, cs.containing_fn)
             fn_source_hits[fid].append(cs)
         for cs in idx.sink_hits:
@@ -1712,6 +2100,7 @@ def build_taint_paths(indices: list[FileIndex],
                     fn_meta,
                     file_index,
                     max_targets,
+                    iface_method_index=iface_method_to_fids,
             ):
                 if callee_fid == caller_fid:
                     continue
@@ -1739,11 +2128,10 @@ def build_taint_paths(indices: list[FileIndex],
         if not meta:
             continue
         file, start, end = meta
-        name = _fid_name(fid)
+        name = fn_display_name.get(fid, _fid_name(fid))
         call_graph_files[name].append(f"{file}:{start}")
         def_spans[fid] = [start, end]
 
-    # ── path finding ────────────────────────────────────────────────────
     entry_points: list[EntryPoint] = []
     unsafe_sinks: list[Sink] = []
     taint_paths: list[list[str]] = []
@@ -1752,6 +2140,32 @@ def build_taint_paths(indices: list[FileIndex],
     seen_sink: set[tuple[str, int, str]] = set()
     seen_path: set[tuple[str, ...]] = set()
     seen_evidence: set[tuple[str, str, tuple[str, ...]]] = set()
+
+    def _path_min_edge_confidence(path_fids: tuple[str, ...]) -> float:
+        if len(path_fids) <= 1:
+            return 1.0
+        confs: list[float] = []
+        for i in range(len(path_fids) - 1):
+            conf = call_graph_confidence.get((path_fids[i], path_fids[i + 1]))
+            if conf is not None:
+                confs.append(conf)
+        return min(confs) if confs else 0.5
+
+    def _annotate_evidence_confidence(evidence: TaintEvidencePath, conf: float) -> None:
+        if evidence.sanitized:
+            # Sanitized flows are retained as lower-confidence evidence only.
+            conf *= 0.5
+        conf = max(0.0, min(1.0, conf))
+        note = f"min_edge_confidence={conf:.4f}"
+        if evidence.sanitized:
+            note += ";sanitized_path"
+        extra = getattr(evidence, "__pydantic_extra__", None)
+        if isinstance(extra, dict):
+            extra["confidence"] = conf
+            extra["notes"] = note
+            return
+        object.__setattr__(evidence, "confidence", conf)
+        object.__setattr__(evidence, "notes", note)
 
     # Emit sinks unconditionally (every hit is worth surfacing).
     # Use containing function identity when available so downstream qnode
@@ -1769,8 +2183,13 @@ def build_taint_paths(indices: list[FileIndex],
                 snippet=cs.snippet, cwe=[cs.cwe] if cs.cwe else [],
             ))
 
-    # Emit entry points from source hits.
+    # Emit entry points from source hits, skipping test/mock code.
+    # Test files routinely call source APIs (e.g. Properties.get, Map.get) on
+    # mock return values and would inflate entry-point counts without any
+    # reachable path to a sink.
     for idx in indices:
+        if _is_test_file(idx.file):
+            continue
         for cs in idx.source_hits:
             key = (cs.file, cs.containing_fn or f"<line-{cs.line}>")
             if key in seen_ep:
@@ -1812,8 +2231,19 @@ def build_taint_paths(indices: list[FileIndex],
                         field_reads_by_fn=field_reads_by_fn,
                         container_writes_by_fn=container_writes_by_fn,
                     )
+                    # Fix: don't silently drop when evidence builder fails to
+                    # trace the exact symbol path — fall back to positional
+                    # evidence (same as the no-facts branch). The source and sink
+                    # are in the same function; that structural co-location is
+                    # meaningful even without a traced symbol chain.
                     if evidence is None:
-                        continue
+                        evidence = TaintEvidencePath(
+                            source_ref=f"{s.file}:{s.line}",
+                            sink_ref=f"{k.file}:{k.line}",
+                            path_funcs=[fid],
+                            edges=[],
+                            sink_cwe=[k.cwe] if k.cwe else [],
+                        )
                 else:
                     evidence = TaintEvidencePath(
                         source_ref=f"{s.file}:{s.line}",
@@ -1822,11 +2252,14 @@ def build_taint_paths(indices: list[FileIndex],
                         edges=[],
                         sink_cwe=[k.cwe] if k.cwe else [],
                     )
+                _annotate_evidence_confidence(evidence, 1.0)
                 hops = (f"{s.file}:{s.line}", f"{k.file}:{k.line}")
-                if hops not in seen_path and not evidence.sanitized:
-                    seen_path.add(hops)
+                rule_key = (getattr(s, "matched_rule", ""), getattr(k, "matched_rule", ""))
+                path_key = hops + rule_key
+                if path_key not in seen_path and not evidence.sanitized:
+                    seen_path.add(path_key)
                     taint_paths.append(list(hops))
-                ev_key = (evidence.source_ref, evidence.sink_ref, tuple(evidence.path_funcs))
+                ev_key = (evidence.source_ref, evidence.sink_ref, tuple(evidence.path_funcs)) + rule_key
                 if ev_key not in seen_evidence:
                     seen_evidence.add(ev_key)
                     taint_evidence.append(evidence)
@@ -1860,6 +2293,7 @@ def build_taint_paths(indices: list[FileIndex],
                     fn_meta,
                     file_index,
                     max_targets,
+                    iface_method_index=iface_method_to_fids,
                 )
                 for next_fid in targets:
                     if next_fid in visited:
@@ -1899,8 +2333,18 @@ def build_taint_paths(indices: list[FileIndex],
                                     field_reads_by_fn=field_reads_by_fn,
                                     container_writes_by_fn=container_writes_by_fn,
                                 )
+                                # Fix: fall back to positional evidence when the
+                                # symbol-tracing evidence builder cannot complete
+                                # the chain. The BFS proved structural reachability;
+                                # that alone is worth emitting as a path.
                                 if evidence is None:
-                                    continue
+                                    evidence = TaintEvidencePath(
+                                        source_ref=f"{s.file}:{s.line}",
+                                        sink_ref=f"{k.file}:{k.line}",
+                                        path_funcs=list(new_path),
+                                        edges=[],
+                                        sink_cwe=[k.cwe] if k.cwe else [],
+                                    )
                             else:
                                 evidence = TaintEvidencePath(
                                     source_ref=f"{s.file}:{s.line}",
@@ -1909,35 +2353,53 @@ def build_taint_paths(indices: list[FileIndex],
                                     edges=[],
                                     sink_cwe=[k.cwe] if k.cwe else [],
                                 )
+                            _annotate_evidence_confidence(
+                                evidence,
+                                _path_min_edge_confidence(new_path),
+                            )
                             hop_list = [f"{s.file}:{s.line}"]
                             for fid in new_path[1:]:
                                 fmeta = fn_meta.get(fid)
                                 if fmeta:
                                     hop_list.append(f"{fmeta[0]}:{fmeta[1]}")
                             hop_list.append(f"{k.file}:{k.line}")
-                            key_t = tuple(hop_list)
+                            rule_key = (getattr(s, "matched_rule", ""), getattr(k, "matched_rule", ""))
+                            key_t = tuple(hop_list) + rule_key
                             if key_t in seen_path:
                                 continue
                             if not evidence.sanitized:
                                 seen_path.add(key_t)
                                 taint_paths.append(hop_list)
-                            ev_key = (evidence.source_ref, evidence.sink_ref, tuple(evidence.path_funcs))
+                            ev_key = (evidence.source_ref, evidence.sink_ref, tuple(evidence.path_funcs)) + rule_key
                             if ev_key not in seen_evidence:
                                 seen_evidence.add(ev_key)
                                 taint_evidence.append(evidence)
 
+    # Bridge uncertainty edges from scanner-level cross-language handoff signals.
+    bridge_uncertainty: list[dict[str, object]] = []
+    for idx in indices:
+        for raw in getattr(idx, "bridge_signals", []) or []:
+            if not isinstance(raw, dict):
+                continue
+            try:
+                edge = BridgeUncertaintyEdge.model_validate(raw)
+            except Exception:
+                continue
+            bridge_uncertainty.append(edge.model_dump())
+
     # Apply Iterations A & G: Confidence-weighted path budgeting and global cap.
     # This reduces token cost by filtering low-confidence paths and capping
     # the total paths to prevent quadratic path explosion on large repos.
-    taint_paths = _filter_paths_by_budget(
+    taint_paths, uncertainty_edges = _filter_paths_by_budget(
         taint_paths,
         fn_source_hits,
         fn_sink_hits,
         fn_meta,
         rule_cwe,
     )
+    if bridge_uncertainty:
+        uncertainty_edges.extend(bridge_uncertainty)
 
-    # ── Path-Sensitive CFG Walk + Reflection Resolution ──────────────────────────
     # Build a flat symbol table once for the entire scan.
     symbol_table = _build_symbol_table(indices)
 
@@ -2030,7 +2492,6 @@ def build_taint_paths(indices: list[FileIndex],
         _log.debug("Reflection resolution failed — continuing without reflection edges",
                    exc_info=True)
 
-    # ── Framework-Level Taint Solving ──────────────────────────────────────────
     # After base taint solving, integrate framework detection results.
     try:
         # Build framework symbol table: function_qnode → [tainted parameter names]
@@ -2056,7 +2517,7 @@ def build_taint_paths(indices: list[FileIndex],
         _log.debug("Framework-level taint solving failed — continuing without framework results",
                    exc_info=True)
 
-    return SeedPackage(
+    seed_pkg = SeedPackage(
         entry_points=entry_points,
         unsafe_sinks=unsafe_sinks,
         taint_paths=taint_paths,
@@ -2065,8 +2526,11 @@ def build_taint_paths(indices: list[FileIndex],
         call_graph={k: sorted(v) for k, v in call_graph.items() if v},
         call_graph_files={k: sorted(v) for k, v in call_graph_files.items() if v},
         def_spans=def_spans,
+        function_signatures=function_signatures,
         call_graph_confidence=call_graph_confidence,
     )
+    object.__setattr__(seed_pkg, "uncertainty_edges", uncertainty_edges)
+    return seed_pkg
 
 
 # NOTE — improvement path:

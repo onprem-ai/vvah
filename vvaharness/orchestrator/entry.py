@@ -12,21 +12,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from __future__ import annotations
+
 """orchestrator.entry — see package docstring."""
 import argparse
 import os
 import sys
 import traceback
 from pathlib import Path
+
 from vvaharness import config as config_mod
-from vvaharness.util import errlog as _errlog
-from vvaharness.report.redact import redact
-from vvaharness.orchestrator.config_paths import _default_config
-from vvaharness.orchestrator.cmdb import (_cmdb_path, _set_cmdb_path)
-from vvaharness.orchestrator.preflight import (configure_backends,
-    check_backends)
-from vvaharness.orchestrator.scan import scan_repo
+from vvaharness.backends.harness.models import AuthenticationError, ProxyError
 from vvaharness.orchestrator.batch import run_batch
+from vvaharness.orchestrator.cmdb import _cmdb_path, _set_cmdb_path
+from vvaharness.orchestrator.config_paths import _default_config
+from vvaharness.orchestrator.preflight import check_backends, configure_backends
+from vvaharness.orchestrator.scan import scan_repo
+from vvaharness.pipeline.stages.s1_preprocess import EmptyScopeError
+from vvaharness.report.redact import redact
+from vvaharness.util import errlog as _errlog
 
 for _s in (sys.stdout, sys.stderr):
     try:
@@ -36,11 +39,7 @@ for _s in (sys.stdout, sys.stderr):
 
 
 def _top_arg(raw: str):
-    """argparse ``type`` for ``--top``: accept a positive integer cap or the
-    ``all`` / ``*`` wildcard (remediate every finding). Reuses the SAME coercion
-    the standalone ``remediate`` command uses so both entry points agree on
-    spellings and error text. Raises ``argparse.ArgumentTypeError`` on a bad
-    value so argparse prints a clean usage error."""
+    """argparse ``type`` for ``--top``: a positive integer cap or the ``all``/``*`` wildcard, reusing the same coercion the standalone ``remediate`` command uses."""
     from vvaharness.remediation_agent.select import _coerce_top_value
     try:
         return _coerce_top_value(raw, source="--top")
@@ -50,26 +49,7 @@ def _top_arg(raw: str):
 
 def _resolve_auto_step1(flag: bool, cfg,
                         disable: bool = False) -> tuple[bool, str | None]:
-    """Resolve whether AI auto-exclude (the s1_autoexclude / --auto-step1
-    overlay) runs for this scan.
-
-    Precedence (highest first):
-      1. ``--no-auto-step1`` (``disable=True``) — hard OFF, wins over the flag
-         AND any config default, irrespective of which profile is in use.
-      2. ``--auto-step1`` (``flag=True``) — ON.
-      3. ``step1.auto_exclude`` in config — ON when truthy.
-      4. otherwise OFF.
-
-    Steps 2–3 mirror the OR-precedence ``--remediate`` uses with
-    ``step_remediate.enabled``. The config value is read from the already
-    trust-gated ``cfg`` (an in-target config is refused before load), so this
-    adds no new path for attacker-influenced input to enable a stage.
-
-    Pure helper — callers still apply ``--step1-config`` precedence (which wins
-    over an enabled auto-derivation) and emit the operator-facing messages.
-    Returns ``(enabled, source-label)`` where source-label names what decided
-    it (``None`` when off via default).
-    """
+    """Resolve whether AI auto-exclude runs for this scan: ``--no-auto-step1`` wins over ``--auto-step1``, which wins over ``step1.auto_exclude`` in config; returns ``(enabled, source-label)``."""
     if disable:
         return False, "--no-auto-step1"
     if flag:
@@ -80,8 +60,15 @@ def _resolve_auto_step1(flag: bool, cfg,
     return False, None
 
 
+def _repo_name(repo: Path, explicit: str | None) -> str:
+    """Return a non-empty display name for a single-repository scan."""
+    if explicit and explicit.strip():
+        return explicit.strip()
+    return repo.resolve().name or "repo"
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__,
+    ap = argparse.ArgumentParser(prog="vvaharness scan", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument("--repo", help="path to a single local target codebase")
@@ -112,11 +99,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--resume", action="store_true",
                     help="reuse existing checkpoints for completed steps")
     ap.add_argument("--stop-after",
-                    choices=["clone", "s0", "s1", "s2", "s3", "s4", "s5", "s6",
-                             "s7", "s8", "s9", "s10", "s11"],
+                    choices=["clone", "s0", "s1", "s2", "s3", "s4", "s5",
+                             "s6", "s7", "s8", "s9", "s10", "s11"],
                     help="stop after the named step (for debugging); "
                          "'clone' stops right after acquiring repos in batch "
                          "mode and implies --keep-clones")
+    ap.add_argument("--s6-progress-file", action="store_true",
+                    help="write state/s6_progress/<run_id>/s6_progress.json "
+                         "after each S6 verification")
     ap.add_argument("--remediate", action="store_true",
                     help="run step 10 in fix mode: the Remediation Agent can "
                          "apply a fix to selected verified findings and writes "
@@ -147,24 +137,19 @@ def main(argv: list[str] | None = None) -> int:
                          "step1 overlay; writes <state>/checkpoints/<run_id>/"
                          "step1.yaml and applies it before s1. Ignored when "
                          "--step1-config is given. Also enabled via "
-                         "step1.auto_exclude in config (on by default in the "
-                         "shipped default profile); this flag forces it on.")
+                        "step1.auto_exclude in config (enabled by default in "
+                        "all shipped profiles); this flag forces it on.")
     auto_grp.add_argument("--no-auto-step1", action="store_true",
                     help="hard-disable AI auto-exclude for this run, "
                          "irrespective of step1.auto_exclude in the "
-                         "default/sdk/full profile. Wins over --auto-step1 and "
+                        "active profile. Wins over --auto-step1 and "
                          "any config default. (To also disable it persistently, "
                          "set step1.auto_exclude: false in your profile.)")
     args = ap.parse_args(argv)
 
-    # Trust gate: a config sourced from INSIDE the scan target is attacker-
-    # influenced (the canonical "cd into the checkout, then scan" CI pattern).
-    # Refuse it and fall back to the packaged default unless the operator
-    # explicitly opts in. Only IN-TARGET paths are refused, so the documented
-    # copy-then-edit workflow (an operator-owned ./config.yaml) is unaffected.
+    # Trust gate: a config sourced from INSIDE the scan target is attacker-influenced (the canonical "cd into the checkout, then scan" CI pattern); refuse it and fall back to the packaged default unless the operator opts in.
     if args.repo and not os.environ.get("VVAHARNESS_ALLOW_CWD_CONFIG"):
-        from vvaharness.orchestrator.config_paths import (_packaged_default,
-                                                          _path_within)
+        from vvaharness.orchestrator.config_paths import _packaged_default, _path_within
         if _path_within(args.config, args.repo):
             print(f"  WARN: ignoring config inside the scan target "
                   f"({args.config}) — attacker-influenced; using the packaged "
@@ -172,20 +157,21 @@ def main(argv: list[str] | None = None) -> int:
                   file=sys.stderr)
             args.config = str(_packaged_default())
 
-    cfg = config_mod.load(args.config)
+    try:
+        cfg = config_mod.load(args.config)
+    except config_mod.ConfigPolicyError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 2
+    if args.s6_progress_file:
+        cfg.step6_verify.progress_file = True
     cfg_path = Path(args.config)
     cfg_dir = cfg_path.resolve().parent
     cfg_display = "config.yaml" if cfg_path.resolve() == (Path.cwd() / "config.yaml").resolve() else str(cfg_path)
     print(f"  config: {cfg_display}", file=sys.stderr)
-    # The config.local.yaml overlay (and the keys it overrides) is logged by
-    # config.load() itself now, uniformly across every command — no separate
-    # provenance print needed here.
+    # The config.local.yaml overlay is logged by config.load() itself now, uniformly across every command — no separate provenance print needed here.
     _set_cmdb_path(cfg, cfg_dir)
 
-    # AI auto-exclude is enabled by the --auto-step1 flag OR by
-    # step1.auto_exclude in the (already trust-gated) config, and hard-disabled
-    # by --no-auto-step1 (which wins over both). --step1-config still wins over
-    # an enabled auto-derivation, handled below.
+    # AI auto-exclude precedence: --no-auto-step1 hard-disables; --step1-config still wins over an enabled auto-derivation, handled below.
     args.auto_step1, auto_step1_src = _resolve_auto_step1(
         args.auto_step1, cfg, disable=args.no_auto_step1)
     if args.no_auto_step1:
@@ -198,7 +184,11 @@ def main(argv: list[str] | None = None) -> int:
                   f"network/UNC path {args.step1_config}", file=sys.stderr)
             return 2
         s1_path = Path(args.step1_config)
-        cfg, s1_applied = config_mod.apply_step1_overlay(cfg, s1_path)
+        try:
+            cfg, s1_applied = config_mod.apply_step1_overlay(cfg, s1_path)
+        except config_mod.ConfigPolicyError as e:
+            print(f"ERROR: {e}", file=sys.stderr)
+            return 2
         if not s1_applied:
             print(f"ERROR: --step1-config {s1_path} not found", file=sys.stderr)
             return 2
@@ -215,8 +205,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  step1 overlay: {auto_step1_src} (per-target "
               f"checkpoints/step1.yaml will be derived)", file=sys.stderr)
 
-    # ── CMDB is OPTIONAL — without it, VulContextSeverity environmental scoring is skipped
-    #    (CVSS base scores + OffensivePriority are still computed). Warn, continue.
+    # CMDB is OPTIONAL — without it, VulContextSeverity environmental scoring is skipped (CVSS + OffensivePriority still computed). Warn, continue.
     _cmdb = _cmdb_path()
     if not _cmdb or not os.path.isfile(_cmdb):
         _where = _cmdb or "inject.cmdb_file unset"
@@ -245,23 +234,42 @@ def main(argv: list[str] | None = None) -> int:
     if not repo.is_dir():
         print(f"ERROR: {repo} is not a directory", file=sys.stderr)
         return 2
-    repo_name = args.repo_name or repo.name
+    repo_name = _repo_name(repo, args.repo_name)
     try:
-        scan_repo(repo, repo_name, args.application_id, args, cfg)
+        outcome = scan_repo(repo, repo_name, args.application_id, args, cfg)
     except KeyboardInterrupt:
         print("\n  ✗ scan aborted by user (Ctrl-C).", file=sys.stderr)
         return 130
+    except AuthenticationError as e:
+        # VVAH-E001 is not retryable in-process: halt so the operator can re-auth and --resume.
+        print(f"\n  ✗ {e}", file=sys.stderr)
+        _errlog.log("auth", repo_name, e,
+                    error_code=AuthenticationError.error_code,
+                    application_id=getattr(args, "application_id", None))
+        print("  (use `vvaharness doctor` to verify credentials; "
+              "add --resume to continue from the last checkpoint)",
+              file=sys.stderr)
+        return 1
+    except ProxyError as e:
+        # VVAH-E002 is a configuration fault, not a transient one — no retry can clear it.
+        print(f"\n  ✗ {e}", file=sys.stderr)
+        _errlog.log("proxy", repo_name, e,
+                    error_code=ProxyError.error_code,
+                    application_id=getattr(args, "application_id", None))
+        print("  (use `vvaharness doctor` to verify network/TLS settings)",
+              file=sys.stderr)
+        return 1
+    except EmptyScopeError as e:
+        # Exit 2 = refused pre-spend, not 1 — must precede `except Exception`.
+        print(f"\n  ✗ {e}", file=sys.stderr)
+        _errlog.log("s1", repo_name, e,
+                    reason="empty_scope",
+                    application_id=getattr(args, "application_id", None))
+        return 2
     except Exception as e:
-        # Clean one-line failure for the operator; the full traceback is
-        # recorded to the structured error log and shown inline only when
-        # VVAHARNESS_DEBUG is set. A raw traceback on stdout/stderr is exactly
-        # what tempts an agent to "fix" the source — so we keep it concise and
-        # actionable by default.
+        # Clean one-line failure for the operator; a raw traceback on stdout/stderr is exactly what tempts an agent to "fix" the source, so the full traceback goes to the error log and VVAHARNESS_DEBUG only.
         print(f"  ✗ scan failed: {type(e).__name__}: {redact(str(e))}", file=sys.stderr)
-        # Record the fatal failure to the structured error log too, so the
-        # single-repo path is consistent with both batch paths (which log via
-        # _errlog.log("batch", ...)). scan_repo() has already called
-        # _errlog.configure() pointing at this repo's security-scan/ dir.
+        # Log here too so the single-repo path is consistent with both batch paths (which log via _errlog.log("batch", ...)).
         _errlog.log("scan", repo_name, e, application_id=args.application_id)
         if os.environ.get("VVAHARNESS_DEBUG"):
             traceback.print_exc(file=sys.stderr)
@@ -269,4 +277,5 @@ def main(argv: list[str] | None = None) -> int:
             print("  (set VVAHARNESS_DEBUG=1 for the full traceback; details "
                   "in the *_errors.jsonl under security-scan/)", file=sys.stderr)
         return 1
-    return 0
+    # A stage that ran and did not finish its work is not a clean run — remediation's exit code used to be discarded here, masking an s10 failure as a clean run.
+    return outcome.exit_code

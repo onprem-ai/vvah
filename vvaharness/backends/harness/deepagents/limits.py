@@ -12,15 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Loop-budget constants for the DeepAgents backend.
-
-Free of ``deepagents`` imports so callers needing only the budget work on 3.10.
-"""
+"""Loop-budget constants for the DeepAgents backend, free of ``deepagents`` imports."""
 
 from __future__ import annotations
 
-# Extra LangGraph supersteps allowed beyond max_turns, so a long tool loop is not
-# truncated mid-flight.
+#: Extra supersteps beyond max_turns, so a long tool loop isn't truncated mid-flight.
 RECURSION_HEADROOM: int = 900
 
-__all__ = ["RECURSION_HEADROOM"]
+#: Per-request timeout (seconds) for every model call; a hang-stop, not a spend budget.
+MODEL_TIMEOUT_SECONDS: float = 1800.0
+
+#: Output-token ceiling; explicit, since langchain's 128000 default 400s on lower-cap models.
+MODEL_MAX_OUTPUT_TOKENS: int = 64000
+
+__all__ = ["MODEL_MAX_OUTPUT_TOKENS", "MODEL_TIMEOUT_SECONDS", "RECURSION_HEADROOM"]

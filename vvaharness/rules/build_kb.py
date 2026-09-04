@@ -32,28 +32,32 @@ Each corpus is independent and optional. Adding a fourth corpus = add one
 writer, dedup, CLI and CweKB loader are all generic.
 """
 from __future__ import annotations
+
 import argparse
 import hashlib
 import json
 import re
 import subprocess
 import sys
-from datetime import datetime, timezone
 from collections import defaultdict
+from collections.abc import Iterator
+from datetime import datetime, timezone
 from pathlib import Path
 
 import yaml
 
 from vvaharness import __version__ as _VVAH_VERSION
-from vvaharness.rules import RULES_DIR, _norm_cwe, _LIST_KEYS
+from vvaharness.rules import _LIST_KEYS, RULES_DIR, _norm_cwe
+from vvaharness.rules.families import (
+    CANONICAL_FAMILIES as _FAMILIES_CANONICAL,
+)
 from vvaharness.rules.families import (
     OWASP_2025_BY_SEMANTIC as _FAMILIES_OWASP,
-    CANONICAL_FAMILIES as _FAMILIES_CANONICAL,
+)
+from vvaharness.rules.families import (
     canonical_family as _families_canonical_family,
 )
 from vvaharness.rules.generic_pack import write_generic_kb
-
-# ── shared helpers ──────────────────────────────────────────────────────────
 
 _META_RX = re.compile(r"\$[A-Za-z_]\w*|\.\.\.|\[[^]]*]")
 
@@ -87,7 +91,6 @@ def _entry(cwe: str, origin: str, *, title: str = "",
     return e
 
 
-# ── 1. Semgrep  (github.com/semgrep/semgrep-rules) ──────────────────────────
 # Only taint-mode rules contribute KB value (they carry explicit
 # pattern-sources / pattern-sinks / pattern-sanitizers). The full rule files
 # themselves are consumed live by s0 — this extractor only harvests the
@@ -138,7 +141,6 @@ def extract_semgrep(root: Path) -> list[dict]:
     return out
 
 
-# ── 2. FindSecBugs  (github.com/find-sec-bugs/find-sec-bugs) ────────────────
 # Plain-text JVM sink-signature lists under
 #   plugin/src/main/resources/injection-sinks/*.txt
 
@@ -195,7 +197,6 @@ def extract_findsecbugs(root: Path) -> list[dict]:
     return out
 
 
-# ── 3. CodeQL  (github.com/github/codeql) ───────────────────────────────────
 # Heuristic regex mine of *.qll for `class X extends …Source/Sink/Sanitizer…`
 # and harvest quoted API names from the class body. CWE is taken from the
 # enclosing path (…/CWE-079/…).
@@ -203,10 +204,40 @@ def extract_findsecbugs(root: Path) -> list[dict]:
 _QL_LANGS = {"java": "java", "python": "python", "javascript": "javascript",
              "go": "go", "ruby": "ruby", "csharp": "csharp", "cpp": "cpp",
              "swift": "swift"}
-_QL_CLASS_RX = re.compile(
-    r"class\s+\w+\s+extends\s+(?P<bases>[\w\s,.:]+?)\s*\{(?P<body>.*?)\n\}",
-    re.S)
+_QL_CLASS_PREFIX_RX = re.compile(r"class\s+\w+\s+extends\s+")
+_QL_BASES_RX = re.compile(r"[\w\s,.:]+")
 _QL_STR_RX = re.compile(r'"([\w$./:%-]{3,200})"')
+
+
+def _iter_ql_classes(txt: str) -> Iterator[tuple[str, str]]:
+    """Yield QLL base lists and bodies without regex backtracking over bodies.
+
+    The input is an operator-supplied corpus, so malformed declarations must
+    not make extraction superlinear.  Each search resumes after the region it
+    inspected, and ``str.find`` locates the existing heuristic's ``\n}`` body
+    terminator in linear time.
+    """
+    pos = 0
+    while prefix := _QL_CLASS_PREFIX_RX.search(txt, pos):
+        bases = _QL_BASES_RX.match(txt, prefix.end())
+        if bases is None:
+            pos = prefix.end()
+            continue
+
+        brace = bases.end()
+        if brace >= len(txt) or txt[brace] != "{":
+            # Skip the whole valid base-character run.  Retrying at embedded
+            # ``class`` tokens would repeatedly scan the same malformed text.
+            pos = brace
+            continue
+
+        body_start = brace + 1
+        body_end = txt.find("\n}", body_start)
+        if body_end < 0:
+            return
+
+        yield bases.group().rstrip(), txt[body_start:body_end]
+        pos = body_end + 2
 
 
 def _ql_role(bases: str) -> str | None:
@@ -237,14 +268,14 @@ def extract_codeql(root: Path) -> list[dict]:
                 txt = f.read_text(encoding="utf-8", errors="ignore")
             except OSError:
                 continue
-            for m in _QL_CLASS_RX.finditer(txt):
-                role = _ql_role(m.group("bases"))
+            for bases, body in _iter_ql_classes(txt):
+                role = _ql_role(bases)
                 if not role:
                     continue
-                key_cwe = cwe or _norm_cwe(m.group("body")) or ""
+                key_cwe = cwe or _norm_cwe(body) or ""
                 if not key_cwe:
                     continue
-                for s in _QL_STR_RX.findall(m.group("body")):
+                for s in _QL_STR_RX.findall(body):
                     if " " in s or s.startswith(("http", "CWE")):
                         continue
                     bucket[(key_cwe, role)].add(s)
@@ -261,7 +292,6 @@ def extract_codeql(root: Path) -> list[dict]:
     return out
 
 
-# ── 3b. CodeQL Model-as-Data (MaD) YAML mining ──────────────────────────────
 # Each *.model.yml file lists structured rows with a `kind` label (e.g.
 # "sql-injection", "path-injection") that maps cleanly to a CWE. This yields
 # ~50× more entries than the .qll regex mine on the same clone.
@@ -384,15 +414,12 @@ def _extract_codeql_mad(lroot: Path, lang: str,
                 bucket[(cwe, role)].add(sig)
 
 
-# ── registry — adding a fourth corpus = one line here ───────────────────────
 EXTRACTORS = {
     "semgrep":     extract_semgrep,
     "findsecbugs": extract_findsecbugs,
     "codeql":      extract_codeql,
 }
 
-
-# ── writer ──────────────────────────────────────────────────────────────────
 
 def _collapse(entries: list[dict]) -> list[dict]:
     """Merge same-CWE entries within ONE corpus so the emitted YAML has one
@@ -425,7 +452,6 @@ def write_kb(origin: str, entries: list[dict], out_dir: Path) -> Path:
     return p
 
 
-# ── Semgrep sources.yaml compiler ───────────────────────────────────────────
 # The KB `sources:` field feeds the s4 LLM prompt — it's API-name vocabulary,
 # not runnable patterns. To let *semgrep itself* (at s0) tag entry points in
 # the target repo so it produces richer source→sink codeFlows, we need actual
@@ -1061,7 +1087,6 @@ def write_sinks_yaml(rules: list[dict], out_path: Path,
     return out_path
 
 
-# ── CodeQL MaD sourceModel → semgrep source rules ───────────────────────────
 # The MaD sourceModel data rows are structured API signatures (package + class
 # + method) but semgrep needs a syntactic pattern. We generate ONE rule per
 # (language, package, class) that:
@@ -1208,7 +1233,6 @@ def extract_codeql_source_rules(root: Path) -> list[dict]:
     return rules
 
 
-# ── CodeQL MaD sinkModel → semgrep sink rules ───────────────────────────────
 # Same shape as extract_codeql_source_rules() but filters for `sinkModel`
 # rows and maps each row's `kind` slot to a CWE via _MAD_KIND_TO_CWE. Groups
 # by (lang, package, class); noisy method names are dropped.
@@ -1305,7 +1329,6 @@ def extract_codeql_sink_rules(root: Path) -> list[dict]:
     return rules
 
 
-# ── FindSecBugs injection-sinks/*.txt → semgrep sink rules ──────────────────
 # FSB carries the largest curated JVM sink corpus we have — plain-text lists
 # of JVM binary signatures grouped by injection class. Each line is
 #   <pkg>/<Class>.<method>(<jvm-sig>)<ret>:<paramidx[,paramidx]>
@@ -1417,7 +1440,6 @@ def extract_findsecbugs_sink_rules(root: Path) -> list[dict]:
             "vvah_gen":   True,
             "category":   "security",
         }
-        # ── Rule 1: method-call sinks (skip if none) ─────────────────────
         if slot["methods"]:
             meth_names = sorted(slot["methods"].keys())
             regex = "^(" + "|".join(re.escape(m) for m in meth_names) + ")$"
@@ -1436,7 +1458,6 @@ def extract_findsecbugs_sink_rules(root: Path) -> list[dict]:
                                             "regex":        regex}},
                 ],
             })
-        # ── Rule 2: constructor sinks (skip if none) ─────────────────────
         if slot["ctors"]:
             # Match `new <last-segment>(...)` — same-name shadowing is bounded
             # by the pattern-inside import scope.
@@ -1459,8 +1480,6 @@ def extract_findsecbugs_sink_rules(root: Path) -> list[dict]:
             })
     return rules
 
-
-# ── CLI ─────────────────────────────────────────────────────────────────────
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(

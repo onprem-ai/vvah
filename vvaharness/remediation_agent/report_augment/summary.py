@@ -12,30 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""remediation_agent.report_augment.summary — the report-level ``## Remediation Summary``.
-
-Tally the loaded DTOs (:func:`_summary_counts`) and render the report-level
-``## Remediation Summary`` block (:func:`_md_summary_section`) appended to the
-combined Markdown report."""
+"""remediation_agent.report_augment.summary — the report-level ``## Remediation Summary``."""
 from __future__ import annotations
 
+from vvaharness.remediation_agent.report_augment.dto import REMEDIATED, CaseRecord
 
-def _summary_counts(dtos: list[dict]) -> dict[str, int]:
-    """Tally report-level remediation metrics from the loaded DTOs.
 
-    - ``true_positive`` — genuine findings (everything except false positives,
-      i.e. DTOs whose original ``status`` was ``rejected``).
-    - ``in_scope`` — findings that were actually handed to the remediation agent,
-      i.e. every finding that has a per-finding DTO folder on disk. This is just
-      ``len(dtos)``; findings dropped below the ``--top N`` cap never get a DTO
-      and so are not in scope.
-    - ``remediated`` — findings a fix actually landed for.
-    """
-    total = len(dtos)
-    false_positive = sum(
-        1 for d in dtos if str(d.get("status", "")).lower() == "rejected"
-    )
-    remediated = sum(1 for d in dtos if d.get("_remediation_status") == "remediated")
+def _summary_counts(records: list[CaseRecord]) -> dict[str, int]:
+    """Tally report-level remediation metrics (true_positive, in_scope, remediated) from the loaded cases."""
+    total = len(records)
+    false_positive = sum(1 for r in records if r.false_positive)
+    remediated = sum(1 for r in records if r.bucket == REMEDIATED)
     return {
         "true_positive": total - false_positive,
         "in_scope": total,
@@ -43,9 +30,9 @@ def _summary_counts(dtos: list[dict]) -> dict[str, int]:
     }
 
 
-def _md_summary_section(dtos: list[dict]) -> str:
+def _md_summary_section(records: list[CaseRecord]) -> str:
     """Render the report-level ``## Remediation Summary`` section."""
-    c = _summary_counts(dtos)
+    c = _summary_counts(records)
     in_scope = c["in_scope"]
     remediated = c["remediated"]
     rate = f"{(remediated / in_scope * 100):.0f}%" if in_scope > 0 else "n/a"

@@ -12,36 +12,47 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""vvaharness CLI entry point — `scan`, `doctor`, `estimate`.
-
-`scan` (the default) delegates to the pipeline orchestrator and writes a
-run-level manifest. `doctor` reports credential/backend readiness. `estimate`
-prints a rough scope/cost preview without spending any API budget.
-"""
+"""vvaharness CLI entry point — `scan` (default), `doctor`, `estimate`, and the other subcommands."""
 from __future__ import annotations
+
 import os
+import stat
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from vvaharness.validation.constants.artifacts import VALIDATE_COMMANDS
 
+if TYPE_CHECKING:
+    from vvaharness.config import Config
+
 
 def _doctor(rest: list[str]) -> int:
-    """Read-only diagnostic. Renders the SAME static readiness checks as
-    `setup` (one shared engine in util.environment) and then runs the live
-    backend connectivity probe — the part setup can't do without spending
-    tokens. Returns non-zero on any blocking issue or probe failure."""
-    from vvaharness import config as config_mod
-    from vvaharness.orchestrator import configure_backends, probe_backends
+    """Read-only diagnostic: static readiness checks, a live backend probe, and opt-in --cache-probe."""
+    if "--help" in rest or "-h" in rest:
+        # Without this, asking for help RUNS the diagnostic against live backends.
+        print(
+            "usage: vvaharness doctor [--config PATH] [--cache-probe]\n"
+            "\n"
+            "Check credentials and live backend connectivity (read-only).\n"
+            "Exits non-zero on any blocking issue or probe failure.\n"
+            "\n"
+            "  --config PATH   config to check (same resolution as `scan`)\n"
+            "  --cache-probe   additionally run a prompt-cache diagnostic against\n"
+            "                  each configured model route. Spends real tokens;\n"
+            "                  prints an estimate first. Never runs during a scan.\n"
+        )
+        return 0
+
+    from vvaharness.orchestrator import probe_backends
     from vvaharness.util import environment as env
     cfg_path = _config_path_from(rest)
     if not Path(cfg_path).exists():
         print(f"doctor: config not found: {cfg_path}", file=sys.stderr)
         return 2
-    cfg = config_mod.load(cfg_path)
-    # Apply sdk/openai base_url, ca_cert, api_key from the SAME config the scan
-    # will use (honours --config) so the live probe hits the real endpoints.
-    configure_backends(cfg, Path(cfg_path).resolve().parent)
+    # Doctor must diagnose, not crash: on a policy refusal run_checks below
+    # still renders the FAIL check.
+    cfg = _load_and_configure(cfg_path, "doctor")
 
     checks = env.run_checks(cfg_path)
     for c in checks:
@@ -50,17 +61,24 @@ def _doctor(rest: list[str]) -> int:
     print("  " + "─" * 60)
     print(f"  {n_ok} ok · {n_warn} warning(s) · {n_blocking} blocking issue(s)")
 
-    if n_blocking:
+    if n_blocking or cfg is None:
         print("  [probe] skipped — fix the blocking item(s) above first")
         return 1
-    return 0 if probe_backends(cfg) else 1
+    rc = 0 if probe_backends(cfg) else 1
+    if "--cache-probe" in rest:
+        if rc != 0:
+            print("  [cache-probe] skipped — fix the backend probe failure(s) "
+                  "above first", file=sys.stderr)
+            return rc
+        from vvaharness.orchestrator.preflight import run_cache_probe
+        rc = 0 if run_cache_probe(cfg) else 1
+    return rc
 
 
 def _estimate(rest: list[str]) -> int:
     repo = None
     for i, a in enumerate(rest):
-        # Accept both the split form (`--repo PATH`) and the joined form
-        # (`--repo=PATH`) so `estimate` matches what `scan`'s argparse accepts.
+        # Accepts both `--repo PATH` and `--repo=PATH`, matching scan's argparse.
         if a == "--repo" and i + 1 < len(rest):
             repo = rest[i + 1]
         elif a.startswith("--repo="):
@@ -95,11 +113,9 @@ def _estimate(rest: list[str]) -> int:
 
 
 def _gc(rest: list[str]) -> int:
-    """Delete old run records from the SQLite state DB (``$VVAHARNESS_STATE_DIR/vvaharness.db``):
-    ``runs`` rows (and their checkpoints via ON DELETE CASCADE) older than --max-age-days or
-    outside the --keep-runs most recent. Reports/SARIF/manifest under ``<repo>/security-scan/``
-    are never touched."""
+    """Delete old run records from the SQLite state DB, keeping reports under security-scan/ untouched."""
     import argparse
+
     from vvaharness.orchestrator.checkpoints import prune_checkpoints, run_id_for
     ap = argparse.ArgumentParser(prog="vvaharness gc")
     ap.add_argument("--keep-runs", type=int, default=100,
@@ -113,8 +129,7 @@ def _gc(rest: list[str]) -> int:
                     help="show what would be deleted; touch nothing")
     a = ap.parse_args(rest)
 
-    # Targeted eviction: purge exactly the run for a given repo path. Useful
-    # before a clean rescan, or to drop a run without waiting for age/count GC.
+    # Targeted eviction: purge exactly the run for a given repo path.
     if a.run:
         from vvaharness.orchestrator import store
         rid = run_id_for(a.run)
@@ -139,20 +154,27 @@ def _gc(rest: list[str]) -> int:
 
 
 def _validate(rest: list[str]) -> int:
-    """Run the s11 agentic validation agent. Lazy import: requires the `validation` extra
-    (Claude Agent SDK). The subcommand owns its own --config / model resolution.
-    Invocable as `vvaharness validate …` or `vvaharness s11 …`."""
+    """Run the s11 agentic validation agent (invocable as `validate` or `s11`)."""
     from vvaharness.validation.cli import main as validate_main
     return validate_main(rest)
 
 
-def _remediate(rest: list[str]) -> int:
-    """Drive remediation from a prior scan's output. Reads the findings from
-    ``<repo>/security-scan/`` and walks them with the same per-stage CLI look
-    used by `scan`, running the configured ``models.remediate`` role per finding.
-    Honours ``--config`` (same resolution as scan/doctor). Delegates to remediation_agent."""
+def _load_and_configure(cfg_path: str, label: str) -> Config | None:
+    """load() plus backend configuration; a policy refusal is reported and returns None."""
     from vvaharness import config as config_mod
     from vvaharness.orchestrator import configure_backends
+    try:
+        cfg = config_mod.load(cfg_path)
+    except config_mod.ConfigPolicyError as e:
+        print(f"{label}: {e}", file=sys.stderr)
+        return None
+    # Uses the same config the scan will use, so live probes hit the real endpoints.
+    configure_backends(cfg, Path(cfg_path).resolve().parent)
+    return cfg
+
+
+def _remediate(rest: list[str]) -> int:
+    """Drive remediation from a prior scan's findings, using the configured `models.remediate` role."""
     from vvaharness.remediation_agent import remediate
     repo = _repo_from(rest)
     if not repo:
@@ -162,18 +184,14 @@ def _remediate(rest: list[str]) -> int:
     if not Path(cfg_path).exists():
         print(f"remediate: config not found: {cfg_path}", file=sys.stderr)
         return 2
-    cfg = config_mod.load(cfg_path)
-    # Apply sdk/openai/cli TLS + key settings so the remediate role's backend
-    # is configured exactly as a scan would configure it.
-    configure_backends(cfg, Path(cfg_path).resolve().parent)
+    cfg = _load_and_configure(cfg_path, "remediate")
+    if cfg is None:
+        return 2
     return remediate(repo, rest, cfg)
 
 
 def _config_path_from(rest: list[str]) -> str:
-    """Resolve the effective config path the way the orchestrator's argparse
-    does — the value after ``--config`` (or ``--config=…``), else the packaged
-    default. Used so the run manifest and ``doctor`` reflect the config actually
-    in force rather than always the default profile."""
+    """Resolve the effective --config path (or =-joined form), else the packaged default."""
     from vvaharness.orchestrator import _default_config
     found: str | None = None
     for i, a in enumerate(rest):
@@ -187,11 +205,7 @@ def _config_path_from(rest: list[str]) -> str:
 
 
 def _check_python() -> str | None:
-    """Return an error string if the interpreter is older than the minimum the
-    package declares in its metadata (``Requires-Python``), else ``None``. The
-    floor is read from metadata — never hardcoded — so it always tracks
-    pyproject. Skips silently when metadata is unavailable (e.g. running from a
-    bare source tree)."""
+    """Return an error string if the interpreter is older than the package's Requires-Python floor, else None."""
     try:
         from importlib.metadata import metadata
         req = metadata("vvaharness").get("Requires-Python") or ""
@@ -210,8 +224,7 @@ def _check_python() -> str | None:
 
 
 def _repo_from(rest: list[str]) -> str | None:
-    """Extract the ``--repo`` target (split or ``=`` form) from raw args, else
-    None — used to refuse a ``.env`` that lives inside the scan target."""
+    """Extract the --repo target (split or =-joined form) from raw args, else None."""
     for i, a in enumerate(rest):
         if a == "--repo" and i + 1 < len(rest):
             return rest[i + 1]
@@ -220,29 +233,83 @@ def _repo_from(rest: list[str]) -> str | None:
     return None
 
 
-def _load_dotenv(repo: str | None = None) -> None:
-    """Best-effort: load a ``.env`` found from the current directory upward into
-    the environment WITHOUT overriding already-exported variables, so values in
-    ``.env`` are picked up without a manual ``source``. No-ops if python-dotenv
-    is unavailable or no ``.env`` is found.
-
-    Refuses a ``.env`` that resolves INSIDE the scan target (an attacker-
-    influenced checkout) unless ``VVAHARNESS_ALLOW_CWD_CONFIG`` is set, and
-    prints a provenance line naming the file actually loaded."""
+def _dotenv_path_is_trusted(path: Path) -> bool:
+    """Reject unsafe POSIX ownership/modes; exact-location checks protect other OSes."""
     try:
-        from dotenv import load_dotenv, find_dotenv
-    except Exception:
+        entries = (path.parent.stat(), path.stat())
+    except OSError:
+        return False
+    get_euid = getattr(os, "geteuid", None)
+    if get_euid is None:
+        return True
+    effective_uid = get_euid()
+    for entry in entries:
+        if entry.st_uid != effective_uid:
+            return False
+        if entry.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            return False
+    return True
+
+
+def _dotenv_selection(
+    repo: str | None = None, *, warn: bool = False,
+) -> tuple[Path | None, str | None, tuple[Path, ...]]:
+    """Return the selected dotenv path, its source, and rejected candidates."""
+    roots: list[tuple[str, Path]] = []
+    for source, get_root in (("cwd", Path.cwd), ("home", Path.home)):
+        try:
+            roots.append((source, get_root().resolve()))
+        except (OSError, RuntimeError):
+            continue
+
+    rejected: list[Path] = []
+    seen_roots: set[Path] = set()
+    for source, root in roots:
+        if root in seen_roots:
+            continue
+        seen_roots.add(root)
+        candidate = root / ".env"
+        if not candidate.is_file():
+            continue
+        try:
+            path = candidate.resolve(strict=True)
+        except OSError:
+            continue
+        if path.parent != root or not _dotenv_path_is_trusted(path):
+            rejected.append(candidate)
+            if warn:
+                print(f"  WARN: ignoring untrusted .env ({candidate}) — it must be "
+                      f"a user-owned, non-group/world-writable file in cwd or home.",
+                      file=sys.stderr)
+            continue
+        if repo and not os.environ.get("VVAHARNESS_ALLOW_CWD_CONFIG"):
+            from vvaharness.orchestrator.config_paths import _path_within
+            if _path_within(path, repo):
+                rejected.append(candidate)
+                if warn:
+                    print(f"  WARN: ignoring .env inside the scan target ({path}) — "
+                          f"attacker-influenced; set VVAHARNESS_ALLOW_CWD_CONFIG=1 "
+                          f"to override.", file=sys.stderr)
+                continue
+        return path, source, tuple(rejected)
+    return None, None, tuple(rejected)
+
+
+def _dotenv_path(repo: str | None = None, *, warn: bool = False) -> Path | None:
+    """Return the first trusted cwd/home ``.env`` accepted for this invocation."""
+    return _dotenv_selection(repo, warn=warn)[0]
+
+
+def _load_dotenv(repo: str | None = None) -> None:
+    """Load a trusted .env from exactly cwd or home, never an arbitrary ancestor."""
+    try:
+        from dotenv import load_dotenv
+    except ImportError:
         return
-    path = find_dotenv(usecwd=True)
-    if not path:
+
+    path = _dotenv_path(repo, warn=True)
+    if path is None:
         return
-    if repo and not os.environ.get("VVAHARNESS_ALLOW_CWD_CONFIG"):
-        from vvaharness.orchestrator.config_paths import _path_within
-        if _path_within(path, repo):
-            print(f"  WARN: ignoring .env inside the scan target ({path}) — "
-                  f"attacker-influenced; set VVAHARNESS_ALLOW_CWD_CONFIG=1 to "
-                  f"override.", file=sys.stderr)
-            return
     load_dotenv(path, override=False)
     print(f"  [env] loaded {path}", file=sys.stderr)
 
@@ -251,11 +318,9 @@ _ICON = {"ok": "✓", "warn": "⚠", "fail": "✗"}
 
 
 def _install_agents() -> int:
-    """Drop the operating instructions into the files each installed AI agent
-    reads, so 'open it in Claude/Copilot/Gemini' just works. Existing files are
-    left untouched (we never clobber a user's own CLAUDE.md). Claude also gets a
-    discoverable skill under ~/.claude/skills/."""
+    """Drop operating instructions into each installed AI agent's file, leaving existing files untouched."""
     import shutil
+
     from vvaharness import agentdoc
     cwd, home = Path.cwd(), Path.home()
 
@@ -267,7 +332,7 @@ def _install_agents() -> int:
         path.write_text(content, encoding="utf-8")
         print(f"    ✓ wrote {path}")
 
-    # Cross-tool standard + Copilot (no CLI to detect, so always provide it).
+    # Cross-tool standard + Copilot: no CLI to detect, so always provide it.
     put(cwd / "AGENTS.md", agentdoc.AGENT_DOC)
     put(cwd / ".github" / "copilot-instructions.md", agentdoc.AGENT_DOC)
     if shutil.which("claude"):
@@ -280,10 +345,7 @@ def _install_agents() -> int:
 
 
 def _setup(rest: list[str]) -> int:
-    """Guided readiness wizard: check Python/git, detect installed AI agents and
-    their keys, verify deps, flag the Anthropic gateway gap, and validate the
-    active config profile. Offers to scaffold a .env. Read-only unless
-    --write-env is passed. Returns non-zero when a *required* item is missing."""
+    """Guided readiness wizard: checks env/deps/config and offers to scaffold a .env; read-only unless --write-env."""
     from vvaharness import __version__
     from vvaharness.util import environment as env
     from vvaharness.util.environment import FAIL
@@ -301,9 +363,7 @@ def _setup(rest: list[str]) -> int:
     print("  " + "─" * 60)
     print(f"  {n_ok} ok · {n_warn} warning(s) · {n_blocking} blocking issue(s)")
 
-    # Recommend the profile that matches the creds actually present, so the
-    # user isn't stuck on the sdk default when only a Claude Code gateway token
-    # is available.
+    # Recommends the profile matching the creds actually present, not just the sdk default.
     prof, why = env.recommend_profile()
     if prof:
         print(f"\n  → Recommended profile: {prof}  ({why})")
@@ -311,8 +371,7 @@ def _setup(rest: list[str]) -> int:
             print(f"      vvaharness scan --repo <path> "
                   f"--config vvaharness/config/profiles/{prof}.yaml")
 
-    # Targeted remediation for the most common trap (gateway token, no base_url),
-    # using a gateway auto-discovered from the env or the shell rc files.
+    # Targets the most common trap: gateway token present but no base_url set.
     gw = next((c for c in checks if c.name == "via:sdk endpoint"
                and c.status == FAIL), None)
     gw_url, gw_src = env.detect_gateway()
@@ -325,9 +384,44 @@ def _setup(rest: list[str]) -> int:
         else:
             print("      export ANTHROPIC_BASE_URL=https://<your-gateway>/")
         if ca:
-            print(f"      export NODE_EXTRA_CA_CERTS={ca}")
+            # This block fixes the Anthropic endpoint reached by via:sdk /
+            # via:deepagents(anthropic) — those Python clients read
+            # SSL_CERT_FILE (or the profile's sdk.ca_cert), never
+            # NODE_EXTRA_CA_CERTS; that variable only reaches the Node paths
+            # (via:cli roles, Agent-SDK S11 launcher).
+            print(f"      export SSL_CERT_FILE={ca}   # via:sdk + "
+                  "via:deepagents; or set ANTHROPIC_SDK_CA_CERT — the shipped "
+                  "profiles expand it into sdk.ca_cert")
         print("      export CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1   "
               "# if the gateway rejects beta flags (400)")
+
+    # Deliberately NOT inside `if gw:` above. That block only prints when the
+    # via:sdk endpoint check FAILED, and the case this advisory exists for is the
+    # opposite one: a gateway that works perfectly and bills every prompt token
+    # uncached, because host detection cannot recognise it and so fails closed and
+    # withholds cache markers. The scan says so too, but only once it is already
+    # spending; setup is where the operator first learns the endpoint at all.
+    if gw_url:
+        from urllib.parse import urlsplit
+
+        from vvaharness.backends.llm import sdk as _sdk
+        _host = (urlsplit(gw_url).hostname or "").lower()
+        _known = any(rx.search(_host) for rx in (_sdk._ANTHROPIC_HOST_RX,
+                                                 _sdk._VERTEX_HOST_RX,
+                                                 _sdk._BEDROCK_HOST_RX))
+        if not _known:
+            print("\n  → Prompt caching on this endpoint (cost only — results "
+                  "are identical either way):")
+            print(f"      {_host} is not recognisably Anthropic, Vertex or "
+                  f"Bedrock, so cache markers are withheld and every prompt "
+                  f"token bills uncached.")
+            print("      If the gateway is Anthropic-Messages-compatible, put "
+                  "this in config.local.yaml")
+            print("      beside your profile (git-ignored, merged over it; the "
+                  "file must be owned\n      by you and not group/world-writable):")
+            print("          cache_route: anthropic")
+            print("      then confirm it before a real scan:")
+            print("          vvaharness doctor --cache-probe")
 
     # .env scaffold — pre-fill the discovered gateway/CA so the next run works.
     env_file = Path(".env")
@@ -339,7 +433,16 @@ def _setup(rest: list[str]) -> int:
             if gw_url:
                 extra += f"\n# auto-detected from {gw_src}\nANTHROPIC_BASE_URL={gw_url}\n"
             if ca:
-                extra += f"NODE_EXTRA_CA_CERTS={ca}\n"
+                extra += (
+                    "# CA bundle for the Anthropic endpoint — via:sdk and "
+                    "via:deepagents read SSL_CERT_FILE\n"
+                    "# (shipped profiles also expand ANTHROPIC_SDK_CA_CERT "
+                    "into sdk.ca_cert):\n"
+                    f"SSL_CERT_FILE={ca}\n"
+                    "# only the Node-based paths (via:cli roles, the "
+                    "Agent-SDK S11 launcher) read this one:\n"
+                    f"NODE_EXTRA_CA_CERTS={ca}\n"
+                )
             if gw_url or ca:
                 extra += "# uncomment if the gateway rejects beta flags (400):\n" \
                          "# CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1\n"
@@ -349,8 +452,7 @@ def _setup(rest: list[str]) -> int:
                   + " — fill in any remaining keys, then "
                   "`set -a && source .env && set +a`")
 
-    # Taint profile convenience: make rulepack generation discoverable when the
-    # generated source/sink files are absent.
+    # Surfaces rulepack generation when the generated source/sink files are absent.
     rules_dir = Path(__file__).resolve().parent / "rules"
     src_gen = rules_dir / "sources.generated.yaml"
     sink_gen = rules_dir / "sinks.generated.yaml"
@@ -366,8 +468,7 @@ def _setup(rest: list[str]) -> int:
         print("      No corpus clones yet? See docs/SETUP_GUIDE.md section")
         print("      'Generated source/sink rule files (taint profile)'.")
 
-    # Install agent operating instructions for whatever AI agent is present so
-    # it runs the tool correctly. Opt-in (--install-agents); otherwise suggest.
+    # Opt-in (--install-agents); otherwise just suggest it.
     if "--install-agents" in rest:
         print("\n  Installing AI-agent instructions:")
         _install_agents()
@@ -421,8 +522,12 @@ def _print_help() -> None:
 Usage: vvaharness <command> [options]
 
 Commands:
+    --version  Print the installed Visa Vulnerability Agentic Harness version
   setup      Guided readiness check: AI agents, keys, deps, gateway, config
   doctor     Check credentials + live backend connectivity (read-only)
+             (--cache-probe: opt-in live prompt-cache diagnostic — spends
+              real tokens (~65-70k/model, printed before it runs); never
+              runs without this flag, never runs during `scan`)
   estimate   Print a rough scope/cost preview for a repo (no API spend)
   gc         Delete old checkpoint runs (--keep-runs / --max-age-days / --dry-run)
   scan       Scan a repo (or --repo-file batch) for vulnerabilities
@@ -449,6 +554,43 @@ Quick start:
 
 
 
+def _configure_logging(args: list[str]) -> list[str]:
+    """Honour --log-level / --log-file (stripped, since subcommand parsers don't declare them), returning *args* without them."""
+    from vvaharness.util.logs import configure
+
+    level, path, rest = None, None, []
+    it = iter(range(len(args)))
+    skip = -1
+    for i in it:
+        if i <= skip:
+            continue
+        arg = args[i]
+        for flag, setter in (("--log-level", "level"), ("--log-file", "path")):
+            if arg == flag and i + 1 < len(args):
+                value, skip = args[i + 1], i + 1
+                break
+            if arg.startswith(f"{flag}="):
+                value, setter = arg.split("=", 1)[1], setter
+                break
+        else:
+            rest.append(arg)
+            continue
+        if setter == "level":
+            level = value
+        else:
+            path = value
+    configure(level, path)
+    return rest
+
+
+def _version() -> int:
+    """Print the package version without loading configuration or environment."""
+    from vvaharness import __version__
+
+    print(f"Visa Vulnerability Agentic Harness {__version__}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     try:
         err = _check_python()
@@ -457,10 +599,12 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
         args = list(sys.argv[1:] if argv is None else argv)
+        if args == ["--version"]:
+            return _version()
         _load_dotenv(_repo_from(args))
-        # Bare invocation or a top-level help request shows the command list and
-        # exits — it does NOT silently default to `scan` (which would then dump an
-        # argparse usage error and, worse, write a junk run_manifest.json).
+        # Consumed here (before any command) rather than per-subcommand parser, since three are hand-rolled.
+        args = _configure_logging(args)
+        # Must not silently default to `scan`, which would write a junk run_manifest.json.
         if not args or args[0] in ("-h", "--help", "help"):
             _print_help()
             return 0
@@ -480,11 +624,9 @@ def main(argv: list[str] | None = None) -> int:
         if cmd == "scan":
             args = args[1:]
 
-        from vvaharness import orchestrator, manifest
+        from vvaharness import manifest, orchestrator
         cfg_path = _config_path_from(args)
-        # orchestrator.main() takes its argv explicitly, so no global sys.argv
-        # mutation is needed — a concurrent in-process main() (tests / embedding)
-        # can no longer consume another invocation's arguments.
+        # Explicit argv avoids global sys.argv mutation, so concurrent in-process main() calls don't collide.
         with manifest.capture(cfg_path, args) as m:
             rc = orchestrator.main(args)
             m["exit_code"] = rc

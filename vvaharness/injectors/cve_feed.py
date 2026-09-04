@@ -15,10 +15,13 @@
 """Load known CVEs from a JSON file. Format is intentionally simple — adapt
 to your tracker (NVD export, internal DB dump, etc.)."""
 from __future__ import annotations
+
 import json
 import sys
 from pathlib import Path
+
 from pydantic import ValidationError
+
 from vvaharness.models import CVE
 from vvaharness.util import errlog as _errlog
 

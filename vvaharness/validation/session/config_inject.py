@@ -62,10 +62,7 @@ def inject_claude_config(workspace_dir: Path) -> None:
         if dest_claude.exists():
             shutil.rmtree(dest_claude)
         dest_claude.mkdir(parents=True)
-        # `rules/` carries the scoring rubric and anti-manipulation guidance and MUST be
-        # injected — a missing source would let the agent run without its guardrails, so we
-        # fail closed. `skills/` is genuinely optional (git does not track empty directories,
-        # so its source may be absent); copy it only when present.
+        # rules/ carries the scoring rubric and MUST be injected; skills/ is optional.
         rules_src = CLAUDE_CONFIG_SOURCE / "rules"
         if not rules_src.exists():
             raise FileNotFoundError(f"required claude_config rules/ missing at {rules_src}")

@@ -26,9 +26,9 @@ reference, see **[USER_GUIDE.md](USER_GUIDE.md)**.
 | Need | Why |
 |---|---|
 | **Python ≥ 3.11** | required by package metadata. Installers reject older interpreters before any backend is selected. |
-| **git** on `PATH` | only for batch clone mode (`--repo-file`). |
-| **External Claude Code CLI** | required for S1–S9 in `default.yaml` (logged in, or with `CLAUDE_CODE_OAUTH_TOKEN`) and by the current S11 launcher when validation is spelled `via: cli` or `via: sdk`. SDK detection/S10 can use the Agent SDK's bundled executable. |
-| **An Anthropic API key** | required by the shipped `default.yaml` for S10/S11 (`via: deepagents`: `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` for both remediate and validate). An OpenAI key is also required for `sdk.yaml` / `full.yaml` where roles use `via: sdk` / `via: openai`. |
+| **git** on `PATH` | required for batch clone mode (`--repo-file`). Also preferred, when present, by S10 fix mode — for the per-finding `git diff` artifact and as one layer of the edit-revert path. Without git both fall back to the harness's pre-edit snapshot: the diff is synthesized from it rather than being a real `git diff`, and revert uses the snapshot layer alone. Detection-only scans don't need it. |
+| **External Claude Code CLI** | **not needed by any shipped profile's detection roles** — `default.yaml`, `taint.yaml` and `full.yaml` route every detection role plus S10/S11 `via: deepagents`, and `sdk.yaml` routes all of its `via: sdk`. It is required by the current S11 launcher when validation is spelled `via: cli` or `via: sdk`, and by any role you switch to `via: cli` yourself. SDK detection/S10 can use the Agent SDK's bundled executable. |
+| **An Anthropic API key** | the one credential every shipped profile needs. `default.yaml`, `taint.yaml` and `full.yaml` route every detection role plus S10/S11 `via: deepagents` (Anthropic), which reads `ANTHROPIC_SDK_API_KEY`, `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` — any one covers a whole detection run. `sdk.yaml` prefers `ANTHROPIC_SDK_API_KEY` (the standard-key fallback applies while every role stays on sdk/deepagents). `OPENAI_API_KEY` is needed if you switch a role to `via: openai` yourself. |
 
 ---
 
@@ -40,6 +40,12 @@ name. Installing it (any option below) builds the package into your environment
 and puts the **`vvaharness`** command on your PATH, so you don't have to type
 `python -m vvaharness …` each time. Run the commands from the project root
 (where `pyproject.toml` lives). Pick the option that fits your platform.
+
+Install under Python 3.11 or newer. If pip reports `No matching distribution
+found` for `openai`, `claude-agent-sdk` or `deepagents`, the cause is the
+interpreter, not a missing package — those are public on PyPI, and pip hides
+releases whose own `Requires-Python` excludes your version. Rebuild the
+environment under 3.11+ rather than relaxing any version constraint.
 
 ### Option A — pipx (recommended; fully isolated)
 
@@ -82,17 +88,14 @@ vvaharness --help
 pip install -e .     # editable — code changes take effect without reinstalling
 ```
 
-All installs expose one command, **`vvaharness`**, and bundle the three
-detection adapters (Anthropic SDK, Claude CLI, OpenAI-compatible) plus the
-DeepAgents/LangGraph harness used by post-scan roles—you only need credentials
-for the routes your config actually uses. Base dependencies
-(`pydantic`, `pydantic-settings`, `PyYAML`, `anthropic`, `openai`, `httpx`,
-`urllib3`, `python-dotenv`, `typing_extensions`, `claude-agent-sdk`,
-`tree-sitter`, `tree-sitter-language-pack`, `deepagents`, `langchain`,
-`langchain-anthropic`, `langchain-openai`, `langgraph`) are declared in `pyproject.toml`
-and resolved by pip — there is no separate requirements file and no extra flags
-needed. The tree-sitter parsers for taint analysis are included in the standard
-install.
+All installs expose one command, **`vvaharness`**, and bundle the four
+detection transports (Anthropic SDK, Claude CLI, OpenAI-compatible, and the
+DeepAgents harness route) plus the DeepAgents/LangGraph agent
+graph used by `remediate`/`validate`—you only need credentials
+for the routes your config actually uses. All runtime
+dependencies are declared in `pyproject.toml` and resolved by pip — there is
+no separate requirements file and no extra flags needed. The tree-sitter
+parsers for taint analysis are included in the standard install.
 
 > **`vvaharness: command not found`?** The script directory isn't on your PATH.
 > Use a venv (Option B), or fall
@@ -107,25 +110,37 @@ cp .env.example .env
 $EDITOR .env          # fill in the keys for the backends you use
 ```
 
-`vvaharness` **auto-loads** a `.env` found from the current directory upward at
-startup, so you do **not** need to `source` it. Variables you export in your
-shell take precedence over `.env` (handy for CI). One safety exception: if the
-discovered `.env` resolves *inside* the `--repo` scan target (an
-attacker-influenced checkout), it is ignored with a warning — set
-`VVAHARNESS_ALLOW_CWD_CONFIG=1` to override. The `.env.example` template lists
-the common credential and endpoint variables:
+`vvaharness` **auto-loads** the first trusted `.env` found at exactly the
+current directory or user home, so you do **not** need to `source` it. It does
+not search arbitrary ancestor directories. On POSIX, the file and its parent
+must be owned by the current user and not group/world-writable. Variables you
+export in your shell take precedence over `.env` (handy for CI). If the `.env`
+resolves *inside* the `--repo` scan target (an attacker-influenced checkout), it
+is ignored with a warning unless `VVAHARNESS_ALLOW_CWD_CONFIG=1` is set; that
+opt-in does not bypass ownership or mode checks. The `.env.example` template
+lists the common credential and endpoint variables:
 
 | Variable | Backend / use |
 |---|---|
-| `CLAUDE_CODE_OAUTH_TOKEN` | `via: cli` — the default profile (alternative to interactive `claude` → `/login`) |
+| `CLAUDE_CODE_OAUTH_TOKEN` | `via: cli` authentication (alternative to interactive `claude` → `/login`) |
 | `ANTHROPIC_SDK_API_KEY` | direct `via: sdk` detection roles and `sdk.yaml` S10; it is not translated for S11, which uses external-Claude login/OAuth or standard Anthropic auth |
 | `ANTHROPIC_SDK_BASE_URL` | optional gateway/region override for `via: sdk` |
-| `ANTHROPIC_SDK_CA_CERT` / `ANTHROPIC_SDK_CLIENT_CERT` | optional absolute paths for the direct Anthropic SDK detection transport; not consumed by Agent-SDK S10/S11 |
+| `ANTHROPIC_SDK_CA_CERT` / `ANTHROPIC_SDK_CLIENT_CERT` | optional absolute paths, interpolated into the profile's `sdk:` block — consumed by the direct Anthropic SDK detection transport and by Anthropic-routed `via: deepagents` **detection** roles (S10/S11 instead read `SSL_CERT_FILE` / `VVAHARNESS_TLS_CLIENT_CERT` from the process environment); the Claude Agent SDK paths (`sdk.yaml` S10/S11) do not consume them |
 | `CLAUDE_CLI_CA_CERT` | optional absolute CA-bundle path for the direct `via: cli` adapter (→ `NODE_EXTRA_CA_CERTS` on its `claude` subprocess) |
-| `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_BASE_URL` | DeepAgents with the Anthropic provider (default S10), and one authentication option for Agent-SDK S11 |
-| `OPENAI_API_KEY` / `OPENAI_BASE_URL` / `OPENAI_CA_CERT` | key/base URL serve direct `via: openai` and DeepAgents/OpenAI; the CA var serves only the direct adapter and must be an absolute path |
-| `SSL_CERT_FILE` / `SSL_CERT_DIR` / `REQUESTS_CA_BUNDLE` / `NODE_EXTRA_CA_CERTS` | generic CA trust overrides honored by the DeepAgents OpenAI-compatible client |
+| `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_BASE_URL` | DeepAgents with the Anthropic provider (default S10), and one authentication option for Agent-SDK S11; also substitutes for `ANTHROPIC_SDK_API_KEY` when every configured role is `via: sdk` or `via: deepagents` |
+| `OPENAI_API_KEY` / `OPENAI_BASE_URL` / `OPENAI_CA_CERT` | key/base URL serve direct `via: openai` and DeepAgents/OpenAI; the CA var, interpolated into the profile's `openai:` block, serves the direct adapter and OpenAI-routed `via: deepagents` detection roles, and must be an absolute path |
+| `SSL_CERT_FILE` / `SSL_CERT_DIR` / `REQUESTS_CA_BUNDLE` / `NODE_EXTRA_CA_CERTS` | CA trust overrides for the DeepAgents clients — with a deliberate vendor split: Anthropic-routed roles honour **only** `SSL_CERT_FILE` / `SSL_CERT_DIR` (ambient `REQUESTS_CA_BUNDLE` / `NODE_EXTRA_CA_CERTS` are ignored on that branch — see the notes under §3's TLS table), while OpenAI-routed roles honour all four. `SSL_CERT_FILE` is also the carrier the DeepAgents route uses for a profile `ca_cert` |
+| `VVAHARNESS_TLS_CLIENT_CERT` (+ optional `VVAHARNESS_TLS_CLIENT_KEY`) | mTLS client certificate for every DeepAgents role (combined PEM, or cert + separate key); on detection roles the profile `client_cert` in the `sdk:`/`openai:` block sets it for you |
+| `VVAHARNESS_PRICING_FILE` | optional path to an operator-supplied pricing table. No pricing is bundled: without it every stage's `cost_usd` is `null` in `run_manifest_*.json`, and one unpriced model also nulls the run total |
 | `GITHUB_TOKEN` / `GIT_BASE_URL` | batch clone (`--repo-file`) of private repos / URL derivation |
+
+**Interpolation of secret-named variables is restricted.** A `${VAR}` whose
+name looks secret-bearing — it contains `API_KEY`, `APIKEY`, `TOKEN`,
+`SECRET`, `PASSWORD`, `PASSWD`, `CREDENTIAL` or `PRIVATE_KEY`, or has an
+`AUTH` name segment (as in `OAUTH` or `…_AUTH_…`) — may expand only into the
+credential keys `sdk.api_key`, `openai.api_key`, `batch.git_token` and
+`output.ingest_token`. Referencing one anywhere else in a profile is refused
+at config load, whether or not the variable is set.
 
 Start with the guided, no-spend readiness check:
 
@@ -143,7 +158,7 @@ vvaharness doctor
 `doctor` honours `--config`, so `vvaharness doctor --config ./my.yaml` checks
 the exact profile that scan will use.
 
-### Claude Code CLI auth (the default profile, and any `via: cli` role)
+### Claude Code CLI auth (S11 validation and any `via: cli` role)
 
 Install the Claude Code CLI, then authenticate one of two ways:
 
@@ -154,19 +169,48 @@ Install the Claude Code CLI, then authenticate one of two ways:
 ### Endpoints & TLS — base URLs and certificates
 
 > **Public / subscription users: you can skip this whole section.** With just an
-> Anthropic API key (`ANTHROPIC_SDK_API_KEY=sk-ant-…`) or `claude login`, the
+> Anthropic API key (`ANTHROPIC_SDK_API_KEY=sk-ant-…`) or a Claude CLI login
+> (run `claude` then `/login`, or `claude setup-token`), the
 > public endpoints are used automatically — **no base URL, no CA certificate,
 > no extra flags.** This section is only for users behind a **private corporate
 > AI gateway** (e.g. an internal endpoint with its own
 > root CA). If that's not you, jump to *§4 Configuration profiles*.
 >
 > **Enterprise gateway, in short:** export `ANTHROPIC_BASE_URL=https://<gateway>/`,
-> add `NODE_EXTRA_CA_CERTS=$HOME/cacerts.pem` if it uses a private CA, and
+> add `SSL_CERT_FILE=$HOME/cacerts.pem` if it uses a private CA (and
+> `NODE_EXTRA_CA_CERTS=$HOME/cacerts.pem` too if the profile also uses the
+> Node-based paths), and
 > `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1` if it returns `400 invalid beta flag`.
-> `vvaharness setup` prints these exact lines when the active profile uses a `via: sdk`
-> role (for shipped profiles, `sdk.yaml`/`full.yaml`). The shipped default profile has
-> no `via: sdk` roles (`via: cli` for S1-S9 and `via: deepagents` for S10-S11), so
-> set these variables explicitly when your gateway token requires them.
+>
+> **Prompt caching on a gateway costs nothing to check and a lot to miss.** Host
+> detection only recognises Anthropic, Vertex and Bedrock, and fails closed on
+> anything else — so on a profile that leaves `cache_route` unset, a working
+> corporate gateway gets no cache markers on its `via: sdk` traffic and bills
+> those prompt tokens uncached. Scope it before you chase it: only `via: sdk`
+> reads `cache_route`, so on `default.yaml` — where every role is
+> `via: deepagents` — it affects no shipped role at all: `cache_route` is
+> inert there unless you re-route a role to `via: sdk` yourself, and
+> `default.yaml` and `sdk.yaml` already declare `anthropic` anyway. When
+> `setup` detects a gateway it does not recognise it now says so and prints the
+> one-line opt-in: put `cache_route: anthropic` in a `config.local.yaml` beside your
+> profile (git-ignored, merged over it), then run `vvaharness doctor --cache-probe`
+> to confirm the gateway really honours the markers before a real scan. Leave it
+> unset if the gateway rejects `cache_control` fields — results are identical either
+> way, this is purely cost. The advisory is only actionable on `full.yaml` /
+> `taint.yaml` — the profiles that leave `cache_route` unset.
+>
+> `vvaharness setup` prints the `ANTHROPIC_BASE_URL` / `SSL_CERT_FILE` lines
+> when the active profile reaches an Anthropic endpoint through the `sdk:` block —
+> `sdk.yaml`, whose roles are all `via: sdk`, and also `default.yaml` /
+> `full.yaml` / `taint.yaml`, whose Anthropic-routed `via: deepagents` roles read
+> the same block. So set these variables explicitly when your gateway token
+> requires them.
+> One scope caveat on those CA lines: `SSL_CERT_FILE` is what the Python
+> Anthropic clients (`via: sdk` detection, Anthropic-routed `via: deepagents`)
+> read — or give them the profile's `ca_cert` (`ANTHROPIC_SDK_CA_CERT`).
+> They ignore `NODE_EXTRA_CA_CERTS`, which covers only the **Node-based**
+> paths (the `claude` subprocess and the Agent-SDK S11 launcher) and
+> OpenAI-routed DeepAgents roles (details in the TLS notes below).
 
 **Base URLs are optional.** If you set only the API key(s) and leave the
 `*_BASE_URL` variables unset, vvaharness uses the official public endpoints
@@ -180,16 +224,23 @@ OpenAI-compatible endpoint.
 
 **A certificate is _never_ required for public endpoints.** TLS settings—the `ca_cert` /
 `client_cert` config keys, `verify_ssl`, and every `*_CA_CERT` /
-`*_CLIENT_CERT` env var—are optional for the direct CLI/SDK/OpenAI routes. Use
+`*_CLIENT_CERT` env var—are optional on every route that reads them. Prefer
 absolute paths for certificate env values: after `${VAR}` interpolation the
-value is passed through as-is (a bare string) to `os.path.exists()`/the TLS
-client, so a relative path resolves against the process's current working
-directory, not the selected YAML profile's directory or `.env`. DeepAgents uses
-provider base URLs and normal process trust variables. When
+value lands in the profile's transport block, and a relative path there
+resolves against the **selected YAML profile's directory** (not `.env`'s
+location or the process working directory); network/UNC paths are refused. A
+`via: deepagents` detection role reads `verify_ssl`, `ca_cert`, and
+`client_cert` from
+the `sdk:` (Anthropic) or `openai:` (OpenAI-compatible) block matching its
+resolved vendor — never the `cli:` block — on top of provider base URLs and
+normal process trust variables. When
 their env vars are unset they expand to empty and inject **nothing**: no custom
 HTTP client on the SDK/OpenAI side, no environment change on the `claude`
-subprocess. A detection-only default run uses your Claude Code login; enabled
-S10/S11 additionally use provider keys. You add a cert only when
+subprocess. Because `default.yaml` routes every stage S1–S11
+`via: deepagents` (Anthropic), one credential covers a full run — any of
+`ANTHROPIC_SDK_API_KEY`, `ANTHROPIC_API_KEY`, or `ANTHROPIC_AUTH_TOKEN` (see
+§1); the SDK-named one takes precedence and is the only one that also carries
+this `sdk:` block's gateway/mTLS settings. You add a cert only when
 something in front of the endpoint demands it.
 
 **When is a certificate needed?** Only behind a private gateway or a
@@ -202,8 +253,8 @@ bundle at all** — the system trust store validates them.
 |---|---|---|
 | Public endpoint (`api.anthropic.com` / `api.openai.com`) + a normal API key | **nothing** TLS-related | all backends |
 | Private gateway / intercepting proxy whose server cert chains to an **internal root CA** | the per-backend or generic CA bundle env var (see table below) | sdk, openai, cli, deepagents |
-| Gateway requires **mutual TLS (mTLS)** | `ANTHROPIC_SDK_CLIENT_CERT` | direct Anthropic SDK detection transport only; not Agent-SDK S10/S11 |
-| Throwaway/test env where you must skip verification (**insecure**) | `verify_ssl: false` in the backend's config block | sdk, openai, cli |
+| Gateway requires **mutual TLS (mTLS)** | `ANTHROPIC_SDK_CLIENT_CERT` (→ `sdk:` block) or `client_cert` in the `openai:` block for detection roles; `VVAHARNESS_TLS_CLIENT_CERT` in the environment for S10/S11 | direct Anthropic SDK detection, and every `via: deepagents` role — including the default S10/S11; not `via: cli`, direct `via: openai`, or the Claude Agent SDK S10/S11 paths |
+| Throwaway/test env where you must skip verification (**insecure**) | `verify_ssl: false` in the backend's config block | sdk, openai, cli, deepagents (reads the matching `sdk:`/`openai:` block) |
 
 Per-backend env vars / config keys:
 
@@ -212,22 +263,49 @@ Per-backend env vars / config keys:
 | `sdk` (Anthropic) | `ANTHROPIC_SDK_CA_CERT` | `ANTHROPIC_SDK_CLIENT_CERT` | `verify_ssl: false` in the `sdk:` block |
 | `openai` | `OPENAI_CA_CERT` | **not supported** | `verify_ssl: false` in the `openai:` block |
 | `cli` (`claude` subprocess) | `CLAUDE_CLI_CA_CERT` → `NODE_EXTRA_CA_CERTS` | **not supported** (Node exposes no env path) | `verify_ssl: false` → `NODE_TLS_REJECT_UNAUTHORIZED=0` on the subprocess |
-| `deepagents` | process trust (`SSL_CERT_FILE`, `SSL_CERT_DIR`, `REQUESTS_CA_BUNDLE`, or `NODE_EXTRA_CA_CERTS` for OpenAI-compatible clients) | **not exposed by vvaharness** | no `verify_ssl` profile block; configure trust at the provider/process layer |
+| `deepagents` | `ca_cert` in the matching `sdk:`/`openai:` block (detection roles; carried as `SSL_CERT_FILE`), or ambient trust — Anthropic-routed roles read `SSL_CERT_FILE` / `SSL_CERT_DIR` **only**; OpenAI-routed roles also read `REQUESTS_CA_BUNDLE` / `NODE_EXTRA_CA_CERTS` | `client_cert` in the matching `sdk:`/`openai:` block (detection roles), or `VVAHARNESS_TLS_CLIENT_CERT` on any deepagents role (+ `VVAHARNESS_TLS_CLIENT_KEY` for a split key) | `verify_ssl: false` in the matching `sdk:`/`openai:` block (detection roles; loud MITM warning; a configured `ca_cert` wins over it) |
 
 Notes:
-- **mTLS is exposed only by the direct Anthropic SDK transport.** Neither the
+- **mTLS is exposed by the direct Anthropic SDK transport and by every
+  `via: deepagents` role** — including the default S10/S11. Detection roles
+  read `verify_ssl` / `ca_cert` / `client_cert` from the `sdk:` (Anthropic)
+  or `openai:` (OpenAI-compatible) block matching the role's resolved vendor,
+  and never the `cli:` block; S10/S11 read `SSL_CERT_FILE` and
+  `VVAHARNESS_TLS_CLIENT_CERT` from the process environment instead. Neither the direct
   OpenAI backend nor the direct `claude` CLI backend exposes a client-certificate
-  path. The Claude Agent SDK paths used by `sdk.yaml` S10/S11 also do not consume
-  `ANTHROPIC_SDK_CLIENT_CERT`; a gateway that requires it cannot serve those
-  post-scan routes through this setting.
+  path (Node exposes no env path for one). The Claude Agent SDK paths used by
+  `sdk.yaml` S10/S11 still do not consume `ANTHROPIC_SDK_CLIENT_CERT`; a
+  gateway that requires mTLS cannot serve those two routes.
 - The `via: cli` backend injects TLS settings into the `claude` **subprocess**
   environment: `CLAUDE_CLI_CA_CERT` becomes `NODE_EXTRA_CA_CERTS`, and
   `verify_ssl: false` becomes `NODE_TLS_REJECT_UNAUTHORIZED=0`. Auth and
   endpoint are left to the CLI's own precedence (run `claude` then `/login`, or
   `CLAUDE_CODE_OAUTH_TOKEN`; `ANTHROPIC_BASE_URL` if already exported).
-- A CA-cert path takes precedence over `verify_ssl`. If the path is set but the
-  file is missing, vvaharness **warns and falls back** to normal verification
-  rather than failing.
+- A CA-cert path takes precedence over `verify_ssl` — uniformly on the `sdk`,
+  `openai`, and `deepagents` routes — so a profile carrying both `ca_cert` and
+  a leftover `verify_ssl: false` verifies against the private CA rather than
+  running unverified. What happens when the path is set but the file is
+  **missing** differs by route: `via: sdk` and `via: openai` warn and fall
+  back to the block's `verify_ssl` setting, while `via: deepagents` (every
+  role in `default.yaml`) fails the run — as it also does when `SSL_CERT_DIR`
+  points at a directory that does not exist. A **present-but-malformed**
+  CA bundle fails the run on every route (fail closed) — continuing on system
+  trust would silently drop the operator's CA pin.
+- **The Anthropic branch of the DeepAgents route ignores ambient
+  `NODE_EXTRA_CA_CERTS` and `REQUESTS_CA_BUNDLE` — deliberately.** Those
+  conventions are *additive* in their home tools, but here a CA path
+  *replaces* system trust, so honouring a corporate-proxy CA ambiently would
+  break public `api.anthropic.com` on any machine that merely exports them. A
+  private-CA Anthropic gateway therefore needs `sdk.ca_cert`
+  (`ANTHROPIC_SDK_CA_CERT`) or ambient `SSL_CERT_FILE` / `SSL_CERT_DIR`;
+  anything else ends in `CERTIFICATE_VERIFY_FAILED`. The OpenAI-compatible
+  branch honours the broader ambient set for historical compatibility.
+- **mTLS failing to activate is a warning, not an error.** A `client_cert`
+  chain that cannot be loaded — e.g. the path points at a CA bundle instead
+  of a client certificate — prints
+  `client_cert '<path>' could not be loaded (…) — mTLS is NOT active` and the
+  run continues with server-authenticated TLS only. If an mTLS gateway
+  rejects the connection, check stderr for that warning first.
 - `verify_ssl` accepts a native YAML boolean (`true` / `false`) **or** a string
   boolean (`"false"`, `"true"`, `"0"`, `"1"`, `"no"`, `"yes"`, …). This matters
   when the value is supplied via an environment template such as
@@ -237,8 +315,13 @@ Notes:
   CA-bundle path.
 - When a custom CA, verify-off, or mTLS is configured, the `sdk` / `openai`
   backends build their HTTP client via the SDK's own `DefaultHttpxClient`, so
-  the tuned timeouts (~600 s) and the larger connection pool are preserved
-  (robustness detail; no user-facing config).
+  the tuned timeouts (~600 s) and the larger connection pool are preserved.
+  The DeepAgents route does the same: its Anthropic branch injects
+  `anthropic.DefaultHttpxClient` / `DefaultAsyncHttpxClient` and its OpenAI
+  branch `openai.DefaultHttpxClient` / `DefaultAsyncHttpxClient`, so
+  follow-redirects, connection limits, and TCP keepalive match a stock
+  client — only the TLS `verify` material differs (robustness detail; no
+  user-facing config).
 
 ---
 
@@ -246,15 +329,19 @@ Notes:
 
 `vvaharness` ships four profiles under `vvaharness/config/profiles/`:
 
-- **`default.yaml`** — mixed-backend layout. S1–S9 (detection) run `via: cli`
-  (the `claude` CLI subprocess) using your Claude Code login. S10 remediate and
-  S11 validate both run `via: deepagents` with `ANTHROPIC_API_KEY`. No shipped
+- **`default.yaml`** — all-DeepAgents layout. S1–S9 (detection) run
+  `via: deepagents` (`provider: anthropic`) on `claude-opus-4-7`
+  (S1 `preprocess`: `claude-sonnet-4-6`). S10 remediate uses
+  `claude-opus-4-8`, and S11 validation's orchestrator uses `claude-opus-5`.
+  One credential covers every stage — any of `ANTHROPIC_SDK_API_KEY`
+  (highest precedence, and the only one carrying the `sdk:` gateway/mTLS
+  settings), `ANTHROPIC_API_KEY`, or `ANTHROPIC_AUTH_TOKEN`. No shipped
   profile runs the full S1–S11 pipeline on a
   Claude Code login alone. Used automatically when no `./config.yaml` is
-  present. The `cli` backend gives the model native Read/Glob/Grep tools inside
-  the target directory; Bash is off unless you add `- Bash` to a role's
-  `allowed_tools` — for untrusted targets prefer `via: sdk` / `via: openai`
-  (sandboxed Read/Glob/Grep, no shell); see [`security.md`](security.md).
+  present. Detection tooling is read-only: `preprocess` and `verify` get the
+  read-only Read/Glob/Grep agent graph, the other detection roles run a
+  single completion with no tools, and no shipped profile grants Bash; see
+  [`security.md`](security.md).
 - **`sdk.yaml`** — every configured role is spelled `via: sdk`. Detection uses
   the Anthropic Python SDK, S10 translates `ANTHROPIC_SDK_API_KEY` into its
   Claude Agent SDK environment, and S11 uses the same Harness but pins an
@@ -262,15 +349,18 @@ Notes:
   `CLAUDE_CODE_OAUTH_TOKEN`, or standard `ANTHROPIC_API_KEY` /
   `ANTHROPIC_AUTH_TOKEN`; the SDK-named key alone is not translated on that
   path. A standard Anthropic credential alone can cover the profile because
-  sole-SDK detection accepts it as fallback. No route grants Bash. Its
-  deepdive at `temperature: 0.4` enables s4 majority voting (`step4.runs: 3` /
-  `vote_threshold: 2`).
-- **`full.yaml`** — an example multi-backend layout you can copy and edit. A
-  complete run needs Claude CLI auth, `ANTHROPIC_SDK_API_KEY` for SDK
-  detection/S10, and `OPENAI_API_KEY` for OpenAI detection roles. Its
-  SDK-spelled S11 pins external `claude` and can reuse the same Claude login or
-  OAuth token already needed by the profile; standard Anthropic auth is an
-  alternative:
+  sole-SDK detection accepts it as fallback. No route grants Bash. Its deepdive
+  is temperature-capable (`0.4`), which is what majority voting requires, but the
+  profile ships `step4.runs: 1` / `vote_threshold: 1`, so voting is **off**
+  unless you raise `runs` yourself. `full.yaml` is the profile that ships voting
+  on (`runs: 3` / `vote_threshold: 2`).
+- **`full.yaml`** — the template for a multi-backend layout, and the only
+  shipped profile with s4 voting on. **As shipped every role is
+  `via: deepagents` (Anthropic)**, so one Anthropic credential runs it out of
+  the box; commented `via: cli` / `via: sdk` / `via: openai` alternatives sit
+  beside the roles that accept them. Uncomment a `via: cli` role and you must
+  add Claude CLI auth; uncomment a `via: openai` role and you must add
+  `OPENAI_API_KEY`. Copy it and edit:
 
   ```bash
   cp vvaharness/config/profiles/full.yaml ./config.yaml
@@ -278,22 +368,31 @@ Notes:
   ```
 
 - **`taint.yaml`** — taint-first source→sink scanning with the callgraph engine.
-  Both `default.yaml` and `taint.yaml` enable the tree-sitter S0 callgraph in
-  rules mode. With a non-empty seed, Taint's `step1.mode: gap_fill` skips
-  agentic S1 except when all four escalation checks hold: more than 500 source
-  files, a web-api/web-app/service classification, at least 10 entry points,
-  and fewer than 5 sinks. An empty seed is falsey and takes the agentic S1
-  path. `catchall_mode: reachable_only` limits catch-all chunks to reachable files;
-  confirm/refute prompt on taint chunks in S4 (single-run, Opus — `claude-opus-4-8`); S9 appendix
-  lists files skipped as unreachable. **S10 and S11 are disabled** in this
-  profile (`step_remediate.enabled: false`, `step_validate.enabled: false`) —
-  only a Claude Code login is needed. The profile's header comment
-  (`vvaharness/config/profiles/taint.yaml:16–31`) is the canonical reference
-  until full engine documentation exists. Use:
+  `default.yaml`, `full.yaml` and `taint.yaml` all enable the tree-sitter S0
+  callgraph, but in different modes: `taint.yaml` uses **rules mode** (empty
+  seed without operator-supplied source/sink YAML), while `default.yaml` and
+  `full.yaml` use **LLM mode** (`callgraph_detection: llm` — a model-annotated
+  seed that spends tokens).
+  With a non-empty seed, Taint's `step1.mode: gap_fill` skips
+  agentic S1 unless the repo has more than 500 source files, a
+  web-api/web-app/service classification, and either zero sinks or at least
+  10 entry points with fewer than 5 sinks. An empty seed is falsey and takes
+  the agentic S1 path. The profile ships `catchall_mode: all` (full catch-all sweep;
+  set `reachable_only` yourself to bound cost); confirm/refute prompt on taint
+  chunks in S4 (single-run, Opus — `claude-opus-4-7` `via: deepagents`); the S9
+  unreachable appendix (`output.emit_unreachable_appendix: true`) lists skipped
+  files only when `reachable_only` is active. **S10 and S11 are disabled** in this
+  profile (`step_remediate.enabled: false`, `step_validate.enabled: false`).
+  Like `default.yaml` and `full.yaml`, every detection role is
+  `via: deepagents` (Anthropic), so one Anthropic credential covers detection.
+  The profile contains commented `via: cli` / `via: sdk` / `via: openai`
+  alternatives for operators who intentionally switch backends. The profile's
+  header comment (`vvaharness/config/profiles/taint.yaml`) is the canonical
+  reference until full engine documentation exists. Use:
   `--config vvaharness/config/profiles/taint.yaml`.
 
-S0 is profile-controlled via `step0.enabled`; `default.yaml` and `taint.yaml`
-enable it, while `sdk.yaml` and `full.yaml` disable it by omission.
+S0 is profile-controlled via `step0.enabled`; `default.yaml`, `full.yaml`, and
+`taint.yaml` enable it, while `sdk.yaml` disables it by omission.
 
 ### Optional external source/sink rule files (S0)
 
@@ -350,22 +449,26 @@ ls -lh ./vvaharness-generated-rules/sources.generated.yaml \
   ./vvaharness-generated-rules/sinks.generated.yaml
 ```
 
-If you do not have corpus clones, the shipped profiles still run, but their
-rules-mode S0 result is empty and S1 continues agentically. The alternative
-spec-discovery path is `step0.callgraph_detection: llm` in your own profile
-copy; if annotation fails or yields no usable specs, it falls back to the same
-configured external YAML. See
+If you do not have corpus clones, the shipped profiles still run. `taint.yaml`'s
+rules-mode S0 returns an empty seed and S1 continues agentically; `default.yaml`
+and `full.yaml` already ship the LLM spec-discovery path
+(`step0.callgraph_detection: llm`) — if annotation fails or yields no usable
+specs, it falls back to the same configured external YAML. See
 [vvaharness/rules/README.md](../vvaharness/rules/README.md) for the artifact
 schemas, provenance requirements, and maintainer build workflow.
 
 `vvaharness` automatically picks up a `./config.yaml` in the working directory
 (it overrides the packaged default); `--config <file>` selects an explicit one.
 A git-ignored `config.local.yaml` next to your config is deep-merged on top, for
-machine-specific overrides you don't commit.
+machine-specific overrides you don't commit. On POSIX the overlay is honoured
+only when the file is owned by you (or root) and not group/world-writable;
+otherwise the command aborts with a config-overlay trust error telling you to
+`chmod go-w` the file or set `VVAHARNESS_NO_LOCAL_CONFIG` to skip it.
 
 Key sections (full reference in [configuration.md](configuration.md)):
 
-- `models` — the `{id, via}` per role (see §5).
+- `models` — the `{id, via}` (plus `provider` on `via: deepagents`) per role
+  (see §5).
 - `step0` — deterministic seed enablement, mode, and external rule paths.
 - `step1` … `step8` — per-stage budgets, exclusions, and tuning knobs.
 - `step_remediate` / `step_validate` — the remediation (stage 10) and
@@ -384,7 +487,11 @@ Key sections (full reference in [configuration.md](configuration.md)):
 > for a custom endpoint). Remediation **fix mode** requires `via: cli`, `via: sdk`, or the
 > repo-confined `via: deepagents` filesystem backend; a `via: openai` remediate
 > role can only run `--mode report-only` (proposes fixes, applies none).
-> Detection (S1–S9) and report-only remediation run on any backend. See
+> Detection (S1–S9) and report-only remediation run on `via: cli`, `via: sdk`,
+> or `via: openai`; every detection role also accepts `via: deepagents` — the
+> single-shot roles (`autoexclude`, `graph_annotate`, `threatmodel`,
+> `decompose`, `deepdive`, `dedup`, `chain`) as a zero-tool one-shot, and the
+> agentic `preprocess` / `verify` as a read-only loop. See
 > [models.md](models.md) and [remediation.md](remediation.md).
 
 > **Scanning a less-trusted or sensitive target?** vvaharness assumes an
@@ -398,10 +505,10 @@ Key sections (full reference in [configuration.md](configuration.md)):
 
 | `via:` | Transport | Auth | Notes |
 |---|---|---|---|
-| `cli` | `claude` CLI subprocess | run `claude` then `/login`, or `CLAUDE_CODE_OAUTH_TOKEN` | the default profile; only backend capable of **Bash**, which still must be allowlisted |
-| `sdk` | Anthropic Python SDK for detection; Claude Agent SDK for S10 fix/S11 | SDK key for detection/S10; S11 pins external `claude` and uses Claude login/OAuth or standard Anthropic auth (SDK key alone is insufficient) | detection honours `temperature`, `max_turns`; sandboxed Read/Glob/Grep; direct detection transport alone exposes **mTLS** |
+| `cli` | `claude` CLI subprocess | run `claude` then `/login`, or `CLAUDE_CODE_OAUTH_TOKEN` | no shipped profile routes detection here by default — switch any role to `via: cli` yourself, and it is used by S11 validation; only backend capable of **Bash**, which still must be allowlisted |
+| `sdk` | Anthropic Python SDK for detection; Claude Agent SDK for S10 fix/S11 | SDK key for detection/S10; S11 pins external `claude` and uses Claude login/OAuth or standard Anthropic auth (SDK key alone is insufficient) | detection honours `temperature`, `max_turns`; sandboxed Read/Glob/Grep; direct detection transport exposes **mTLS** (as does `via: deepagents` — see §3) |
 | `openai` | OpenAI-compatible API | `OPENAI_API_KEY` | any compatible endpoint via `OPENAI_BASE_URL`; sandboxed Read/Glob/Grep |
-| `deepagents` | DeepAgents/LangGraph provider harness | `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` or `OPENAI_API_KEY` | S10/S11 only; S10 fix mode has repo-confined writes, S11 is read-only; Bash denied |
+| `deepagents` | DeepAgents/LangGraph harness: agent graph on S10/S11; a one-shot completion on the single-shot detection roles; a read-only agentic loop on `preprocess` and `verify` | `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` or `OPENAI_API_KEY` | S10 fix mode has repo-confined writes, S11 is read-only; the single-shot detection roles (`autoexclude`, `graph_annotate`, `threatmodel`, `decompose`, `deepdive`, `dedup`, `chain`) offer the model no tools at all; `preprocess` and `verify` get read-only Read/Glob/Grep; Bash denied |
 
 The `cli`/`sdk` rows describe detection. S11 maps both selectors to the
 read-only Claude Agent SDK Harness; S10 remains direct CLI for `via: cli` and
@@ -433,15 +540,29 @@ cp inputs/design_controls.example.yaml inputs/design_controls.yaml
 
 If a file is absent the pipeline still runs — the corresponding enrichment is
 simply skipped (e.g. without a CMDB export, base CVSS + OffensivePriority are
-still computed; only VulContextSeverity environmental scoring is skipped). The
+still computed; only VulContextSeverity environmental scoring is skipped).
+
+Relative `inject.*` paths resolve against the **active config's** directory, not
+the target repo, so the `cp` recipe above only takes effect for a config whose
+directory is the right number of levels above your `inputs/`. All four shipped
+profiles use `../../../inputs/…` for `cve_file` / `controls_file` /
+`cmdb_file`, which lands on the repo-root `inputs/` when you pass a profile in
+place with `--config vvaharness/config/profiles/<profile>.yaml`. In a profile
+copied to your own repo-root `./config.yaml`, that form resolves somewhere that
+does not exist and you get `WARN: no CMDB file (<path>)` naming the path it
+tried — harmless, and the scan continues. In a copied profile, rewrite those
+three paths to `./inputs/…` or absolute paths (only `policy_file` /
+`playbook_file` already ship as `./inputs/…`). The
 real-data filenames (`inputs/cmdb.csv`, `inputs/repos.csv`,
 `inputs/design_controls.yaml`, `inputs/known_cves.json`) are git-ignored, so
 they aren't committed by an ordinary `git add` — only the shipped
 `*.example.*` templates are tracked. (A `git add -f` can still force one in,
 so don't override the ignore for a file holding real internal data.)
 
-For batch scanning, see [repos-csv.md](repos-csv.md) and the worked
-example at `inputs/repos.example.csv`.
+For batch scanning, see [repos-csv.md](repos-csv.md) and the example CSV at
+`inputs/repos.example.csv` — copy it and delete everything above the
+`AppId,RepoName,Path` header row first, because the CSV parser does not skip
+the `#`-commented block the shipped file starts with.
 
 ---
 

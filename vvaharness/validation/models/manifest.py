@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Per-finding workspace manifest (``manifest.json``); treated as a stable wire shape."""
+"""Per-finding workspace manifest for the agent session; carries a Finding, not a flattened copy."""
 
 from __future__ import annotations
 
@@ -21,42 +21,22 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from vvaharness.validation.constants.paths import ValidationPath
+from vvaharness.models import Finding
 
-
-class ManifestFinding(BaseModel):
-    """The finding (CVE) detail block the agent reads from the manifest."""
-
-    model_config = ConfigDict(extra="ignore")
-
-    tracking_id: str = ""
-    title: str = ""
-    source_file: str = ""
-    source_line: int = 0
-    category: str = ""
-    severity: str = ""
-    description_detail: str = ""
-    impact: str = ""
-    exploit_scenario: str = ""
-    preconditions: str = ""
-    recommendation: str = ""
-    cvss_base_score: str = ""
-    cvss_base_vector: str = ""
-    affected_files: list[str] = Field(default_factory=list)
+__all__ = ["Manifest"]
 
 
 class Manifest(BaseModel):
-    """The per-finding validation manifest written to the workspace root."""
+    """What one validation session needs about the finding; history lives in finding_case.json."""
 
     model_config = ConfigDict(extra="ignore")
 
-    jira_key: str = ""
-    jira_url: str = ""
+    case_id: str = ""
     session_id: str = ""
-    finding_ids: list[str] = Field(default_factory=list)
-    finding: ManifestFinding | None = None
+    finding: Finding | None = None
+    # The remediation's touched files: what the patch claims to have changed.
+    affected_files: list[str] = Field(default_factory=list)
     post_results: bool = False
-    validation_path: str = ValidationPath.FIX_VALIDATION.value
 
     def to_dict(self) -> dict[str, object]:
         """Serialize to a plain JSON-compatible dict."""
@@ -68,5 +48,5 @@ class Manifest(BaseModel):
 
     @classmethod
     def from_file(cls, path: Path) -> Manifest:
-        """Load a manifest from disk, tolerating legacy/extra keys."""
+        """Load a manifest from disk, tolerating extra keys."""
         return cls.model_validate(json.loads(path.read_text(encoding="utf-8")))

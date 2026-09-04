@@ -16,6 +16,58 @@ limitations under the License.
 
 # Changelog
 
+## [1.3.0] — 2026-09-04
+
+This release ships three headline improvements across the pipeline.
+**DeepAgents support** — every supported model-driven role from S0 through S11
+can use `via: deepagents`; Anthropic models use the Anthropic route and
+OpenAI-compatible endpoints can serve supported open-weight models. **Specialist
+coverage** — a surface-gated deserialization lens, pipeline diagnostics, and a
+best-effort coverage backstop improve review coverage. **Threat modelling and
+verification** — S2 uses fuller bounded evidence, S4 reduces fragmented
+deep-dive calls, and S6 adds retry handling.
+
+### Added
+- **`via: deepagents` for supported model roles**, optional mTLS, and provider-aware role resolution in the run manifest.
+- **Prompt caching** for Anthropic and OpenAI-compatible routes, including `doctor --cache-probe`.
+- **Scan progress controls:** `stage_only` lifecycle output and optional
+  `--s6-progress-file` S6 verification counters.
+- **S2 threat-model improvements:** representative config-file content, an optional read-only agentic pass, and bounded evidence gathering.
+- **Coverage improvements:** a best-effort coverage backstop, the deserialization specialist lens, and pipeline diagnostics.
+- **Run manifests** now include per-stage duration, token, cost, and outcome telemetry.
+
+### Changed
+- Shipped profiles use DeepAgents for supported Anthropic detection roles; `sdk.yaml` remains SDK-only. S4 voting is disabled in `sdk.yaml` and enabled in `full.yaml`.
+- `full.yaml` now enables the S0 static seed stage with the LLM-derived callgraph annotator (`step0.enabled: true`, `callgraph_detection: llm`); 1.2.0 shipped `full.yaml` without S0.
+- `full.yaml` now ships `scan_progress` enabled in compact style; 1.2.0 shipped it disabled.
+- `taint.yaml` changes `step3.catchall_mode` from `reachable_only` to `all`, so the catch-all sweep covers all eligible files instead of only those reachable from an entry point or sink.
+- S0/S1/S2/S3/S4/S6/S7/S8/S10/S11 model dispatch supports the DeepAgents route, as does S5's optional semantic-dedup call (via the `dedup` role); deterministic stages retain their existing execution model.
+- S3 packs by code volume, reducing fragmented S4 deep-dive calls while preserving the selected file set.
+- S4 uses the shared transport dispatch and records FIFO/tokenization diagnostics.
+- DeepAgents cache-write accounting now reflects actual billed usage.
+- Remediation and validation use typed finding/case contracts, model-scoped resume state, and report/manifest rollups.
+
+### Fixed
+- Types `GateEntry.evidence` as structured file/line/snippet anchors instead of free-text strings, matching what host-side scoring parses so CLI/SDK-backend gate evidence is no longer silently dropped.
+- Treats validation gates without persona consensus as `INCONCLUSIVE` instead of allowing a lone non-abstaining vote to determine the fix verdict.
+- Logs every out-of-range validation `raw_score` clamp so malformed agent scoring is observable without dropping the finding.
+- Bounds agent-emitted validation file lists before they reach persisted reports and logs every truncation.
+- Emits `stage-done` progress records for S10 remediation and S11 validation, including current-run fix and validation outcome counts.
+- Retries an unparseable S6 verdict rather than silently dropping the finding.
+- Corrects stage/doctor error reporting, auto-exclude language-wide exclusions, threat coverage limits, cache telemetry, and Markdown neutralization.
+- Restores resume behavior from S4, S5, and S6 checkpoints, including checkpoint and manifest consistency.
+- Detects truncated model replies as `VVAH-E005`; remediation now reports unapplied fixes and incomplete/invalid fixer handoffs accurately, including a non-zero rollup when no applied fix validates.
+- Sizes the backend connectivity probe budget so a valid response is not rejected
+  solely because the probe output limit was too small.
+- Selects the `backends/llm/` package ahead of a stale `backends/llm.py` left behind by a v1.2 install, so imports such as `llm.registry` continue to work after `pip install --force-reinstall`.
+
+### Security
+- DeepAgents detection runs without tools; unexpected tool or sub-agent dispatch is refused.
+- Secret-named env vars interpolate only into credential config keys; `config.local.yaml` requires trusted ownership/permissions, and its overrides are logged per leaf key with resolved endpoint hosts.
+
+### Upgrade notes
+- S2 can send representative config-file contents to the configured model endpoint. They are redacted, but unknown secret names may not be masked. Set `step2.max_config_rep_chars: 0` for path-only behavior.
+
 ## [1.2.0] — 2026-08-04
 
 This release ships four headline improvements across the full pipeline. **AST

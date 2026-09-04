@@ -37,7 +37,7 @@ from types import SimpleNamespace
 import yaml
 
 from vvaharness import __version__ as _VVAH_VERSION
-from vvaharness.backends.llm import prompt
+from vvaharness.backends.llm.registry import prompt
 from vvaharness.rules import _norm_cwe
 
 _GENERIC_TOPICS: list[dict] = [

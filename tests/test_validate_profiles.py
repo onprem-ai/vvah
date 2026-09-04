@@ -21,6 +21,7 @@ import os
 from pathlib import Path
 
 import pytest
+
 from vvaharness.validation.cli._model import _apply_model_env
 
 _PROFILE_DIR = Path(__file__).resolve().parent.parent / "vvaharness" / "config" / "profiles"

@@ -23,6 +23,7 @@ Two layers:
     a tiny multi-file Python fixture and asserts qualified edges + def_spans.
 """
 from __future__ import annotations
+
 from types import SimpleNamespace
 
 import pytest
@@ -39,8 +40,6 @@ def _cfg():
     ))
 
 
-# ───────────────────────── fallback path (always runs) ──────────────────────
-
 def test_parse_file_regex_fallback_for_unmapped_language():
     """A language with no _QUERIES entry must still yield defs/calls via the
     regex scanner so the graph isn't empty for COBOL/JCL/etc."""
@@ -50,7 +49,7 @@ def test_parse_file_regex_fallback_for_unmapped_language():
     assert {"foo", "bar"} <= names
     assert any(c == "bar" for c, _ in calls)
     # regex path has no end-of-def → start == end
-    for _n, sl, el, sb, eb in defs:
+    for _n, _qn, sl, el, sb, eb in defs:
         assert sl == el and sb == -1 and eb == -1
 
 
@@ -65,6 +64,49 @@ def test_normalize_lang_for_queries_maps_c_family_by_suffix():
 def test_normalize_lang_for_queries_leaves_other_langs_unchanged():
     assert ts_graph._normalize_lang_for_queries("x.py", "python") == "python"
     assert ts_graph._normalize_lang_for_queries("x.java", "java") == "java"
+
+
+def test_normalize_lang_for_queries_routes_tsx_to_the_tsx_grammar():
+    # EXT_TO_LANG folds .tsx into "typescript", but the typescript grammar does
+    # not accept JSX. Same broad-id-to-concrete-grammar resolution as c-cpp.
+    assert ts_graph._normalize_lang_for_queries("src/Page.tsx",
+                                                "typescript") == "tsx"
+    assert ts_graph._normalize_lang_for_queries("src/svc.ts",
+                                                "typescript") == "typescript"
+
+
+def test_tsx_queries_are_derived_from_typescript():
+    # Same node names, different grammar. Derived, not copied, so they cannot
+    # drift apart.
+    tsx, ts = ts_graph._QUERIES["tsx"], ts_graph._QUERIES["typescript"]
+    assert tsx["grammar"] == "tsx"
+    assert ts["grammar"] == "typescript"
+    assert tsx["defs"] == ts["defs"]
+    assert tsx["calls"] == ts["calls"]
+
+
+@pytest.mark.skipif(ts_graph.get_parser is None,
+                    reason="tree-sitter backend unavailable")
+def test_tsx_grammar_recovers_functions_the_typescript_grammar_loses():
+    """JSX under the typescript grammar triggers error recovery that swallows
+    most of the file. Measured here: the default-exported component and a
+    sibling helper are both lost, leaving only the inner arrow.
+
+    S1's graph backend is a second, independent tree-sitter implementation from
+    the S0 callgraph engine, so the same .tsx defect had to be fixed in both.
+    """
+    src = ("export default function Page() {\n"
+           "  const onClick = (e) => { helper(e.target.value); };\n"
+           "  return <div onClick={onClick}>{helper(1)}</div>;\n"
+           "}\n"
+           "function helper(x){ return fetch('/api?x=' + x); }\n")
+
+    ts_defs, ts_calls = ts_graph._parse_file("src/Page.tsx", src, "typescript")
+    tsx_defs, tsx_calls = ts_graph._parse_file("src/Page.tsx", src, "tsx")
+
+    assert {d[0] for d in tsx_defs} == {"Page", "onClick", "helper"}
+    assert {d[0] for d in ts_defs} == {"onClick"}
+    assert len(tsx_calls) > len(ts_calls)
 
 
 def test_build_returns_false_when_backend_missing(monkeypatch, tmp_path):
@@ -123,8 +165,6 @@ def test_parse_file_skips_unmatched_name_capture(monkeypatch):
     assert defs == []
     assert calls == []
 
-
-# ───────────────────────── AST path (requires the extra) ────────────────────
 
 needs_ts = pytest.mark.skipif(
     not ts_graph.available(),
@@ -238,8 +278,155 @@ def test_build_unions_overloaded_same_name_spans(tmp_path):
     ok = ts_graph.build(data, ["Svc.java"], tmp_path, _cfg())
     assert ok is True
 
-    span = data["def_spans"].get(q_join("Svc.java", "process"))
-    assert span is not None
-    # Union span should cover both overload blocks, not only one declaration.
-    assert span[0] <= 2
-    assert span[1] >= 9
+    keys = [k for k in data["def_spans"] if k.startswith(q_join("Svc.java", "Svc.process("))]
+    assert len(keys) == 2
+    spans = [data["def_spans"][k] for k in keys]
+    # Per-overload spans should remain distinct.
+    assert all(s[0] <= s[1] for s in spans)
+
+
+@needs_ts
+def test_build_java_qnodes_include_class_and_signature(tmp_path):
+    (tmp_path / "Demo.java").write_text(
+        "class Demo {\n"
+        "  void process(String q) { sink(q); }\n"
+        "  void process(String q, int n) { sink(q); }\n"
+        "  void sink(String x) {}\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    data: dict = {"call_graph": {}, "entry_points": [], "unsafe_sinks": []}
+    ok = ts_graph.build(data, ["Demo.java"], tmp_path, _cfg())
+    assert ok is True
+
+    keys = sorted(k for k in data["def_spans"] if k.startswith("Demo.java::Demo.process"))
+    assert len(keys) == 2
+    assert any("string" in k.lower() for k in keys)
+    assert any("int" in k.lower() for k in keys)
+
+
+@needs_ts
+def test_build_java_captures_ctor_and_method_reference_calls(tmp_path):
+    (tmp_path / "Demo.java").write_text(
+        "import java.util.function.Function;\n"
+        "class Ctor {}\n"
+        "class Mapper { static String mapOne(String v) { return v; } }\n"
+        "class Demo {\n"
+        "  void run() {\n"
+        "    Ctor c = new Ctor();\n"
+        "    Function<String,String> f = Mapper::mapOne;\n"
+        "    f.apply(\"x\");\n"
+        "  }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    data: dict = {"call_graph": {}, "entry_points": [], "unsafe_sinks": []}
+    ok = ts_graph.build(data, ["Demo.java"], tmp_path, _cfg())
+    assert ok is True
+
+    edge_txt = "\n".join(
+        f"{k} -> {v}"
+        for k, vs in data["call_graph"].items()
+        for v in vs
+    )
+    assert "::Ctor" in edge_txt
+    assert "Mapper.mapOne" in edge_txt
+
+
+@needs_ts
+def test_build_csharp_qnodes_include_class_and_signature(tmp_path):
+    (tmp_path / "Demo.cs").write_text(
+        "class Demo {\n"
+        "  void Process(string q) { Sink(q); }\n"
+        "  void Process(string q, int n) { Sink(q); }\n"
+        "  void Sink(string x) {}\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    data: dict = {"call_graph": {}, "entry_points": [], "unsafe_sinks": []}
+    ok = ts_graph.build(data, ["Demo.cs"], tmp_path, _cfg())
+    assert ok is True
+
+    keys = sorted(k for k in data["def_spans"] if k.startswith("Demo.cs::Demo.Process"))
+    assert len(keys) == 2
+    assert any("string" in k for k in keys)
+    assert any("int" in k for k in keys)
+
+
+@needs_ts
+def test_build_csharp_captures_ctor_and_linq_query_calls(tmp_path):
+    (tmp_path / "Demo.cs").write_text(
+        "using System.Linq;\n"
+        "class Ctor {}\n"
+        "class Demo {\n"
+        "  int Where(int x) { return x; }\n"
+        "  int Select(int x) { return x; }\n"
+        "  int[] Run(int[] xs) {\n"
+        "    var c = new Ctor();\n"
+        "    var q = from x in xs where x > 1 select x;\n"
+        "    return q.ToArray();\n"
+        "  }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    data: dict = {"call_graph": {}, "entry_points": [], "unsafe_sinks": []}
+    ok = ts_graph.build(data, ["Demo.cs"], tmp_path, _cfg())
+    assert ok is True
+
+    edge_txt = "\n".join(
+        f"{k} -> {v}"
+        for k, vs in data["call_graph"].items()
+        for v in vs
+    )
+    assert "::Ctor" in edge_txt
+    assert "Demo.Where" in edge_txt
+    assert "Demo.Select" in edge_txt
+
+
+@needs_ts
+def test_build_python_async_function_def_span(tmp_path):
+    (tmp_path / "async_mod.py").write_text(
+        "async def do_async(v):\n"
+        "    return sink(v)\n"
+        "\n"
+        "def sink(x):\n"
+        "    return x\n",
+        encoding="utf-8",
+    )
+
+    data: dict = {"call_graph": {}, "entry_points": [], "unsafe_sinks": []}
+    ok = ts_graph.build(data, ["async_mod.py"], tmp_path, _cfg())
+    assert ok is True
+
+    assert q_join("async_mod.py", "do_async") in data["def_spans"]
+    assert q_join("async_mod.py", "sink") in data["call_graph"].get(
+        q_join("async_mod.py", "do_async"), []
+    )
+
+
+@needs_ts
+def test_build_javascript_class_field_arrow_and_computed_call(tmp_path):
+    (tmp_path / "svc.js").write_text(
+        "class Demo {\n"
+        "  handler = (req) => this.routes[\"process\"](req.user.id);\n"
+        "  process(input) { return input; }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    data: dict = {"call_graph": {}, "entry_points": [], "unsafe_sinks": []}
+    ok = ts_graph.build(data, ["svc.js"], tmp_path, _cfg())
+    assert ok is True
+
+    spans = data["def_spans"]
+    assert q_join("svc.js", "handler") in spans
+    edge_txt = "\n".join(
+        f"{k} -> {v}"
+        for k, vs in data["call_graph"].items()
+        for v in vs
+    )
+    assert "svc.js::process" in edge_txt

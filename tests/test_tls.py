@@ -18,7 +18,7 @@ Pure function — no network, no SDK, deterministic.
 """
 import pytest
 
-from vvaharness.backends._tls import coerce_verify
+from vvaharness.backends.llm.tls import coerce_verify
 
 
 @pytest.mark.parametrize("value", ["false", "FALSE", "False", "0", "no", "off", " off "])

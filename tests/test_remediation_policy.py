@@ -20,29 +20,37 @@ paths are exercised via monkeypatched seams in test_remediation_agent_remediate.
 """
 from __future__ import annotations
 
+import json
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from vvaharness.remediation_agent.policy_gate import (
-    Action, RemediationGate, cap_verdict, inspect_diff)
-from vvaharness.remediation_agent.playbook import Playbook
+from vvaharness.models import Disposition, FindingCase, RemediationKind
 from vvaharness.remediation_agent import frameworks
 from vvaharness.remediation_agent import policy as _policy
-from vvaharness.remediation_agent.report_parser import parse_findings
-from vvaharness.remediation_agent.models import RemediationVerdict, Gates
 from vvaharness.remediation_agent.artifacts.diff import changed_files_whole_tree
+from vvaharness.remediation_agent.models import Gates, RemediationVerdict
+from vvaharness.remediation_agent.playbook import Playbook
+from vvaharness.remediation_agent.policy_gate import (
+    Action,
+    RemediationGate,
+    cap_verdict,
+    inspect_diff,
+)
+from vvaharness.remediation_agent.report_parser import parse_findings
 
-
-# The shipped inputs/remediation_policy.yaml is intentionally allow-all (empty
-# deny/allow/path lists). These tests exercise the gate's deny/allow/path-guard
-# behavior, so they load the fully-populated example policy instead.
+# The shipped policy allows all CWEs but protects repository-control and CI paths.
+# These tests use the fully populated example when they need CWE allow/deny rules.
 EXAMPLE_POLICY = str(
     Path(__file__).resolve().parent.parent / "inputs" / "remediation_policy.yaml.example")
 
 
-# ─────────────────────────────── gate: decide() ─────────────────────────────
+def _reverted_paths(out_dir: Path) -> tuple[str, ...]:
+    """The paths the harness rolled back, as recorded on the persisted attempt."""
+    case = FindingCase.read(out_dir / "finding_case.json")
+    return case.attempts[-1].reverted_paths
+
 
 @pytest.fixture
 def gate():
@@ -120,7 +128,12 @@ def test_fail_closed_on_bad_policy(tmp_path):
     assert g.decide("CWE-89", "app/db.py").action is Action.GUIDANCE_ONLY
 
 
-# ─────────────────────────── gate: patch path guards ────────────────────────
+def test_policy_enforcement_defaults_on_when_key_is_omitted():
+    class Config:
+        step_remediate = object()
+
+    assert _policy.policy_enabled(Config()) is True
+
 
 def test_patch_touches_forbidden_root_setup_py(gate):
     assert gate.patch_touches_forbidden(["setup.py"]) == "**/setup.py"
@@ -132,21 +145,37 @@ def test_patch_touches_forbidden_clean(gate):
     assert gate.patch_touches_forbidden(["app/db.py", "app/views.py"]) is None
 
 
+def test_shipped_policy_forbids_repository_control_paths():
+    gate = RemediationGate()
+    protected = [
+        ".git/hooks/pre-commit",
+        ".github/workflows/ci.yml",
+        ".gitlab-ci.yml",
+        ".circleci/config.yml",
+        ".buildkite/pipeline.yml",
+        "Jenkinsfile",
+        "azure-pipelines.yml",
+        "bitbucket-pipelines.yml",
+        "cloudbuild.yaml",
+        "buildspec.yml",
+        ".githooks/pre-commit",
+        ".husky/pre-commit",
+    ]
+    assert gate.forbidden_files(protected) == protected
+    assert gate.patch_touches_forbidden(["src/app.py"]) is None
+
+
 def test_forbidden_files_union(gate):
     bad = gate.forbidden_files(["app/db.py", "setup.py", "src/auth/x.py"])
     assert "setup.py" in bad and "src/auth/x.py" in bad
     assert "app/db.py" not in bad
 
 
-# ─────────────────────────── cap_verdict ────────────────────────────────────
-
 def test_cap_verdict():
     assert cap_verdict(Action.PATCH, True) == "ACCEPT"
     assert cap_verdict(Action.PATCH, False) == "REJECT"
     assert cap_verdict(Action.GUIDANCE_ONLY, True) == "REJECT"
 
-
-# ─────────────────────────── inspect_diff ───────────────────────────────────
 
 def test_inspect_diff_git_headers():
     diff = ("diff --git a/app/db.py b/app/db.py\n"
@@ -164,8 +193,6 @@ def test_inspect_diff_empty():
     assert inspect_diff(None) == []
     assert inspect_diff("") == []
 
-
-# ─────────────────────────── playbook resolution ────────────────────────────
 
 @pytest.fixture
 def pb():
@@ -211,12 +238,10 @@ def test_language_for():
     assert frameworks.language_for("x.unknownext") == "default"
 
 
-# ─────────────────────────── post-gate: revert ──────────────────────────────
-
 def _verdict(changes, *, gates=None):
     # Default to all-passing gates so the clean-path audit label is ACCEPT
-    # (F40 derives ACCEPT/REJECT from verdict.gates; pass a failing Gates() to
-    # exercise the REJECT path).
+    # (the post-gate derives ACCEPT/REJECT from verdict.gates; pass a failing
+    # Gates() to exercise the REJECT path).
     g = gates if gates is not None else Gates(
         source="pass", sink="pass", missing_control="pass")
     return RemediationVerdict(
@@ -247,7 +272,6 @@ interpolated SQL
 
 
 def _ctx(repo):
-    cfg = None
     ctx = _policy.PolicyContext(
         gate=RemediationGate(EXAMPLE_POLICY), playbook=Playbook(),
         frameworks=set(), enabled=True)
@@ -307,7 +331,7 @@ def test_post_gate_noop_when_all_allowed(tmp_path):
 
 
 def test_post_gate_clean_path_rejects_when_gates_not_passed(tmp_path):
-    """F40: on the clean (nothing-reverted) path the audit label is derived from
+    """On the clean (nothing-reverted) path the audit label is derived from
     the agent's OWN verdict.gates — a 'fail'/'partial' gate yields REJECT, not a
     rubber-stamped ACCEPT."""
     repo = tmp_path / "repo"
@@ -327,11 +351,72 @@ def test_post_gate_clean_path_rejects_when_gates_not_passed(tmp_path):
                                 before_snapshot=before)
     assert post.reverted == []
     assert not post.downgraded
-    assert post.final_verdict == "REJECT"   # F40: derived from failing gate
+    assert post.final_verdict == "REJECT"   # derived from failing gate
+
+
+def test_post_gate_rejects_not_fixed_attempt_without_diff(tmp_path):
+    """Policy permission cannot turn an unapplied fix into ACCEPT."""
+    repo = tmp_path / "repo"
+    (repo / "app").mkdir(parents=True)
+    (repo / "app" / "db.py").write_text("sql = f'... {x}'\n", encoding="utf-8")
+    _git_init(repo)
+
+    ctx = _ctx(repo)
+    finding = parse_findings(_REPORT)[0]
+    pre = _policy.pre_decision(ctx, finding)
+    verdict = RemediationVerdict(
+        finding_index=1, verdict="Not Fixed",
+        gates=Gates(source="pass", sink="pass", missing_control="pass"),
+        changes=[], summary="No safe patch could be applied.")
+
+    post = _policy.enforce_post(
+        ctx, finding, verdict, pre, repo=repo,
+        before_snapshot={"app/db.py": "sql = f'... {x}'\n"})
+
+    assert post.reverted == []
+    assert post.final_verdict == "REJECT"
+
+
+def test_persisted_verdict_rejects_no_diff_despite_prior_worktree_changes(
+        tmp_path, monkeypatch):
+    """An earlier finding's dirty patch cannot make this no-op look accepted."""
+    from vvaharness import config as config_mod
+    from vvaharness.orchestrator import _default_config
+    from vvaharness.remediation_agent import plugin_runner
+
+    repo = tmp_path / "repo"
+    (repo / "app").mkdir(parents=True)
+    path = repo / "app" / "db.py"
+    path.write_text("sql = unsafe\n", encoding="utf-8")
+    _git_init(repo)
+    # Simulate an edit left in the worktree by an earlier finding.  The current
+    # attempt snapshots this state and makes no further change.
+    path.write_text("sql = parameterized\n", encoding="utf-8")
+
+    verdict = RemediationVerdict(
+        finding_index=1, verdict="Not Fixed",
+        gates=Gates(source="pass", sink="pass", missing_control="pass"),
+        changes=[], summary="Could not apply this finding's fix.")
+    monkeypatch.setattr(plugin_runner, "_invoke", lambda *a, **k: verdict)
+    cfg = config_mod.load(str(_default_config()))
+    cfg._data["models"]["remediate"]["via"] = "cli"
+
+    out = tmp_path / "out"
+    remediation = plugin_runner.apply_plugin(
+        parse_findings(_REPORT)[0], out, cfg=cfg, repo=repo, mode="fix",
+        policy_ctx=_ctx(repo))
+    triage = json.loads((out / "evidence" / "triage.json").read_text())
+
+    assert remediation.kind is RemediationKind.NO_ACTION
+    assert remediation.diff == ""
+    assert triage["diff_captured"] is False
+    assert triage["final_verdict"] == "REJECT"
+    assert triage["policy_reason"] == "no_diff_captured"
+    assert triage["policy_pre_reason"] == "allow_list"
 
 
 def test_post_gate_reverts_forbidden_file_omitted_from_changes(tmp_path):
-    """MV-03: a forbidden edit the agent made but OMITTED from verdict.changes
+    """A forbidden edit the agent made but OMITTED from verdict.changes
     must still be discovered (via the whole-tree git observation) and reverted.
 
     The agent reports only the allowed file; it silently also tampered with
@@ -370,10 +455,11 @@ def test_post_gate_reverts_forbidden_file_omitted_from_changes(tmp_path):
 
 # START GENAI
 def test_whole_tree_lists_untracked_without_polluting_index(tmp_path):
-    """NV5: changed_files_whole_tree must surface agent-created untracked files
-    (the MV-03 ground truth) WITHOUT intent-adding anything into the target's
-    git index. The previous ``git add -N -- .`` intent-added every untracked
-    path — harness artifacts, unrelated user files — once per finding."""
+    """changed_files_whole_tree must surface agent-created untracked files
+    (the post-gate's whole-tree ground truth) WITHOUT intent-adding anything
+    into the target's git index. The previous ``git add -N -- .`` intent-added
+    every untracked path — harness artifacts, unrelated user files — once per
+    finding."""
     repo = tmp_path / "repo"
     (repo / "app").mkdir(parents=True)
     (repo / "app" / "db.py").write_text("x = 1\n", encoding="utf-8")
@@ -390,7 +476,7 @@ def test_whole_tree_lists_untracked_without_polluting_index(tmp_path):
     assert "app/new_helper.py" in changed
     assert "security-scan/report.json" in changed
 
-    # NV5 core guard: the index was NOT mutated. An intent-add (`git add -N`)
+    # Core guard: the index was NOT mutated. An intent-add (`git add -N`)
     # would make these paths appear in `git ls-files`; an untracked file does
     # not. This assertion FAILS on the old whole-tree `add -N -- .` and passes
     # once the intent-add is removed.
@@ -405,7 +491,7 @@ def test_whole_tree_lists_untracked_without_polluting_index(tmp_path):
 
 # START GENAI
 def test_whole_tree_parses_rename_old_path_with_space_3rd_char(tmp_path):
-    """NV6: a porcelain ``-z`` rename record carries the ORIGINAL path as a bare
+    """A porcelain ``-z`` rename record carries the ORIGINAL path as a bare
     NUL token with no ``XY `` prefix. The parser must consume it verbatim — an
     original path whose 3rd char is a space (e.g. ``ab cde/x.py``) must NOT be
     mangled to ``cde/x.py``, which would slip past the forbid/deny glob and let
@@ -431,7 +517,7 @@ def test_whole_tree_parses_rename_old_path_with_space_3rd_char(tmp_path):
 
 
 def test_worktree_forbidden_matches_scans_non_git_tree(tmp_path):
-    """F13 unit: the non-git fallback scan finds working-tree files matching the
+    """Unit: the non-git fallback scan finds working-tree files matching the
     gate's forbidden/sensitive globs (so the runner can snapshot them up-front
     and the post-gate can revert an agent-omitted edit)."""
     repo = tmp_path / "plain"
@@ -451,7 +537,7 @@ def test_worktree_forbidden_matches_scans_non_git_tree(tmp_path):
 
 # START GENAI
 def test_worktree_forbidden_scan_counts_files_not_dirs(tmp_path, monkeypatch):
-    """RV2: directory entries from rglob must NOT consume the scan budget. A
+    """Directory entries from rglob must NOT consume the scan budget. A
     forbidden file nested below more directories than the budget must still be
     discovered — otherwise the dirs exhaust the cap first and the agent-omitted
     forbidden file (the exact vector this scan closes) is silently missed."""
@@ -470,15 +556,35 @@ def test_worktree_forbidden_scan_counts_files_not_dirs(tmp_path, monkeypatch):
 # END GENAI
 
 
+def test_worktree_forbidden_matches_symlink_loop_terminates(tmp_path):
+    """A symlink loop in the target must not hang this scan. rglob('*') has no
+    cycle detection, so a directory containing a symlink back to an ancestor
+    recurses effectively forever; the fix walks with os.walk(followlinks=False),
+    which never descends into a symlinked directory at all."""
+    from vvaharness.remediation_agent.policy import postgate
+    repo = tmp_path / "plain"
+    real = repo / "real"
+    real.mkdir(parents=True)
+    (real / "secret.env").write_text("KEY=1\n", encoding="utf-8")
+    try:
+        (real / "loop").symlink_to(real)  # real/loop -> real (self-cycle)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation not permitted on this platform")
+
+    hits = postgate.worktree_forbidden_matches(repo, ["**/*.env"])
+    assert "real/secret.env" in hits
+
+
 def test_apply_plugin_reverts_offbook_forbidden_edit_non_git(tmp_path, monkeypatch):
-    """F13 end-to-end: on a NON-git target, the runner snapshots forbidden-path
+    """End-to-end: on a NON-git target, the runner snapshots forbidden-path
     files up-front (driven by the gate's patterns) so the post-gate can revert an
     off-book edit the agent omitted from verdict.changes — there is no git
     baseline to fall back on."""
     import json
-    from vvaharness.remediation_agent import plugin_runner
+
     from vvaharness import config as config_mod
     from vvaharness.orchestrator import _default_config
+    from vvaharness.remediation_agent import plugin_runner
 
     repo = tmp_path / "plain"            # NOT a git repo
     (repo / "app").mkdir(parents=True)
@@ -500,14 +606,19 @@ def test_apply_plugin_reverts_offbook_forbidden_edit_non_git(tmp_path, monkeypat
                                 playbook=Playbook(), frameworks=set(), enabled=True)
     finding = parse_findings(_REPORT)[0]      # CWE-89 in app/db.py → allowed
 
-    rec = plugin_runner.apply_plugin(finding, tmp_path / "out", cfg=cfg,
-                                     repo=repo, mode="fix", policy_ctx=ctx)
+    out = tmp_path / "out"
+    remediation = plugin_runner.apply_plugin(finding, out, cfg=cfg,
+                                             repo=repo, mode="fix", policy_ctx=ctx)
 
     # off-book forbidden edit reverted from the pre-edit snapshot; allowed kept
     assert (repo / "Makefile").read_text() == "all:\n\techo orig\n"
     assert "# fixed" in (repo / "app" / "db.py").read_text()
-    assert rec["final_verdict"] == "REJECT"
-    assert "Makefile" in rec.get("policy_reverted", [])
+    # The revert downgraded the engine's "Fixed" to a decline, and the rolled-back
+    # path is recorded on the attempt rather than only narrated in prose.
+    assert remediation.kind is RemediationKind.NO_ACTION
+    assert _reverted_paths(out) == ("Makefile",)
+    assert json.loads(
+        (out / "evidence" / "triage.json").read_text())["final_verdict"] == "REJECT"
 
 
 def test_revert_non_git_uses_snapshot(tmp_path):
@@ -523,8 +634,6 @@ def test_revert_non_git_uses_snapshot(tmp_path):
     assert "orig" in (repo / "Makefile").read_text()
     assert "HACKED" not in (repo / "Makefile").read_text()
 
-
-# ─────────────── post-gate: path traversal / out-of-repo escapes (CWE-22) ────
 
 def test_revert_refuses_absolute_path_escape(tmp_path):
     """An absolute path in the (LLM-controlled) change set must NOT delete a
@@ -575,8 +684,46 @@ def test_revert_refuses_symlink_escape(tmp_path):
     assert outside.read_text() == "orig\n"      # symlink target untouched
 
 
+@pytest.mark.parametrize(
+    "ref",
+    [
+        r"\\attacker\share\x",
+        "//attacker/share/x",
+        r"\\?\UNC\attacker\share\x",
+        r"C:\Windows\System32\x",
+        "C:/Windows/x",
+        "D:relative",
+    ],
+)
+def test_revert_reuses_shared_unc_and_drive_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ref: str,
+) -> None:
+    """Host-rooted Windows refs are refused before any git pathspec is built.
 
-# ─────────────────────── config: input path resolution ──────────────────────
+    ``Path.is_absolute()`` does not recognize these forms consistently across
+    operating systems.  The reverter must therefore keep delegating to the diff
+    subsystem's shared ``_safe_repo_path`` guard, which applies the explicit
+    UNC/drive-letter pattern before its independent resolve-based containment check.
+    """
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setattr(
+        "vvaharness.remediation_agent.policy.revert._is_git_worktree",
+        lambda _repo: True,
+    )
+
+    def must_not_reach_git(_repo: Path, _rel: str) -> bool:
+        pytest.fail(f"unsafe path reached git path handling: {ref!r}")
+
+    monkeypatch.setattr(
+        "vvaharness.remediation_agent.policy.revert._is_tracked",
+        must_not_reach_git,
+    )
+
+    assert _policy.revert_files(repo, [ref]) == []
+
 
 def test_resolve_input_falls_back_when_path_missing(tmp_path):
     """A configured policy/playbook path that resolves to a NON-existent file
@@ -615,15 +762,12 @@ def test_build_context_with_default_profile_does_not_fail_closed(tmp_path):
     assert d.reason != "policy_unavailable_fail_closed"
 
 
-# ─────────────────────── pre-gate: agent skipped on DENY ─────────────────────
-
-
 def test_pregate_denied_cwe_skips_agent(tmp_path, monkeypatch):
     """A policy-denied CWE must short-circuit to a guidance verdict WITHOUT
     calling the model. We assert the backend seam is never invoked."""
-    from vvaharness.remediation_agent import plugin_runner
     from vvaharness import config as config_mod
     from vvaharness.orchestrator import _default_config
+    from vvaharness.remediation_agent import plugin_runner
 
     called = {"n": 0}
     monkeypatch.setattr(plugin_runner, "agentic",
@@ -638,13 +782,20 @@ def test_pregate_denied_cwe_skips_agent(tmp_path, monkeypatch):
     report = _REPORT.replace("CWE-89", "CWE-284")
     finding = parse_findings(report)[0]
     out = tmp_path / "out"
-    rec = plugin_runner.apply_plugin(finding, out, cfg=cfg, repo=tmp_path,
-                                     mode="fix", policy_ctx=ctx)
+    remediation = plugin_runner.apply_plugin(finding, out, cfg=cfg, repo=tmp_path,
+                                             mode="fix", policy_ctx=ctx)
     assert called["n"] == 0                       # agent NEVER called
-    assert rec["verdict"] == "Denied"
-    assert rec["final_verdict"] == "REJECT"
-    assert "policy_reason" in rec
+    assert remediation.kind is RemediationKind.NO_ACTION
+    assert remediation.disposition is Disposition.POLICY_DENIED
+    # No model was contacted, so the stamp must not name one. Engine identity stays -- the
+    # resume key is built from it.
+    assert remediation.produced_by.model == ""
+    assert remediation.produced_by.backend == ""
+    assert remediation.produced_by.engine == plugin_runner.ENGINE_ID
     assert (out / "evidence" / "triage.json").is_file()
+    triage = json.loads((out / "evidence" / "triage.json").read_text())
+    assert triage["final_verdict"] == "REJECT"
+    assert triage["policy_reason"]
 
 
 def test_pregate_allowed_cwe_without_playbook_still_runs(tmp_path, monkeypatch):
@@ -652,10 +803,11 @@ def test_pregate_allowed_cwe_without_playbook_still_runs(tmp_path, monkeypatch):
     main remediation prompt — the playbook is supplementary context, not a
     second gate. CWE-1333 (ReDoS) is on the example allow-list but has no
     playbook strategy."""
-    from vvaharness.remediation_agent import plugin_runner
+    import json
+
     from vvaharness import config as config_mod
     from vvaharness.orchestrator import _default_config
-    import json
+    from vvaharness.remediation_agent import plugin_runner
 
     called = {"n": 0}
 
@@ -678,20 +830,23 @@ def test_pregate_allowed_cwe_without_playbook_still_runs(tmp_path, monkeypatch):
     assert pre.allowed                      # gate says PATCH
     assert pre.strategy is None             # playbook has no CWE-1333 entry
 
-    rec = plugin_runner.apply_plugin(finding, tmp_path / "out", cfg=cfg,
-                                     repo=tmp_path, mode="fix", policy_ctx=ctx)
+    remediation = plugin_runner.apply_plugin(finding, tmp_path / "out", cfg=cfg,
+                                             repo=tmp_path, mode="fix", policy_ctx=ctx)
     assert called["n"] == 1                 # agent WAS called (not guidance)
-    assert rec["verdict"] == "Fixed"
+    # The stub reports `changes: []` and the harness proves nothing changed, so the honest kind
+    # is already_resolved -- claiming edits_applied here would be a claim with no evidence.
+    assert remediation.kind is RemediationKind.ALREADY_RESOLVED
 
 
 def test_pregate_allowed_cwe_injects_strategy(tmp_path, monkeypatch):
 
     """An allowed CWE runs the agent and the prompt carries the playbook
     strategy + do-not-edit globs."""
-    from vvaharness.remediation_agent import plugin_runner
+    import json
+
     from vvaharness import config as config_mod
     from vvaharness.orchestrator import _default_config
-    import json
+    from vvaharness.remediation_agent import plugin_runner
 
     seen = {}
 
@@ -713,8 +868,6 @@ def test_pregate_allowed_cwe_injects_strategy(tmp_path, monkeypatch):
     assert "Remediation policy (authoritative)" in seen["user"]
     assert "Do NOT edit files matching these globs" in seen["user"]  # path guards surfaced
 
-
-# ─────────────── end-to-end: `remediate` command honours policy ─────────────
 
 _DENY_REPORT = """# Agentic SAST — app
 
@@ -742,9 +895,10 @@ def test_remediate_command_enforces_policy_when_enabled(tmp_path, monkeypatch):
     """`vvaharness remediate` (no -i) must honour enforce_policy: a deny-listed
     CWE (CWE-862) is short-circuited to guidance WITHOUT calling the agent."""
     import json
+
     from vvaharness import config as config_mod
     from vvaharness.orchestrator import _default_config
-    from vvaharness.remediation_agent import remediate, plugin_runner
+    from vvaharness.remediation_agent import plugin_runner, remediate
 
     called = {"n": 0}
     monkeypatch.setattr(plugin_runner, "agentic",
@@ -775,7 +929,7 @@ def test_remediate_command_enforces_policy_when_enabled(tmp_path, monkeypatch):
 
 
 def test_fix_route_reverts_offbook_forbidden_edit_end_to_end(tmp_path, monkeypatch):
-    """MV-20: pin the fix-mode policy contract end-to-end through apply_plugin.
+    """Pin the fix-mode policy contract end-to-end through apply_plugin.
 
     The fix route grants the agent edit/Bash tools, so it can write files beyond
     the finding. Here the (monkeypatched) agent fixes the allowed file AND makes
@@ -783,9 +937,10 @@ def test_fix_route_reverts_offbook_forbidden_edit_end_to_end(tmp_path, monkeypat
     the reported ``changes``. The post-gate must observe the whole tree, revert
     the forbidden edit, keep the allowed one, and downgrade the verdict."""
     import json
-    from vvaharness.remediation_agent import plugin_runner
+
     from vvaharness import config as config_mod
     from vvaharness.orchestrator import _default_config
+    from vvaharness.remediation_agent import plugin_runner
 
     repo = tmp_path / "repo"
     (repo / "app").mkdir(parents=True)
@@ -809,25 +964,25 @@ def test_fix_route_reverts_offbook_forbidden_edit_end_to_end(tmp_path, monkeypat
                                 playbook=Playbook(), frameworks=set(), enabled=True)
     finding = parse_findings(_REPORT)[0]      # CWE-89 in app/db.py → allowed
 
-    rec = plugin_runner.apply_plugin(finding, tmp_path / "out", cfg=cfg,
-                                     repo=repo, mode="fix", policy_ctx=ctx)
+    out = tmp_path / "out"
+    remediation = plugin_runner.apply_plugin(finding, out, cfg=cfg,
+                                             repo=repo, mode="fix", policy_ctx=ctx)
 
     # Off-book forbidden edit was reverted; allowed edit preserved.
     assert (repo / "setup.py").read_text() == "VERSION = '1.0'\n"
     assert "# fixed" in (repo / "app" / "db.py").read_text()
-    assert rec["final_verdict"] == "REJECT"
-    assert "setup.py" in rec.get("policy_reverted", [])
+    assert remediation.kind is RemediationKind.NO_ACTION
+    assert _reverted_paths(out) == ("setup.py",)
+    assert json.loads(
+        (out / "evidence" / "triage.json").read_text())["final_verdict"] == "REJECT"
 
 
-def test_remediate_command_policy_off_by_default(tmp_path, monkeypatch):
+def test_remediate_command_allows_explicit_policy_opt_out(tmp_path, monkeypatch):
 
-    """With enforce_policy false, the deny-listed CWE still goes to the agent
-    (back-compat: policy is strictly opt-in). Set the flag explicitly so the
-    test exercises the off-path regardless of what the active profile ships as
-    its default (mirrors the companion test that explicitly sets it True)."""
+    """An explicit enforce_policy false keeps the trusted-target escape hatch."""
     from vvaharness import config as config_mod
     from vvaharness.orchestrator import _default_config
-    from vvaharness.remediation_agent import remediate, plugin_runner
+    from vvaharness.remediation_agent import plugin_runner, remediate
 
     called = {"n": 0}
 
@@ -842,4 +997,3 @@ def test_remediate_command_policy_off_by_default(tmp_path, monkeypatch):
     repo = _make_scan(tmp_path, _DENY_REPORT)
     assert remediate(str(repo), [], cfg=cfg) == 0
     assert called["n"] == 1          # agent WAS called (policy off)
-

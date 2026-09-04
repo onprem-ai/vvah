@@ -17,44 +17,70 @@ Step 4 — Deep-dive each chunk N times, then majority-vote.
 
 Temperature: when `models.deepdive.via` is `sdk` or `openai` AND the config
 node sets `temperature`, the dispatcher passes that value through (see
-backends/llm.py `resolve()`/`prompt()`), so each run samples differently and
+backends/llm/registry.py `resolve()`/`prompt()`), so each run samples differently and
 the vote means something. The code supplies NO temperature default: if the
 config omits `temperature`, none is sent and the provider's own default
 applies. When `via == cli`, the CLI has no --temperature flag and the kwarg
-is dropped — diversity is lower, expect tighter agreement.
+is dropped — diversity is lower, expect tighter agreement. When
+`via == deepagents`, a pinned `temperature` is likewise never sent (the route
+accepts-and-ignores it; backends/llm/deepagents._ACCEPTED_UNUSED_KW): runs
+sample at the provider's own default, so they diverge and voting works, but
+the divergence is not tunable — `_effective_runs` NOTEs both facts and never
+collapses the configured runs.
 
-Voting is effectively DISABLED by default. The shipped profile pins
-`models.deepdive` to a model that rejects an explicit `temperature` (Opus
-4.7+/Sonnet 4.5+/Haiku 4.5+; see backends/sdk._supports_temperature), so
-`_effective_runs()` collapses runs/vote_threshold to 1/1 — N identical-temp
-runs would just be N copies of one output (N× cost, 0 filtering). To enable
-real majority voting, point `models.deepdive` at a temperature-capable model
-(e.g. Opus 4.6 / Sonnet 4.6 / Haiku 4.5) AND set `temperature: 1.0` on that
-node. The s5 prefilter + s6 verifier are the FP defence when voting is off.
+Voting is OFF in default.yaml and taint.yaml (`step4.runs: 1`) and ON in
+sdk.yaml and full.yaml (`runs: 3` / `vote_threshold: 2`) — a profile choice,
+not a model constraint. A model that rejects an explicit
+`temperature` (Opus 4.7+, Opus 5, Sonnet 5; see
+backends/sdk._supports_temperature) still samples at the provider's own
+non-zero default, so runs DO diverge: benchmark replicates of one such model,
+at a byte-identical prompt, produced a different finding set every time, and a
+single run recovered only 57-71% of the union of three. `_effective_runs()`
+used to collapse runs/vote_threshold to 1/1 for those models on the assumption
+that N runs would be N copies of one output; that assumption was wrong, and the
+collapse silently overrode an operator who had asked for voting.
+
+So raising `step4.runs` works on any model. What it buys depends on
+`vote_threshold`: 1 unions the runs and maximises recall (the setting for a
+low-false-negative posture, at roughly N× s4 cost — less in practice, since the
+shard prefix is cached at 0.1x); a majority trades recall for precision. Only
+`temperature` diversity is unavailable on these models, not voting itself. The
+s5 prefilter + s6 verifier remain the FP defence when voting is off.
 """
 from __future__ import annotations
+
+import json
 import logging
 import re
 import sys
+import threading
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 log = logging.getLogger(__name__)
 
+from vvaharness.backends.llm import cli
+from vvaharness.backends.llm import deepagents as _deepagents
+from vvaharness.backends.llm.cache import PREFIX_CACHE_NONE, prefix_cache_class
+from vvaharness.backends.llm.cli import GuardrailBlocked
+from vvaharness.backends.llm.registry import provider_of, resolve
+from vvaharness.backends.llm.tools import sanitize_packed_text
+from vvaharness.lang.hints import LANG_DISPLAY, hints_for
 from vvaharness.models import Chunk, ChunkSize, ContextPackage, Finding, VulnClass
-from vvaharness.backends.llm import prompt, resolve
-from vvaharness.report.redact import redact_counts, redact, _luhn
-from vvaharness.util.json_extract import extract_json
-from vvaharness.util import errlog as _errlog
-from vvaharness.backends import claude_cli as cli
-from vvaharness.backends.claude_cli import GuardrailBlocked
-from vvaharness.backends.sdk import _supports_temperature
-from vvaharness.util.prompts import (EXCLUSION_RULES, SELF_VERIFICATION,
-                            SEVERITY_GUIDANCE, EXHAUSTIVENESS)
-from vvaharness.lang.hints import hints_for, LANG_DISPLAY
 from vvaharness.pipeline.stages.s1_preprocess import q_file, q_name
+from vvaharness.report.redact import _luhn, redact, redact_counts
 from vvaharness.rules import CweKB
+from vvaharness.util import errlog as _errlog
+from vvaharness.util.counters import COUNTERS
+from vvaharness.util.json_extract import extract_json
+from vvaharness.util.prompts import (
+    EXCLUSION_RULES,
+    EXHAUSTIVENESS,
+    SELF_VERIFICATION,
+    SEVERITY_GUIDANCE,
+)
+from vvaharness.util.response_quality import stage_floors
 
 _QUALITY_BAR = """\
 QUALITY BAR:
@@ -156,20 +182,63 @@ WINDOW_OVERLAP = 100
 # This caps per-line SIZE only; it does not re-window a single huge line.
 MAX_LINE_CHARS = 8000
 
-# Deprecated override: taint chunks now use models.deepdive like other chunk
-# kinds. Keep reading step4.taint_model only to emit a one-time warning so
-# legacy profiles fail soft instead of surprising users with hidden routing.
+# VVAH-E003 floors for the deep-dive dispatches. Derived from measured evidence,
+# not from one sample:
+#
+# The SYSTEM prompt above explicitly permits an empty findings object as a valid
+# answer, so the shortest legitimate reply is '{"findings":[]}' — 15 chars
+# compact, 16 with the space after the colon. A live scan produced 55 VVAH-E003
+# records on this stage's tags, splitting into 16 chars/11 tokens (33 of them)
+# and 15 chars/12 tokens (22), which puts the provider-reported token band for
+# the minimum valid reply at 11-12. NOTE: no artifact stored the reply BODY, so
+# that band is measured but the exact reply text is inferred, not confirmed —
+# do not write a comment claiming otherwise.
+#
+# 14 chars = one below the 15-char minimum, and still above every near-empty
+# archetype: empty body (0), one-word acknowledgement (~2), '{}' (2), empty
+# fenced block (~7).
+# 10 tokens = one below the observed 11-12 band, and above the one-sentence
+# refusal archetype (~8-9 tokens) that s1_autoexclude.py derives.
+#
+# The char axis CANNOT separate a refusal here: a one-sentence refusal is
+# ~40-60 chars, LONGER than the 15-char valid reply, so no char floor
+# distinguishes them. That is the conflict case, and the detection is carried
+# structurally instead — _findings_list() below rejects any parsed reply that
+# does not actually carry a findings list, which is what stops
+# '{"findings": null}' or a misspelled key from becoming a silent zero-finding
+# chunk once the length floor no longer catches them by accident.
+#
+# The token axis is consulted only when the route reported a count:
+# util.response_quality.output_tokens_for_gate keeps a missing field as None
+# rather than a hard zero, so a gateway that omits it cannot trip this floor on
+# every reply.
+_MIN_RESPONSE_CHARS = 14
+_MIN_RESPONSE_TOKENS = 10
+
+# Compatibility override: taint chunks use models.deepdive like other chunk
+# kinds. The older step4.taint_model setting is still read to warn operators
+# before the configured routing takes effect.
 _TAINT_MODEL_WARNED = False
 _DEF_SPANS_ABSENT_WARNED = False
+_DEEPAGENTS_TEMP_NOTED = False
 
 
 def _effective_runs(cfg) -> tuple[int, int]:
-    """
-    Voting only filters noise when runs sample differently. The CLI backend
-    has no temperature flag, and Opus 4.7+ / Sonnet 5+ / Haiku 5+ on SDK
-    reject `temperature` outright — N identical-temp runs ≈ N copies of the
-    same output → N× cost, 0 filtering. Degrade to 1/1 in those cases and
-    warn once.
+    """Normalise step4.runs / vote_threshold for the resolved deepdive model.
+
+    `via: cli` has no temperature flag at all, so it collapses to 1/1. `via:
+    sdk` honours the configured runs even on models that reject `temperature`
+    (Opus 4.7+, Opus 5 and Sonnet 5 today; backends/sdk._NO_TEMP_RX also
+    pre-matches sonnet-/haiku-6..9 and any future haiku-5, none of which ship
+    yet — the newest Haiku is 4.5, which DOES accept temperature, as do Sonnet
+    4.5 and 4.6): rejecting the parameter does not make
+    a model deterministic — there is no seed either, so the provider samples at
+    its own non-zero policy and the runs still diverge. Voting therefore works;
+    a stderr NOTE records only that the divergence is not tunable. This
+    deliberately no longer degrades to 1/1: that collapse assumed N runs were N
+    copies of one output, which is false, and it overrode an operator who had
+    asked for voting while the stage banner still announced it. An unreachable
+    vote_threshold is clamped down to runs.
     """
     runs = cfg.step4.runs
     threshold = cfg.step4.vote_threshold
@@ -181,26 +250,48 @@ def _effective_runs(cfg) -> tuple[int, int]:
     if via == "cli" and runs > 1:
         print(f"  [s4] WARN: models.deepdive.via={via!r} has no temperature control; "
               f"forcing runs=1, vote_threshold=1 (was {runs}/{threshold}). "
-              f"Set via: sdk or via: openai to enable majority voting.",
+              f"Set via: sdk, openai, or deepagents to enable majority voting.",
               file=sys.stderr)
         return 1, 1
-    if via == "sdk" and runs > 1 and not _supports_temperature(model_id):
-        # The shipped default (claude-opus-4-8) lands here: voting is disabled
-        # by design. This is NOT a silent scan-behaviour change — runs/vote
-        # were already config-overridable and we warn loudly once per scan so
-        # the operator can opt into a temperature-capable model if they want
-        # real voting. See the module docstring for the rationale.
-        print(f"  [s4] WARN: model {model_id!r} rejects `temperature` — "
-              f"runs={runs} would produce identical samples, voting filters "
-              f"nothing. Forcing runs=1, vote_threshold=1. Use Opus 4.6 / "
-              f"Sonnet 4.6 / Haiku 4.5 with temperature: 1.0 if you want "
-              f"voting on s4.", file=sys.stderr)
-        return 1, 1
+    global _DEEPAGENTS_TEMP_NOTED
+    if via == "deepagents" and "temperature" in extras and not _DEEPAGENTS_TEMP_NOTED:
+        # The route accepts-and-ignores the kwarg (_ACCEPTED_UNUSED_KW), so a
+        # profile's pin (sdk.yaml/full.yaml set 0.4) is never sent.
+        _DEEPAGENTS_TEMP_NOTED = True
+        print(f"  [s4] NOTE: models.deepdive pins temperature="
+              f"{extras['temperature']!r}, but via: deepagents never sends it — "
+              f"runs sample at the provider's own default.", file=sys.stderr)
+    if via == "deepagents" and runs > 1:
+        # Same reasoning as the sdk no-temperature arm below: the provider
+        # samples at its own non-zero default, so runs diverge and voting
+        # works; only the divergence is not tunable. Honour the config.
+        print(f"  [s4] NOTE: via: deepagents sends no `temperature`, so "
+              f"runs={runs} sample at the provider's default rather than a "
+              f"pinned temperature. Runs do diverge, so voting still works, "
+              f"but divergence is not configurable. vote_threshold={threshold} "
+              f"of {runs}: use 1 to union runs (maximises recall), or a "
+              f"majority to trade recall for precision.", file=sys.stderr)
+    if via == "sdk" and runs > 1:
+        # Lazy: keeps s4's module imports free of the sdk backend now that
+        # calls dispatch through the deepagents seam.
+        from vvaharness.backends.llm.sdk import _supports_temperature
+
+        if not _supports_temperature(model_id):
+            # Honour the configured runs: benchmarks show runs diverge at the
+            # provider's default even when the model rejects `temperature`, so
+            # the old collapse to 1/1 silently overrode an operator choice.
+            print(f"  [s4] NOTE: model {model_id!r} rejects `temperature`, so "
+                  f"runs={runs} sample at the provider's default rather than a "
+                  f"pinned temperature. Runs do diverge, so voting still works, "
+                  f"but divergence is not configurable. vote_threshold={threshold} "
+                  f"of {runs}: use 1 to union runs (maximises recall), or a "
+                  f"majority to trade recall for precision.", file=sys.stderr)
     # `temperature` omitted (not in extras) is NOT the same as temperature=0:
     # only warn about identical samples when the config EXPLICITLY pins temp 0.
     # When it is simply unset, the provider applies its own (non-zero) default
-    # and runs do still diverge — esp. via:openai.
-    if via != "cli" and runs > 1 and "temperature" in extras \
+    # and runs do still diverge — esp. via:openai. deepagents is excluded
+    # because the pin is never sent there (NOTEd above): runs stay divergent.
+    if via not in ("cli", "deepagents") and runs > 1 and "temperature" in extras \
             and extras["temperature"] == 0:
         print(f"  [s4] WARN: runs={runs} but temperature=0 — runs will be identical. "
               f"Set temperature: 1.0 on models.deepdive.", file=sys.stderr)
@@ -215,6 +306,144 @@ def _effective_runs(cfg) -> tuple[int, int]:
     if threshold < 1:
         threshold = 1
     return runs, threshold
+
+
+# Shard-major emission plus the risk_rank sort puts every member of a shard
+# group into the pool back-to-back, so with parallel >= group size ALL of them
+# are in flight at once. The group shares a byte-identical cache prefix (trust
+# context + shard source), so exactly one member should WRITE it at 1.25x base
+# input and the rest should READ it at 0.1x. The fix is scheduling-only: the
+# first-dispatched member of each group (the leader) runs immediately; its
+# siblings hold their model call until the leader's call RETURNS. Submission
+# order is untouched, so risk-rank priority and same-shard adjacency are
+# preserved exactly; only the start of each sibling's network call shifts.
+#
+# Wait for the leader to RETURN, not for a fixed head start: a cache entry
+# becomes readable when the writing request COMPLETES, not once its prefix has
+# been parsed. An earlier gate held siblings 3 s on the latter assumption. With
+# a mean s4 call of 18-27 s that is 1-2 orders of magnitude short, so every
+# member of a 10-lens group logged the SAME cache_write (48391 x5) and only
+# members dispatched after a writer finished logged a read — duplicate writes
+# were 59-74% of s4 write mass, 12-42% of a run's cost-weighted input. The fixed
+# window also gave zero hold to siblings starting >3 s late, i.e. most of them.
+#
+# Parking is a deliberate wall-clock-for-tokens trade, and it is NOT free: every
+# chunk is submitted up front to a fixed pool of `step4.parallel`, so while a
+# leader runs, min(G-1, parallel-1) workers sit occupied in the done-wait. At the
+# shipped parallel=5 with 10 specialist lenses the pool is fully occupied for the
+# leader's call, which also head-of-line blocks the taint/catch-all/fallback
+# chunks queued behind it — roughly one extra leader-call of latency per shard
+# group (~3 min per run at 9 groups), not "one worker for ~20 s".
+#
+# Taken anyway because the saving is 4-9 duplicate writes of a ~48k-token prefix
+# per group at 1.25x versus 0.1x, and tokens are the constrained resource here.
+# `s4_shard_sibling_parked_seconds` makes the latency cost visible so the trade
+# can be re-judged from data. The zero-latency alternative is to submit each
+# group's siblings from the leader future's completion callback instead of up
+# front — same cache behaviour, no parked workers — but that restructures run()'s
+# fixed `as_completed(futs)` set, and deferring siblings naively risks the ~5 min
+# prefix TTL expiring before they dispatch, which would reintroduce the very
+# duplicate writes this removes.
+#
+# Entries live ~5 min and reads refresh them, so dispatching right after the
+# leader returns is well inside TTL.
+#
+# _SHARD_LEADER_CAP — hard bound on how long a sibling waits for its leader to
+# even START. Current CPython normally dequeues submitted work FIFO, but
+# concurrent.futures does not guarantee that ordering. If scheduling differs,
+# the sibling proceeds ungated (pre-gate behaviour) and records the cache miss.
+#
+# _SHARD_LEADER_DONE_CAP — hard bound on waiting for the leader to FINISH,
+# above the ~173 s worst observed call so it does not fire in normal operation.
+# It exists so a leader wedged in a provider retry storm degrades to a
+# duplicate write rather than stalling its whole group.
+#
+# _SHARD_WAIT_SLICE — poll granularity for the done-wait, so an abort is seen
+# within a second instead of at the end of the cap.
+_SHARD_LEADER_CAP = 15.0
+_SHARD_LEADER_DONE_CAP = 240.0
+_SHARD_WAIT_SLICE = 1.0
+
+
+def _shard_gates(chunks: list[Chunk]) -> dict[str, dict]:
+    """Map each shard-group member's chunk id to its group's gate.
+
+    ``chunks`` must already be in dispatch order; the first member seen for a
+    shard is recorded as that group's leader. Chunks without a ``shard_id``
+    (taint, catch-all, threat-fallback) share no cache prefix, so gating them
+    would only cost wall-clock — they get no entry and are never delayed.
+    """
+    gates: dict[str, dict] = {}
+    by_shard: dict[str, dict] = {}
+    for chunk in chunks:
+        sid = chunk.shard_id
+        if not sid:
+            continue
+        gate = by_shard.get(sid)
+        if gate is None:
+            gate = {"leader": chunk.id, "started": threading.Event(),
+                    "done": threading.Event()}
+            by_shard[sid] = gate
+        gates[chunk.id] = gate
+    return gates
+
+
+def _gated_deepdive(chunk: Chunk, gate: dict | None, ctx: ContextPackage,
+                    repo_root: Path, cfg, runs_n: int, threshold: int
+                    ) -> list[Finding]:
+    """Run ``_deepdive_chunk``, holding a shard sibling until its group leader's
+    call has returned and written the shared cache prefix (see the block comment
+    above)."""
+    if gate is None:
+        return _deepdive_chunk(chunk, ctx, repo_root, cfg, runs_n, threshold)
+    if gate["leader"] == chunk.id:
+        gate["started"].set()
+        try:
+            return _deepdive_chunk(chunk, ctx, repo_root, cfg, runs_n,
+                                   threshold)
+        finally:
+            # Set on success AND failure: a leader that errors or times out
+            # must release its siblings (they then run ungated, i.e. today's
+            # behaviour) rather than leave them parked or drop them.
+            gate["done"].set()
+    # Sibling: both waits are bounded, so this can never deadlock. A leader
+    # that fails sets "done" in its finally block, so failure releases the
+    # group immediately instead of costing it the full cap.
+    #
+    # Polled in short slices rather than one long wait so an abort is honoured
+    # promptly. run()'s `finally: ex.shutdown(wait=True)` joins workers that are
+    # already running, and cancel_futures cannot touch them — so a single
+    # wait(240) made Ctrl-C and guardrail fail-fast hang for the remaining cap,
+    # and the woken sibling then issued a FRESH model call before reaching the
+    # aborted() check inside _deepdive_chunk, billing work after the user quit.
+    if gate["started"].wait(timeout=_SHARD_LEADER_CAP):
+        waited = 0.0
+        while waited < _SHARD_LEADER_DONE_CAP:
+            if gate["done"].wait(timeout=_SHARD_WAIT_SLICE):
+                break
+            if cli.aborted():
+                return []
+            waited += _SHARD_WAIT_SLICE
+        else:
+            # Cap expired with the leader still running. The sibling now pays
+            # BOTH the stall and the duplicate write it was parked to avoid, so
+            # this must be visible rather than silent.
+            COUNTERS.bump("s4_shard_gate_cap_expired")
+            print(f"  [s4] {chunk.id}: shard leader still running after "
+                  f"{_SHARD_LEADER_DONE_CAP:.0f}s — proceeding ungated (the "
+                  f"shared cache prefix will be written again)",
+                  file=sys.stderr)
+        if waited:
+            COUNTERS.bump("s4_shard_sibling_parked_seconds", int(waited))
+    else:
+        COUNTERS.bump("s4_shard_leader_start_cap_expired")
+        print(f"  [s4] {chunk.id}: shard leader {gate['leader']} did not start "
+              f"within {_SHARD_LEADER_CAP:.0f}s — proceeding ungated (the "
+              f"shared cache prefix may be written again)",
+              file=sys.stderr)
+    if cli.aborted():
+        return []
+    return _deepdive_chunk(chunk, ctx, repo_root, cfg, runs_n, threshold)
 
 
 def run(manifest_chunks: list[Chunk], ctx: ContextPackage, cfg
@@ -242,13 +471,55 @@ def run(manifest_chunks: list[Chunk], ctx: ContextPackage, cfg
     guardrail_hits = 0
     guardrail_gate = max(3, parallel)
     successes = 0
-    outcomes: dict[str, str] = {}   # chunk id -> "completed"|"error"|"guardrail"
+    outcomes: dict[str, str] = {}   # chunk id -> "completed"|"error"|"guardrail"|"skipped"
+
+    # A chunk emptied by upstream normalisation (every file reference it
+    # carried turned out to be unresolvable, or some future producer forgot
+    # to drop it) has nothing to analyze — sending it to the model buys
+    # nothing but a paid-for call. The decompose stage already drops such
+    # chunks on its own side; this is the second, independent layer, so this
+    # stage never pays for one even if that upstream guard is ever bypassed.
+    non_empty_chunks: list[Chunk] = []
+    for chunk in chunks:
+        if chunk.files:
+            non_empty_chunks.append(chunk)
+            continue
+        print(f"  [s4] chunk {chunk.id}: SKIPPED — no files to analyze",
+              file=sys.stderr)
+        _errlog.log("s4", chunk.id,
+                    "chunk carries no files after upstream normalisation; "
+                    "skipped before any model call", scope="chunk",
+                    # Deliberately UNMARKED — a recovered=True stamp was added
+                    # here and then reverted on review (wave-1 F6). The
+                    # stamp's justification claimed s3's unmarked drop records
+                    # backstop this loss, but those records fire only on s3's
+                    # own normalisation path, and _drop_empty_chunks
+                    # (s3_decompose.py) removes every chunk that path empties
+                    # BEFORE the manifest leaves s3 — the taint / catch-all /
+                    # specialist / threat-fallback producers all run AFTER
+                    # that drop, and --resume loads the post-drop checkpoint.
+                    # So the only way this site can fire is a producer that
+                    # bypassed s3's guard, which is precisely the path with NO
+                    # backstop record: stamped, a slice of the manifest would
+                    # vanish from analysis while the run closed plain
+                    # `completed`. Staying unmarked adds no noise either —
+                    # a healthy run never delivers an empty chunk here, so the
+                    # stamp's "flipped healthy runs" premise was false. The
+                    # skip itself is still the designed outcome: no model call
+                    # is paid for, and metrics.py keeps "skipped" out of
+                    # chunks_failed.
+                    reason="empty_chunk_skipped")
+        outcomes[chunk.id] = "skipped"
+        if tracker is not None:
+            tracker.scanned(chunk, outcome="skipped", n_findings=0)
+    chunks = non_empty_chunks
 
     def _guardrail_fail_fast(e: GuardrailBlocked) -> None:
         raise RuntimeError(
             f"s4-deepdive: {guardrail_hits} guardrail blocks with zero "
             "successful chunks — aborting run. The CLI/OAuth path is "
-            "intercepted; switch models.deepdive.via to 'sdk' .") from e
+            "intercepted; switch models.deepdive.via to 'sdk' or "
+            "'deepagents'.") from e
 
     if parallel <= 1:
         all_findings: list[Finding] = []
@@ -305,12 +576,25 @@ def run(manifest_chunks: list[Chunk], ctx: ContextPackage, cfg
     results: dict[str, list[Finding]] = {}
     ex = ThreadPoolExecutor(max_workers=parallel)
     futs = {}
+    # Shard gating exists only to serialize a shared cache-prefix WRITE; on a
+    # route with no prefix-cache mechanism parking siblings buys nothing and
+    # only costs wall-clock, so build no gates there.
+    node = cfg.models.deepdive
+    resolved = resolve(node)
+    if prefix_cache_class(resolved.via, model_id=resolved.model_id,
+                          provider=provider_of(node)) != PREFIX_CACHE_NONE:
+        gates = _shard_gates(chunks)
+    else:
+        gates = {}
+        if any(c.shard_id for c in chunks):
+            print("  [s4] shard-gate scheduling off: models.deepdive route has "
+                  "no prompt-prefix cache", file=sys.stderr)
     for chunk in chunks:
         _label(chunk)
         if tracker is not None:
             tracker.scanning(chunk)
-        futs[ex.submit(_deepdive_chunk, chunk, ctx, repo_root, cfg,
-                       runs_n, threshold)] = chunk
+        futs[ex.submit(_gated_deepdive, chunk, gates.get(chunk.id), ctx,
+                       repo_root, cfg, runs_n, threshold)] = chunk
     try:
         for fut in as_completed(futs):
             chunk = futs[fut]
@@ -391,7 +675,6 @@ def _deepdive_chunk(chunk: Chunk, ctx: ContextPackage, repo_root: Path, cfg,
             threshold = min(threshold, runs_n) or 1
     line_bucket = cfg.step4.line_bucket
 
-    # ── N independent runs ───────────────────────────────────────────────
     runs: list[set[tuple]] = []
     by_key: dict[tuple, Finding] = {}
     runs_ok = 0
@@ -432,11 +715,23 @@ def _deepdive_chunk(chunk: Chunk, ctx: ContextPackage, repo_root: Path, cfg,
         raise RuntimeError(
             f"all {runs_n} run(s) failed for chunk {chunk.id}")
 
-    # ── Vote ─────────────────────────────────────────────────────────────
+    # Clamp to the runs that actually SUCCEEDED, not the configured count. With
+    # runs=3/threshold=2, two failed runs leave every finding of the survivor
+    # holding one vote, so a plain `n >= threshold` discards them all and the
+    # chunk is recorded "completed" with zero findings — total recall loss for
+    # that chunk, indistinguishable in the report from a chunk that genuinely
+    # found nothing. Previously unreachable because _effective_runs forced
+    # runs=1 on the shipped models; re-enabling voting there makes it live.
+    eff_threshold = min(threshold, runs_ok) if runs_ok else threshold
+    if eff_threshold < threshold:
+        print(f"    [s4] {chunk.id}: {runs_ok}/{runs_n} run(s) succeeded; "
+              f"vote_threshold {threshold} -> {eff_threshold} so the surviving "
+              f"run(s) can still carry a finding", file=sys.stderr)
+        COUNTERS.bump("s4_vote_threshold_clamped")
     votes = Counter(k for run_keys in runs for k in run_keys)
     survivors: list[Finding] = []
     for k, n in votes.items():
-        if n >= threshold:
+        if n >= eff_threshold:
             f = by_key[k]
             f.votes = n
             survivors.append(f)
@@ -468,6 +763,17 @@ def _single_run(chunk: Chunk, ctx: ContextPackage, code: str, cfg) -> list[Findi
     # the legacy prompt + model verbatim.
     global _TAINT_MODEL_WARNED
     model = cfg.models.deepdive
+    # cache_prefix carries only what is genuinely shared across calls: the
+    # scan-scoped context block, plus — for a chunk sharing a shard with
+    # other lenses — the shard's SOURCE CODE. It NEVER carries the per-chunk
+    # CVE block. The confirm/refute (taint) prompt below builds its own
+    # complete text and is left unmarked — it carries NO trust context at all
+    # (the shared block was dropped from this branch in an earlier refactor;
+    # `_trust_context_block` says so too), so the only material common to every
+    # taint call is the SYSTEM prompt plus a ~30-token TASK lead —
+    # it is a single-shot confirm/refute call, not the repeated-lens pattern
+    # this is for.
+    cache_prefix = None
     if (chunk.path_funcs
             and str(getattr(cfg.step4, "taint_prompt_mode", "discover")
                     ).lower() == "confirm_refute"):
@@ -478,26 +784,87 @@ def _single_run(chunk: Chunk, ctx: ContextPackage, code: str, cfg) -> list[Findi
                   "taint chunks now use models.deepdive.", file=sys.stderr)
     else:
         user = _build_prompt(chunk, ctx, code)
+        # Merge note: two prompt-caching designs collided here. The CONTENT
+        # kept is the richer scan-scoped block (_build_shared_context_block —
+        # CMDB app profile, compact threat model, entry-point inventory,
+        # trust rule; a strict superset of the older _trust_context_block).
+        # But it is DELIVERED via cache_prefix rather than by embedding a
+        # cache_control block in the message here, because only the backend
+        # (_build_cache_prefix_content in backends/sdk.py) knows whether the
+        # route accepts markers at all, whether the cumulative prefix clears
+        # the model's minimum cacheable size, and whether the operator's
+        # cache_markers kill switch is on. A marker hard-coded at this layer
+        # would spend one of the request's four breakpoint slots on gateways
+        # and models where it can never cache — silently, since a useless
+        # marker returns no error.
+        shared = _build_shared_context_block(ctx)
+        if chunk.shard_id:
+            # Shard-major specialist pass: the shard body is shared by every
+            # lens on this shard, so it rides in the prefix too — after the
+            # scan-constant block, keeping the scan-constant lead byte-
+            # identical across shards.
+            cache_prefix = shared + "\n\n" + _shard_source_block(code)
+        else:
+            cache_prefix = shared or None
 
+
+    tag = f"s4 {chunk.id}"
     try:
-        raw = prompt(
-            user,
-            model=model,
-            system_prompt=SYSTEM,
-            max_tokens=getattr(cfg.step4, "max_tokens", None),
-            timeout=getattr(cfg.step4, "timeout", 1800),
-            output_format="json",
-            tag=f"s4 {chunk.id}",
-        )
+        with stage_floors(tag, min_chars=_MIN_RESPONSE_CHARS,
+                          min_tokens=_MIN_RESPONSE_TOKENS):
+            raw = _deepagents.dispatch_prompt(
+                user,
+                model=model,
+                cfg=cfg,
+                cwd=ctx.repo_root,
+                graph_name="s4-deepdive",
+                system_prompt=SYSTEM,
+                max_tokens=getattr(cfg.step4, "max_tokens", None),
+                timeout=getattr(cfg.step4, "timeout", 1800),
+                output_format="json",
+                tag=tag,
+                cache_prefix=cache_prefix,
+            )
     except GuardrailBlocked as e:
         print(f"    [s4] {chunk.id}: GUARDRAIL-BLOCKED — "
               f"{str(e)[:120]}", file=sys.stderr)
         raise
 
-    data = extract_json(raw)
-    raw_findings = data.get("findings", []) if isinstance(data, dict) else data
-    if not isinstance(raw_findings, list):
-        raw_findings = []
+    try:
+        raw_findings = _findings_list(extract_json(raw))
+    except Exception as parse_err:
+        print(f"    [s4] {chunk.id}: reply failed to parse as a findings "
+              f"object, retrying repair — {redact(str(parse_err))}",
+              file=sys.stderr)
+        # recovered=True: if the repair below fails, it raises out of this
+        # run and the run/chunk handlers log their own unmarked record — so
+        # only a repair that actually succeeded leaves this as the sole trace.
+        _errlog.log("s4", chunk.id, parse_err, scope="parse", phase="repair",
+                    recovered=True)
+        # Same floors, keyed on the repair's OWN tag: one stage_floors scope
+        # cannot cover both dispatches (the backend receives a different tag
+        # here, and the mechanism is non-reentrant per key — see the primary
+        # dispatch above). A valid repair of a near-empty broken reply is
+        # just as short as the primary's minimal valid reply.
+        repair_tag = f"s4 {chunk.id} json-repair"
+        with stage_floors(repair_tag, min_chars=_MIN_RESPONSE_CHARS,
+                          min_tokens=_MIN_RESPONSE_TOKENS):
+            repaired = _deepagents.dispatch_prompt(
+                _repair_json_prompt(raw, parse_err),
+                model=model,
+                cfg=cfg,
+                cwd=ctx.repo_root,
+                graph_name="s4-deepdive",
+                system_prompt=SYSTEM,
+                max_tokens=min(int(getattr(cfg.step4, "max_tokens", 64000) or 64000), 12000),
+                timeout=getattr(cfg.step4, "timeout", 1800),
+                output_format="json",
+                tag=repair_tag,
+            )
+        # A repaired reply that still carries no well-formed findings list
+        # raises out of this run, exactly like a repaired reply that still
+        # fails to parse — the run/chunk handlers record the coverage loss.
+        raw_findings = _findings_list(extract_json(repaired))
 
     findings: list[Finding] = []
     for item in raw_findings:
@@ -524,17 +891,98 @@ def _single_run(chunk: Chunk, ctx: ContextPackage, code: str, cfg) -> list[Findi
 
     cap = getattr(cfg.step4, "max_findings_per_run", None)
     if cap and len(findings) > cap:
+        # The clip keeps the cap highest-confidence findings (stable sort, so
+        # equal-confidence ties stay in emission order). Everything past the
+        # cap is real model output being discarded — count it so the recall
+        # loss reaches the report's Pipeline Diagnostics instead of vanishing.
         findings.sort(key=lambda f: f.confidence, reverse=True)
-        print(f"    [s4] {chunk.id}: capping {len(findings)} → {cap} by confidence",
-              file=sys.stderr)
+        dropped = len(findings) - cap
+        COUNTERS.bump("s4_findings_truncated", dropped)
+        print(f"    [s4] {chunk.id}: capping {len(findings)} → {cap} by confidence "
+              f"({dropped} dropped)", file=sys.stderr)
         findings = findings[:cap]
     return findings
+
+
+# Max sizes for the scan-scoped shared prefix (Block 1 of the s4 user message).
+# Must produce >1 024 tokens so the Anthropic API caches it; these limits
+# comfortably exceed that threshold even for small repos.
+_SHARED_CTX_MAX_SYSTEM_CHARS = 4000   # threat-model system_context
+_SHARED_CTX_MAX_THREATS      = 25
+_SHARED_CTX_MAX_BOUNDARIES   = 15
+_SHARED_CTX_MAX_ASSETS       = 10
+_SHARED_CTX_MAX_EPS          = 60    # entry points included in inventory
+
+
+def _build_shared_context_block(ctx: ContextPackage) -> str:
+    """Build the scan-scoped context prefix that is IDENTICAL for every chunk.
+
+    Placed as the FIRST content block in the s4 user message and marked with
+    ``cache_control: ephemeral``.  After the first API call the Anthropic
+    backend can cache-read this block instead of billing it as fresh input
+    tokens — targeting ~10 % of fresh-token cost for subsequent chunks.
+
+    Content that is constant for the whole scan (same ContextPackage for all
+    295 chunks):
+      • CMDB application profile
+      • Threat model (full system context, ranked threats, trust boundaries)
+      • Entry-point inventory (sorted deterministically)
+      • Trust rule reminder (attacker-model boundary)
+
+    The block is always non-empty: the trust rule alone is present even when
+    no CMDB profile or threat model was produced.
+    """
+    parts: list[str] = []
+
+    if ctx.app_profile:
+        parts.append(ctx.app_profile.to_prompt_block())
+
+    if ctx.threat_model:
+        parts.append(ctx.threat_model.to_compact_prompt_block(
+            max_context_chars=_SHARED_CTX_MAX_SYSTEM_CHARS,
+            max_assets=_SHARED_CTX_MAX_ASSETS,
+            max_boundaries=_SHARED_CTX_MAX_BOUNDARIES,
+            max_threats=_SHARED_CTX_MAX_THREATS,
+        ))
+
+    # Sorted by (file, function) for byte-identical output on every call.
+    if ctx.entry_points:
+        eps = sorted(ctx.entry_points,
+                     key=lambda e: (e.file, e.function))[:_SHARED_CTX_MAX_EPS]
+        ep_lines = [
+            f"ENTRY POINT INVENTORY ({len(eps)}/{len(ctx.entry_points)} total):"
+        ]
+        for ep in eps:
+            auth_tag = "[unauth]" if ep.reachable_from_unauth else "[auth]"
+            ep_lines.append(f"  {auth_tag} [{ep.kind}] {ep.file}::{ep.function}")
+        if len(ctx.entry_points) > _SHARED_CTX_MAX_EPS:
+            ep_lines.append(
+                f"  …({len(ctx.entry_points) - _SHARED_CTX_MAX_EPS} more omitted)"
+            )
+        parts.append("\n".join(ep_lines))
+
+    parts.append(
+        "TRUST RULE: Operator argv/env on the operator's OWN host is TRUSTED.\n"
+        "CI job parameters, scheduler args, shared config/CSV/test-data files "
+        "editable by other principals, and framework-overridable variables ARE "
+        "attack surface even on an internal app — report those (typically LOW). "
+        "See OUT-OF-SCOPE rule A."
+    )
+
+    return "\n\n".join(p for p in parts if p)
 
 
 def _trust_context_block(ctx: ContextPackage) -> str:
     """Compact exposure/trust-boundary summary so the researcher can apply
     OUT-OF-SCOPE rule A (NO REAL ATTACKER) itself instead of emitting FPs the
-    verifier must drop."""
+    verifier must drop.
+
+    No longer wired into _single_run — the cache prefix now carries the
+    richer _build_shared_context_block, which subsumes every fact rendered
+    here (exposure, data sensitivity, untrusted entry points, trust rule).
+    Kept because tests/test_s4_prompt_order.py measures the cache reorder
+    against this block as its baseline and tests/test_s2_threatmodel.py
+    pins the s2 docstring contract that names it."""
     ap = ctx.app_profile
     tm = ctx.threat_model
     if not ap and not tm:
@@ -563,7 +1011,21 @@ def _trust_context_block(ctx: ContextPackage) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _shard_source_block(code: str) -> str:
+    """The shard's SOURCE CODE, rendered once so it can be handed to the
+    caller as the shared lead of the cache prefix — every lens sharing this
+    shard sees the exact same bytes here."""
+    return f"SOURCE CODE:\n{code}\n\n"
+
+
 def _build_prompt(chunk: Chunk, ctx: ContextPackage, code: str) -> str:
+    """Build the volatile remainder of an s4 prompt — everything that is
+    NOT the scan-constant trust context, and, for a chunk sharing a shard
+    with other lenses, NOT the shard's SOURCE CODE either. Both of those are
+    supplied by the caller as ``cache_prefix`` (see ``_single_run``) so the
+    same bytes are never rendered here AND handed to the model a second time
+    through the cache-prefix channel.
+    """
     cve_block = ""
     if chunk.related_cves:
         relevant = [c for c in ctx.known_cves if c.id in chunk.related_cves]
@@ -571,17 +1033,124 @@ def _build_prompt(chunk: Chunk, ctx: ContextPackage, code: str) -> str:
             f"  - {c.id}: {c.summary}" for c in relevant
         ) + "\n"
 
-    return f"""RESEARCH LENS:
-{build_research_lens(chunk, code)}
+    lens = build_research_lens(chunk, code)
+    focus = ", ".join(chunk.focus_entry_points) or "(none)"
+
+    if chunk.shard_id:
+        # Specialist pass, shard-major: every lens sharing this shard_id
+        # sees byte-identical SOURCE CODE (supplied via cache_prefix, ahead
+        # of this text), so it is deliberately absent here.
+        #
+        # This looks inconsistent with the risk-chunk branch below, where
+        # SOURCE CODE stays LAST — but it is the same rule, applied to a
+        # different axis of variation. For a risk chunk the hypothesis is
+        # the high-value framing and the code is unique to that one chunk,
+        # so the most-static-content-first ordering puts SOURCE CODE last.
+        # For a specialist chunk the code is what four lenses share and the
+        # lens framing is the ONLY thing that differs between them, so the
+        # same ordering principle now puts the lens text last — which also
+        # happens to land it immediately before the closing imperative, the
+        # highest-compliance position in a prompt, so the framing is not
+        # weakened by moving later.
+        return f"""RESEARCH LENS:
+{lens}
 
 CHUNK: {chunk.id}  SIZE: {chunk.size.value}
 HYPOTHESIS: {chunk.hypothesis}
-FOCUS ENTRY POINTS: {", ".join(chunk.focus_entry_points) or "(none)"}
-{_trust_context_block(ctx)}{cve_block}
+FOCUS ENTRY POINTS: {focus}
+{cve_block}
+Analyze this code and respond with ONLY the JSON findings object."""
+
+    return f"""RESEARCH LENS:
+{lens}
+
+CHUNK: {chunk.id}  SIZE: {chunk.size.value}
+HYPOTHESIS: {chunk.hypothesis}
+FOCUS ENTRY POINTS: {focus}
+{cve_block}
 SOURCE CODE:
 {code}
 
 Analyze this code and respond with ONLY the JSON findings object."""
+
+
+def _findings_list(data: dict | list) -> list:
+    """Return the findings list *data* carries, or raise ``ValueError``.
+
+    ``extract_json`` guarantees only "some valid JSON", and this stage used to
+    feed that straight into ``data.get("findings", [])`` with an isinstance
+    coercion — so ``{"findings": null}``, a misspelled key such as
+    ``{"findigns": []}``, or any other conforming-looking-but-wrong object
+    yielded ZERO findings silently, indistinguishable from a clean chunk. The
+    150-char default response floor caught those shapes by accident (they are
+    all shorter than 150 chars); with the floors lowered to admit the
+    legitimate empty ``{"findings": []}``, this check carries that detection
+    deliberately.
+
+    Raising keeps the handling identical to a JSON parse failure: from the
+    primary reply it triggers the single repair retry, and from the repaired
+    reply it propagates so the run/chunk handlers record the failure. A bare
+    top-level JSON array is still accepted as the findings list itself, as
+    before — ``extract_json`` can legitimately return one.
+    """
+    if isinstance(data, list):
+        # A NON-EMPTY bare array is the documented tolerance. An EMPTY one is
+        # not: the schema demands an object, so `[]` is off-schema by exactly
+        # the standard that makes `{}` off-schema — and accepting it reproduces
+        # the silent zero-finding chunk this function exists to refuse. Fall
+        # through to the raise so it takes the same repair path.
+        if data:
+            return data
+        findings = None
+    else:
+        findings = data.get("findings")
+    if isinstance(findings, list):
+        return findings
+    # Model-controlled content: a reply can echo a secret it read from the repo
+    # AS an object key, and this message is printed to stderr (operator console,
+    # CI log) before the redacted errlog copy is written. Redact and length-cap
+    # each key here so the visible stream is never less safe than the artifact.
+    keys = ", ".join(
+        repr(redact(str(k))[:60]) for k in list(data)[:8]
+    ) if isinstance(data, dict) and list(data) else "(none)"
+    raise ValueError(
+        f"reply parsed as JSON but carries no well-formed 'findings' list "
+        f"(top-level keys: {keys}) — refusing to treat it as zero findings"
+    )
+
+
+def _repair_json_prompt(raw: str, err: Exception) -> str:
+    """Ask for a repair that matches the actual failure.
+
+    Two different failures reach here and they need opposite instructions. A
+    JSONDecodeError means the text is not valid JSON — fix the syntax. A
+    ValueError from :func:`_findings_list` means the text parsed perfectly and
+    the SHAPE is wrong, so "fix the JSON syntax only" tells the model to correct
+    something already correct; it legitimately returns the same object, the
+    shape check raises again, and the chunk fails after paying twice for the
+    same (uncached, up to 64k-token) reply. Branch on the failure kind.
+    """
+    if isinstance(err, ValueError) and not isinstance(err, json.JSONDecodeError):
+        task = ("The previous s4 response was VALID JSON but the wrong shape: it "
+                "carried no usable `findings` list.\n"
+                "Return ONLY a JSON object of the form {\"findings\": [...]}, "
+                "preserving every finding the response already describes. If it "
+                "genuinely found nothing, return exactly {\"findings\": []}. Do "
+                "not rename the key and do not use null for the list.")
+    else:
+        task = ("The previous s4 response was intended to be JSON but failed to "
+                "parse.\nFix the JSON syntax only and return ONLY a valid JSON "
+                "object that preserves the same findings content as much as "
+                "possible.")
+    return f"""REPAIR TASK:
+{task}
+
+FAILURE:
+{type(err).__name__}: {err}
+
+PREVIOUS RESPONSE:
+{raw}
+"""
 
 
 def _norm_rel_path(path: str) -> str:
@@ -807,8 +1376,8 @@ def _compact_taint_evidence_block(chunk: Chunk, ctx: ContextPackage) -> str:
     if (getattr(getattr(sink_edge, "dst", None), "symbol", "") in response_sink_patterns or
         _short_symbol(getattr(getattr(sink_edge, "dst", None), "symbol", "")) in response_sink_patterns):
         annotation_lines.append(
-            f"  NOTE: Output flows to response object. Risk: XSS if data not escaped,"
-            f" or injection if response type is HTML/XML/JSON."
+            "  NOTE: Output flows to response object. Risk: XSS if data not escaped,"
+            " or injection if response type is HTML/XML/JSON."
         )
     annotation_block = "".join(line + "\n" for line in annotation_lines)
 
@@ -854,7 +1423,7 @@ CANDIDATE PATH
 The SOURCE CODE below contains ONLY the functions on this path (plus a few
 context lines and out-of-chunk neighbor excerpts). Line numbers are real file
 positions — cite them exactly.
-{_trust_context_block(ctx)}
+
 DECISION RULES
   • CONFIRMED  — attacker-controlled data from the source reaches the sink
     without an effective sanitiser/validator/allow-list on the path. Emit
@@ -883,9 +1452,7 @@ Respond with ONLY the JSON object (`findings` array, optional
 `refuted_reason`)."""
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # Code loading (same as SDK version — CLI single-shot needs code in the prompt)
-# ─────────────────────────────────────────────────────────────────────────────
 
 # Mask them (keep BIN prefix + length so the researcher can still flag "test PAN in
 # source" findings) before the code leaves the process.
@@ -941,7 +1508,18 @@ def _redact_source(text: str, rel: str) -> str:
     JWTs and Luhn/IIN-valid cards the prefix mask doesn't cover. Both preserve
     line structure (no newlines added/removed) so finding line numbers stay
     accurate. redact_counts() is used (not redact()) because s4 runs chunks
-    concurrently and must not race on the shared count side-channel."""
+    concurrently and must not race on the shared count side-channel.
+
+    This is also the single choke point where every s4 loader turns file
+    bytes into prompt text, so the shared binary/data-URI guard runs here
+    first: a binary file (null bytes / replacement-char mojibake) collapses
+    to a visible one-line elision marker — its "line numbers" were never
+    meaningful — and long base64 data-URI payloads are elided IN PLACE with
+    no newline added or removed, so real text keeps its line numbers. A
+    gateway was observed rejecting whole s4 requests over an embedded
+    data:image URI in an otherwise-text template; eliding first also keeps
+    the redactors off multi-hundred-KB blobs."""
+    text = sanitize_packed_text(text, rel)
     # Count only runs actually masked: _mask_pan now returns non-card runs
     # unchanged, so subn's match count would over-report. nonlocal closure keeps
     # the tally local to this call (no cross-chunk race).
@@ -1260,12 +1838,10 @@ def _count_lines(p: Path) -> int:
         return 0
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # Neighbor context: callers/callees that live OUTSIDE this chunk. Gives the
 # researcher enough upstream/downstream visibility to rule out FPs ("input is
 # already validated in the caller") and confirm TPs ("callee passes it to
 # Runtime.exec") without paying for the whole other chunk.
-# ─────────────────────────────────────────────────────────────────────────────
 
 def _neighbor_context(chunk: Chunk, ctx: ContextPackage, repo_root: Path,
                       cfg) -> str:

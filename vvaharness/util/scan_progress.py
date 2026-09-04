@@ -18,7 +18,7 @@ vvaharness.util.scan_progress — per-file scan observability.
 Controlled by ``scan_progress.enabled`` in the active config profile (the
 built-in scalar default is false; shipped profiles choose explicitly). When
 enabled, the pipeline emits structured ``[progress]`` lines to stderr for
-stage milestones across S0-S9 plus these detailed events:
+stage milestones across S0-S11 plus these detailed events:
 
   1. ``discovered``  — after s1 walks the repo and builds the file inventory
   2. ``queued``      — after s3 assigns files to chunks (which files will be
@@ -55,6 +55,10 @@ Design notes:
                             a chunk has findings or a non-clean outcome.
     ``verbose``           — every file listed on its own line for all events.
     ``summary_only``      — only the final S4 summary block is emitted.
+    ``stage_only``        — only stage start/done lines are emitted.
+    ``llm_debug``         — verbose stage/chunk events plus raw prompt payload
+                            traces (`system_prompt` + `user_prompt`) for each
+                            backend model dispatch.
 """
 from __future__ import annotations
 
@@ -65,10 +69,30 @@ import time
 from dataclasses import dataclass, field
 from typing import Literal
 
+Style = Literal["compact", "verbose", "summary_only", "stage_only", "llm_debug"]
 
-# ── public API ────────────────────────────────────────────────────────────────
+_STAGE_ORDER = ("s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7",
+                "s8", "s9", "s10")
 
-Style = Literal["compact", "verbose", "summary_only"]
+
+_ACTIVE_TRACKER: "ScanProgress | None" = None
+
+
+def set_active_tracker(tracker: "ScanProgress | None") -> None:
+    """Register the process-wide active tracker for backend-level hooks."""
+    global _ACTIVE_TRACKER
+    _ACTIVE_TRACKER = tracker
+
+
+def get_active_tracker() -> "ScanProgress | None":
+    """Return the active per-scan tracker, if one is registered."""
+    return _ACTIVE_TRACKER
+
+
+def is_stage_only() -> bool:
+    """Return whether the active scan requests minimum stage-only output."""
+    tracker = get_active_tracker()
+    return bool(tracker and tracker.enabled and tracker.style == "stage_only")
 
 
 @dataclass
@@ -115,6 +139,9 @@ class ScanProgress:
         self.enabled = enabled
         self.style = style
         self.repo_name = repo_name
+        self._llm_max_chars = int(
+            os.environ.get("VVAHARNESS_SCAN_PROGRESS_LLM_MAX_CHARS", "12000")
+        )
         self._lock = threading.Lock()
         self._total_files: int = 0
         self._chunks: dict[str, ChunkProgress] = {}  # chunk_id -> ChunkProgress
@@ -123,7 +150,6 @@ class ScanProgress:
         self._n_scanned: int = 0
         self._start: float = time.monotonic()
 
-    # ── factory ───────────────────────────────────────────────────────────────
 
     @classmethod
     def from_cfg(cls, cfg, repo_name: str = "") -> "ScanProgress":
@@ -136,26 +162,31 @@ class ScanProgress:
         if env_enabled in ("1", "true", "yes"):
             enabled = True
         style: Style = str(getattr(sp, "style", "compact")) if sp else "compact"
-        if style not in ("compact", "verbose", "summary_only"):
+        if style not in ("compact", "verbose", "summary_only", "stage_only", "llm_debug"):
             style = "compact"
         return cls(enabled=enabled, style=style, repo_name=repo_name)
 
-    # ── stage hooks ───────────────────────────────────────────────────────────
 
     def stage_started(self, stage_id: str, label: str = "") -> None:
-        """Emit stage-level start progress (S0-S9)."""
+        """Emit stage-level start progress (S0-S11)."""
         if not self.enabled:
             return
         with self._lock:
-            self._stages[stage_id] = {"state": "started", "start": time.monotonic()}
+            self._stages[stage_id] = {
+                "state": "started", "start": time.monotonic(), "label": label,
+            }
             if self.style == "summary_only":
                 return
             extra = f"  {label}" if label else ""
-            self._emit(f"[progress] stage-start {stage_id:<4}{extra}")
+            if self.style == "stage_only":
+                self._emit(f"[progress] ▶ [{self._stage_number(stage_id)}] "
+                           f"{stage_id.upper()} {label or stage_id}")
+            else:
+                self._emit(f"[progress] stage-start {stage_id:<4}{extra}")
 
     def stage_done(self, stage_id: str, *, outcome: str = "completed",
                    detail: str = "") -> None:
-        """Emit stage-level completion progress (S0-S9)."""
+        """Emit stage-level completion progress (S0-S11)."""
         if not self.enabled:
             return
         with self._lock:
@@ -165,6 +196,12 @@ class ScanProgress:
             rec["elapsed"] = elapsed
             self._stages[stage_id] = rec
             if self.style == "summary_only":
+                return
+            if self.style == "stage_only":
+                self._emit(f"[progress] ✓ [{self._stage_number(stage_id)}] "
+                           f"{stage_id.upper()} {rec.get('label') or stage_id} "
+                           f"({elapsed:.1f}s)")
+                self._emit("")
                 return
             msg = f"[progress] stage-done  {stage_id:<4} outcome={outcome}  {elapsed:.1f}s"
             if detail:
@@ -176,7 +213,7 @@ class ScanProgress:
         if not self.enabled or not detail:
             return
         with self._lock:
-            if self.style == "summary_only":
+            if self.style in ("summary_only", "stage_only"):
                 return
             self._emit(f"[progress] stage-note  {stage_id:<4} {detail}")
 
@@ -186,7 +223,7 @@ class ScanProgress:
             return
         with self._lock:
             self._total_files = len(all_files)
-            if self.style == "summary_only":
+            if self.style in ("summary_only", "stage_only"):
                 return
             label = f"  (repo: {self.repo_name})" if self.repo_name else ""
             self._emit(
@@ -212,14 +249,14 @@ class ScanProgress:
         )
         with self._lock:
             self._chunks[chunk.id] = cp
-            if self.style == "summary_only":
+            if self.style in ("summary_only", "stage_only"):
                 return
             file_count = len(cp.files)
             self._emit(
                 f"[progress] queued      {chunk.id:<16} "
                 f"(rank={cp.rank}, lens={lens}, {file_count} file{'s' if file_count != 1 else ''})"
             )
-            if self.style == "verbose":
+            if self.style in ("verbose", "llm_debug"):
                 for f in cp.files:
                     self._emit(f"           →  {f}")
 
@@ -243,7 +280,7 @@ class ScanProgress:
                 f"[{file_count} file{'s' if file_count != 1 else ''}]  "
                 f"({n_done + self._n_scanning} / {n_total} chunks)"
             )
-            if self.style == "verbose":
+            if self.style in ("verbose", "llm_debug"):
                 for f in (getattr(chunk, "files", []) or []):
                     self._emit(f"           ▶  {f}")
 
@@ -272,7 +309,7 @@ class ScanProgress:
             files = getattr(chunk, "files", []) or []
             # verbose: always list files; compact: list files only when there
             # is something notable (findings or non-clean outcome)
-            show_files = self.style == "verbose" or (
+            show_files = self.style in ("verbose", "llm_debug") or (
                 self.style == "compact" and (n_findings > 0 or outcome != "completed")
             )
             if show_files:
@@ -280,9 +317,8 @@ class ScanProgress:
                     self._emit(f"           {icon}  {f}")
 
     def print_summary(self) -> None:
-        """Call once after all s4 chunks complete.  Always emits when enabled,
-        regardless of style, so the operator always gets a final count."""
-        if not self.enabled:
+        """Call once after all s4 chunks complete."""
+        if not self.enabled or self.style == "stage_only":
             return
         with self._lock:
             total = len(self._chunks)
@@ -310,7 +346,57 @@ class ScanProgress:
                     f"(see error log)"
                 )
 
+    def llm_payload(self, *, phase: str, backend: str, model_id: str,
+                    tag: str = "", user_prompt: str = "",
+                    system_prompt: str = "") -> None:
+        """Emit the exact prompt payload stream for LLM dispatch debugging.
+
+        This is intentionally style-gated because payloads can be large.
+        """
+        if not self.enabled or self.style != "llm_debug":
+            return
+        with self._lock:
+            tag_note = f" tag={tag}" if tag else ""
+            self._emit(
+                f"[progress] llm-call    phase={phase} backend={backend}"
+                f" model={model_id}{tag_note}"
+            )
+            if system_prompt:
+                self._emit_prompt_block("system", system_prompt)
+            self._emit_prompt_block("user", user_prompt)
+
+    def _emit_prompt_block(self, label: str, text: str) -> None:
+        payload = text or ""
+        try:
+            from vvaharness.report.redact import redact
+
+            payload = redact(payload)
+        except Exception:
+            # Progress logging must never fail a scan.
+            pass
+        total = len(payload)
+        shown = payload[:self._llm_max_chars]
+        self._emit(
+            f"[progress] llm-{label}-prompt chars={total}"
+            f" shown={len(shown)}"
+        )
+        for ln in shown.splitlines() or [""]:
+            self._emit(f"           | {ln}")
+        if total > len(shown):
+            self._emit(
+                f"           | ... truncated {total - len(shown)} chars"
+            )
+        self._emit(f"[progress] llm-{label}-end")
+
     # ── internal ──────────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _stage_number(stage_id: str) -> str:
+        try:
+            index = _STAGE_ORDER.index(stage_id) + 1
+        except ValueError:
+            return f"?/{len(_STAGE_ORDER)}"
+        return f"{index}/{len(_STAGE_ORDER)}"
 
     @staticmethod
     def _emit(line: str) -> None:

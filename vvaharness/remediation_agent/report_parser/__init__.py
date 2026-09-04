@@ -12,37 +12,31 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""remediation_agent.report_parser — locate and parse the Markdown reports a scan produced.
-
-`scan` writes its artefacts to ``<repo>/security-scan/`` (see
-``orchestrator.scan.scan_repo``). This package mirrors that convention so
-``remediate`` reads exactly what ``scan`` wrote. Split into focused modules,
-re-exported here so callers keep using
-``from vvaharness.remediation_agent.report_parser import …`` unchanged:
-
-  - :mod:`vvaharness.remediation_agent.report_parser.finding` — the ``Finding`` dataclass
-  - :mod:`vvaharness.remediation_agent.report_parser.locate`  — folder names + report discovery
-  - :mod:`vvaharness.remediation_agent.report_parser.parse`   — header parsing + done-marker
-  - :mod:`vvaharness.remediation_agent.report_parser.fields`  — rich per-finding field extraction
-"""
+"""remediation_agent.report_parser — locate and parse the Markdown reports a scan produced."""
 from __future__ import annotations
 
+from vvaharness.remediation_agent.report_parser.fields import (  # noqa: F401
+    parse_finding_fields,
+    to_scan_finding,
+)
 from vvaharness.remediation_agent.report_parser.finding import Finding  # noqa: F401
 from vvaharness.remediation_agent.report_parser.locate import (  # noqa: F401
-    SCAN_DIR_NAME, REMEDIATION_DIR_NAME, REPORT_GLOB,
-    find_scan_dir, latest_report)
+    REMEDIATION_DIR_NAME,
+    REPORT_GLOB,
+    SCAN_DIR_NAME,
+    find_scan_dir,
+    latest_report,
+)
 from vvaharness.remediation_agent.report_parser.parse import (  # noqa: F401
-    DONE_MARKER, parse_findings, mark_done)
-from vvaharness.remediation_agent.report_parser.fields import (  # noqa: F401
-    parse_finding_fields)
-from vvaharness.remediation_agent.report_parser.ids import (  # noqa: F401
-    cvss_score_only, finding_id)
-
+    DONE_MARKER,
+    mark_done,
+    parse_findings,
+)
 
 __all__ = [
     "Finding",
     "SCAN_DIR_NAME", "REMEDIATION_DIR_NAME", "REPORT_GLOB",
     "find_scan_dir", "latest_report",
     "DONE_MARKER", "parse_findings", "mark_done",
-    "parse_finding_fields", "cvss_score_only", "finding_id",
+    "parse_finding_fields", "to_scan_finding",
 ]

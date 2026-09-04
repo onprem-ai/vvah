@@ -14,18 +14,15 @@
 
 """Assemble the validation-specific values injected into the shared harness.
 
-The shared harness (:mod:`vvaharness.backends.harness`) is domain-neutral; the
-launcher supplies validation's semantics through option fields. This module is
-the single place those values live: the read-only tool policy and write gate,
-the ``ValidationOutput`` structured-output model, the fact-tool builder and its
-tool names, and the skill package root.
+The shared harness is domain-neutral; this is the single place validation's semantics live —
+tool policy, write gate, structured-output model, fact-tool builder, and skill package root.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
 
-from vvaharness.backends.harness.contract.permissions import PermissionsPolicy
+from vvaharness.backends.harness import PermissionsPolicy
 from vvaharness.validation.constants.policy import (
     DEFAULT_ALLOWED_OUTPUT_FILES,
     VALIDATION_POLICY,
@@ -41,13 +38,10 @@ VALIDATION_GRAPH_NAME = "validation"
 def validation_skill_root(workspace: Path) -> Path:
     """Return the skill-package root for validation agents, inside *workspace*.
 
-    The injected copy, not the packaged source: harness backends resolve skill
-    paths relative to the session cwd (the workspace), so a path into the
-    installed package is unreachable. ``inject_claude_config`` copies the
-    packaged ``skills/`` here before the session starts.
+    The injected copy, not the packaged source: harness backends resolve skill paths
+    relative to the session cwd, so ``inject_claude_config`` copies ``skills/`` here first.
     """
-    # Imported lazily: the session package pulls in the launcher, which imports
-    # this module — a module-level import here would be circular.
+    # Imported lazily: the session package pulls in the launcher, which imports this module.
     from vvaharness.validation.constants.artifacts import CLAUDE_DIRNAME
 
     return workspace / CLAUDE_DIRNAME / "skills"

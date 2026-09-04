@@ -21,40 +21,43 @@ at install time (`pipx install .` / `pip install .`) and are **not** vendored
 or redistributed as part of this repository. This inventory is provided for
 transparency and compliance review.
 
-**Source:** = SPDX exports of this scan
-is dated 2026-08-03. The table below lists
-the project's direct runtime dependencies with the version constraints
-declared in `pyproject.toml` and the licenses reported by the scan. Transitive
-packages are resolved and installed from PyPI at install time (not vendored);
-the SBOM is the system of record for the full transitive closure.
+**Source:** the CycloneDX 1.6 SBOM generated on
+2026-09-03 against a resolved install of this project. That
+snapshot contains **78** third-party packages: the 18 direct runtime
+dependencies declared in `pyproject.toml`, plus 60 packages resolved
+transitively. The table below lists the direct dependencies with the
+constraints declared in `pyproject.toml` and the licence each package declares
+in that snapshot.
 
 ### Direct runtime dependencies
 
 | Package | Version | License |
 |---|---|---|
-| pydantic | >=2.13.4 | MIT |
-| pydantic-settings | >=2.14.1 | MIT |
-| PyYAML | >=6.0.3 | MIT |
-| anthropic | >=0.107.0 | MIT |
-| openai | >=2.41.0 | Apache-2.0 |
-| httpx | >=0.28.1 | BSD-3-Clause |
-| urllib3 | >=2.7.0 | MIT |
-| python-dotenv | >=1.2.2 | BSD-3-Clause |
-| typing_extensions | >=4.0 | PSF-2.0 |
-| claude-agent-sdk | >=0.2.87 | MIT |
-| deepagents | >=0.6.8,<0.7 | MIT |
-| langchain | >=0.3.0 | MIT |
-| langchain-anthropic | >=0.3.0 | MIT |
-| langchain-openai | >=0.3.0 | MIT |
-| langgraph | >=0.3.0 | MIT |
+| pydantic | >=2.13.5,<3 | MIT |
+| pydantic-settings | >=2.15.0,<3 | MIT |
+| PyYAML | >=6.0.3,<7 | MIT |
+| anthropic | >=0.125.0,<1.0 | MIT |
+| openai | >=3.7.0,<4 | Apache-2.0 |
+| httpx | >=0.28.1,<1 | BSD-3-Clause |
+| httpx2 | >=2.12.0,<3 | BSD-3-Clause |
+| urllib3 | >=2.7.0,<3 | MIT |
+| python-dotenv | >=1.2.3,<2 | BSD-3-Clause |
+| typing_extensions | >=4.16.0,<5 | PSF-2.0 |
+| claude-agent-sdk | >=0.2.151,<0.3 | MIT |
 | tree-sitter | >=0.26.0,<0.27 | MIT |
-| tree-sitter-language-pack | >=1.14.0,<2 | MIT |
+| tree-sitter-language-pack | >=1.16.1,<2 | MIT |
+| deepagents | >=0.7.13,<0.8 | MIT |
+| langchain | >=1.3.18,<2 | MIT |
+| langchain-anthropic | >=1.7.0,<2 | MIT |
+| langchain-openai | >=1.6.0,<2 | MIT |
+| langgraph | >=1.2.11,<2 | MIT |
 
-Transitive dependencies pulled in from PyPI (e.g. `anyio`, `annotated-types`,
-`h11`, `httpcore`, `idna`, `sniffio`, `distro`, `jiter`, `pydantic-core`,
-`packaging`) are permissive — MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause,
-CNRI-Python, MIT-0, or PSF-2.0 — except `certifi` and `tqdm`, which are
-MPL-2.0 (weak-copyleft at the file level). The SBOM closure contains **no**
-reciprocal or strong-copyleft licenses (no GPL / LGPL / AGPL / EPL), so nothing
-imposes copyleft obligations on first-party source and all are compatible with
-an Apache-2.0 outbound license.
+The remaining 60 packages in the closure are pulled in transitively from PyPI
+(e.g. `anyio`, `annotated-types`, `h11`, `httpcore`, `idna`, `sniffio`,
+`distro`, `pydantic-core`, `packaging`, `requests`, `starlette`, and
+`websockets`) and are permissive — MIT, MIT-0, BSD, BSD-2-Clause,
+BSD-3-Clause, Apache-2.0, PSF-2.0 or CNRI-Python — except `certifi` and
+`orjson`, which include MPL-2.0 terms (weak-copyleft at the file level). The
+closure contains **no** reciprocal or strong-copyleft licences (no GPL / LGPL
+/ AGPL / EPL), so nothing imposes copyleft obligations on first-party source
+and all of it is compatible with an Apache-2.0 outbound licence.

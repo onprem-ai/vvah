@@ -16,18 +16,17 @@
 Phase-4 tests: function-slice loader + confirm/refute prompt dispatch in s4.
 """
 from __future__ import annotations
+
 from types import SimpleNamespace
 
 import pytest
 
+from vvaharness.backends.llm import registry
 from vvaharness.models import Chunk, ChunkSize, ContextPackage
 from vvaharness.pipeline.stages import s4_deepdive as s4
 from vvaharness.pipeline.stages.s1_preprocess import q_join
 
-
-# ─────────────────────────────────────────────────────────────────────────────
 # fixtures
-# ─────────────────────────────────────────────────────────────────────────────
 
 SVC = "\n".join(f"# pad {i}" for i in range(1, 21)) + """
 def process(q):
@@ -101,7 +100,7 @@ def _cfg(slice_mode="function", prompt_mode="confirm_refute", taint_runs=1):
             line_bucket=10, runs=4, vote_threshold=3, specialist_runs=1,
             max_tokens=64000, timeout=1800,
         ),
-        models=SimpleNamespace(deepdive={"id": "claude-sonnet-4-6", "via": "cli"}),
+        models=SimpleNamespace(deepdive=SimpleNamespace(id="claude-sonnet-4-6", via="cli")),
     )
 
 
@@ -111,7 +110,6 @@ def _cfg_s4_slice(step4_mode=None, step3_mode="file"):
         step4=SimpleNamespace(
             taint_chunk_slice=step4_mode,
             frontier_max_funcs_per_file=24,
-            frontier_fallback_head_lines=40,
             neighbor_context_lines=0,
             neighbor_context_max=0,
             line_bucket=10,
@@ -123,13 +121,11 @@ def _cfg_s4_slice(step4_mode=None, step3_mode="file"):
             taint_prompt_mode="discover",
             taint_runs=1,
         ),
-        models=SimpleNamespace(deepdive={"id": "claude-sonnet-4-6", "via": "cli"}),
+        models=SimpleNamespace(deepdive=SimpleNamespace(id="claude-sonnet-4-6", via="cli")),
     )
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # _merge_ranges
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_merge_ranges_overlap_and_gap():
     assert s4._merge_ranges([(1, 5), (3, 8), (20, 22)], gap=0) \
@@ -139,9 +135,7 @@ def test_merge_ranges_overlap_and_gap():
     assert s4._merge_ranges([(10, 12), (1, 3)], gap=0) == [(1, 3), (10, 12)]
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # _load_taint_slice
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_taint_slice_ships_only_path_functions(repo, ctx, taint_chunk):
     out = s4._load_taint_slice(taint_chunk, ctx, repo, pad=2)
@@ -174,9 +168,7 @@ def test_taint_slice_empty_when_no_spans_at_all(repo, ctx, taint_chunk):
     assert s4._load_taint_slice(taint_chunk, ctx, repo) == ""
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # F32: per-file / per-node whole-file fallback (coverage-first)
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_graph_slice_ships_ungraphed_file_whole_in_mixed_chunk(repo, ctx):
     # ctrl.py resolves a span; svc.py's span is removed so the call graph knows
@@ -234,9 +226,7 @@ def test_taint_slice_degrades_hop_to_whole_file_when_no_span_or_anchor(
     assert "=== dao.py [lines" in out
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # _load_chunk_code dispatch
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_load_chunk_code_slices_under_taint_profile(repo, ctx, taint_chunk):
     out = s4._load_chunk_code(taint_chunk, ctx, repo, _cfg("function"))
@@ -309,9 +299,7 @@ def test_graph_anchor_windows_prioritize_sink_line(repo, ctx):
     assert "   23|     return raw_query(s)" in text
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # confirm/refute prompt + model dispatch
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_confirm_refute_prompt_shape(ctx, taint_chunk):
     p = s4._build_confirm_refute_prompt(taint_chunk, ctx, "<CODE>")
@@ -338,6 +326,14 @@ def test_confirm_refute_prompt_no_kb_when_cwe_unknown(ctx, taint_chunk):
     assert "(infer from sink)" in p
 
 
+def _user_str(user) -> str:
+    """Flatten a prompt arg (str or list[dict]) to plain text for assertions."""
+    if isinstance(user, list):
+        return "\n\n".join(b.get("text", "") for b in user
+                             if isinstance(b, dict) and b.get("type") == "text")
+    return user
+
+
 def test_single_run_dispatches_confirm_refute_and_step_model(
         monkeypatch, ctx, taint_chunk):
     seen = {}
@@ -347,30 +343,114 @@ def test_single_run_dispatches_confirm_refute_and_step_model(
         seen["model"] = model
         return '{"findings": []}'
 
-    monkeypatch.setattr(s4, "prompt", fake_prompt)
+    monkeypatch.setattr(registry, "prompt", fake_prompt)
     s4._single_run(taint_chunk, ctx, "<CODE>", _cfg(prompt_mode="confirm_refute"))
-    assert "confirm or refute" in seen["user"].lower()
-    assert seen["model"]["id"] == "claude-sonnet-4-6"     # models.deepdive applied
+    assert "confirm or refute" in _user_str(seen["user"]).lower()
+    assert seen["model"].id == "claude-sonnet-4-6"     # models.deepdive applied
 
 
 def test_single_run_legacy_under_discover_mode(
         monkeypatch, ctx, taint_chunk):
     seen = {}
-    monkeypatch.setattr(s4, "prompt",
+    monkeypatch.setattr(registry, "prompt",
                         lambda u, *, model, **kw: (seen.update(
                             user=u, model=model) or '{"findings": []}'))
     s4._single_run(taint_chunk, ctx, "<CODE>", _cfg(prompt_mode="discover"))
-    assert "RESEARCH LENS" in seen["user"]                # legacy prompt
-    assert seen["model"]["id"] == "claude-sonnet-4-6"     # deepdive model
+    assert "RESEARCH LENS" in _user_str(seen["user"])     # legacy prompt
+    assert seen["model"].id == "claude-sonnet-4-6"     # deepdive model
 
 
 def test_single_run_non_taint_chunk_always_legacy(monkeypatch, ctx):
     seen = {}
-    monkeypatch.setattr(s4, "prompt",
+    monkeypatch.setattr(registry, "prompt",
                         lambda u, *, model, **kw: (seen.update(
                             user=u, model=model) or '{"findings": []}'))
     risk = Chunk(id="chunk-01", size=ChunkSize.SMALL, files=["svc.py"],
                  hypothesis="x")
     s4._single_run(risk, ctx, "<CODE>", _cfg(prompt_mode="confirm_refute"))
-    assert "RESEARCH LENS" in seen["user"]
-    assert seen["model"]["id"] == "claude-sonnet-4-6"
+    assert "RESEARCH LENS" in _user_str(seen["user"])
+    assert seen["model"].id == "claude-sonnet-4-6"
+
+
+def test_single_run_repairs_malformed_json_once(monkeypatch, ctx, taint_chunk):
+    seen = []
+    responses = iter([
+        '{"findings": [{"file": "a.py", "line_start": 1, "line_end": 2',
+        '{"findings": []}',
+    ])
+
+    def fake_prompt(user, *, model, **kw):
+        seen.append(user)
+        return next(responses)
+
+    monkeypatch.setattr(registry, "prompt", fake_prompt)
+    out = s4._single_run(taint_chunk, ctx, "<CODE>", _cfg(prompt_mode="discover"))
+
+    assert out == []
+    assert len(seen) == 2
+    assert "REPAIR TASK" in seen[1]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Error accounting: a parse whose repair retry succeeds is a recovered
+# transient and must not flip the stage to completed_with_errors; a chunk
+# whose every run genuinely failed still must (marker dilution).
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_repaired_parse_closes_stage_plain_completed(monkeypatch, ctx,
+                                                     taint_chunk):
+    """A parse failure whose repair retry SUCCEEDS logs only a recovered=True
+    record, so the stage closes as plain ``completed`` — the marker must not
+    fire on a healthy run."""
+    import json as _json
+
+    from vvaharness.util import errlog
+    from vvaharness.util.stage_telemetry import STAGES
+    from vvaharness.util.status import stage
+
+    responses = iter([
+        '{"findings": [{"file": "a.py", "line_start": 1, "line_end": 2',
+        '{"findings": []}',
+    ])
+    # Patch the ORIGIN, not a bound name: s4 calls _deepagents.dispatch_prompt,
+    # whose non-deepagents branch resolves registry.prompt at call time (see the
+    # stub_prompt fixture in conftest.py).
+    from vvaharness.backends.llm import registry as _llm
+    monkeypatch.setattr(_llm, "prompt", lambda u, *, model, **kw: next(responses))
+
+    with stage("Step 4 — Deep dive", stage_id="s4"):
+        out = s4._single_run(taint_chunk, ctx, "<CODE>",
+                             _cfg(prompt_mode="discover"))
+
+    assert out == []
+    assert STAGES.snapshot()["s4"]["outcome"] == "completed"
+    recs = [_json.loads(ln) for ln in
+            errlog.current_path().read_text().splitlines() if ln.strip()]
+    assert [r.get("recovered") for r in recs] == [True]  # diagnostic survives
+
+
+def test_chunk_whose_every_run_fails_still_flips_stage_marker(
+        monkeypatch, ctx, taint_chunk):
+    """A parse failure whose repair ALSO fails raises out of the run; the run
+    handler logs an UNMARKED record, so the stage closes
+    ``completed_with_errors`` — real losses keep flipping the marker."""
+    from pathlib import Path
+
+    from vvaharness.util import errlog
+    from vvaharness.util.stage_telemetry import STAGES
+    from vvaharness.util.status import stage
+
+    monkeypatch.setattr(s4, "_load_chunk_code", lambda *a, **k: "<CODE>")
+    monkeypatch.setattr(s4, "_neighbor_context", lambda *a, **k: "")
+    # Origin patch — see the note in the sibling test above.
+    from vvaharness.backends.llm import registry as _llm
+    monkeypatch.setattr(_llm, "prompt",
+                        lambda u, *, model, **kw: '{"findings": [broken')
+
+    with stage("Step 4 — Deep dive", stage_id="s4"):
+        with pytest.raises(RuntimeError, match="all 1 run"):
+            s4._deepdive_chunk(taint_chunk, ctx, Path("."),
+                               _cfg(prompt_mode="discover"), 1, 1)
+
+    assert STAGES.snapshot()["s4"]["outcome"] == "completed_with_errors"
+    assert errlog.count_for_stage("s4", include_recovered=False) >= 1

@@ -21,20 +21,27 @@ backend never imports another's dependencies.
 from __future__ import annotations
 
 import sys
-from collections.abc import Callable
+from typing import TYPE_CHECKING
 
-from vvaharness.backends.harness.base import Harness
+from vvaharness.backends.harness.harness import Harness
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 def _make_claude() -> Harness:
-    from vvaharness.backends.harness.claude.client import ClaudeHarness
+    from vvaharness.backends.harness.claude.client import (  # noqa: PLC0415 — lazy: selecting one backend must not import another's SDK
+        ClaudeHarness,
+    )
 
     return ClaudeHarness()
 
 
 def _make_deepagents() -> Harness:
     try:
-        from vvaharness.backends.harness.deepagents.client import DeepAgentHarness
+        from vvaharness.backends.harness.deepagents.client import (  # noqa: PLC0415 — lazy: deepagents is optional and needs 3.11+
+            DeepAgentHarness,
+        )
     except ImportError as exc:  # deepagents requires Python 3.11+
         msg = (
             "the deepagents backend needs the 'deepagents' package, which requires "
@@ -60,7 +67,10 @@ def get_harness(via: str | None = None) -> Harness:
         via: Backend selector string — one of ``"cli"``, ``"sdk"``, or
             ``"deepagents"``.  ``None`` (or any falsy value) defaults to the
             Claude backend (``"sdk"``); ``"cli"`` is an alias for ``"sdk"``
-            (both select the Claude backend).
+            (both select the Claude backend). Note: detection-role
+            ``via: deepagents`` dispatches via
+            ``backends.llm.deepagents.dispatch_prompt``/``dispatch_agentic``,
+            not this registry.
 
     Returns:
         A concrete ``Harness`` instance for the requested provider.

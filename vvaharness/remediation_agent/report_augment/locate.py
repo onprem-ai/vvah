@@ -15,8 +15,8 @@
 """remediation_agent.report_augment.locate — locate + copy the scan report.
 
 :func:`_locate_scan_report` finds the ``(*_report.sarif, *_report.md)`` pair to
-augment — non-tamperable when the caller passes the explicit canonical report
-(MV-06), and refusing to guess among multiple glob candidates otherwise.
+augment — non-tamperable when the caller passes the explicit canonical report,
+and refusing to guess among multiple glob candidates otherwise.
 :func:`_ensure_combined` copies that pair into ``security-remediation/`` once."""
 from __future__ import annotations
 
@@ -25,7 +25,9 @@ import shutil
 from pathlib import Path
 
 from vvaharness.remediation_agent.report_parser import (
-    REMEDIATION_DIR_NAME, SCAN_DIR_NAME)
+    REMEDIATION_DIR_NAME,
+    SCAN_DIR_NAME,
+)
 
 log = logging.getLogger(__name__)
 
@@ -39,7 +41,7 @@ def _locate_scan_report(repo: Path,
 
     Selection is non-tamperable when *report_md* is given: the caller passes the
     EXACT canonical scan Markdown report this run processed, so a planted/stale
-    sibling report cannot win (MV-06). The SARIF is its same-stem sibling.
+    sibling report cannot win. The SARIF is its same-stem sibling.
 
     Only when no explicit report is provided do we fall back to scanning
     ``security-scan/`` — and that fallback now refuses to silently pick a winner

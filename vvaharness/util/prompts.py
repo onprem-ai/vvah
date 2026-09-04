@@ -12,20 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Copyright 2026 Visa, Inc.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 """
 Shared prompt blocks used by s4 (researchers), s6 (verifiers), and s8 (chain analysis).
 
@@ -75,8 +61,19 @@ E. NOISE FLOOR
    - Prompt text passed to an LLM (tracked under the AI-governance program,
      not SAST).
    - Theoretical best-practice gaps with no demonstrated path to data exposure,
-     auth bypass, or code execution."""
-
+     auth bypass, or code execution.
+     
+F. INTENTIONALLY VULNERABLE TARGET (benchmark/training/CTF corpora)
+   - If the target repository is itself a known vulnerability benchmark,
+     CTF, or training corpus (self-documented "intentionally vulnerable" /
+     "for teaching purposes" comments, OWASP-style labs, etc.), Rule A's
+     "no real attacker" and Rule B's "working as designed" do NOT apply on
+     the basis of that intent alone. The deliberate vulnerability is the
+     object of the scan, not a mitigating context — report it exactly as
+     you would in a production codebase, using the same reachability/impact
+     analysis. Only drop a finding under A–E for a reason independent of
+     "this is a training app" (e.g., genuinely unreachable/dead code,
+     already-neutralized by a framework control)."""
 
 SELF_VERIFICATION = """\
 GATE EVERY FINDING ON THESE FIVE CHECKS — drop it if any fail:
@@ -87,7 +84,7 @@ GATE EVERY FINDING ON THESE FIVE CHECKS — drop it if any fail:
                between source and sink already neutralizes it.
 3. CONCRETE    You can state the exact payload and the exact effect in one
                sentence. "Could potentially" = not a finding.
-4. IN SCOPE    It does not match any exclusion group A–E above.
+4. IN SCOPE    It does not match any exclusion group A–F above.
 5. CITED       Both source_ref and sink_ref are real file:line locations you
                read in this codebase. For single-site issues (hardcoded key,
                weak cipher constant) use the same ref for both. No line

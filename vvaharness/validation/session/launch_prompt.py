@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Build the fix-validation launch prompt for a pre-staged workspace."""
+"""Build the fix-validation launch prompt; bullet LABELS are prompt text, apart from field names."""
 
 from __future__ import annotations
 
@@ -23,7 +23,18 @@ from vvaharness.validation.hints import hints_for
 from vvaharness.validation.models import Manifest
 
 if TYPE_CHECKING:
-    from vvaharness.validation.models import ManifestFinding
+    from vvaharness.models import Finding
+
+__all__ = ["build_launch_prompt"]
+
+# (prompt label, Finding attribute) for the optional narrative bullets, in render order.
+_NARRATIVE_FIELDS: tuple[tuple[str, str], ...] = (
+    ("Description Detail", "description"),
+    ("Impact", "impact"),
+    ("Exploit Scenario", "exploit_scenario"),
+    ("Preconditions", "preconditions"),
+    ("Recommendation", "recommendation"),
+)
 
 
 def _score_line(label: str, score: object, vector: object) -> str:
@@ -34,47 +45,53 @@ def _score_line(label: str, score: object, vector: object) -> str:
     return line
 
 
-_NARRATIVE_FIELDS = (
-    "description_detail",
-    "impact",
-    "exploit_scenario",
-    "preconditions",
-    "recommendation",
-)
+def _render(value: object) -> str:
+    """Render a narrative value; a list becomes one bullet per item, never a joined blob."""
+    if isinstance(value, (list, tuple)):
+        return "; ".join(str(item) for item in value)
+    return str(value)
 
 
-def _narrative_lines(finding: ManifestFinding) -> list[str]:
+def _narrative_lines(finding: Finding) -> list[str]:
     """Return markdown bullets for optional narrative fields that are non-empty."""
     return [
-        f"- **{name.replace('_', ' ').title()}**: {val}"
-        for name in _NARRATIVE_FIELDS
-        if (val := getattr(finding, name, ""))
+        f"- **{label}**: {_render(value)}"
+        for label, attr in _NARRATIVE_FIELDS
+        if (value := getattr(finding, attr, ""))
     ]
 
 
-def _bypass_hint_lines(finding: ManifestFinding) -> list[str]:
+def _category(finding: Finding) -> str:
+    """The finding's weakness class as the prompt names it: CWE when known, else vuln class."""
+    return finding.cwe or finding.vuln_class.value
+
+
+def _bypass_hint_lines(finding: Finding) -> list[str]:
     """Return markdown bullets for known bypass patterns, empty list if none."""
-    hints = hints_for(finding.category or "")
+    category = _category(finding)
+    hints = hints_for(category)
     if not hints:
         return []
     return [
-        f"- **Known bypass patterns for {finding.category}**:",
+        f"- **Known bypass patterns for {category}**:",
         *[f"  - {hint}" for hint in hints],
     ]
 
 
-def _append_finding_details(lines: list[str], finding: ManifestFinding) -> None:
+def _append_finding_details(lines: list[str], finding: Finding, affected: list[str]) -> None:
     """Append a markdown finding-details section to lines in place."""
     lines += ["", "## Finding Details", ""]
     lines.append(f"- **Title**: {finding.title or MISSING_FIELD_PLACEHOLDER}")
-    lines.append(f"- **Category**: {finding.category or MISSING_FIELD_PLACEHOLDER}")
-    lines.append(f"- **Severity**: {finding.severity or MISSING_FIELD_PLACEHOLDER}")
-    if finding.cvss_base_score:
-        lines.append(_score_line("CVSS", finding.cvss_base_score, finding.cvss_base_vector))
-    if finding.source_file:
-        lines.append(f"- **Source**: {finding.source_file}:{finding.source_line}")
-    if finding.affected_files:
-        lines.append(f"- **Affected files**: {', '.join(finding.affected_files)}")
+    lines.append(f"- **Category**: {_category(finding) or MISSING_FIELD_PLACEHOLDER}")
+    lines.append(
+        f"- **Severity**: {finding.cvss_rating or finding.severity.value}"
+    )
+    if finding.cvss_score is not None:
+        lines.append(_score_line("CVSS", finding.cvss_score, finding.cvss_vector))
+    if finding.file:
+        lines.append(f"- **Source**: {finding.file}:{finding.line_start}")
+    if affected:
+        lines.append(f"- **Affected files**: {', '.join(affected)}")
     lines += _narrative_lines(finding)
     lines += _bypass_hint_lines(finding)
 
@@ -82,9 +99,8 @@ def _append_finding_details(lines: list[str], finding: ManifestFinding) -> None:
 def build_launch_prompt(manifest: Manifest) -> str:
     """Compose the fix-validation launch prompt for a pre-staged workspace."""
     lines = [
-        f"JIRA: {manifest.jira_key} ({manifest.jira_url})",
+        f"Finding: {manifest.case_id}",
         f"Session: {manifest.session_id}",
-        f"Finding IDs: {', '.join(manifest.finding_ids)}",
         "",
         "## Patch under validation",
         "",
@@ -97,13 +113,15 @@ def build_launch_prompt(manifest: Manifest) -> str:
         "refute, not as evidence.",
     ]
     if manifest.finding:
-        _append_finding_details(lines, manifest.finding)
+        _append_finding_details(lines, manifest.finding, manifest.affected_files)
     lines.append("")
     lines.append("## Session Config")
     lines.append(f"- post_results: {'true' if manifest.post_results else 'false'}")
     if manifest.post_results:
         lines.append("")
         lines.append("### Post Markers")
-        jira_marker = f"<!-- validation-session:{manifest.session_id} -->"
-        lines.append(f"- JIRA {manifest.jira_key}: {jira_marker}")
+        lines.append(
+            f"- Finding {manifest.case_id}: "
+            f"<!-- validation-session:{manifest.session_id} -->"
+        )
     return "\n".join(lines)

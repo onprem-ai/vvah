@@ -123,7 +123,6 @@ def test_array_with_mixed_types():
     assert extract_json(text) == [1, "two", {"three": 3}, [4]]
 
 
-# ── invalid-backslash-escape repair (LLM emits regexes / Windows paths) ──────
 def test_repairs_invalid_regex_escape():
     # `\d` is not a valid JSON escape; the repair doubles it so the value parses.
     out = extract_json(r'{"pattern": "\d+ digits", "n": 1}')
@@ -163,7 +162,6 @@ def test_repairs_windows_path_with_b_segment():
     assert out == {"p": r"C:\bin\app.exe"}
 
 
-# ── ``` inside a JSON string value must not truncate the fence ───────────────
 def test_inner_backticks_do_not_truncate_fenced_object():
     # The s8 chain narrative quotes a code block (```py x```) INSIDE a JSON
     # string, and the summary contains "[10]"-style finding refs. Pre-fix the

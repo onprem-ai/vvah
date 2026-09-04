@@ -1,3 +1,19 @@
+<!--
+Copyright 2026 Visa, Inc.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+   http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+
 # vvaharness/rules
 
 First-party rule assets and the external-artifact contract for the taint-first
@@ -60,7 +76,7 @@ Generated source/sink artifacts should include a top-level provenance block
 This metadata is for traceability only. Runtime matching consumes `rules` and
 ignores unrelated top-level keys.
 
-## Maintainer Build Workflow
+## Build Workflow
 
 The canonical release workflow is:
 
@@ -68,8 +84,7 @@ The canonical release workflow is:
 2. Optionally apply organization overlays or an LLM polish pass.
 3. Run `build_kb` in strict mode to produce `generic.kb.yaml` and any optional
    external callgraph artifacts.
-4. Run rule tests (`tests/test_build_kb.py`, `tests/test_cwe_kb.py`).
-5. Keep third-party-derived callgraph artifacts outside the distribution and
+4. Keep third-party-derived callgraph artifacts outside the distribution and
    retain their provenance/licensing metadata alongside them.
 
 End users do not need corpus clones to run the pipeline. To obtain a non-empty
@@ -133,9 +148,7 @@ their own provenance.
 
 1. Add a rule to an external source artifact and configure its absolute path in
    `step0.sources_yaml`.
-2. Ensure YAML and seed wiring are valid by running
-   `python3 -m pytest tests/test_build_kb.py tests/test_s0_seed.py`.
-3. Run `vvaharness scan --config vvaharness/config/profiles/taint.yaml
+2. Run `vvaharness scan --config vvaharness/config/profiles/taint.yaml
    --repo <fixture> --stop-after s1` and confirm the new entry points appear
    in the s1 checkpoint.
 
@@ -163,8 +176,6 @@ never packaged into the wheel — see the explicit allowlist in `pyproject.toml`
    each entry.
 2. List items may be language-scoped with a `lang:` prefix, e.g.
    `"java: PreparedStatement.setString"`; unprefixed items apply everywhere.
-3. `pytest tests/test_cwe_kb.py` — verifies every shipped KB file parses,
-   every entry has a valid `cwe:`, and the merged KB round-trips.
-4. Reference the file explicitly via `CweKB.load(overlays=["/path/to/<name>.kb.yaml"])`.
+3. Reference the file explicitly via `CweKB.load(overlays=["/path/to/<name>.kb.yaml"]).
    Files in this directory are **not** auto-discovered; only `cwe_kb.yaml`
    (legacy) and `generic.kb.yaml` load by default.

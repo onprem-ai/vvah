@@ -12,14 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""DTO ingest layer: discover remediation reports and stage validation workspaces."""
+"""Ingest layer: discover finding cases and stage validation workspaces."""
 
 from __future__ import annotations
 
-from vvaharness.validation.ingest.dto_loader import (
-    discover_reports,
-    load_report,
-    select_reports,
+from vvaharness.validation.ingest.case_loader import (
+    LoadedCase,
+    discover_cases,
+    load_case,
+    select_cases,
 )
 from vvaharness.validation.ingest.errors import IngestError
 from vvaharness.validation.ingest.manifest_builder import build_manifest
@@ -30,10 +31,11 @@ from vvaharness.validation.ingest.workspace import (
 
 __all__ = [
     "IngestError",
+    "LoadedCase",
     "assert_remediation_applied",
     "build_manifest",
-    "discover_reports",
-    "load_report",
-    "select_reports",
+    "discover_cases",
+    "load_case",
+    "select_cases",
     "stage_workspace",
 ]

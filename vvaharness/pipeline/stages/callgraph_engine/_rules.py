@@ -27,8 +27,8 @@ view; simplify or pre-compile those patterns before using them as S0 inputs.
 """
 from __future__ import annotations
 
-import re
 import os
+import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -37,11 +37,11 @@ import yaml
 
 from vvaharness.rules.families import (
     OWASP_2025_BY_SEMANTIC as _OWASP_2025_BY_SEMANTIC,
+)
+from vvaharness.rules.families import (
     resolve_semantic_family as _resolve_semantic_family,
 )
 
-
-# ── language mapping ────────────────────────────────────────────────────────
 # The YAML `languages:` field uses semgrep's language keys, which are 1:1 with
 # vvaharness language keys for the six we support today. Kept as a table so
 # any future divergence lives in exactly one place.
@@ -60,8 +60,6 @@ _SEMGREP_TO_VVAH: dict[str, str] = {
     "cpp":        "c-cpp",
 }
 
-
-# ── match specification ─────────────────────────────────────────────────────
 
 @dataclass(frozen=True)
 class MatchSpec:
@@ -105,8 +103,6 @@ class MatchSpec:
     def has_module_attr(self) -> bool:
         return bool(self.module_attr_module) and bool(self.module_attr_names)
 
-
-# ── extractors ──────────────────────────────────────────────────────────────
 
 # Semgrep pattern grep: `<name>.<name>[.<name>]*(...)` at the top level.
 _MODULE_ATTR_RX = re.compile(
@@ -360,8 +356,6 @@ def _spec_from_rule(rule: dict, role: str) -> list[MatchSpec]:
         translation_flags=frozenset(),
     )]
 
-
-# ── public loader ───────────────────────────────────────────────────────────
 
 def _load(path: Path | None) -> list[dict]:
     if not path or not path.is_file():

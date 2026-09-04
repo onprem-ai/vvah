@@ -27,6 +27,7 @@ The model is told what is ALREADY excluded (built-ins + config.yaml step1 +
 any user-supplied overlay) so it returns only repo-specific additions.
 """
 from __future__ import annotations
+
 import os
 import re
 import sys
@@ -35,23 +36,60 @@ from pathlib import Path, PurePosixPath
 
 import yaml
 
-from vvaharness.backends.llm import prompt
-from vvaharness.pipeline.stages.s1_preprocess import _exclusion_sets, _DEDUP_DEFAULTS, glob_hit
+# Module import keeps the monkeypatch seam for tests.
+from vvaharness.backends.llm import deepagents as _deepagents
+from vvaharness.lang.hints import EXT_TO_LANG
+from vvaharness.pipeline.stages.s1_preprocess import (
+    _DEDUP_DEFAULTS,
+    _exclusion_sets,
+    glob_hit,
+    scope_after,
+)
+from vvaharness.report.redact import redact
+from vvaharness.util import errlog as _errlog
+from vvaharness.util.response_quality import stage_floors
 
+_SYSTEM = """You are a build/scan triage agent. You will be shown a deterministic survey of
+a source tree (directory layout, file counts, extension histogram, and excerpts
+from build/README files). Decide which parts are NOT production code so a
+security scanner can skip them.
 
-_SYSTEM = """You are a build/scan triage agent. You will be shown a
-deterministic survey of a source tree (directory layout, file counts,
-extension histogram, and excerpts from build/README files). Decide which
-parts are NOT production code so a security scanner can skip them.
+EXCLUDE these categories:
+- Generated/auto-generated code: protobuf stubs, OpenAPI clients, code-gen
+  output, compiled assets, *.pb.go, *.generated.*, *_pb2.py
+- Vendored/third-party copies: vendor/, third_party/, node_modules/ (if checked
+  in), bower_components/, external/
+- Test-only trees: test fixtures, sample data, mock servers, e2e test suites,
+  cypress/fixtures, __snapshots__
+- IDE/editor metadata: .idea/, .vscode/ (except shared settings), .vs/,
+  *.swp, *~
+- Build/CI output: dist/, build/, out/, target/, bin/ (compiled output),
+  .cache/, coverage/
+- Documentation-only trees: docs/, documentation/, wiki/, man/, guides/
+- Demo/example apps: examples/, samples/, demo/, playground/, tutorial/
+- Data dumps: fixtures with large data files, seed data, migration SQL dumps,
+  database backups
+- Localisation bundles: locale/, i18n/, l10n/, translations/ (unless they
+  contain code)
+- Lock files and manifests that are not source: package-lock.json, yarn.lock,
+  Gemfile.lock, poetry.lock, go.sum, Cargo.lock
 
-Examples of things to EXCLUDE: generated/auto-gen code, vendored or
-third-party copies, test fixtures and sample data, IDE/editor metadata,
-build/CI output, documentation-only trees, demo/example apps, large data
-dumps, migration snapshots, localisation bundles.
+NEVER EXCLUDE — these are in scope even if they look non-functional:
+- Application source code in ANY language
+- Configuration files that affect runtime behavior (nginx.conf, app.yaml,
+  settings.py, application.properties, .env.example)
+- Infrastructure-as-code that provisions production (Terraform, CloudFormation,
+  Helm charts, Kubernetes manifests, Ansible playbooks, Dockerfiles)
+- Database migration scripts (they modify production schema)
+- API schema definitions (OpenAPI/Swagger YAML, GraphQL SDL, protobuf .proto
+  source files — NOT generated stubs)
+- Security-related files (auth middleware, RBAC config, certificate handling)
+- Shared libraries or internal packages (even if they look like vendor code,
+  if they are maintained in this repo they are production)
 
-Be CONSERVATIVE — when unsure whether something is production code, do NOT
-exclude it. Never exclude application source, configuration that affects
-runtime behaviour, or infrastructure-as-code that provisions production.
+When unsure whether something is production code, do NOT exclude it. A false
+negative (scanning non-production code) wastes time; a false positive
+(excluding production code) misses vulnerabilities.
 
 You MUST reply with a single fenced ```yaml block and nothing else."""
 
@@ -74,6 +112,33 @@ _LARGEST_N = 15
 _DEDUP_KEYS = {"enabled": bool, "exts": list, "min_cluster_size": int,
                "keep_per_top_dir": bool, "promote_on_secret_hit": bool,
                "promote_on_insecure_value": bool, "max_file_kb": int}
+
+# VVAH-E003 floors sized for THIS stage's real output: a valid overlay is a
+# short fenced YAML block (~120-150 chars in live testing), so the global
+# 150-char default — sized for prose/report stages — flagged correct answers
+# as degenerate, and 3 consecutive trips make scan.py silently drop the
+# exclusion overlay. 40 still catches empty bodies, one-word acknowledgements
+# and short refusals; the only valid reply below it is the rare no-op empty
+# fenced block, which costs at most a single cosmetic WARN on this
+# once-per-repo call path (counters reset between batch repos, so it can
+# never escalate to DegenerateResponseError).
+#
+# The token floor misfires on the same axis: that 120-150 char band measures
+# ~31-46 output tokens (~3.1 chars/token for this YAML shape) — straddling
+# the global 30-token default — and a fully-valid single-key overlay (the
+# prompt invites omitting keys with no change) is ~11 tokens. 10 sits just
+# under the smallest valid reply and 3-4x under the observed live band, yet
+# still above every degenerate archetype: empty body (0), "ok" (1), empty
+# fenced block (~4), a one-sentence refusal (~8-9). Provider-reported
+# output_tokens only ever exceed these visible-text estimates (thinking
+# tokens and multi-turn agentic usage are included), so the margin is
+# one-directional.
+_MIN_RESPONSE_CHARS = 40
+_MIN_RESPONSE_TOKENS = 10
+_TAG = "s1 autoexclude"
+
+# Reporting threshold only, never a rejection bar.
+_AGGRESSIVE_KEEP_RATIO = 0.10
 
 
 def _survey(repo_root: Path, base_dirs: set[str], base_exts: set[str],
@@ -208,12 +273,42 @@ def _extract_yaml(text: str) -> dict:
     try:
         data = yaml.safe_load(blob) or {}
     except yaml.YAMLError as e:
-        print(f"  [auto-step1] WARN: model YAML unparseable ({e}); "
-              f"writing empty overlay.", file=sys.stderr)
+        # str(e) echoes the offending input line verbatim — model output
+        # derived from repo content, so it can carry a credential the model
+        # echoed back. redact() the FULL message BEFORE the [:200] cut, never
+        # after (same invariant as s3_decompose/s6_verify): slicing first can
+        # bisect a secret so the surviving fragment matches no redaction
+        # pattern and reaches stderr unmasked.
+        print(f"  [auto-step1] WARN: model YAML unparseable "
+              f"({redact(str(e))[:200]}); writing empty overlay.",
+              file=sys.stderr)
         return {}
     if isinstance(data, dict) and set(data) == {"step1"} and isinstance(data["step1"], dict):
         data = data["step1"]
     return data if isinstance(data, dict) else {}
+
+
+# Repo-wide glob over a single bare extension: "**/*.pug" or "*.pug".
+_BARE_LANG_GLOB = re.compile(r"^(?:\*\*/)?\*(\.[A-Za-z0-9_]+)$")
+
+
+def _erases_language(entry: str) -> str | None:
+    """Return the bare extension if `entry` would drop an entire scanner-known
+    language from scope (e.g. '.pug' or '**/*.hbs' — a key of EXT_TO_LANG),
+    else None. Compound suffixes ('.pb.go', '.min.js', '.spec.ts') are not
+    EXT_TO_LANG keys and pass, as do path-scoped globs ('rsn/**',
+    'frontend/dist/**'), which narrow a directory rather than a language.
+    A directory glob can still hide a language when all of its files live
+    under one dir (e.g. 'views/**' on an app whose only templates are there);
+    that is legitimate scoping and unknowable in general, so not policed."""
+    m = _BARE_LANG_GLOB.match(entry)
+    if m:
+        ext = m.group(1).lower()
+    elif re.fullmatch(r"\.[A-Za-z0-9_]+", entry):
+        ext = entry.lower()
+    else:
+        return None
+    return ext if ext in EXT_TO_LANG else None
 
 
 def _norm_list(v, *, lower: bool = False) -> list[str]:
@@ -301,13 +396,21 @@ be excluded via exclude_globs (e.g. "that-repo/**"). Be conservative."""
 
     print(f"  [auto-step1] surveying {repo_root} ({n_files} files, "
           f"prompt {len(user_prompt)} chars)", file=sys.stderr)
-    raw = prompt(
-        user_prompt,
-        model=model,
-        system_prompt=_SYSTEM,
-        max_tokens=max_tok,
-        tag="s1 autoexclude",
-    )
+    # stage_floors keys the override by the same `stage` tag every backend
+    # hands to check_response_quality(), so it applies on whichever route
+    # (deepagents / sdk / cli / openai) the model resolves to.
+    with stage_floors(_TAG, min_chars=_MIN_RESPONSE_CHARS,
+                      min_tokens=_MIN_RESPONSE_TOKENS):
+        raw = _deepagents.dispatch_prompt(
+            user_prompt,
+            model=model,
+            cfg=cfg,
+            cwd=repo_root,
+            system_prompt=_SYSTEM,
+            max_tokens=max_tok,
+            tag=_TAG,
+            graph_name="s1-autoexclude",
+        )
 
     data = _extract_yaml(raw)
     base_dirs_l = {d.lower() for d in base_dirs}
@@ -324,12 +427,53 @@ be excluded via exclude_globs (e.g. "that-repo/**"). Be conservative."""
     globs = [g for g in _norm_list(data.get("exclude_globs"))
              if g not in set(base_globs)]
 
+    # Enforce the system prompt's own rule ("Never exclude application
+    # source") deterministically: veto any MODEL-proposed exclusion that would
+    # erase a whole scanner-known language — a bare EXT_TO_LANG extension or a
+    # repo-wide glob over one (e.g. '.pug', '**/*.hbs' would delete the entire
+    # XSS/SSTI template surface). Only the model overlay is policed here:
+    # built-in defaults, config.yaml step1 and operator-authored overlays
+    # never pass through this function, so an operator can still exclude
+    # '.pug' deliberately.
+    vetoed = [x for x in exts + globs if _erases_language(x)]
+    if vetoed:
+        exts = [e for e in exts if _erases_language(e) is None]
+        globs = [g for g in globs if _erases_language(g) is None]
+        print(f"  [auto-step1] WARN: vetoed language-wide exclusions proposed "
+              f"by the model (would erase scannable source): "
+              f"{', '.join(vetoed)}", file=sys.stderr)
+
+    # Decided before the scope guard below so the measurement includes it: lowering max_file_kb shrinks scope as surely as any glob.
+    mfk = data.get("max_file_kb")
+    new_max_kb = (int(mfk) if isinstance(mfk, (int, float)) and int(mfk) > 0
+                  and int(mfk) != cur_max_kb else None)
+
+    # Gate on the overlay's measured effect via the authoritative walk — the veto above misses catch-all globs, never sees exclude_dirs, and _survey has no max_file_kb filter at all.
+    n_before = len(scope_after(repo_root, cfg))
+    n_after = len(scope_after(repo_root, cfg, dirs=dirs, exts=exts,
+                              globs=globs, max_file_kb=new_max_kb))
+    if n_before and not n_after:
+        # Drop the overlay rather than abort: same scope as --no-auto-step1.
+        print(f"  [auto-step1] WARN: overlay would empty the scope "
+              f"({n_before} files -> 0); DISCARDING it. Scanning with global "
+              f"step1 only.", file=sys.stderr)
+        _errlog.log(_TAG, _TAG,
+                    f"auto-exclude overlay would empty the scope "
+                    f"({n_before} files -> 0); overlay discarded",
+                    reason="s1_autoexclude_empty_scope",
+                    files_before=n_before)
+        dirs, exts, globs, new_max_kb = [], [], [], None
+    elif n_before and n_after / n_before < _AGGRESSIVE_KEEP_RATIO:
+        # Warn but apply: only a fully emptied scope is unambiguously wrong.
+        print(f"  [auto-step1] WARN: overlay is aggressive ({n_before} files "
+              f"-> {n_after}, {100 * (1 - n_after / n_before):.0f}% dropped); "
+              f"applying it. Re-run with --no-auto-step1 if coverage looks "
+              f"wrong.", file=sys.stderr)
+
     overlay: dict = {"exclude_dirs": dirs, "exclude_exts": exts,
                      "exclude_globs": globs}
-
-    mfk = data.get("max_file_kb")
-    if isinstance(mfk, (int, float)) and int(mfk) > 0 and int(mfk) != cur_max_kb:
-        overlay["max_file_kb"] = int(mfk)
+    if new_max_kb is not None:
+        overlay["max_file_kb"] = new_max_kb
 
     dd_in = data.get("config_dedup")
     if isinstance(dd_in, dict):

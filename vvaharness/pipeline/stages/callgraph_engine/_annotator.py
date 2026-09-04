@@ -23,20 +23,70 @@ from __future__ import annotations
 import json
 import re
 import sys
+from collections import Counter
 from dataclasses import dataclass
 from typing import Any
 
-from vvaharness.backends.llm import prompt as llm_prompt
+# Module import keeps the monkeypatch seam for tests.
+from vvaharness.backends.llm import deepagents as _deepagents
 from vvaharness.pipeline.stages.callgraph_engine._rules import MatchSpec
 from vvaharness.pipeline.stages.callgraph_engine._scan import FileIndex
 from vvaharness.rules.families import (
     OWASP_2025_BY_SEMANTIC as _FAMILIES_OWASP,
+)
+from vvaharness.rules.families import (
     norm_cwe as _families_norm_cwe,
 )
+from vvaharness.backends.harness.models import is_halt_error
+from vvaharness.report.redact import redact
+from vvaharness.util.counters import COUNTERS
 from vvaharness.util.json_extract import extract_json
+from vvaharness.util.response_quality import stage_floors
 
 _SYSTEM = (
-    "You classify API call fingerprints for taint seeding. "
+    "You are a taint-analysis classifier. Given API call fingerprints extracted "
+    "from source code, classify each as source, sink, or none for static taint seeding.\n\n"
+    "DEFINITIONS:\n"
+    "- source: An API that reads UNTRUSTED data into the application from outside "
+    "its trust boundary. Examples: HTTP request parameters, file reads, environment "
+    "variables, CLI arguments, deserialized objects, database query results from "
+    "user-controlled queries, IPC/socket receives.\n"
+    "- sink: An API that performs a SECURITY-SENSITIVE operation where untrusted "
+    "data could cause harm. Examples: OS command execution, SQL query execution, "
+    "file writes to user-controlled paths, template rendering, deserialization of "
+    "untrusted formats, dynamic code evaluation, LDAP queries, XML parsing.\n"
+    "- none: Utility functions, logging, type conversions, pure computation, "
+    "string formatting without injection risk, internal-only helpers. When "
+    "uncertain, prefer none.\n\n"
+    "COMMON FALSE POSITIVES TO AVOID:\n"
+    "- Logging/printing functions (print, log, logger.*) are NOT sinks.\n"
+    "- Collection operations (append, push, add, len, size) are NOT sinks.\n"
+    "- Type conversions (str, int, float, toString) are NOT sinks.\n"
+    "- Internal getters/setters with no external I/O are NOT sources.\n\n"
+    "CONFIDENCE CALIBRATION:\n"
+    "- 0.9-1.0: API name AND module unambiguously indicate taint relevance "
+    "(e.g., subprocess.Popen, flask.request.args, os.system).\n"
+    "- 0.7-0.9: Strong signal from either name or module, context confirms "
+    "(e.g., cursor.execute with SQL module, yaml.load).\n"
+    "- 0.5-0.7: Ambiguous name, module/context unclear "
+    "(e.g., generic .get(), .read() without clear taint-relevant module).\n"
+    "- Below 0.5: Lean toward role=none instead.\n\n"
+    "LANGUAGE-SPECIFIC HINTS:\n"
+    "- Python: flask/django/fastapi request.* = source; os/subprocess.* = sink; "
+    "pickle/yaml.load = sink (CWE-502); sqlite3/psycopg2 .execute = sink (CWE-89).\n"
+    "- Java: HttpServletRequest.get* = source; Runtime.exec = sink (CWE-78); "
+    "Statement.execute* = sink (CWE-89); ObjectInputStream.readObject = sink (CWE-502).\n"
+    "- JavaScript/TypeScript: req.query/req.body/req.params = source; eval/Function = sink; "
+    "child_process.exec = sink (CWE-78); pg/mysql .query = sink (CWE-89).\n"
+    "- Go: r.URL.Query/r.FormValue/r.Body = source; exec.Command = sink (CWE-78); "
+    "db.Query with string concat = sink (CWE-89).\n"
+    "- C/C++: recv/fgets/getenv/argv = source; system/popen/exec* = sink (CWE-78); "
+    "strcpy/sprintf/strcat = sink (CWE-120); free after use = sink (CWE-416).\n"
+    "- PHP: $_GET/$_POST/$_COOKIE/$_REQUEST/$_FILES/$_SERVER = source; "
+    "exec/system/shell_exec/passthru/popen = sink (CWE-78); "
+    "mysqli_query/pg_query with concat = sink (CWE-89); "
+    "include/require with user input = sink (CWE-98); "
+    "move_uploaded_file = sink (CWE-434); unserialize = sink (CWE-502).\n\n"
     "Return JSON only with key 'results': a list of objects with fields "
     "id, role, confidence, cwe, kind. "
     "role must be one of source, sink, none. "
@@ -46,6 +96,37 @@ _SYSTEM = (
     "deserialization, other. "
     "kind for sink can be a short snake_case label."
 )
+
+# VVAH-E003 floors sized for THIS stage's real output. The reply is compact
+# JSON and the prompt says "when uncertain, prefer none", so a small final
+# batch legitimately answers with a single all-none row:
+#   {"results":[{"id":"c1","role":"none","confidence":0.9,"cwe":"CWE-20","kind":"other"}]}
+# is 86 chars / ~31 output tokens (cl100k) — far under the global 150-char
+# floor (sized for prose/report stages) and straddling the 30-token one.
+# _parse_results is deliberately lenient (a bare list of rows also parses), so
+# the leanest reply the stage actually accepts as a usable sample is
+#   [{"id":"c1","role":"none"}]
+# at 27 chars / ~12 tokens. A floor above THAT band flags a healthy short
+# answer as degenerate; at 3 consecutive trips — easily reached here, because
+# every batch and every self-consistency sample shares this one tag — the
+# backend raises DegenerateResponseError, the per-sample handler below drops
+# the sample, and seed coverage is silently lost on a correct reply.
+#
+# 25 chars / 10 tokens sit just below that leanest valid reply and still above
+# every degenerate archetype (the catalogue in s1_autoexclude.py): empty body
+# (0 chars / 0 tokens), one-word acknowledgement (~2 / ~1-2), empty fenced
+# block (~7 / ~4), one-sentence refusal (~8-9 tokens). On the CHAR axis a
+# refusal (~25-60 chars) overlaps the leanest valid reply, so 25 cannot
+# separate them — the token floor does where the route reports output_tokens,
+# and either way the stage's own structural check already catches what the
+# floor cannot: extract_json/_parse_results discard any non-JSON or row-less
+# reply as an unusable sample (counted as s0_annotate_sample_unusable), so a
+# refusal can never become specs. Provider-reported output_tokens include
+# thinking and multi-turn tokens, so they only over-count visible text — the
+# margin above the 10-token floor is one-directional.
+_MIN_RESPONSE_CHARS = 25
+_MIN_RESPONSE_TOKENS = 10
+_TAG = "s0 callgraph-annotate"
 
 _SOURCE_METHOD_HINTS = {
     "get", "args", "query", "param", "params", "form", "json",
@@ -353,9 +434,15 @@ def supplement_with_heuristics(
     return source_specs, sink_specs, rule_cwe
 
 
-def detect_specs(file_indices: list[FileIndex], active_langs: list[str], cfg
+def detect_specs(file_indices: list[FileIndex], active_langs: list[str], cfg,
+                 *, repo_root: str,
                  ) -> tuple[list[MatchSpec], list[MatchSpec], dict[str, list[str]]]:
-    """Infer source/sink MatchSpecs from observed call fingerprints via LLM."""
+    """Infer source/sink MatchSpecs from observed call fingerprints via LLM.
+
+    ``repo_root`` is the scanned repository root, required (never defaulted
+    to ``"."``) because it becomes the working directory of the deepagents
+    route's model call; the legacy registry routes ignore it.
+    """
     step0 = _cfg_get(cfg, "step0", None)
     cg = _cfg_get(step0, "callgraph", None)
     llm_cfg = _cfg_get(cg, "llm", None)
@@ -370,6 +457,12 @@ def detect_specs(file_indices: list[FileIndex], active_langs: list[str], cfg
     min_sources = int(_cfg_get(llm_cfg, "min_sources", 1) or 1)
     min_sinks = int(_cfg_get(llm_cfg, "min_sinks", 1) or 1)
     max_heuristic_specs = int(_cfg_get(llm_cfg, "max_heuristic_specs", 10) or 10)
+    # Self-consistency voting (N>1, majority wins) damps documented seed
+    # variance (identical replicates drew 4/6/7 source specs at N=1, each spec
+    # swinging ~56 sink sites) at roughly N-1 extra annotate outputs per batch,
+    # measured at ~6.8% of whole-scan completion tokens for N=3; the default is
+    # single-pass and profiles opt in via self_consistency.
+    self_consistency = max(1, int(_cfg_get(llm_cfg, "self_consistency", 1) or 1))
 
     models = _cfg_get(cfg, "models", None)
     model = _cfg_get(models, "graph_annotate", None)
@@ -401,36 +494,106 @@ def detect_specs(file_indices: list[FileIndex], active_langs: list[str], cfg
         for i in range(0, len(candidates), max_batch_candidates):
             batch = candidates[i:i + max_batch_candidates]
             user = _build_prompt_batch(batch)
-            raw = llm_prompt(
-                user,
-                model=model,
-                system_prompt=_SYSTEM,
-                max_tokens=max_tokens,
-                tag="s0 callgraph-annotate",
-            )
-            for row in _parse_results(raw):
-                cid = str(row.get("id") or "").strip()
-                cand = by_id.get(cid)
-                if cand is None:
+            # cid -> role -> list of (confidence, cwe, kind) across samples
+            votes: dict[str, dict[str, list[tuple[float, str, str]]]] = {}
+            samples_ok = 0
+            for _s in range(self_consistency):
+                # Each SAMPLE is contained: extract_json raises on an unparseable
+                # response, and without this the first bad draw would abort the
+                # whole detection through the outer handler and return no specs
+                # at all — turning one provider hiccup into a lost seed. An
+                # unusable sample is also excluded from `samples_ok`, so it
+                # cannot silently raise the bar the good samples must clear.
+                try:
+                    # stage_floors keys the override by the same `stage` tag
+                    # every backend hands check_response_quality(), so it
+                    # applies on whichever route (deepagents / sdk / cli /
+                    # openai) the model resolves to. This loop is serial, so
+                    # the shared constant tag never has two overlapping
+                    # scopes — the case stage_floors' save/restore cannot
+                    # survive.
+                    with stage_floors(_TAG, min_chars=_MIN_RESPONSE_CHARS,
+                                      min_tokens=_MIN_RESPONSE_TOKENS):
+                        raw = _deepagents.dispatch_prompt(
+                            user,
+                            model=model,
+                            cfg=cfg,
+                            cwd=repo_root,
+                            system_prompt=_SYSTEM,
+                            max_tokens=max_tokens,
+                            tag=_TAG,
+                        )
+                    rows = _parse_results(raw)
+                except Exception as e:  # noqa: BLE001 — drop the sample, not the batch
+                    # A credential or proxy/TLS failure is NOT an unusable
+                    # sample: it will hit every remaining sample identically,
+                    # so swallowing it here drives samples_ok to 0, reports
+                    # "llm detection produced 0 specs", silently degrades the
+                    # scan to rules mode, and then burns S1-S9 against a dead
+                    # credential. This handler sat UNDER the is_halt_error
+                    # re-raise in run(), which made that guard unreachable in
+                    # production even though it reads as protection.
+                    if is_halt_error(e):
+                        raise
+                    COUNTERS.bump("s0_annotate_sample_unusable")
+                    print(f"  [s0/callgraph] discarding one unusable "
+                          f"classification sample: {redact(str(e))}",
+                          file=sys.stderr)
                     continue
-                role = str(row.get("role") or "none").strip().lower()
-                conf = _as_float(row.get("confidence"), 0.0)
+                if not rows:
+                    COUNTERS.bump("s0_annotate_sample_unusable")
+                    continue
+                samples_ok += 1
+                for row in rows:
+                    cid = str(row.get("id") or "").strip()
+                    if cid not in by_id:
+                        continue
+                    role = str(row.get("role") or "none").strip().lower()
+                    if role not in ("source", "sink"):
+                        role = "none"
+                    votes.setdefault(cid, {}).setdefault(role, []).append((
+                        _as_float(row.get("confidence"), 0.0),
+                        _norm_cwe(row.get("cwe"), role),
+                        str(row.get("kind")
+                            or ("other" if role == "source" else "unsafe")
+                            ).strip() or "other",
+                    ))
+            if not samples_ok:
+                continue
+            need = samples_ok // 2 + 1        # strict majority of usable samples
+            for cid, by_role in votes.items():
+                role, entries = max(by_role.items(), key=lambda kv: len(kv[1]))
+                if role not in ("source", "sink") or len(entries) < need:
+                    continue
+                # Mean confidence of the WINNING role only. A candidate sitting
+                # near the cutoff is the case voting exists for, and averaging
+                # the winners is far steadier than any single draw.
+                conf = sum(e[0] for e in entries) / len(entries)
                 if role == "source" and conf < min_source_conf:
                     continue
                 if role == "sink" and conf < min_sink_conf:
                     continue
-                if role not in ("source", "sink"):
-                    continue
-                cwe = _norm_cwe(row.get("cwe"), role)
-                kind = str(row.get("kind") or ("other" if role == "source" else "unsafe")).strip() or "other"
+                # Most common cwe/kind among the winning votes, so one odd
+                # sample cannot relabel a spec the others agreed on.
+                cwe = Counter(e[1] for e in entries).most_common(1)[0][0]
+                kind = Counter(e[2] for e in entries).most_common(1)[0][0]
                 _append_spec(
-                    role, cand, kind, cwe,
+                    role, by_id[cid], kind, cwe,
                     source_specs, sink_specs, rule_cwe, seen_sig,
                 )
+        if self_consistency > 1:
+            print(f"  [s0/callgraph] self-consistency={self_consistency}: "
+                  f"{len(source_specs)} source, {len(sink_specs)} sink spec(s) "
+                  f"held a majority", file=sys.stderr)
     except Exception as e:  # noqa: BLE001
-        if failure_mode == "fail":
+        # failure_mode defaults to "empty", so without the halt check a
+        # credential/TLS failure is swallowed here too and the caller's
+        # is_halt_error guard never sees it — the same unreachable-protection
+        # bug as the per-sample handler above, one frame out.
+        if failure_mode == "fail" or is_halt_error(e):
             raise
-        print(f"  [s0/callgraph] llm detection failed: {e}", file=sys.stderr)
+        print(f"  [s0/callgraph] llm detection failed: {redact(str(e))}",
+              file=sys.stderr)
         return [], [], {}
 
     if heuristic_enabled:

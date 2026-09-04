@@ -19,8 +19,9 @@ prompt renderer (``vvaharness.validation.session.launch_prompt``) directly --
 no model/SDK call is made. The hints data ships at
 ``vvaharness/validation/hints/validator_hints.yaml``.
 """
+from vvaharness.models import Finding
 from vvaharness.validation.hints import hints_for
-from vvaharness.validation.models import Manifest, ManifestFinding
+from vvaharness.validation.models import Manifest
 from vvaharness.validation.session.launch_prompt import build_launch_prompt
 
 
@@ -43,11 +44,13 @@ def test_hints_for_unmapped_and_empty() -> None:
 
 
 def _manifest(category: str) -> Manifest:
+    """A manifest whose finding carries *category* as its CWE — the hint lookup key."""
     return Manifest(
-        jira_key="F-0",
+        case_id="F-0",
         session_id="s",
-        finding_ids=["F-0"],
-        finding=ManifestFinding(title="SQLi", category=category),
+        finding=Finding(
+            title="SQLi", file="app/x.py", line_start=1, vuln_class="injection", cwe=category
+        ),
     )
 
 

@@ -28,19 +28,27 @@ Two passes:
       global control reported once per endpoint.
 """
 from __future__ import annotations
+
 import json
 import logging
 import re
 import sys
 
-log = logging.getLogger(__name__)
-
-from vvaharness.models import ContextPackage, Finding, DroppedFinding, DupLocation, VulnClass
-from vvaharness.backends.llm import prompt
-from vvaharness.util import errlog as _errlog
+from vvaharness.backends.llm import deepagents as _deepagents
+from vvaharness.models import (
+    ContextPackage,
+    DroppedFinding,
+    DupLocation,
+    Finding,
+    VulnClass,
+)
+from vvaharness.pipeline.callgraph_consumer import graph_view, neighborhood, qnodes_at
 from vvaharness.report.redact import redact
-from vvaharness.pipeline.callgraph_consumer import graph_view, qnodes_at, neighborhood
-from vvaharness.pipeline.stages.s1_preprocess import q_file
+from vvaharness.util import errlog as _errlog
+from vvaharness.util.counters import COUNTERS
+from vvaharness.util.response_quality import stage_floors
+
+log = logging.getLogger(__name__)
 
 
 def _make_dup_location(f: Finding, reasoning: str) -> DupLocation:
@@ -154,6 +162,33 @@ Rules: emit a line for EVERY input index, in ascending order. When N is a
 duplicate of M, M must be smaller than N (lowest index is always canonical).
 No markdown, no fences, no extra commentary."""
 
+# VVAH-E003 floors for the semantic dedup dispatch. Derived, not guessed:
+#
+# The grammar above demands ONE LINE PER INPUT INDEX even when nothing is a
+# duplicate, and _LINE_RE accepts empty reasoning, so there is no short
+# "no duplicates found" answer:
+#   index=1 is_duplicate=true  canonical=0  reasoning=""   -> 50 chars
+#   index=1 is_duplicate=false canonical=-1 reasoning=""   -> 52 chars
+# run() only dispatches the semantic pass with >= 2 unresolved findings, so the
+# shortest reply this stage accepts is 52 + 1 + 50 = 103 chars, ~22 tokens.
+# That is under the 150-char / 30-token global defaults, so a correct two-finding
+# all-clear was logged as a degenerate response. Exposure is finding-count
+# dependent: with many unresolved findings the reply is far longer than the
+# floor, which is why the misfire is latent rather than constant.
+#
+# 90 sits just below the 103-char parser minimum and above the near-empty
+# archetypes (empty body 0, one-word acknowledgement ~2, empty fenced block ~7
+# chars); a lone stray grammar line (~50 chars) from a model that ignored
+# "emit a line for EVERY input index" still warns.
+# 15 tokens sits below the ~22 of the minimum valid reply and above the
+# one-sentence-refusal archetype (~8-9 tokens) that s1_autoexclude.py derives.
+#
+# Note the token axis is only consulted when the route actually reported an
+# output-token count; util.response_quality.output_tokens_for_gate keeps a
+# missing field as None rather than a hard zero, so a gateway that omits it
+# cannot trip this floor on every reply.
+_MIN_RESPONSE_CHARS = 90
+_MIN_RESPONSE_TOKENS = 15
 
 _TRIVIAL_REASON = "trivial: same file/class within line tolerance"
 _STRICT_CWE_CLASS = {VulnClass.LOGIC}
@@ -226,16 +261,23 @@ def prefilter(findings: list[Finding], line_tol: int
     return keep, dropped
 
 
-def run(verified: list[Finding], cfg, *, label: str = "s7-dedup"
-    , ctx: ContextPackage | None = None
-        ) -> tuple[list[Finding], list[DroppedFinding]]:
-    """Return (canonical_findings, duplicate_dropped)."""
+def run(verified: list[Finding], cfg, *, label: str = "s7-dedup",
+        ctx: ContextPackage) -> tuple[list[Finding], list[DroppedFinding]]:
+    """Return (canonical_findings, duplicate_dropped).
+
+    ``ctx`` is a required precondition: its ``repo_root`` roots the
+    deepagents route's virtual filesystem for the semantic pass, and its
+    call graph feeds root-cause grouping. Both production callers
+    (orchestrator/scan.py and s5_prefilter's pre-verify pass) always have
+    one, so a missing ctx is a caller bug — Python rejects the call here
+    with a clear TypeError instead of a ``Path(None)`` crash deep in the
+    backend, or worse, a silently mis-rooted filesystem.
+    """
     if len(verified) <= 1:
         return list(verified), []
 
     line_tol = getattr(cfg.step7_dedup, "line_tolerance", 10)
 
-    # ── 7a. Deterministic pre-filter ─────────────────────────────────────
     canonical_of = _collapse_trivial(verified, line_tol)   # idx -> canonical idx
     reasoning: dict[int, str] = {j: _TRIVIAL_REASON for j in canonical_of}
 
@@ -243,9 +285,8 @@ def run(verified: list[Finding], cfg, *, label: str = "s7-dedup"
     print(f"  [{label}] pre-filter: {len(canonical_of)} trivial dups, "
           f"{len(unresolved)} unresolved", file=sys.stderr)
 
-    # ── 7b. Semantic dedup (only if 2+ unresolved) ───────────────────────
     if len(unresolved) >= 2 and getattr(cfg.step7_dedup, "semantic", True):
-        sem = _semantic_dedup(verified, unresolved, cfg, ctx=ctx)
+        sem = _semantic_dedup(verified, unresolved, cfg, ctx=ctx, label=label)
         for local_idx, local_canon, why in sem:
             # Map "local" indices (positions in `unresolved`) back to global.
             g_idx = unresolved[local_idx]
@@ -258,7 +299,6 @@ def run(verified: list[Finding], cfg, *, label: str = "s7-dedup"
     # ── canonical so the MD report + SARIF can surface every call site).
     _attach_duplicates(verified, canonical_of, reasoning)
 
-    # ── Resolve transitive chains and build outputs ──────────────────────
     def root(i: int) -> int:
         while i in canonical_of:
             i = canonical_of[i]
@@ -288,10 +328,24 @@ def run(verified: list[Finding], cfg, *, label: str = "s7-dedup"
     return canonical, dropped
 
 
-def _semantic_dedup(verified: list[Finding], unresolved: list[int], cfg
-                    , ctx: ContextPackage | None = None
-                    ) -> list[tuple[int, int, str]]:
-    """Return list of (local_idx, local_canonical_idx, reasoning) for dups."""
+def _semantic_dedup(verified: list[Finding], unresolved: list[int], cfg,
+                    ctx: ContextPackage,
+                    label: str = "s7-dedup") -> list[tuple[int, int, str]]:
+    """Return list of (local_idx, local_canonical_idx, reasoning) for dups.
+
+    *label* names the CALLING stage, because this pass runs for two of them: s7 and
+    s5's pre-verify pre-dedup. It must reach every diagnostic below — a record logged
+    under the wrong stage is attributed to the wrong stage by
+    ``errlog.count_for_stage``, which is what decides whether that stage's line wears
+    ``✓`` or ``⚠``.
+    """
+    # Two spellings of one stage identity, and both have to follow the caller. The
+    # hyphenated form is the errlog/telemetry key ("s5-prefilter" is already registered
+    # in stage_telemetry.PHASE_MAP and is what TOKENS.phase uses); the spaced form is
+    # the human-readable tag the response-quality floors and VVAH-E003 messages carry,
+    # spelled that way in docs and pinned by tests/test_s7_s8_response_floors.py.
+    # Deriving one from the other keeps them from drifting apart per caller.
+    tag = label.replace("-", " ")
     payload = []
     for local, g in enumerate(unresolved):
         f = verified[g]
@@ -312,25 +366,46 @@ def _semantic_dedup(verified: list[Finding], unresolved: list[int], cfg
             + json.dumps(payload, indent=2))
 
     try:
-        raw = prompt(
-            user,
-            model=cfg.models.dedup,
-            system_prompt=SYSTEM,
-            max_tokens=getattr(cfg.step7_dedup, "max_tokens", 8000),
-            tag="s7 dedup",
-        )
+        # cwd roots the deepagents route's virtual filesystem at the scanned
+        # repo — the wrong root silently changes what the model can see, so
+        # ctx (and its repo_root) is required by run()'s signature rather
+        # than a None-able convenience. Legacy vias ignore cwd.
+
+        with stage_floors(tag, min_chars=_MIN_RESPONSE_CHARS,
+                          min_tokens=_MIN_RESPONSE_TOKENS):
+            raw = _deepagents.dispatch_prompt(
+                user,
+                model=cfg.models.dedup,
+                cfg=cfg,
+                cwd=ctx.repo_root,
+                system_prompt=SYSTEM,
+                max_tokens=getattr(cfg.step7_dedup, "max_tokens", 8000),
+                tag=tag,
+            )
     except Exception as e:
-        print(f"    [s7-dedup] semantic dedup call failed (non-fatal): "
+        print(f"    [{label}] semantic dedup call failed (non-fatal): "
               f"{redact(str(e))}", file=sys.stderr)
-        _errlog.log("s7-dedup", "semantic", e)
+        _errlog.log(label, "semantic", e)
         return []
 
-    return _parse_dedup_output(raw, len(unresolved))
+    return _parse_dedup_output(raw, len(unresolved), label)
 
 
-def _parse_dedup_output(raw: str, n: int) -> list[tuple[int, int, str]]:
+def _parse_dedup_output(raw: str, n: int,
+                        label: str = "s7-dedup") -> list[tuple[int, int, str]]:
+    """Parse the plain-text dedup grammar into (idx, canonical, reasoning).
+
+    Keeps only the is_duplicate=true rows whose indices are sane
+    (0 <= canonical < idx < n). A grammar miss still returns [] — fail-open
+    keeps every finding, which is the safe direction for a security scanner
+    (losing a real finding would be worse than reporting a duplicate twice)
+    — but the miss is made observable below instead of masquerading as
+    "no duplicates found".
+    """
     out: list[tuple[int, int, str]] = []
+    matched = 0
     for m in _LINE_RE.finditer(raw):
+        matched += 1
         idx = int(m.group(1))
         is_dup = m.group(2).lower() == "true"
         canon = int(m.group(3))
@@ -339,6 +414,29 @@ def _parse_dedup_output(raw: str, n: int) -> list[tuple[int, int, str]]:
             continue
         if 0 <= canon < idx < n:
             out.append((idx, canon, why))
+    # Telling "no duplicates" apart from "did not parse": the SYSTEM grammar
+    # demands one line per input index EVEN when nothing is a duplicate
+    # (is_duplicate=false lines), so a legitimate all-clear reply still yields
+    # >= 1 _LINE_RE match. Zero matches on a non-empty reply therefore means
+    # the reply broke the grammar (fences, JSON wrapping, prose) — warn on
+    # that and only that, so clean runs stay quiet and the warning keeps its
+    # signal. An empty reply carries nothing worth quoting. Telemetry only:
+    # the [] return (and s7's control flow) is unchanged either way.
+    # ponytail: a partial parse (0 < matched < n) still dedups what it can
+    # and is left alone here.
+    if matched == 0 and raw.strip():
+        COUNTERS.bump("s7_dedup_parse_miss")
+        # redact() BEFORE the [:500] cut, never after: the reply is model output
+        # derived from repo content, so it can carry a credential the model echoed
+        # back. Slicing first bisects it, and the surviving prefix matches no
+        # redaction pattern — it would reach stderr and the errlog unmasked.
+        head = redact(raw)[:500].replace("\n", "\\n")
+        print(f"    [{label}] WARN: dedup reply matched no grammar lines; "
+              f"keeping all {n} findings (fail-open). raw[:500]={head!r}",
+              file=sys.stderr)
+        _errlog.log(label, "semantic-parse",
+                    f"reply matched no dedup grammar lines (n={n})",
+                    raw_head=head)
     return out
 
 

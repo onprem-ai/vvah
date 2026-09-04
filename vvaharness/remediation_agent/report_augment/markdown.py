@@ -12,13 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""remediation_agent.report_augment.markdown — add remediation sections to the MD copy.
-
-Inserts a per-finding ``### Remediation`` section (status / summary / approach /
-files changed) under each finding heading plus a report-level
-``## Remediation Summary``. Title matching is exact-first / ambiguity-safe
-(:func:`_best_md_match`) so a result is never attached under the wrong finding
-(CWE-345)."""
+"""remediation_agent.report_augment.markdown — add remediation sections to the MD copy."""
 from __future__ import annotations
 
 import logging
@@ -26,9 +20,13 @@ import re
 from pathlib import Path
 
 from vvaharness.remediation_agent.report_augment.dto import (
-    _files_touched, _finding_of, _skipped_dto)
-from vvaharness.remediation_agent.report_augment.mdsafe import (
-    _md_code_span, _md_escape)
+    CaseRecord,
+    _files_touched,
+    _finding_of,
+    _skipped_record,
+    _summary_of,
+)
+from vvaharness.remediation_agent.report_augment.mdsafe import _md_code_span, _md_escape
 from vvaharness.remediation_agent.report_augment.summary import _md_summary_section
 
 log = logging.getLogger(__name__)
@@ -37,18 +35,15 @@ log = logging.getLogger(__name__)
 _FINDING_RE = re.compile(r"(?m)^### \d+\. \[[^\]]*\]\s*(.+?)\s*$")
 # A previously-appended ``### Remediation`` block, anchored to the end of a finding segment.
 _EXISTING_REMEDIATION_RE = re.compile(r"(?s)\n+### Remediation\n.*\Z")
-# A previously-appended ``## Remediation Summary`` block (idempotent re-runs strip it
-# before re-inserting), bounded by the next markdown heading or end of document.
+# A previously-appended ``## Remediation Summary`` block, stripped before re-inserting for idempotent re-runs.
 _SUMMARY_RE = re.compile(r"(?s)## Remediation Summary\n.*?(?=\n#{1,6} |\Z)")
 
 
-def _md_remediation_section(dto: dict) -> str:
+def _md_remediation_section(record: CaseRecord) -> str:
     """Render the ``### Remediation`` markdown section for one finding."""
-    status = dto.get("_remediation_status", "skipped")
-    reason = str(dto.get("_remediation_reason", "")).strip()
-    patch = dto.get("patch") or {}
-    summary = str(patch.get("remediation_summary", "")).strip() or reason or "n/a"
-    files = _files_touched(dto)
+    status = record.bucket
+    summary = _summary_of(record) or record.reason.strip() or "n/a"
+    files = _files_touched(record)
 
     if status == "remediated":
         approach = ("Automated fix applied by the Remediation Agent and written as a "
@@ -59,9 +54,7 @@ def _md_remediation_section(dto: dict) -> str:
     else:
         approach = "No automated patch applied."
 
-    # status/approach are harness-controlled (closed enums / literals); summary
-    # and file names are model/DTO-controlled and MUST be escaped at this render
-    # boundary (CWE-79).
+    # summary/file names are model-controlled and MUST be escaped at this render boundary (CWE-79).
     lines = [
         "### Remediation",
         f"- **Status:** {_md_escape(status)}",
@@ -76,37 +69,29 @@ def _md_remediation_section(dto: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _best_md_match(title: str, dtos: list[dict]) -> dict | None:
-    """Find the DTO for the MD heading *title*, refusing ambiguous matches.
+def _case_title(record: CaseRecord) -> str:
+    """The record's finding title, normalised for matching ("" when synthetic)."""
+    finding = _finding_of(record)
+    return finding.title.strip().lower() if finding is not None else ""
 
-    Matching is deterministic and fails closed to avoid attaching a remediation
-    result under the WRONG finding (CWE-345): exact (case-insensitive,
-    whitespace-normalised) title equality is tried first — exactly one match
-    wins, several sharing that title return ``None`` (rendered ``skipped``
-    rather than mis-attributed). Only when NO exact match exists do we fall
-    back to substring containment, and that is accepted ONLY when unambiguous
-    (exactly one DTO contains / is contained by the heading). This avoids the
-    previous FIRST-bidirectional-substring behaviour that could cross-match
-    overlapping titles (e.g. "SQL injection" vs "SQL injection in reports")."""
+
+def _best_md_match(title: str, records: list[CaseRecord]) -> CaseRecord | None:
+    """Find the case for the MD heading *title*, refusing ambiguous matches (fails closed to avoid mis-attribution, CWE-345)."""
     norm = title.strip().lower()
     if not norm:
         return None
 
-    exact = [d for d in dtos
-             if str(_finding_of(d).get("title") or "").strip().lower() == norm]
+    exact = [r for r in records if _case_title(r) == norm]
     if len(exact) == 1:
         return exact[0]
     if len(exact) > 1:
-        log.warning("remediate: %d DTOs share the exact title %r — refusing to "
+        log.warning("remediate: %d cases share the exact title %r — refusing to "
                     "guess; finding rendered as skipped", len(exact), title)
         return None
 
     # No exact match → unambiguous substring fallback only.
-    fuzzy = []
-    for d in dtos:
-        ftitle = str(_finding_of(d).get("title") or "").strip().lower()
-        if ftitle and (ftitle in norm or norm in ftitle):
-            fuzzy.append(d)
+    fuzzy = [r for r in records
+             if _case_title(r) and (_case_title(r) in norm or norm in _case_title(r))]
     if len(fuzzy) == 1:
         return fuzzy[0]
     if len(fuzzy) > 1:
@@ -116,12 +101,10 @@ def _best_md_match(title: str, dtos: list[dict]) -> dict | None:
     return None
 
 
-def _augment_md(path: Path, dtos: list[dict]) -> None:
-    """Insert/replace per-finding ``### Remediation`` sections plus a report-level
-    ``## Remediation Summary``."""
+def _augment_md(path: Path, records: list[CaseRecord]) -> None:
+    """Insert/replace per-finding ``### Remediation`` sections plus a report-level ``## Remediation Summary``."""
     text = path.read_text(encoding="utf-8")
-    # Drop any prior report-level summary so re-runs stay idempotent; it is
-    # re-appended at the end from the freshly tallied DTOs.
+    # Drop any prior report-level summary so re-runs stay idempotent; it's re-appended from the freshly tallied DTOs.
     text = _SUMMARY_RE.sub("", text).rstrip() + "\n"
     matches = list(_FINDING_RE.finditer(text))
     if not matches:
@@ -130,16 +113,14 @@ def _augment_md(path: Path, dtos: list[dict]) -> None:
     rebuilt = [text[: bounds[0]]]
     for i, m in enumerate(matches):
         segment = text[bounds[i]: bounds[i + 1]]
-        # A finding with no matching DTO was never processed → skipped section.
-        dto = _best_md_match(m.group(1), dtos) or _skipped_dto()
-        rebuilt.append(_augment_segment(segment, dto))
-    rebuilt.append("\n" + _md_summary_section(dtos))
+        # A finding with no matching case was never processed → skipped section.
+        record = _best_md_match(m.group(1), records) or _skipped_record()
+        rebuilt.append(_augment_segment(segment, record))
+    rebuilt.append("\n" + _md_summary_section(records))
     path.write_text("".join(rebuilt), encoding="utf-8")
 
 
-def _augment_segment(segment: str, dto: dict | None) -> str:
+def _augment_segment(segment: str, record: CaseRecord) -> str:
     """Replace any prior ``### Remediation`` block in *segment* and append the current one."""
-    if dto is None:
-        return segment
     stripped = _EXISTING_REMEDIATION_RE.sub("", segment)
-    return stripped.rstrip() + "\n\n" + _md_remediation_section(dto) + "\n"
+    return stripped.rstrip() + "\n\n" + _md_remediation_section(record) + "\n"

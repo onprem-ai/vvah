@@ -18,13 +18,10 @@ from __future__ import annotations
 """orchestrator.cmdb — see package docstring."""
 import sys
 from pathlib import Path
+
 from vvaharness.models import AppProfile
-from vvaharness.report import enrich as vcs_enrich
 from vvaharness.orchestrator.config_paths import _resolve_against
-
-
-
-
+from vvaharness.report import enrich as vcs_enrich
 
 _CMDB_CSV: str = ""
 

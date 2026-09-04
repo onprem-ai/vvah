@@ -32,14 +32,16 @@ Reference docs:
 | [Outputs](outputs.md) | Markdown + SARIF report anatomy |
 | [`repos.csv` format](repos-csv.md) | Batch input spec |
 | [Architecture](architecture.md) | Module map & data flow |
+| [DeepAgents route](deepagents.md) | The `via: deepagents` route — provider, tool, TLS, and limit guidance |
 | [Operational Security](security.md) | Isolation, redaction, data egress |
 | [Skills](SKILLS.md) | Security-analysis lenses built into the pipeline |
 | [Remediation](remediation.md) | The `remediate` command (step 10) — fix generation |
 | [Validation](validation.md) | The `validate` / `s11` command (step 11) — agentic fix grading |
+| [Reporting issues](contributor-issue-guide.md) | How to file bug, documentation, and setup reports via GitHub issue forms |
 
 Features & combinations:
 
 | File | |
 |---|---|
-| [Features & Combinations](features.md) | Every backend/stage combination, recipe profiles, and how config lets the team mix models per stage. |
-| [Features & Capabilities (one-page)](capabilities.md) | Single-page overview of the pipeline, backends, and capabilities. |
+| [Features & Capabilities](features.md) | What the tool does and every backend/stage combination: pipeline stages, backends, recipe profiles, credentials per combination, commands and flags, specialist lenses, the taint engine, and limitations. |
+| [Errors and Exit Codes](errors.md) | Public error codes, process exit codes, recovery actions, and artifact locations. |

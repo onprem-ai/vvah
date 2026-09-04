@@ -21,11 +21,14 @@ control chars so a field cannot forge report structure or inject active content
 (CWE-79)."""
 from __future__ import annotations
 
-import re
+# Shared render-boundary regexes: _MD_LINEBREAK_RX folds every separator
+# str.splitlines() honours (CR/LF, VT, FF, FS/GS/RS, NEL, U+2028/U+2029) to a
+# space; _MD_INVISIBLE_RX strips the remaining C0 controls plus zero-width and
+# bidirectional format characters (Trojan-Source style). Imported rather than
+# duplicated, matching validation/report/augment.py. No cycle:
+# vvaharness.models imports nothing from vvaharness.remediation_agent.
+from vvaharness.models import _MD_INVISIBLE_RX, _MD_LINEBREAK_RX
 
-# Control characters (except tab/newline) stripped from untrusted text before it
-# reaches the Markdown render boundary.
-_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 # Inline Markdown / HTML metacharacters that could forge emphasis/links/code
 # spans, inject HTML (active content in a permissive renderer), or break out of
 # a table cell. Newlines are collapsed to spaces first, so line-start constructs
@@ -44,11 +47,12 @@ def _md_escape(value: object) -> str:
     interpolated into the combined Markdown report. Without escaping they can
     forge report structure, hide content, or — in an HTML-capable Markdown
     renderer — inject active content (CWE-79). This neutralises inline
-    Markdown/HTML metacharacters and strips control characters; newlines are
-    collapsed to spaces so a single field cannot break out of its line/bullet."""
-    text = _CTRL_RE.sub("", str(value))
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
-    text = text.replace("\n", " ")
+    Markdown/HTML metacharacters, strips invisible control/format characters,
+    and collapses line breaks (including the Unicode separators
+    ``splitlines()`` honours) to spaces so a single field cannot break out of
+    its line/bullet."""
+    text = _MD_LINEBREAK_RX.sub(" ", str(value))
+    text = _MD_INVISIBLE_RX.sub("", text)
     return "".join(_MD_ESCAPE.get(ch, ch) for ch in text)
 
 
@@ -60,7 +64,8 @@ def _md_code_span(value: object) -> str:
     control char / newline). Strip those; additionally HTML-entity-escape angle
     brackets/ampersand so that even a renderer that emits the code-span content
     into HTML cannot surface an active tag (defence in depth for CWE-79)."""
-    text = _CTRL_RE.sub("", str(value))
-    text = text.replace("\r", " ").replace("\n", " ").replace("`", "")
+    text = _MD_LINEBREAK_RX.sub(" ", str(value))
+    text = _MD_INVISIBLE_RX.sub("", text)
+    text = text.replace("`", "")
     text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     return f"`{text}`"

@@ -151,11 +151,14 @@ A specific instance of "Code-level signals only" for the hardcoded-credential / 
 
 ### Verification (non-negotiable)
 
-- Identify the secret token(s) from the lines removed in the fix diff. If the diff contains no removed candidate string, this section does not apply -- fall back to the standard matrix above.
-- The patched workspace tree: `grep -F` the secret across the tree -> no matches.
-- Record the command and its output verbatim in the report's `justification`.
+Persisted remediation diffs are secret-redacted. Use their paths, hunk ranges, redaction markers, and non-sensitive replacement lines as change evidence; never reconstruct, persist, or place a removed plaintext credential in a search query.
 
-Repository-history hygiene is NOT a gating concern. This workspace has no version-control history -- do not attempt to inspect or rewrite it, and do not recommend history rewriting or history-scrubbing. Once the secret is absent from the patched workspace tree and rotation attestation is present, the historical exposure is neutralized by rotation; the residual cryptographic value is zero.
+- Inspect the patched source at every reported location and confirm that no literal credential remains and the replacement reads from a config-time source (env var / Vault / AWS Secrets Manager / equivalent) or removes the credential entirely.
+- Run the deterministic `PatternScan("secret_exposure")` fact tool over the patched workspace when it is present in the persona's granted tools. It scans in-scope production files for conservative secret shapes and excludes the redacted `diff.patch`; match records expose only paths and line numbers, followed by a count/limits/truncation summary. Review every candidate relevant to the finding's credential class and affected paths. If the summary reports truncation or skipped files, do not describe the scan as clean; inspect the affected paths with the available read-only tools and state the coverage limit. On a backend without `PatternScan`, use `Read` and credential-name or delimiter searches that do not contain the removed value, and do not claim that PatternScan ran.
+- Treat a complete scan with no relevant candidates as supporting evidence alongside inspection of the reported locations, not as proof that every opaque credential shape is absent. Do not downgrade a gate merely because exact-value `grep -F` verification is intentionally unavailable.
+- Record only an abstract result in `justification`; never copy candidate snippets or secret-bearing tool output into persisted narrative.
+
+Repository-history hygiene is NOT a gating concern. This workspace has no version-control history -- do not attempt to inspect or rewrite it, and do not recommend history rewriting or history-scrubbing. Once no literal credential remains at the patched locations, the conservative workspace scan has no relevant candidates, and rotation attestation is present, the historical exposure is neutralized by rotation; the residual cryptographic value is zero.
 
 ### Gate mapping
 
@@ -189,4 +192,9 @@ When attestation is present, recommendations follow the standard matrix for any 
 
 ### Audit line in `justification`
 
-When this section applies, include a line of the form: "Secret-exposure handling applied. Working-tree grep at fix branch HEAD over each leaked credential -> <N> credentials searched, 0 matches (or: <count> matches at <path>). Rotation attestation: `<source + brief quote>` (or: not found)." Do NOT substitute the actual secret values into this line; describe the search abstractly per the "Never echo plaintext secrets" rule.
+When this section applies, include one truthful audit line based on the tools actually used:
+
+- With PatternScan: "Secret-exposure handling applied. Patched locations inspected -> <N> clean, <N> with a remaining literal. PatternScan(secret_exposure) -> <count> relevant candidate locations; complete (or: truncated: <safe summary reasons>). Rotation attestation: `<source + brief quote>` (or: not found)."
+- Without PatternScan: "Secret-exposure handling applied. Patched locations inspected with available Read/Grep/Glob tools using credential names or delimiters -> <N> clean, <N> with a remaining literal; deterministic PatternScan unavailable. Rotation attestation: `<source + brief quote>` (or: not found)."
+
+Do NOT include candidate snippets, secret-bearing command output, or actual secret values; describe verification abstractly per the "Never echo plaintext secrets" rule.

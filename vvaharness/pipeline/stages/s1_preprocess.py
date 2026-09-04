@@ -13,13 +13,17 @@
 # limitations under the License.
 
 """
-Step 1 — Claude CLI explores the repo agentically and emits a ContextPackage.
+Step 1 — an agentic LLM run explores the repo and emits a ContextPackage.
 
-The CLI already has Read, Glob, Grep, Bash tools built in — no custom tools
-needed. We give it a system prompt, point it at the repo, and ask it to
-produce a JSON ContextPackage.
+The backend is profile-configurable (`via: cli`, `sdk`, `openai` or
+`deepagents`; the shipped default routes it via sdk), and each of those
+backends supplies its own repo tools — no custom tools needed. We give it a
+system prompt, point it at the repo, and ask it to produce a JSON
+ContextPackage. Routing lives in `_deepagents.dispatch_agentic`, the shared
+via seam: `deepagents` reaches the harness, everything else the registry.
 """
 from __future__ import annotations
+
 import ast
 import configparser
 import fnmatch
@@ -30,13 +34,25 @@ import re
 import sys
 from collections import defaultdict
 from pathlib import Path
+from types import SimpleNamespace
+
+# Module import keeps the monkeypatch seam for tests.
+from vvaharness.backends.llm import deepagents as _deepagents
+from vvaharness.backends.llm import tools as _localtools
+from vvaharness.backends.llm.models import validate_detection_tools
+from vvaharness.backends.llm.registry import resolve
+from vvaharness.lang.hints import EXT_TO_LANG
+from vvaharness.models import CVE, ContextPackage, Control
+from vvaharness.report.redact import redact
+from vvaharness.util import errlog as _errlog
+from vvaharness.util.json_extract import extract_json
 
 log = logging.getLogger(__name__)
 
-from vvaharness.models import ContextPackage, CVE, Control
-from vvaharness.backends.llm import agentic
-from vvaharness.util.json_extract import extract_json
-from vvaharness.lang.hints import EXT_TO_LANG
+
+class EmptyScopeError(RuntimeError):
+    """No file survived the exclusions, so nothing could be analysed (exit 2)."""
+
 
 # Deterministic repo walk — guarantees s3/s4 see every source file regardless
 # of what the agentic exploration chose to look at.
@@ -127,11 +143,51 @@ def _seed_repo_kinds(seed, all_files: list[str]) -> set[str]:
 def _should_escalate_gap_fill(seed, all_files: list[str]) -> tuple[bool, str]:
     """Decide whether sparse S0 seed coverage should re-enable S1 discovery.
 
-    Starter policy:
-      - source files > 500
-      - repo kind includes web-api/web-app/service
-      - entry points >= 10
-      - sinks < 5
+    Background
+    ----------
+    SeedPackage.__bool__ is True whenever call_graph or def_spans are populated.
+    S0's tree-sitter engine always builds call_graph from any parseable file
+    (keep_predicate includes idx.functions), so the seed is truthy on any real
+    codebase even when S0's source/sink detection found nothing.  Two S0 modes:
+
+      callgraph_detection: llm   (default.yaml) — LLM generates specs from
+        observed calls then re-scans with them.  If the LLM produces specs that
+        do not match any actual callsite, or if the LLM fails and no fallback
+        rules are loaded, call_graph is still populated → seed truthy → gap_fill
+        would skip agentic S1 despite zero security coverage.
+
+      callgraph_detection: rules (taint.yaml) — loads sources/sinks YAML.
+        If no rule files are configured, the engine returns early BEFORE building
+        call_graph (line 134 in __init__.py) → seed.__bool__() = False → agentic
+        S1 always runs.  If rules ARE loaded but match zero callsites, call_graph
+        is still built from function definitions → seed truthy.
+
+    Escalation criterion — the binding constraint is SINKS
+    -------------------------------------------------------
+    S3's _add_taint_chunks does BFS from entry-points to sinks.  With zero sinks
+    the BFS has no targets and every EP's hit list is empty → zero taint chunks
+    regardless of how many entry-points exist.  The scan falls back entirely to
+    catchall (which preserves file coverage but produces no targeted taint
+    analysis).  Escalate whenever sinks == 0 on a qualifying repo so the agentic
+    S1 can discover the sink APIs that S0's rules/LLM failed to match.
+
+    A secondary condition covers sparse-but-nonzero sink coverage: when S0 found
+    ≥10 entry-points (clearly complex app) but only 1-4 sinks, the LLM/rules
+    captured the input surface but missed most dangerous API calls.
+
+    Escalate when ALL hold:
+      • source_files > 500            (non-trivial repo size)
+      • repo_kind ∈ web-api/web-app/service  (attack surface exists)
+      • sinks == 0                    (no dangerous API calls found at all)
+        OR
+      • entry_points >= 10 AND 0 < sinks < 5   (sparse sink coverage ratio)
+
+    Stay gap_fill (seed is adequate) when:
+      • source_files <= 500           (small repo; catchall covers it efficiently)
+      • repo_kind ∉ web/service       (library/CLI/data; limited network surface)
+      • sinks >= 5                    (enough sinks for meaningful taint paths)
+      • entry_points < 10 AND sinks > 0  (small/mid app with some sink coverage)
+      • entry_points == 0 AND sinks > 0  (backward BFS from sinks still useful)
     """
     source_files = sum(1 for f in all_files if Path(f).suffix.lower() in EXT_TO_LANG)
     if source_files <= 500:
@@ -143,16 +199,28 @@ def _should_escalate_gap_fill(seed, all_files: list[str]) -> tuple[bool, str]:
         return False, f"repo_kind={sorted(kinds)}"
 
     entry_points = len(getattr(seed, "entry_points", ()) or ())
-    if entry_points < 10:
-        return False, f"entry_points={entry_points} < 10"
-
     sinks = len(getattr(seed, "unsafe_sinks", ()) or ())
-    if sinks >= 5:
-        return False, f"sinks={sinks} >= 5"
 
-    return True, (
-        f"source_files={source_files}, repo_kind={active_kinds}, "
-        f"entry_points={entry_points}, sinks={sinks}"
+    # Zero-sink escalation: no sinks means no taint chunks regardless of EPs.
+    # Covers: LLM specs didn't match callsites, rules matched sources but not
+    # sinks, or any other mode that produces call_graph but zero sink callsites.
+    if sinks == 0:
+        return True, (
+            f"source_files={source_files}, repo_kind={active_kinds}, "
+            f"sinks=0 (S0 found no dangerous API callsites; "
+            f"entry_points={entry_points})"
+        )
+
+    # Sparse-sink escalation: significant EP count but very few sinks.
+    # Only applies when sinks > 0 to avoid double-counting with the above.
+    if entry_points >= 10 and sinks < 5:
+        return True, (
+            f"source_files={source_files}, repo_kind={active_kinds}, "
+            f"entry_points={entry_points}, sinks={sinks} (sparse sink coverage)"
+        )
+
+    return False, (
+        f"adequate coverage: entry_points={entry_points}, sinks={sinks}"
     )
 
 
@@ -191,7 +259,11 @@ def _norm_rel(repo_root: str, p: str) -> str:
     for r in (abs_root, rel_root):
         if pl.startswith(r.lower()):
             return p[len(r):]
-    return p
+    # DeepAgents' virtual filesystem is rooted at the repo, so agent-emitted
+    # paths can arrive as "/src/app.py"; strip the virtual root (a no-op for
+    # relative paths). Host-absolute paths outside the repo still fail the
+    # inventory membership check.
+    return p.lstrip("/")
 
 
 def _resolve_scope_path(path: str, repo_root: str, keep: set[str],
@@ -219,6 +291,22 @@ def _resolve_scope_path(path: str, repo_root: str, keep: set[str],
     if len(matches) == 1:
         return matches[0], False
     return None, len(matches) > 1
+
+
+def scope_after(repo_root: str, cfg, *, dirs=(), exts=(), globs=(),
+                max_file_kb: int | None = None) -> list[str]:
+    """In-scope inventory _walk_repo yields with these extra step1 exclusions."""
+    # A guard on a proposed overlay must measure the walk that actually runs. _survey() is not it — it has no max_file_kb filter.
+    base_dirs, base_exts, base_globs = _exclusion_sets(cfg)
+    shadow = SimpleNamespace(step1=SimpleNamespace(
+        exclude_dirs=sorted(base_dirs | {d.lower() for d in dirs}),
+        exclude_exts=sorted(base_exts | set(exts)),
+        exclude_globs=list(base_globs) + list(globs),
+        max_file_kb=(max_file_kb if max_file_kb is not None
+                     else getattr(cfg.step1, "max_file_kb", 1024)),
+        follow_symlinks=False,
+    ))
+    return _walk_repo(repo_root, shadow)[0]
 
 
 def _walk_repo(repo_root: str, cfg) -> tuple[list[str], dict]:
@@ -261,8 +349,10 @@ def _walk_repo(repo_root: str, cfg) -> tuple[list[str], dict]:
             try:
                 tgt = p.resolve(strict=False)
                 escapes = not tgt.is_relative_to(root_resolved)
-            except OSError:
+            except OSError as _sym_err:
                 escapes = True
+                _errlog.log("s1", rel, _sym_err, reason="symlink_resolve_failed",
+                            note="treated as escaping — file excluded from scope")
             if escapes:
                 skipped_symlinks[rel] = skipped_symlinks.get(rel, 0) + 1
                 continue
@@ -288,7 +378,9 @@ def _walk_repo(repo_root: str, cfg) -> tuple[list[str], dict]:
             if sz > max_kb * 1024:
                 skipped_size.append((rel, sz))
                 continue
-        except OSError:
+        except OSError as _stat_err:
+            _errlog.log("s1", rel, _stat_err, reason="stat_failed",
+                        note="file excluded from scan scope")
             continue
         out.append(rel)
 
@@ -303,7 +395,6 @@ def _walk_repo(repo_root: str, cfg) -> tuple[list[str], dict]:
     return sorted(out), excluded
 
 
-# ─── Config-file structural dedup ────────────────────────────────────────────
 # Collapses near-duplicate per-environment config files (e.g. 5,000 copies of
 # service/<svc>/<env>/config.yml) to one representative per shape-cluster, so
 # downstream steps don't burn tokens on identical-structure variants. A file
@@ -594,7 +685,6 @@ def _dedup_configs(files: list[str], repo_root: Path, cfg) -> tuple[list[str], d
                   file=sys.stderr)
     return sorted(keep), report
 
-# ─── Deterministic call-graph supplement ─────────────────────────────────────
 # The agent's call_graph is LLM-guessed: sparse, unvalidated, bare function
 # names. Taint chunks / neighbor context / connected-component grouping in
 # s3/s4 all depend on it. This pass (a) drops hallucinated names, (b) fills
@@ -628,8 +718,6 @@ def q_file(qname: str) -> str:
 def q_name(qname: str) -> str:
     return q_split(qname)[1]
 
-
-# ── import-aware callee resolution helpers ──────────────────────────────────
 
 # Regex-based import parsers keyed by file extension.  Each pattern yields
 # (alias, fq_module) pairs where alias is the local name a caller uses.
@@ -673,13 +761,16 @@ def _resolve_py_import_module(caller_file: str, module: str, level: int) -> str:
     """
     rel = caller_file.replace("\\", "/").strip("/")
     dirs = [p for p in rel.split("/")[:-1] if p]
-    # In Python AST, level=1 means "current package" (no upward hop),
-    # level=2 means "one parent", etc.
-    up = max(0, level - 1)
-    if up:
-        base = dirs[:-up] if up <= len(dirs) else []
+    # In Python AST, level=0 is absolute import, level=1 means current
+    # package (no upward hop), level=2 means one parent, etc.
+    if level <= 0:
+        base = []
     else:
-        base = dirs
+        up = max(0, level - 1)
+        if up:
+            base = dirs[:-up] if up <= len(dirs) else []
+        else:
+            base = dirs
     mod_parts = [p for p in module.split(".") if p]
     parts = base + mod_parts
     return ".".join(parts)
@@ -759,7 +850,18 @@ def _scan_imports(lines: list[str], ext: str, caller_file: str = "") -> dict[str
                 if m:
                     sym, mod = m.group(1), m.group(2)
                     if sym:
-                        result[sym] = mod
+                        # Normalize relative JS/TS module specs to a dotted
+                        # repo-relative signal so import-aware file matching can
+                        # map both direct imports and re-export origins.
+                        if mod.startswith(".") and caller_file:
+                            base = Path(caller_file).parent
+                            mod_path = (base / mod).as_posix()
+                            norm = str(Path(mod_path)).replace("\\", "/")
+                            while norm.startswith("./"):
+                                norm = norm[2:]
+                            result[sym] = norm.replace("/", ".")
+                        else:
+                            result[sym] = mod.replace("/", ".")
                     break
             continue
         if ext == ".go":
@@ -781,6 +883,94 @@ def _scan_imports(lines: list[str], ext: str, caller_file: str = "") -> dict[str
     return result
 
 
+def _module_id_for_file(rel: str, ext: str) -> str:
+    """Stable module-id used for import/re-export hint lookups."""
+    p = Path(rel)
+    if ext == ".py":
+        parts = list(p.with_suffix("").parts)
+        if parts and parts[-1] == "__init__":
+            parts = parts[:-1]
+        return ".".join(parts)
+    return str(p.with_suffix("")).replace("\\", "/").replace("/", ".")
+
+
+def _scan_reexports(lines: list[str], ext: str,
+                    caller_file: str = "") -> dict[str, str]:
+    """Return {exported_name: origin_module} for lightweight re-export forms."""
+    if ext == ".py":
+        src = "\n".join(lines)
+        imported_from: dict[str, str] = {}
+        exported: set[str] = set()
+        try:
+            tree = ast.parse(src)
+        except SyntaxError:
+            return {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                level = int(getattr(node, "level", 0) or 0)
+                mod = (node.module or "").strip()
+                resolved_mod = _resolve_py_import_module(caller_file, mod, level)
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    local = alias.asname or alias.name
+                    if resolved_mod:
+                        imported_from[local] = resolved_mod
+                    elif mod:
+                        imported_from[local] = mod
+            elif isinstance(node, ast.Assign):
+                if not any(isinstance(t, ast.Name) and t.id == "__all__"
+                           for t in node.targets):
+                    continue
+                vals = None
+                if isinstance(node.value, (ast.List, ast.Tuple, ast.Set)):
+                    vals = node.value.elts
+                if vals is None:
+                    continue
+                for v in vals:
+                    if isinstance(v, ast.Constant) and isinstance(v.value, str):
+                        exported.add(v.value)
+        if not exported:
+            return {}
+        return {name: imported_from[name] for name in sorted(exported)
+                if name in imported_from}
+
+    if ext in (".js", ".jsx", ".cjs", ".mjs", ".ts", ".tsx"):
+        # Matches: export { a, b as c } from './mod'
+        rx = re.compile(
+            r"^\s*export\s*\{([^}]+)\}\s*from\s*['\"]([^'\"]+)['\"]"
+        )
+        out: dict[str, str] = {}
+        for ln in lines:
+            m = rx.match(ln.strip())
+            if not m:
+                continue
+            names, mod = m.group(1), m.group(2)
+            if mod.startswith(".") and caller_file:
+                base = Path(caller_file).parent
+                mod_path = (base / mod).as_posix()
+                norm_mod = str(Path(mod_path)).replace("\\", "/")
+                while norm_mod.startswith("./"):
+                    norm_mod = norm_mod[2:]
+                norm_mod = norm_mod.replace("/", ".")
+            else:
+                norm_mod = mod.replace("/", ".")
+            for part in names.split(","):
+                tok = part.strip()
+                if not tok:
+                    continue
+                if " as " in tok:
+                    _src, alias = tok.split(" as ", 1)
+                    exported_name = alias.strip()
+                else:
+                    exported_name = tok
+                if exported_name:
+                    out[exported_name] = norm_mod
+        return out
+
+    return {}
+
+
 def _file_matches_import(file_path: str, fq_module: str, ext: str) -> bool:
     """Return True if file_path is the likely definition site for fq_module.
 
@@ -800,7 +990,9 @@ def _file_matches_import(file_path: str, fq_module: str, ext: str) -> bool:
 def _resolve_callee_files(name: str, caller_file: str,
                           def_files: dict[str, set[str]],
                           max_targets: int,
-                          caller_imports: dict[str, str] | None = None) -> list[str]:
+                          caller_imports: dict[str, str] | None = None,
+                          reexports_by_module: dict[str, dict[str, str]] | None = None,
+                          module_by_file: dict[str, str] | None = None) -> list[str]:
     """Pick ≤max_targets def-site files for bare `name` when called from
     `caller_file`.
 
@@ -810,6 +1002,9 @@ def _resolve_callee_files(name: str, caller_file: str,
        module and a def-site file path matches that module, return it directly.
     3. Longest-common-dir-prefix proximity (original heuristic), capped at
        ``max_targets``.
+
+    When proximity ranking exceeds ``max_targets``, a DEBUG diagnostic is
+    emitted so operators can tune the cap without deep debugging.
     """
     cands = def_files.get(name)
     if not cands:
@@ -817,21 +1012,7 @@ def _resolve_callee_files(name: str, caller_file: str,
     if caller_file in cands:
         return [caller_file]
     if len(cands) == 1:
-        return list(cands)
-    # Import-aware exact match — short-circuit proximity ranking when the
-    # caller's imports tell us exactly which module ``name`` came from.
-    if caller_imports and name in caller_imports:
-        fq = caller_imports[name]
-        caller_ext = "." + caller_file.rsplit(".", 1)[-1] if "." in caller_file else ""
-        # Try module path first (from x.y import name -> x.y.py), then a
-        # symbol-as-module fallback (from x import name -> x/name.py).
-        probes = [fq, f"{fq}.{name}"] if fq else [name]
-        matches = [
-            f for f in cands
-            if any(_file_matches_import(f, probe, caller_ext) for probe in probes)
-        ]
-        if matches:
-            return matches[:max_targets]
+        return sorted(cands)
     cp = caller_file.split("/")
     def _score(f: str) -> int:
         n = 0
@@ -841,7 +1022,50 @@ def _resolve_callee_files(name: str, caller_file: str,
             else:
                 break
         return n
-    return sorted(cands, key=_score, reverse=True)[:max_targets]
+    # Import-aware exact match — short-circuit proximity ranking when the
+    # caller's imports tell us exactly which module ``name`` came from.
+    if caller_imports and name in caller_imports:
+        fq = caller_imports[name]
+        if reexports_by_module:
+            # GAP-S1-03: preserve re-export origin signal when importer points
+            # at a facade module that re-exports ``name`` from elsewhere.
+            origin = reexports_by_module.get(fq, {}).get(name)
+            if not origin and module_by_file:
+                for f in sorted(cands):
+                    mod_id = module_by_file.get(f)
+                    if not mod_id:
+                        continue
+                    origin = reexports_by_module.get(mod_id, {}).get(name)
+                    if origin:
+                        break
+            if origin:
+                fq = origin
+        caller_ext = "." + caller_file.rsplit(".", 1)[-1] if "." in caller_file else ""
+        # Try module path first (from x.y import name -> x.y.py), then a
+        # symbol-as-module fallback (from x import name -> x/name.py).
+        probes = [fq, f"{fq}.{name}"] if fq else [name]
+        if fq.endswith(f".{name}"):
+            probes.insert(0, fq[:-(len(name) + 1)])
+        matches = [
+            f for f in cands
+            if any(_file_matches_import(f, probe, caller_ext) for probe in probes)
+        ]
+        if matches:
+            return sorted(matches, key=lambda f: (-_score(f), f))[:max_targets]
+    # GAP-S1-04: add secondary sort key on file path for determinism
+    ranked = sorted(cands, key=lambda f: (-_score(f), f))
+    if len(ranked) > max_targets:
+        dropped = ranked[max_targets:]
+        # GAP-GRAPH-02: emit WARNING (not DEBUG) so operators see pruned candidates
+        log.warning(
+            "[s1] call-graph cap: %s() called from %s — %d candidates, "
+            "keeping top %d by proximity; DROPPED %d: %s — "
+            "increase step1.call_graph_max_targets if these are known sinks",
+            name, caller_file, len(ranked), max_targets, len(dropped),
+            ", ".join(dropped[:5])
+            + (f" +{len(dropped) - 5} more" if len(dropped) > 5 else ""),
+        )
+    return ranked[:max_targets]
 
 
 _DEF_RXS: tuple[re.Pattern, ...] = (
@@ -863,13 +1087,20 @@ _NOT_A_DEF = frozenset({
     "if", "for", "while", "switch", "catch", "return", "throw", "new", "else",
     "do", "try", "with", "using", "lock", "super", "this", "typeof", "delete",
     "sizeof", "instanceof", "synchronized", "yield", "await", "assert", "print",
+    "elif", "except", "finally", "case", "default", "foreach",
 })
 _CALL_TOKEN_RX = re.compile(r"\b([A-Za-z_]\w{2,})\s*\(")
+_CONTROL_FLOW_LINE_RX = re.compile(
+    r"^\s*(?:if|else\s+if|elif|for(?:each)?|while|switch|case|default|"
+    r"catch|try|except|finally|do|with)\b"
+)
 
 
 def _scan_defs(lines: list[str]) -> list[tuple[int, str]]:
     out: list[tuple[int, str]] = []
     for i, ln in enumerate(lines, 1):
+        if _CONTROL_FLOW_LINE_RX.match(ln):
+            continue
         for rx in _DEF_RXS:
             m = rx.match(ln)
             if m and m.group(1) not in _NOT_A_DEF:
@@ -934,6 +1165,39 @@ def _merge_graph_artifacts(data: dict, seed_cg: dict, seed_cgf: dict,
     data["def_spans"] = spans
 
 
+def _freeze_for_dedup(value):
+    if isinstance(value, dict):
+        return tuple((k, _freeze_for_dedup(v)) for k, v in sorted(value.items()))
+    if isinstance(value, list):
+        return tuple(_freeze_for_dedup(v) for v in value)
+    if isinstance(value, set):
+        return tuple(sorted(_freeze_for_dedup(v) for v in value))
+    return value
+
+
+def _merge_uncertainty_edges(existing: list[dict], incoming: list[dict]) -> list[dict]:
+    merged: list[dict] = []
+    seen = set()
+
+    def _edge_key(edge: dict):
+        src = edge.get("src_qnode")
+        dst = edge.get("dst_qnode")
+        reason = edge.get("reason")
+        if src is not None and dst is not None and reason is not None:
+            return ("triple", src, dst, reason)
+        return ("full", _freeze_for_dedup(edge))
+
+    for edge in list(existing or []) + list(incoming or []):
+        if not isinstance(edge, dict):
+            continue
+        key = _edge_key(edge)
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(edge)
+    return merged
+
+
 def _supplement_call_graph(data: dict, all_files: list[str],
                            repo_root: Path, cfg) -> None:
     s1 = getattr(cfg, "step1", None)
@@ -966,6 +1230,8 @@ def _supplement_call_graph(data: dict, all_files: list[str],
     fn_locs: dict[str, set[str]] = defaultdict(set)
     def_files: dict[str, set[str]] = defaultdict(set)
     imports_by_file: dict[str, dict[str, str]] = {}
+    module_by_file: dict[str, str] = {}
+    reexports_by_module: dict[str, dict[str, str]] = {}
     for rel in all_files:
         if Path(rel).suffix.lower() not in EXT_TO_LANG:
             continue
@@ -981,39 +1247,78 @@ def _supplement_call_graph(data: dict, all_files: list[str],
             def_files[name].add(rel)
         for m in _CALL_TOKEN_RX.finditer(text):
             seen_call_tokens.add(m.group(1))
-        imports_by_file[rel] = _scan_imports(lines, Path(rel).suffix.lower(), rel)
+        ext = Path(rel).suffix.lower()
+        imports_by_file[rel] = _scan_imports(lines, ext, rel)
+        module_id = _module_id_for_file(rel, ext)
+        if module_id:
+            module_by_file[rel] = module_id
+            reexp = _scan_reexports(lines, ext, rel)
+            if reexp:
+                reexports_by_module[module_id] = reexp
         src_files.append((rel, lines, defs))
 
     seen_any = seen_call_tokens | set(fn_locs)
 
-    # ── Qualify + validate the agent-emitted graph ───────────────────────
     cg: dict[str, set[str]] = defaultdict(set)
     n_agent_edges = sum(len(v) for v in raw_cg.values())
     n_dropped = 0
+    # Per-edge rejection reasons, persisted to the errlog below. The raw
+    # proposals are recorded nowhere else (the checkpoint stores only the
+    # post-rewrite graph), so without this a rejection spike cannot be
+    # diagnosed after the fact without re-deriving the whole predicate.
+    rejected: dict[str, list[str]] = {"caller_unseen": [], "callee_unseen": [],
+                                      "callee_no_repo_def": []}
     for caller, callees in raw_cg.items():
         if do_validate and seen_any and caller not in seen_any:
             n_dropped += len(callees)
+            rejected["caller_unseen"].extend(f"{caller} -> {c}" for c in callees)
             continue
         caller_sites = sorted(def_files.get(caller, ()))[:max_targets] or [""]
         for callee in callees:
             if do_validate and seen_any and callee not in seen_any:
                 n_dropped += 1
+                rejected["callee_unseen"].append(f"{caller} -> {callee}")
                 continue
+            resolved_any = False
             for cf in caller_sites:
                 ci = imports_by_file.get(cf) if cf else None
-                tgts = (_resolve_callee_files(callee, cf, def_files, max_targets, ci)
+                tgts = (_resolve_callee_files(
+                    callee, cf, def_files, max_targets, ci,
+                    reexports_by_module, module_by_file,
+                )
                         if cf else sorted(def_files.get(callee, ()))[:max_targets])
                 if not tgts:
-                    if do_validate:
-                        n_dropped += 1
-                    else:
+                    if not do_validate:
                         cg[q_join(cf, caller) if cf else caller].add(callee)
                     continue
+                resolved_any = True
                 for tf in tgts:
                     cg[q_join(cf, caller) if cf else caller].add(q_join(tf, callee))
+            # One proposed edge counts as ONE rejection, no matter how many
+            # caller def-sites failed to resolve it: `tgts` emptiness is
+            # independent of `cf` (def_files[callee] is empty for every site),
+            # so incrementing inside the site loop over-counted a single edge
+            # up to max_targets times and made rejected exceed proposed.
+            if do_validate and not resolved_any:
+                n_dropped += 1
+                rejected["callee_no_repo_def"].append(f"{caller} -> {callee}")
 
-    # ── Supplement: regex-scan source, emit qualified edges ──────────────
     n_added = 0
+    if do_supp and not seeds:
+        # Deterministic backstop: when the agent produced nothing to seed from
+        # (e.g. a refusal parsed down to data={}), seed the expansion from the
+        # definition index this function just built from the source on disk.
+        # fn_locs is agent-independent (_scan_defs over the walked inventory),
+        # so an empty agent map still yields a call graph. Previously the
+        # `if do_supp and seeds:` gate made the supplement a no-op exactly
+        # when it was needed most — a backstop gated on the success of the
+        # thing it backstops. Agent-seeded runs are unaffected: this branch
+        # only fires when seeds is empty.
+        seeds = {n for n in fn_locs if n not in _NOT_A_DEF and len(n) >= 3}
+        if seeds:
+            print(f"  [s1] call-graph supplement: no agent seeds; seeding "
+                  f"from {len(seeds)} repo-defined function names "
+                  f"(deterministic backstop)", file=sys.stderr)
     if do_supp and seeds:
         targets = (seeds & seen_any) if seen_any else set(seeds)
         known: set[str] = set(targets)
@@ -1026,36 +1331,38 @@ def _supplement_call_graph(data: dict, all_files: list[str],
             for rel, lines, defs in src_files:
                 _is_py = Path(rel).suffix.lower() == ".py"
                 # Scope tracking — Python uses indent-level stack; brace-based
-                # languages count { / } depth.  Both reset cur to None when the
-                # enclosing function scope ends so module-level code between two
-                # functions is attributed to MODULE_SCOPE rather than the
-                # previous function.
-                scope_stack: list[tuple[str, int]] = []  # Python: [(name, def_indent)]
-                brace_depth = 0      # net open-braces inside current function
-                brace_entered = False  # have we seen the opening '{' for this fn?
+                # languages use a SCOPE STACK where each frame tracks the name
+                # and the brace depth at which that function opened.  Popping
+                # on depth-return correctly handles nested classes/functions,
+                # fixing the previous flat brace_depth/brace_entered design that
+                # collapsed sibling methods in nested classes to MODULE_SCOPE.
+                scope_stack: list[tuple[str, int]] = []  # [(name, def_indent|opening_depth)]
+                # brace_depth tracks net open-braces seen so far in the file
+                # (non-Python only).  Each new function pushes its *current*
+                # depth as the frame's "home" depth; we pop when we return to it.
+                brace_depth = 0
                 cur = None
                 di = 0
                 for lineno, ln in enumerate(lines, 1):
                     stripped = ln.lstrip()
-                    # ── scope exit (check before advancing to next def) ──────
-                    if cur is not None:
-                        if _is_py:
-                            if stripped and stripped[0] != "#":
-                                curr_indent = len(ln) - len(stripped)
-                                while scope_stack and curr_indent <= scope_stack[-1][1]:
-                                    scope_stack.pop()
-                                cur = scope_stack[-1][0] if scope_stack else None
-                        else:
-                            for ch in ln:
-                                if ch == "{":
-                                    brace_depth += 1
-                                    brace_entered = True
-                                elif ch == "}":
-                                    brace_depth = max(0, brace_depth - 1)
-                            if brace_entered and brace_depth == 0:
-                                cur = None
-                                brace_entered = False
-                    # ── scope advance ────────────────────────────────────────
+                    if _is_py:
+                        if cur is not None and stripped and stripped[0] != "#":
+                            curr_indent = len(ln) - len(stripped)
+                            while scope_stack and curr_indent <= scope_stack[-1][1]:
+                                scope_stack.pop()
+                            cur = scope_stack[-1][0] if scope_stack else None
+                    else:
+                        # Count braces on this line first so we can test depth
+                        # *after* any closing brace on the same line as a call.
+                        for ch in ln:
+                            if ch == "{":
+                                brace_depth += 1
+                            elif ch == "}":
+                                brace_depth = max(0, brace_depth - 1)
+                        # Pop every scope frame whose home depth we have returned to.
+                        while scope_stack and brace_depth <= scope_stack[-1][1]:
+                            scope_stack.pop()
+                        cur = scope_stack[-1][0] if scope_stack else None
                     while di < len(defs) and defs[di][0] <= lineno:
                         name = defs[di][1]
                         if _is_py:
@@ -1063,11 +1370,14 @@ def _supplement_call_graph(data: dict, all_files: list[str],
                             def_indent = len(def_ln) - len(def_ln.lstrip())
                             scope_stack.append((name, def_indent))
                         else:
-                            brace_depth = 0
-                            brace_entered = False
+                            # Record this function's home depth as the brace
+                            # depth *before* its opening '{' is counted.  The
+                            # opening '{' will push depth to home+1, and we pop
+                            # when depth falls back to home (the '}' that closes
+                            # the function body).
+                            scope_stack.append((name, brace_depth))
                         cur = name
                         di += 1
-                    # ── emit edges ───────────────────────────────────────────
                     for m in rx.finditer(ln):
                         callee = m.group(1)
                         enclosing = cur if cur is not None else MODULE_SCOPE
@@ -1076,7 +1386,9 @@ def _supplement_call_graph(data: dict, all_files: list[str],
                         qcur = q_join(rel, enclosing)
                         _ci = imports_by_file.get(rel)
                         for tf in _resolve_callee_files(callee, rel, def_files,
-                                                        max_targets, _ci):
+                                                        max_targets, _ci,
+                                                        reexports_by_module,
+                                                        module_by_file):
                             qcal = q_join(tf, callee)
                             if qcal not in cg[qcur]:
                                 cg[qcur].add(qcal)
@@ -1095,31 +1407,108 @@ def _supplement_call_graph(data: dict, all_files: list[str],
                                 if k in relevant}
 
     n_edges_after = sum(len(v) for v in data["call_graph"].values())
+    # "rejected", not "hallucinated": a prompt-compliant edge terminating at a
+    # library API (no repo def-site) is factually correct yet still rejected
+    # here, so the old label blamed the model for the validator's contract.
+    rej_detail = ", ".join(f"{k}={len(v)}" for k, v in rejected.items() if v)
     print(f"  [s1] call-graph: agent={n_agent_edges} edges "
-          f"→ validate -{n_dropped} hallucinated "
+          f"→ validate -{n_dropped} rejected"
+          f"{f' ({rej_detail})' if rej_detail else ''} "
           f"→ supplement +{n_added} regex "
           f"= {n_edges_after} qualified edges over "
           f"{len(data['call_graph'])} nodes, "
           f"{len(data['call_graph_files'])} located fns "
           f"({len(src_files)} source files scanned)", file=sys.stderr)
+    if n_dropped:
+        # Persist the per-edge rejection reasons (bounded sample per category)
+        # so a rejection spike is diagnosable from errors.jsonl alone — the
+        # raw proposals themselves are not checkpointed anywhere.
+        #
+        # recovered=True: a rejection is the validator's contract WORKING —
+        # nothing is lost (the regex supplement rebuilds real edges on its
+        # own), yet an unmarked record flips the stage to
+        # completed_with_errors, so a healthy run shipped permanently
+        # recorded as degraded whenever the model proposed one bad edge.
+        # This site satisfies errlog's own marking criterion: the genuine
+        # collapse path logs its own unmarked backstop (`s1_zero_output`,
+        # end of run()), which still flips the stage if mass rejection plus
+        # a thin supplement ever leaves S1 with nothing.
+        _errlog.log(
+            "s1", "call-graph-validate",
+            f"{n_dropped} agent-proposed call-graph edge(s) rejected",
+            reason="call_graph_edges_rejected",
+            recovered=True,
+            counts={k: len(v) for k, v in rejected.items() if v},
+            sample={k: v[:20] for k, v in rejected.items() if v},
+        )
 
 
-SYSTEM = """You are a security-focused codebase mapper. Explore this repository
-using your built-in tools (Read, Glob, Grep) to build a structural
-understanding.
+SYSTEM = """You are a security-focused codebase mapper. Explore this repository using your
+built-in tools (Read, Glob, Grep) to build a structural understanding of its
+attack surface.
 
-1. Start with Glob to see the file layout and identify the primary language.
-2. Grep for unsafe sinks (strcat, strcpy, sprintf, memcpy, system, exec, eval,
-   pickle.loads, yaml.load, deserialize, etc — adapt to the language).
-3. Grep for entry points (main, HTTP handlers, RPC handlers, socket listeners,
-   CLI parsers, deserializers).
-4. Read key files to understand purpose (one-line summary per module).
-5. Build a rough call graph for paths from entry points to unsafe sinks.
+STRATEGY — follow these steps in order:
 
-Be efficient — broad searches first, then targeted reads.
+1. LAYOUT: Glob("**/*") to see the file tree. Identify the primary language
+   and framework from file extensions and directory structure. Look for
+   framework markers: manage.py (Django), app.py/wsgi.py (Flask),
+   pom.xml/build.gradle (Java), package.json (Node), go.mod (Go),
+   Cargo.toml (Rust), composer.json (PHP/Laravel), index.php (PHP).
 
-IMPORTANT: Your FINAL output must be ONLY a JSON object with this exact schema
-(no prose before or after):
+2. ENTRY POINTS: Grep for how untrusted data enters the application. Adapt
+   patterns to the detected language/framework:
+   - Python: @app.route, @api_view, @router, def get/post/put/delete, urlpatterns
+   - Java: @RequestMapping, @GetMapping, @PostMapping, @Controller, @RestController,
+     doGet, doPost, @WebServlet, @Path, @Consumes
+   - JavaScript/TypeScript: app.get, app.post, router.get, express.Router,
+     addEventListener, onMessage, exports.handler (Lambda)
+   - Go: http.HandleFunc, mux.HandleFunc, gin.GET, func ServeHTTP
+   - C/C++: main(, recv(, accept(, fgets(, getenv(
+   - PHP: $_GET, $_POST, $_REQUEST, $_COOKIE, $_FILES, $_SERVER,
+     file_get_contents('php://input'), Route::get, Route::post
+   - General: gRPC service definitions, GraphQL resolvers, WebSocket handlers,
+     CLI argument parsers (argparse, cobra, flag)
+
+3. UNSAFE SINKS: Grep for dangerous operations. Adapt to the language:
+   - Command injection: system, popen, exec, spawn, subprocess, Runtime.exec,
+     child_process, os/exec.Command, shell_exec, passthru, proc_open
+   - SQL injection: execute, executemany, query, raw, cursor, createQuery,
+     mysqli_query, pg_query, string concatenation near SQL keywords
+   - Deserialization: pickle.loads, yaml.load, readObject, unserialize,
+     JSON.parse of user data, unmarshal
+   - Path traversal: open(), fopen(), file_get_contents, include/require
+     with user input, move_uploaded_file
+   - Template injection: render, template, Jinja2, Mako, Thymeleaf, innerHTML,
+     echo with unescaped variables
+   - SSRF: requests.get, urllib, HttpClient, fetch, curl_exec, file_get_contents
+     with user-controlled URLs
+
+4. MODULE MAP: Read 2-3 key files per directory to understand module purpose.
+   Produce a one-line summary per module. Focus on files that define routes,
+   models, middleware, and core business logic. Skip test/vendor/build files.
+
+5. CALL GRAPH: For each entry point found in step 2, trace which functions it
+   calls by reading the source. Follow the chain until you reach a sink from
+   step 3 or hit a dead end — but record in call_graph ONLY calls between
+   functions DEFINED in this repository. When a chain terminates at a library
+   or framework API (os.system, subprocess.Popen, execute, render, ...), do
+   NOT emit that terminal call as a call_graph edge: report the call site in
+   unsafe_sinks (step 3) instead, with the enclosing repository function as
+   its "function". Record only edges you verified by reading code — do NOT
+   guess function names or invent call relationships.
+
+EFFICIENCY RULES:
+- Broad Grep/Glob first, targeted Read second. Do not Read entire large files;
+  read only the function of interest.
+- STRICTLY OBEY the excluded-directory list in the user message. Do not Glob
+  into, Grep through, or Read files under excluded directories. Any finding
+  from an excluded path will be discarded.
+- If a Grep returns 100+ matches, narrow it with a more specific pattern or
+  grep within specific directories rather than reading all matches.
+
+IMPORTANT: Your FINAL output must be ONLY a JSON object (no prose, no markdown
+fences, no wrapper key like "context_package" or "ContextPackage") with this
+exact top-level schema:
 {
   "language": "primary language",
   "modules": [{"name":"str", "files":["path"], "loc":1234, "purpose":"one-line"}],
@@ -1129,8 +1518,12 @@ IMPORTANT: Your FINAL output must be ONLY a JSON object with this exact schema
   "notes": "free-form observations"
 }
 
-Do NOT include raw source code in the output. Include file paths, line numbers,
-function names, and short snippets (max 120 chars each) only."""
+Every file path MUST be relative to the repository root and MUST refer to a file
+that actually exists. call_graph keys and values MUST be bare function names
+(no dots, parentheses or module prefixes) of functions DEFINED in this
+repository — library/framework APIs belong in unsafe_sinks, never in
+call_graph. Do NOT include raw source code in the output — only file
+paths, line numbers, function names, and short snippets (max 120 chars each)."""
 
 
 def run(repo_root: str, cfg, known_cves: list[CVE], controls: list[Control],
@@ -1141,6 +1534,18 @@ def run(repo_root: str, cfg, known_cves: list[CVE], controls: list[Control],
     In ``gap_fill`` mode S1 skips agentic exploration only when the S0 seed is
     strong enough; sparse seed coverage on a large app repo escalates back to
     agentic discovery."""
+    # Validate the tool allowlist FIRST — before the repo walk, the call-graph
+    # pass, or any model call — so a hostile/typo'd step1.allowed_tools fails
+    # closed instead of mid-scan (and regardless of gap_fill skipping the
+    # agentic call). The ideal home is preflight/config-load; until then this
+    # is the earliest point the stage owns. The shared detection-stage guard
+    # (`validate_detection_tools`, beside `DEFAULT_READ_TOOLS`) is via-aware:
+    # `via: cli` honours the allowlist verbatim (Bash there is a shipped,
+    # documented capability); `sdk`/`openai` stay read-only.
+    tools = validate_detection_tools(
+        getattr(cfg.step1, "allowed_tools", None),
+        config_key="step1.allowed_tools",
+        via=resolve(cfg.models.preprocess).via)
     cve_block = "\n".join(f"  - {c.id}: {c.summary}" for c in known_cves) or "  (none)"
 
     # Option B: tell the agent up front which dirs/patterns to skip so it
@@ -1166,13 +1571,6 @@ Do not report unsafe_sinks, entry_points or modules from those paths.
 
 Explore the codebase thoroughly, then output the JSON ContextPackage."""
 
-    # Parse allowed_tools from config (it's a list in YAML)
-    allowed_tools = cfg.step1.allowed_tools
-    if isinstance(allowed_tools, list):
-        tools = allowed_tools
-    else:
-        tools = ["Read", "Glob", "Grep", "Bash"]
-
     # Inject repo_root, ground-truth file list, CVEs, controls (not generated by the model)
     # Reuse s0's walk when it ran (taint profile) rather than walking the repo a
     # second time; both the file list and the exclusion report travel on the
@@ -1182,6 +1580,13 @@ Explore the codebase thoroughly, then output the JSON ContextPackage."""
         all_files, excluded = list(seed.all_files), dict(seed.excluded)
     else:
         all_files, excluded = _walk_repo(repo_root, cfg)
+    # Jail the sandboxed agentic Read/Glob/Grep tools to this exclusion-
+    # filtered inventory, not just the repo root: without it a model can Read
+    # .git/config, the pipeline's own security-scan/ output, or directories an
+    # operator excluded precisely to keep them away from the model. Registered
+    # BEFORE the agentic dispatch below (and before config-dedup — dedup drops
+    # shape-duplicate config siblings, which stay legitimately readable).
+    _localtools.set_scope(repo_root, all_files)
     all_files, dedup_report = _dedup_configs(all_files, Path(repo_root), cfg)
     excluded["config_dedup"] = dedup_report
     tracker = getattr(cfg, "_scan_progress", None)
@@ -1208,14 +1613,16 @@ Explore the codebase thoroughly, then output the JSON ContextPackage."""
     if effective_mode == "gap_fill" and seed:
         raw = "{}"
     else:
-        raw = agentic(
+        raw = _deepagents.dispatch_agentic(
             user_prompt,
             model=cfg.models.preprocess,
+            cfg=cfg,
+            cwd=repo_root,
             system_prompt=SYSTEM,
             allowed_tools=tools,
-            cwd=repo_root,
-            max_budget_usd=cfg.step1.max_budget_usd,
             max_turns=getattr(cfg.step1, "max_turns", None),
+            max_budget_usd=cfg.step1.max_budget_usd,
+            graph_name="s1-preprocess",
         )
 
     # The agentic output may have tool-use chatter before the final JSON.
@@ -1223,18 +1630,35 @@ Explore the codebase thoroughly, then output the JSON ContextPackage."""
     #
     # degrade — don't abort the whole scan — when the mapper emits empty
     # or non-JSON output, mirroring s4/s8's fallback behaviour. The downstream
-    # ground-truth walk (_walk_repo) and the deterministic call-graph supplement
-    # below repopulate file inventory + edges, so an empty agent map still yields
-    # a usable ContextPackage (we just lose the LLM's sink/entry-point guesses).
+    # ground-truth walk (_walk_repo) repopulates the file inventory, and the
+    # call-graph pass below rebuilds edges deterministically (tree-sitter
+    # builds from the file list; the regex supplement self-seeds from the
+    # definition index when the agent map is empty), so an empty agent map
+    # still yields a usable ContextPackage — but its modules / entry points /
+    # sinks are gone (we lose the LLM's sink/entry-point guesses), so the
+    # degradation is recorded to the errlog, not just stderr.
     try:
         data = extract_json(raw)
         if not isinstance(data, dict):
             raise ValueError(f"expected JSON object, got {type(data).__name__}")
     except Exception as e:  # noqa: BLE001 — model output is heterogeneous
-        head = (raw or "")[:500].replace("\n", "\\n")
+        # redact() the FULL reply, then cut: the s1 agent reads repository
+        # files, so an unparseable reply can echo a credential from a config
+        # file verbatim — and slicing first would bisect it so the surviving
+        # prefix matches no redaction pattern (s3/s7 print the same fallback
+        # head and redact it the same way).
+        head = redact(raw or "")[:500].replace("\n", "\\n")
         print(f"  [s1] WARN: mapper response not parseable ({e}); proceeding "
               f"with deterministic inventory only. raw[:500]={head!r}",
               file=sys.stderr)
+        # Structured record: without it the collapse is invisible to the
+        # manifest, scan health and SARIF (observed live: a refusal degraded
+        # S1 to zero output and the run still reported green). Stage-level
+        # degradation reporting keys on this record.
+        _errlog.log("s1", "mapper", e,
+                    reason="mapper_response_unparseable",
+                    raw_head=head,
+                    note="degraded to deterministic inventory (data={})")
         data = {}
 
     # The model occasionally wraps the payload in a single container key
@@ -1296,7 +1720,6 @@ Explore the codebase thoroughly, then output the JSON ContextPackage."""
               f"-{n_eps_drop} entry points (excluded/test/nonexistent paths)",
               file=sys.stderr)
 
-    # ── merge s0 static seed ────────────────────────────────────────────
     # Seed paths are already repo-relative posix and pre-filtered to s0's
     # in-scope set, but re-check against `keep` here so config-dedup drops
     # propagate. Seed entries are appended AFTER agent output so the dedup
@@ -1396,21 +1819,13 @@ Explore the codebase thoroughly, then output the JSON ContextPackage."""
             })
         data["seed_taint_evidence"] = seed_evidence
 
-        # Extract framework entry points from seed.
-        # Framework markers are detected during scanning and emitted as framework-kind
-        # entry points. Extract and resolve them against in-scope inventory like
-        # regular entry points.
-        framework_eps = []
+        # Framework entry points already arrive inside seed.entry_points
+        # (s0 SeedPackage.__post_init__ merges framework_entry_points), so do
+        # not append them again here.
         framework_unresolvable: set[str] = set()
         for ep in getattr(seed, "entry_points", []) or []:
-            if getattr(ep, "kind", "").lower() == "framework":
-                hit = _resolve_in_scope(ep.file)
-                if hit:
-                    framework_eps.append(dict(ep.model_dump(), file=hit))
-                else:
-                    framework_unresolvable.add(f"{ep.file}::{ep.function}")
-        if framework_eps:
-            data["entry_points"].extend(framework_eps)
+            if getattr(ep, "kind", "").lower() == "framework" and not _resolve_in_scope(ep.file):
+                framework_unresolvable.add(f"{ep.file}::{ep.function}")
         if framework_unresolvable:
             sample = ", ".join(sorted(framework_unresolvable)[:3])
             n_str = f" (+{len(framework_unresolvable)-3} more)" if len(framework_unresolvable) > 3 else ""
@@ -1438,11 +1853,21 @@ Explore the codebase thoroughly, then output the JSON ContextPackage."""
                 for k, v in (seed.def_spans or {}).items()
                 if isinstance(v, list) and len(v) >= 2
             }
+        if getattr(seed, "function_signatures", None):
+            data["function_signatures"] = {
+                k: dict(v)
+                for k, v in (seed.function_signatures or {}).items()
+            }
+        if getattr(seed, "uncertainty_edges", None):
+            data["uncertainty_edges"] = _merge_uncertainty_edges(
+                data.get("uncertainty_edges") or [],
+                list(seed.uncertainty_edges or []),
+            )
 
-        if seed_sinks or seed_eps or seed_paths or seed_evidence or framework_eps:
+        if seed_sinks or seed_eps or seed_paths or seed_evidence:
             print(f"  [s1] merged s0 seed: +{len(seed_eps)} entry points, "
                   f"+{len(seed_sinks)} sinks, {len(seed_paths)} codeFlow "
-                  f"paths, +{len(framework_eps)} framework EPs ({seed.engine})", 
+                  f"paths ({seed.engine})", 
                   file=sys.stderr)
 
     if ambiguous:
@@ -1469,10 +1894,16 @@ Explore the codebase thoroughly, then output the JSON ContextPackage."""
     data["known_cves"] = [c.model_dump() for c in known_cves]
     data["design_controls"] = [c.model_dump() for c in controls]
 
-    # Call-graph backend dispatch. ``tree_sitter`` (default) gives exact
-    # def end-lines / byte-ranges → precise enclosing-caller resolution and
-    # populates def_spans for Phase-4 function slicing. Falls back to the
-    # regex supplement when tree-sitter-language-pack is unavailable.
+    # Call-graph backend dispatch. ``tree_sitter`` gives exact def end-lines /
+    # byte-ranges → precise enclosing-caller resolution and populates
+    # def_spans for Phase-4 function slicing; it falls back to the regex
+    # supplement when tree-sitter-language-pack is unavailable. NOTE: the
+    # getattr fallback below ("tree_sitter") is effectively dead under
+    # config.load() — _STEP_DEFAULTS pins step1.call_graph to "regex"
+    # (config/__init__.py) for any profile that omits the key, and shipped
+    # default.yaml / taint.yaml opt into tree_sitter explicitly. The
+    # EFFECTIVE default for key-omitting profiles is therefore "regex";
+    # see the pin's comment in config/__init__.py before changing either side.
     cg_mode = str(getattr(cfg.step1, "call_graph", "tree_sitter")).lower()
     has_seed_cg = bool(data.get("call_graph"))
     has_seed_cg_files = bool(data.get("call_graph_files"))
@@ -1544,4 +1975,24 @@ Explore the codebase thoroughly, then output the JSON ContextPackage."""
           f"{len(pkg.entry_points)} entry points, "
           f"{len(pkg.unsafe_sinks)} sinks, {n_in_scope} files in scope",
           file=sys.stderr)
+    # All-zero output on a non-empty inventory means the agentic mapping
+    # contributed nothing (refusal, empty reply, or parseable-but-empty JSON)
+    # and downstream taint chunking will have no endpoints. Record it
+    # structurally so scan health / SARIF can surface the degradation instead
+    # of reporting a green stage.
+    # Every later stage would process the empty set and report success, so refuse here instead.
+    if not n_in_scope:
+        raise EmptyScopeError(
+            f"0 files in scope after exclusions ({n_total} on disk: "
+            f"{n_ex_dirs} dir, {n_ex_exts} ext, {n_ex_globs} glob, "
+            f"{n_ex_size} oversize, {n_ex_dedup} config-dedup). Nothing was "
+            f"analysed, so no conclusion can be drawn about this repository. "
+            f"Re-run with --no-auto-step1, or widen the step1 exclusions.")
+    if (n_in_scope and not pkg.modules and not pkg.entry_points
+            and not pkg.unsafe_sinks):
+        _errlog.log("s1", "context-package",
+                    "S1 produced 0 modules, 0 entry points and 0 sinks "
+                    f"with {n_in_scope} files in scope",
+                    reason="s1_zero_output",
+                    files_in_scope=n_in_scope)
     return pkg

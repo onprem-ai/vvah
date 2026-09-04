@@ -29,11 +29,14 @@ from claude_agent_sdk import (
 )
 from claude_agent_sdk.types import SettingSource as SdkSettingSource
 
-from vvaharness.backends.harness.contract.options import OneShotOptions, StreamingOptions
-from vvaharness.backends.harness.contract.permissions import PermissionsPolicy
-from vvaharness.backends.harness.contract.subagents import SubagentDefinition
-from vvaharness.backends.harness.contract.effort import EffortLevel
-from vvaharness.backends.harness.contract.setting_source import SettingSource
+from vvaharness.backends.harness.models import (
+    EffortLevel,
+    OneShotOptions,
+    SettingSource,
+    StreamingOptions,
+    SubagentDefinition,
+)
+from vvaharness.backends.harness.permissions import PermissionsPolicy
 
 # SDK effort contract at the translation boundary; runtime values come from EffortLevel.
 _SdkEffort = Literal["low", "medium", "high", "xhigh", "max"]
@@ -62,7 +65,7 @@ def _permissions_callback(policy: PermissionsPolicy) -> CanUseTool:
     async def gate(
         tool_name: str,
         input_data: dict[str, object],
-        context: ToolPermissionContext,  # noqa: ARG001
+        _context: ToolPermissionContext,
     ) -> PermissionResultAllow | PermissionResultDeny:
         decision = policy.evaluate(tool_name, input_data)
         if decision.allow:
@@ -95,10 +98,7 @@ def _build_output_format(schema: Mapping[str, object]) -> dict[str, object]:
 def _sanitize_schema(schema: Mapping[str, object]) -> dict[str, object]:
     """Copy *schema* without any ``$schema`` dialect declaration.
 
-    The CLI validates output schemas as draft-07 and fails the run at STARTUP when
-    one declares a newer dialect ("no schema with key or ref ..."). Pydantic emits
-    no ``$schema`` today; stripping it keeps a future Pydantic that does from
-    breaking every session. ``$defs``/``$ref`` resolve fine and are left alone.
+    The CLI validates schemas as draft-07 and fails at startup on a newer dialect.
     """
     return {key: value for key, value in schema.items() if key != "$schema"}
 
@@ -108,17 +108,16 @@ def _resolve_output_schema(
 ) -> dict[str, object] | None:
     """Pick the JSON schema for structured output, or None when unset.
 
-    An explicit ``output_schema`` wins; otherwise derive one from the Pydantic
-    ``response_model``. Consumers set ``response_model`` because DeepAgents'
-    ToolStrategy needs the *class*, while this SDK takes only a JSON Schema dict —
-    so the class-to-dict conversion belongs here, in the backend that needs the
-    dict. ``response_model`` is typed ``type``, so duck-type rather than assume
-    Pydantic.
+    An explicit output_schema wins; else derive from response_model, since this SDK takes only dict.
     """
     if options.output_schema is not None:
         return _sanitize_schema(options.output_schema)
     dump = getattr(options.response_model, "model_json_schema", None)
-    return _sanitize_schema(dump()) if callable(dump) else None
+    if not callable(dump):
+        return None
+    # Duck-typed call, so confirm the return is really a mapping before handing it to the CLI.
+    schema = dump()
+    return _sanitize_schema(schema) if isinstance(schema, Mapping) else None
 
 
 def _base_opts(options: OneShotOptions | StreamingOptions) -> ClaudeAgentOptions:
@@ -129,9 +128,7 @@ def _base_opts(options: OneShotOptions | StreamingOptions) -> ClaudeAgentOptions
         env=options.env,
         effort=_to_effort(options.effort),
     )
-    # Pin the claude executable (absolute path) instead of letting the SDK
-    # resolve a bare "claude" against PATH (CWE-426/427). Makes
-    # VVAHARNESS_CLAUDE_BINARY effective on the validation path.
+    # Pin the claude executable to an absolute path, not a bare name via PATH (CWE-426/427).
     if options.cli_path:
         opts.cli_path = options.cli_path
     if options.system_prompt is not None:
@@ -171,12 +168,7 @@ def build_streaming_sdk_options(options: StreamingOptions) -> ClaudeAgentOptions
         opts.setting_sources = _to_setting_sources(options.setting_sources)
     if options.permissions is not None:
         opts.can_use_tool = _permissions_callback(options.permissions)
-    # Structured output: without this the session returns free-form text only, and a
-    # host that persists artifacts from the structured response has nothing to write.
-    # The CLI serves it through a synthetic `StructuredOutput` tool that bypasses both
-    # can_use_tool and allowed_tools (verified on CLI 2.1.220), so no policy entry is
-    # needed — but an SDK that starts routing it through the gate would deny it and
-    # kill the session.
+    # Served via a synthetic StructuredOutput tool that bypasses can_use_tool (CLI 2.1.220).
     schema = _resolve_output_schema(options)
     if schema is not None:
         opts.output_format = _build_output_format(schema)

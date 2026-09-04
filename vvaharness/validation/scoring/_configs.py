@@ -12,42 +12,28 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""ScoringConfig instance for the fix-validation path."""
+"""The fix-validation ScoringConfig, derived from this engine's ScoringPolicy."""
+
+from __future__ import annotations
+
+from typing import Final
 
 from vvaharness.validation.constants.scoring import (
     CRITERION_NAME_FIELD,
-    GATE_WEIGHTS,
-    SCORE_FLOOR,
+    FIX_POLICY,
     STATUS_MULTIPLIER,
-    THRESHOLD_FIXED,
-    THRESHOLD_PARTIAL,
 )
-from vvaharness.validation.enums.gates import GateName
-from vvaharness.validation.enums.verdicts import FixVerdict
-from vvaharness.validation.models.scoring import ScoringConfig, VerdictRule
+from vvaharness.validation.models.scoring import ScoringConfig
 
 from ._justify import build_fix_justification
 
-FIX_CONFIG = ScoringConfig(
+__all__ = ["FIX_CONFIG"]
+
+#: Built from the policy, so gate set, weights, critical gates, and thresholds have one definition.
+FIX_CONFIG: Final[ScoringConfig] = ScoringConfig.from_policy(
+    FIX_POLICY,
     name="fix",
     criterion_name_field=CRITERION_NAME_FIELD,
-    expected_criteria=frozenset(GATE_WEIGHTS.keys()),
-    weights=GATE_WEIGHTS,
     status_multiplier=STATUS_MULTIPLIER,
-    verdicts=(
-        VerdictRule(min_score=THRESHOLD_FIXED, label=FixVerdict.FIXED),
-        VerdictRule(min_score=THRESHOLD_PARTIAL, label=FixVerdict.PARTIALLY_FIXED),
-        VerdictRule(min_score=SCORE_FLOOR, label=FixVerdict.NOT_FIXED),
-    ),
-    unverifiable_label=FixVerdict.UNVERIFIABLE,
     justify=build_fix_justification,
-    # Load-bearing gates: neither can be skipped/garbled away or out-weighted. Leaving
-    # root_cause unevaluated strands 43% of the score, so without this a fix nobody
-    # assessed could still read as Fixed on the remaining gates. _critical_gate_error
-    # owns coverage policy -- either of these unevaluated is UNVERIFIABLE outright, which
-    # no aggregate weight threshold can express.
-    critical_criteria=frozenset({
-        GateName.NO_NEW_VULNERABILITIES.value,
-        GateName.ROOT_CAUSE.value,
-    }),
 )

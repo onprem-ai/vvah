@@ -19,9 +19,6 @@ from __future__ import annotations
 from vvaharness.report import enrich as vcs_enrich
 
 
-
-
-
 def _prefix_path(path: str | None, prefix: str) -> str | None:
     if not path or path.startswith(f"{prefix}/"):
         return path

@@ -23,6 +23,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+
 from vvaharness.config import _STEP_DEFAULTS
 from vvaharness.validation.config import load_config
 from vvaharness.validation.constants.artifacts import (
@@ -59,7 +60,6 @@ _TUNABLES: tuple[tuple[object, str], ...] = (
 )
 
 
-# ── drift guard: the three default sources must agree ──────────────────────────
 def test_orchestrator_defaults_match_validation_constants() -> None:
     block = _STEP_DEFAULTS["step_validate"]
     for default, key in _TUNABLES:
@@ -74,7 +74,6 @@ def test_shipped_profiles_match_validation_constants(profile: str) -> None:
         assert block[key] == default, f"{profile}.yaml step_validate.{key} drifted from DEFAULT_*"
 
 
-# ── overrides seed typed values without touching os.environ ────────────────────
 def test_overrides_apply_without_mutating_environ(tmp_path: Path, monkeypatch) -> None:
     for env_key in (ENV_EFFORT, ENV_MAX_TURNS, ENV_MAX_BUDGET_USD, ENV_MAX_FINDINGS):
         monkeypatch.delenv(env_key, raising=False)
@@ -99,7 +98,7 @@ def test_string_effort_override_coerces_to_enum(tmp_path: Path, monkeypatch) -> 
     assert cfg.agent.effort == EffortLevel.MEDIUM
 
 
-def test_env_fallback_preserved_when_unset(tmp_path: Path, monkeypatch) -> None:
-    # With no override, a VVAHARNESS_* env value still flows through.
+def test_env_var_no_longer_influences_tunables(tmp_path: Path, monkeypatch) -> None:
+    # Tunables are override-or-default only now; a VVAHARNESS_* env value must be ignored.
     monkeypatch.setenv(ENV_MAX_TURNS, str(_ENV_TURNS))
-    assert load_config(tmp_path).agent.max_turns == _ENV_TURNS
+    assert load_config(tmp_path).agent.max_turns == DEFAULT_MAX_TURNS

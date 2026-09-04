@@ -20,6 +20,7 @@ The git work-tree strategies: a scoped ``git diff`` for a set of files
 from __future__ import annotations
 
 import logging
+import os
 import subprocess
 from pathlib import Path
 
@@ -37,13 +38,13 @@ def changed_files_whole_tree(repo: Path) -> list[str]:
     untracked (agent-created) file individually WITHOUT mutating the index. This
     is the ground truth the policy post-gate needs so that a forbidden edit the
     agent made but OMITTED from ``verdict.changes`` is still discovered and
-    reverted (MV-03). Returns ``[]`` for a non-git target / when git is
+    reverted. Returns ``[]`` for a non-git target / when git is
     unavailable / on any error (the caller falls back to the snapshot).
     Never raises.
 
     NOTE: this used to run ``git add -N -- .`` first to make untracked files
     visible, but that intent-added EVERY untracked path (harness artifacts,
-    unrelated user files) into the target's index once per finding (NV5).
+    unrelated user files) into the target's index once per finding.
     ``--untracked-files=all`` surfaces the same per-file set as plain ``??``
     records with zero index side effects, so the scan is read-only."""
     repo = Path(repo)
@@ -78,7 +79,7 @@ def changed_files_whole_tree(repo: Path) -> list[str]:
     # bare NUL token holding the ORIGINAL path with NO `XY ` prefix: it must be
     # consumed verbatim. Applying the 3-char strip to that bare token mangles an
     # original path whose 3rd char is a space (e.g. "ab cde/x.py" -> "cde/x.py"),
-    # which would then slip past the forbid/deny glob and escape revert (NV6).
+    # which would then slip past the forbid/deny glob and escape revert.
     records = out.stdout.split("\0")
     i, n = 0, len(records)
     while i < n:
@@ -109,7 +110,7 @@ def capture_git_diff(repo: Path, files: list[str]) -> str | None:
     # pathspec. verdict.changes[].file (and the whole-tree union) is
     # LLM/plugin-controlled; an absolute or UNC ref (e.g. \\attacker\share\x)
     # handed to `git add -N`/`git diff` on a Windows runner opens an outbound
-    # SMB connection that leaks the runner's NetNTLMv2 hash (MV-27).
+    # SMB connection that leaks the runner's NetNTLMv2 hash.
     # _safe_repo_path rejects absolute / UNC / drive-letter / ../ escapes; keep
     # the survivors repo-relative for the pathspec.
     root = repo.resolve()
@@ -120,19 +121,21 @@ def capture_git_diff(repo: Path, files: list[str]) -> str | None:
             paths.append(safe.relative_to(root).as_posix())
     if not paths:
         return None
+    env = {**os.environ, "LC_ALL": "C"}
+    git = ["git", "-C", str(repo), "-c", "color.ui=false"]
     try:
         # Is this a git work tree at all?
         chk = subprocess.run(
-            ["git", "-C", str(repo), "rev-parse", "--is-inside-work-tree"],
-            capture_output=True, text=True, timeout=15)
+            [*git, "rev-parse", "--is-inside-work-tree"],
+            capture_output=True, text=True, timeout=15, env=env)
         if chk.returncode != 0 or chk.stdout.strip() != "true":
             return None
         # Record intent-to-add so untracked (newly-created) files show in diff.
-        subprocess.run(["git", "-C", str(repo), "add", "-N", "--", *paths],
-                       capture_output=True, text=True, timeout=30)
+        subprocess.run([*git, "add", "-N", "--", *paths],
+                       capture_output=True, text=True, timeout=30, env=env)
         out = subprocess.run(
-            ["git", "-C", str(repo), "diff", "--", *paths],
-            capture_output=True, text=True, timeout=60)
+            [*git, "diff", "--no-ext-diff", "--", *paths],
+            capture_output=True, text=True, timeout=60, env=env)
         diff = out.stdout
         return diff if diff.strip() else None
     except Exception:  # noqa: BLE001 — diff capture must never break a run

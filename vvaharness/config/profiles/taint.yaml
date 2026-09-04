@@ -14,62 +14,116 @@
 
 # ── taint-first profile ──────────────────────────────────────────────────────
 # Source→sink scanning with the callgraph engine. Its taint-oriented behavior:
-#   ① step0       — tree-sitter AST seed (also enabled by default.yaml). In
+#   ① step0       — tree-sitter AST seed (also enabled by default.yaml and
+#                   full.yaml, both in llm mode rather than this one's). In
 #                   rules mode, configured source/sink YAML is the rule source;
 #                   the shipped blank paths produce no rule-based seeds.
 #   ② step1.mode  — with a non-empty S0 seed, gap_fill skips the agentic
 #                   explorer except for the narrow large-service escalation
 #                   predicate below; an empty seed uses agentic S1
-#   ③ step3       — catchall_mode: reachable_only; taint chunks function-sliced
+#   ③ step3       — catch-all runs LAST (catchall_deduct_lens_coverage: true)
+#                   so every source file is reviewed by risk/taint/specialist
+#                   lenses first and catch-all sweeps only the non-source
+#                   residue; taint chunks are function-sliced
 #   ④ step4       — confirm/refute prompt on taint chunks, single-run, Opus tier
-#   ⑤ report      — after S8, the Markdown appendix lists files excluded
-#                   from reachable-only catch-all review; S9 then emits SARIF
+#   ⑤ report      — after S8 the Markdown appendix lists files excluded from
+#                   catch-all review. Under catchall_mode: all + deduct=true
+#                   the appendix is expected to be empty (nothing dropped);
+#                   flip catchall_deduct_lens_coverage back to false and
+#                   catchall_mode back to reachable_only to restore the legacy
+#                   audit story. S9 emits SARIF.
 #
 # A/B against default.yaml on the same repo:
 #   vvaharness scan --repo <r> --config vvaharness/config/profiles/default.yaml
 #   vvaharness scan --repo <r> --config vvaharness/config/profiles/taint.yaml
 #
-# S1–S9 backend notes mirror default.yaml; S10/S11 are disabled below.
+# S1–S9 backend notes mirror default.yaml (including the `via:` legend and its
+# dual-meaning deepagents entry: zero-tool single-shot run on the single-prompt
+# detection roles, agent graph on preprocess/verify/remediate/validate);
+# S10/S11 are disabled below.
+# Like default.yaml, every DETECTION role here is via:deepagents (provider
+# anthropic) — no via:cli or via:sdk detection role remains — so one Anthropic
+# credential covers a detection-only run and no external `claude` binary is
+# needed for it.
 
 models:
-  autoexclude: {id: claude-sonnet-4-6, via: cli}
-  preprocess:  {id: claude-sonnet-4-6, via: cli}
-  threatmodel: {id: claude-sonnet-4-6, via: cli}
-  decompose:   {id: claude-sonnet-4-6, via: cli}
+  # --auto-step1: repo survey is pre-packed in Python → single SDK prompt
+  # autoexclude: {id: claude-opus-4-7,       via: sdk}
+  autoexclude: {id: claude-opus-4-7,     via: deepagents, provider: anthropic}
   # Primary role for step0 callgraph annotator mode.
+
   # Used when step0.callgraph_detection='llm'.
-  graph_annotate: {id: claude-sonnet-4-6, via: cli}
-  # Backward-compatible fallback role for older callgraph llm paths.
-  callgraph_creation: {id: claude-sonnet-4-6, via: cli}
-  # ④ taint chunks are confirm/refute. All chunk kinds (including taint)
-  #    use the deepdive role below.
-  deepdive:    {id: claude-opus-4-8, via: cli}
-  verify:      {id: claude-opus-4-8, via: cli}
-  dedup:       {id: claude-sonnet-4-6, via: cli}
-  chain:       {id: claude-sonnet-4-6, via: cli}
-  # Step 10 is disabled below. If enabled, it selects the configured top-N,
-  # can edit target source in fix mode, and writes security-remediation artefacts.
-  remediate:   {id: claude-opus-4-8,   via: cli}
-  # Step 11 is disabled below. If enabled, this via:cli Harness pins external
-  # `claude`; a persona left unset inherits the orchestrator's model.
+  # graph_annotate: {id: claude-opus-4-7, via: sdk}
+  graph_annotate: {id: claude-opus-4-7, via: deepagents, provider: anthropic}
+
+  # Step 1: agentic repo exploration — needs filesystem tools.
+  # via:openai uses sandboxed Read/Glob/Grep (no Bash — keep it out of
+  # step1.allowed_tools below). via:cli also works but requires claude auth.
+  # Options:
+  #   {id: claude-opus-4-7, via: cli}      ← CLI subprocess (needs auth)
+  #   {id: gpt-5.5, via: openai}                  ← OpenAI/gateway (sandboxed tools)
+  # preprocess:  {id: claude-sonnet-4-6, via: sdk}
+  preprocess:  {id: claude-sonnet-4-6, via: deepagents, provider: anthropic}  # read-only harness tool loop
+  # Step 2: threat model — single-shot SDK reasoning over packed evidence
+  # threatmodel: {id: claude-opus-4-7,       via: sdk}
+  threatmodel: {id: claude-opus-4-7,     via: deepagents, provider: anthropic}
+  # threatmodel: {id: glm-5.2,             via: deepagents, provider: openai}   # + OPENAI_BASE_URL
+  # Step 3: strategic decomposition — pure reasoning over the ContextPackage,
+  # no tools needed → SDK for direct max_tokens / connection pooling.
+  # decompose:   {id: claude-opus-4-7,       via: sdk}
+  decompose:   {id: claude-opus-4-7,     via: deepagents, provider: anthropic}
+  # decompose:   {id: glm-5.2,             via: deepagents, provider: openai}   # + OPENAI_BASE_URL
+  # Step 4: deep-dive (deterministic single-pass; raise runs+temperature for vote mode)
+  # Swap the line below to switch backend — all four are interchangeable here:
+  #   {id: claude-opus-4-7,       via: sdk}     ← Anthropic SDK
+  # deepdive:    {id: claude-opus-4-7,       via: sdk}
+  deepdive:    {id: claude-opus-4-7,     via: deepagents, provider: anthropic}
+  # Step 6: adversarial verification — needs Read/Glob/Grep.
+  # cli and openai both provide them; swap freely:
+  #   {id: claude-opus-4-7, via: cli}
+  #   {id: gpt-5.5, via: openai}
+  # verify:      {id: claude-opus-4-7, via: sdk}
+  verify:      {id: claude-opus-4-7,     via: deepagents, provider: anthropic}
+  # Step 7: semantic deduplication
+  # dedup:       {id: claude-opus-4-7,       via: sdk}
+  dedup:       {id: claude-opus-4-7,     via: deepagents, provider: anthropic}
+  # Step 8: chain analysis
+  # chain:       {id: claude-opus-4-7,       via: sdk}
+  chain:       {id: claude-opus-4-7,     via: deepagents, provider: anthropic}
+
+  # Step 10: enabled both in `scan` and through the standalone `remediate`
+  # command. It selects up to step_remediate.top_n_findings, can edit target
+  # source in fix mode, and writes artefacts under <repo>/security-remediation/.
+  remediate:   {id: claude-opus-4-8, via: deepagents, provider: anthropic}
+
+  # models.validate: used by enabled in-scan S11 and standalone `validate`.
+  # orchestrator is the main model; persona overrides inherit it when unset.
+  # provider selects the deepagents endpoint: openai (Chat Completions) | anthropic (Messages).
+  #
+  # ONE VENDOR PER PANEL. `via` and `provider` are read from `orchestrator` ONLY and
+  # apply to the orchestrator and all three personas; on a persona key they are
+  # ignored (only `id` is honoured). Personas may use a different model id from the
+  # SAME vendor, but a mixed-vendor panel is refused when validate starts
+  # (exit 2) — e.g. a `gpt-*` persona under an anthropic orchestrator.
+  # See docs/models.md for persona model selection guidance.
   validate:
-    orchestrator:        {id: claude-opus-4-8, via: cli}
-    security_architect:  {id: claude-opus-4-8}
-    penetration_tester:  {id: claude-sonnet-4-6}
-    cross_repo_analyzer: {id: claude-sonnet-4-6}
+    orchestrator:       {id: claude-opus-5, via: deepagents, provider: anthropic}
+    security_architect: {id: claude-opus-4-8}
+    penetration_tester: {id: claude-opus-4-8}
+    cross_repo_analyzer: {id: claude-opus-4-8}
 
 sdk:
   api_key: ${ANTHROPIC_SDK_API_KEY}
   base_url:   ${ANTHROPIC_SDK_BASE_URL}
   verify_ssl: true
-  ca_cert:     ${ANTHROPIC_SDK_CA_CERT}     # absolute CA path; direct SDK detection only
-  client_cert: ${ANTHROPIC_SDK_CLIENT_CERT} # absolute mTLS cert path; direct SDK detection only
+  ca_cert:     ${ANTHROPIC_SDK_CA_CERT}     # absolute CA path; via:sdk + deepagents (anthropic)
+  client_cert: ${ANTHROPIC_SDK_CLIENT_CERT} # absolute mTLS cert path; via:sdk + deepagents (anthropic)
 
 openai:
   api_key:    ${OPENAI_API_KEY}
   base_url:   ${OPENAI_BASE_URL}
   verify_ssl: true
-  ca_cert:    ${OPENAI_CA_CERT}             # absolute CA path; direct via:openai only
+  ca_cert:    ${OPENAI_CA_CERT}             # absolute CA path; via:openai + deepagents (openai)
 
 cli:
   verify_ssl: true
@@ -108,8 +162,18 @@ step0:
   # caller's CWD, not the target repo).
   sources_yaml: ${VVA_STEP0_SOURCES_YAML:-}
   sinks_yaml:   ${VVA_STEP0_SINKS_YAML:-}
+  call_graph_max_targets: 3  # max call-graph fanout targets per call site (step1 fallback if absent)
 
 step1:
+  
+  # ── AI auto-exclude (per-target Step-1 overlay) ──
+  # When true, after each clone the harness AI-surveys the target and derives a
+  # per-target exclude overlay (dirs/exts/globs) BEFORE s1 — same behaviour as
+  # the --auto-step1 CLI flag. Flag and config OR together; --no-auto-step1
+  # hard-disables for a run; --step1-config still wins over both.
+  auto_exclude: true
+  auto_exclude_max_tokens: 8000     # output cap for the auto-exclude survey call (models.autoexclude)
+
   # ② gap_fill: with a non-empty S0 seed, use that seed + deterministic file
   #    walk + tree-sitter graph without an S1 model call unless ALL escalation
   #    conditions hold: more than 500 source files, web-api/web-app/service
@@ -132,6 +196,7 @@ step1:
     - .idea
     - node_modules
   exclude_exts:
+    # compiled / packaged binaries (complements built-in .exe/.dll/.so/.jar/.class/.o/.a/.obj)
     - .msi
     - .nupkg
     - .pdb
@@ -139,22 +204,25 @@ step1:
     - .aar
     - .ser
     - .pbix
+    # binary keystores / certs (.pem stays in scope — text, may hold secrets)
     - .p12
     - .pfx
     - .jks
     - .der
     - .cer
+    # office binaries
     - .doc
     - .docx
     - .xls
     - .xlsx
     - .xlsm
     - .bmp
+    # opaque data stores
     - .sqlite
     - .db
   exclude_globs:
-    - "**/._*"
-  max_file_kb: 1024
+    - "**/._*"                            # macOS resource forks
+  max_file_kb: 1024                       # skip files larger than this (catches data dumps; lets normal CSV/JSON through)
   call_graph_validate: true
   call_graph_supplement: true
   call_graph_rounds: 4
@@ -176,42 +244,80 @@ step2:
   max_modules: 100
   max_entry_points: 400
   max_config_reps: 80
+  # The first max_config_rep_bodies reps are packed as redacted contents capped
+  # at max_config_rep_chars each; the remaining reps are listed by path only.
+  max_config_rep_chars: 2000
+  max_config_rep_bodies: 12
+  # agentic: false                  # opt-in per run: S2 swaps its single prompt for a
+  #                                 # read-only Read/Glob/Grep tool-loop; max_turns (12)
+  #                                 # is the only real bound (max_budget_usd is a no-op
+  #                                 # on sdk/openai).
   max_api_artefacts: 100
+  # AST call-graph frontier caps for the threat-model evidence view.
+  # Visible in the `[s2] frontier` log line as `N/total edges`.
+  max_graph_files: 220              # max files in the s2 AST evidence view
+  max_graph_sinks: 80               # max sinks forwarded to the s2 prompt
+  max_graph_edges: 100              # max call-graph edges forwarded to the s2 prompt
 
 step3:
   max_tokens: 64000
   timeout: 3600
   taint_chunks: true
-  taint_max_hops: 10
-  taint_max_chunks: 120             # raised — taint chunks are now the primary vehicle
-  taint_files_per_hop: 5
-  pack_by: loc
-  chunk_token_budget: 180000
-  chunk_overhead_tokens: 80000
-  risk_chunk_loc: 10000
-  # ③ catch-all only over files reachable (fwd from any EntryPoint OR back from
-  #    any Sink) on the call graph. Unreachable files are listed in the report
-  #    appendix, not silently dropped. `all` = legacy behaviour.
+  taint_max_hops: 10                # deeper walks buy speculative paths, not real ones
+  taint_max_chunks: 120             # raised — taint chunks are now the primary vehicle. Matches
+                                    # default.yaml; the registered default stays 60, which sdk.yaml,
+                                    # full.yaml and any key-omitting profile still run.
+  # MUST stay > 0. Taint chunks never pass through _pack(), so this is the ONLY
+  # bound on their width — neither pack_by nor max_files_per_chunk applies to a
+  # taint-NN chunk. With 0 (uncapped), _pick_hop_files returns every candidate
+  # and a 10-hop path through a monolith can pull hundreds of files into one
+  # unshardable prompt. Matters more here than in default.yaml: this profile
+  # emits 2x the taint chunks.
+  taint_files_per_hop: 6
+  # tokens, not loc: function slicing makes actual prompt size unpredictable
+  # (un-graphed files fall back to WHOLE), so bound it on real bytes.
+  pack_by: tokens                   # loc | tokens
+  chunk_token_budget: 180000        # model context window available to one s4 prompt
+  chunk_overhead_tokens: 90000      # 64k step4.max_tokens + ~12k neighbor ctx (25x50) + ~8k SYSTEM/lens + margin
+                                    # → code cap = (180000-90000)*4 = 360000 chars (~90k tok)
+  risk_chunk_loc: 10000             # splitter is INERT under pack_by: tokens, but the threat-fallback
+                                    # pass trims by LOC against this regardless of pack_by (0 = off)
+  # ③ catch-all runs LAST — after specialists and threat-fallback — via
+  #    catchall_deduct_lens_coverage. Its "covered" set includes risk/taint/
+  #    threat-fallback claims only — a specialist's claim on a file does NOT
+  #    suppress catch-all's generic review of that same file (a specialist
+  #    lens is scoped guidance, not a generic pass). Set false to restore the
+  #    legacy order: catch-all runs before specialists exist.
   catchall_enabled: true
-  catchall_mode: reachable_only     # all | reachable_only
+  catchall_deduct_lens_coverage: true
+  catchall_mode: all          # all | reachable_only — now that specialist claims
+                                    # no longer suppress catch-all, this genuinely
+                                    # bounds the sweep to files reachable from an
+                                    # entry point/sink; non-source files are
+                                    # force-kept regardless. Set reachable_only to
+                                    # bound cost (see catchall_reachable_min_ratio).
   # Fail open when reachable-only pruning is suspiciously sparse. Unsupported
   # language files are intentionally treated as reachable, so this guard is
   # for unexpectedly incomplete supported-language/cross-file graph coverage.
+  # Kept here so switching catchall_mode back to reachable_only is one edit.
   catchall_reachable_min_ratio: 0.5   # revert to `all` if <50% of eligible files are reachable
   catchall_reachable_min_files: 0     # 0 = disabled (ratio guard is primary)
-  catchall_chunk_loc: 4000
-  catchall_max_files: 100
-  max_files_per_chunk: 80
+  catchall_chunk_loc: 4000          # INERT under pack_by: tokens
+  # Under pack_by: tokens the *_chunk_loc caps go silent and one char cap applies
+  # to every packed kind — so these file-count caps are what preserves per-kind
+  # width. _pack() honours max_files in BOTH modes.
+  catchall_max_files: 60
+  max_files_per_chunk: 40
   # ③ function slicing: ship only the functions on the BFS path (+ neighbor
   #    ctx) rather than whole files, to cut deep-dive tokens. Requires
-  #    call-graph def-spans. NOTE (see F32): this mode is resolved before the
-  #    chunk-size check in s4, so it applies to EVERY chunk kind (risk,
-  #    catch-all, specialist) — not only taint chunks. The whole-file fallback
-  #    is per-CHUNK, not per-node: if any one file in a chunk resolves a span,
-  #    other files in that same chunk with no resolved span are emitted as
-  #    their first `step4.frontier_fallback_head_lines` (80) lines, and a
-  #    resolved file past `step4.frontier_max_funcs_per_file` (24) loses the
-  #    tail. Use `file` for guaranteed whole-file coverage.
+  #    call-graph def-spans. NOTE: this mode is resolved before the chunk-size
+  #    check in s4, so it applies to EVERY chunk kind (risk, catch-all,
+  #    specialist) — not only taint chunks.
+  #    Coverage is NOT truncated. A chunk file the call graph resolved no span
+  #    for, or whose resolved functions exceed `step4.frontier_max_funcs_per_file`
+  #    (24), is shipped WHOLE (see _load_graph_slice / _load_taint_slice in
+  #    s4_deepdive.py; each logs "shipped N un-graphed/clipped file(s) whole").
+  #    `file` mode is therefore a token/latency choice, not a coverage fix.
   taint_chunk_slice: function       # file | function
   specialists:
     - crypto
@@ -219,9 +325,25 @@ step3:
     - access-control
     - batch-etl
     - iac
-  specialist_chunk_loc: 10000
+    - deserialization               # gated off when no deserializer call site is present
+    - csrf                          # state-changing endpoints missing CSRF token/SameSite — gated on web-framework surface
+    - sensitive-data                # error message leakage, PII in logs/responses, plaintext storage — gated on entry_points
+    - hardcoded-creds               # literal secrets in source/config — gated on credential pattern scan
+    - log-injection                 # attacker-controlled data in log calls; missing security event logging — gated on entry_points
+    - injection                     # SQLi/NoSQLi/cmd/LDAP/XPath/XXE/SSRF/path-traversal/XSS-server-emit/SSTI/open-redirect/CRLF/ReDoS — gated on presence of any injection-family sink  specialist_chunk_loc: 10000
   threat_surface_fallbacks: true    # add deterministic threat-tagged fallback chunks when threats remain uncovered
   threat_fallback_max_files: 12     # per-threat file cap for fallback chunk candidate selection
+  max_threat_fallback_chunks: 50    # ceiling on fallback chunks; matches max_prompt_threats so every
+                                    # threat reaching s3 can still get one. Lower it to bound s4 spend,
+                                    # at the cost of leaving some threats without a dedicated chunk.
+  # AST prompt frontier caps (max_prompt_*) are deliberately NOT set in this
+  # profile: it inherits the registered _STEP_DEFAULTS — files 180, entry
+  # points 60, sinks 80, modules 24, call edges 80, notes chars 2500 — NOT
+  # default.yaml's 200/200/200 raise. The inherited caps do trim on modest
+  # repos; watch the `[s3] ast frontier` log line and set the keys here when
+  # it trims. Full rationale (campaign anecdote) and the profile >
+  # _STEP_DEFAULTS > getattr resolution order live at the _STEP_DEFAULTS
+  # step3 comment in vvaharness/config/__init__.py — the canonical copy.
 
 step4:
   parallel: 5
@@ -237,28 +359,41 @@ step4:
   taint_prompt_mode: confirm_refute # discover | confirm_refute
   vote_threshold: 1
   specialist_runs: 1
-  line_bucket: 10
+  line_bucket: 5
+  # Left at 10, matching the registered default. (default.yaml raises it to 25;
+  # an older comment here cited "20 in default.yaml", a value that exists
+  # nowhere at HEAD.) Taint chunks run confirm_refute against a seeded (CWE,
+  # source, sink), so a handful of findings per chunk is the expected yield.
+  # It is still a per-chunk recall ceiling for the catch-all/specialist chunks
+  # this profile also emits — raise it if those start hitting the cap (the
+  # `[s4] <chunk>: capping N → 10` stderr line and the s4_findings_truncated
+  # counter in Pipeline Diagnostics show when it binds).
   max_findings_per_run: 10
   max_tokens: 64000
   neighbor_context_lines: 25
   neighbor_context_max: 50
+  # Per-file function cap for taint_chunk_slice: function. A file with MORE
+  # resolved functions than this is shipped WHOLE (not truncated), so raising it
+  # trims prompts and lowering it inflates them. Built-in default is 24.
+  frontier_max_funcs_per_file: 24
 
 step5_prefilter:
-  min_pre_confidence: 0.6
+  min_pre_confidence: 0.5
   require_evidence: true
 
 step6_verify:
-  parallel: 5
-  min_confidence: 7
+  parallel: 6
+  progress_file: false              # write <state>/s6_progress/<run_id>/s6_progress.json after each verification
+  min_confidence: 5
   max_budget_usd: 10.0              # forwarded only if the installed CLI supports --max-budget-usd
-  max_turns: 30
+  max_turns: 20
   allowed_tools:
     - Read
     - Glob
     - Grep
 
 step7_dedup:
-  line_tolerance: 3
+  line_tolerance: 5
   semantic: true
   max_tokens: 64000
 
@@ -299,9 +434,14 @@ inject:
   # Optional external context. Relative paths resolve against this profile's
   # directory, not the target repo; use absolute paths in a copied profile.
   # Missing files safely mean no injected CVEs, controls, or CMDB context.
-  cve_file:      ./inputs/known_cves.json
-  controls_file: ./inputs/design_controls.yaml
-  cmdb_file:     ./inputs/cmdb.csv
+  # This packaged profile lives at vvaharness/config/profiles/, so these climb
+  # 3 levels back up to the shipped repo-root inputs/ directory (see
+  # docs/SETUP_GUIDE.md) — not ./inputs/, which would resolve inside profiles/.
+  cve_file:      ../../../inputs/known_cves.json
+  controls_file: ../../../inputs/design_controls.yaml
+  # CMDB exports. Optional: if unset or absent, VulContextSeverity environmental
+  # scoring is skipped (CVSS base + OffensivePriority are still computed).
+  cmdb_file:     ../../../inputs/cmdb.csv
   # Remediation policy/playbook overrides (read by step_remediate's policy gate).
   # Paths resolve against this config's directory; unset = bundled repo-root inputs/.
   policy_file:    ./inputs/remediation_policy.yaml
@@ -322,18 +462,30 @@ batch:
 
 output:
   preserve_on_cleanup: [security-scan, security-remediation]
+  # Step 9 ingest upload destination for report.md + report.sarif.
+  ingest_url: ${VVAHARNESS_INGEST_URL:-}
+  # Bool (true/false) or path to CA bundle used for ingest TLS verification.
+  ingest_verify: ${VVAHARNESS_INGEST_VERIFY:-true}
+  # Bearer token for ingest hub upload. Keep unset to skip upload.
+  ingest_token: ${VVAHARNESS_INGEST_TOKEN:-}
   # ⑤ list files excluded from reachable-only catch-all review. The appendix
   #    is rendered with the Markdown report after S8, before S9 emits SARIF.
+  #    Left ON so flipping catchall_deduct_lens_coverage back to false and
+  #    catchall_mode back to reachable_only restores the audit story in one
+  #    move; under the shipped deduct=true + mode=all combination the appendix
+  #    is expected to be empty.
   emit_unreachable_appendix: true
 
 scan_progress:
   # ── Real-time file/chunk-level progress tracking ────────────────────────
-  # Emits S0-S9 stage lifecycle lines plus detailed S1 discovery, S2 notes,
+  # Emits S0-S11 stage lifecycle lines plus detailed S1 discovery, S2 notes,
   # S3 queueing, and S4 chunk/result/summary lines to stderr. Report output is
   # unaffected.
   #
   # Environment variable override: VVAHARNESS_SCAN_PROGRESS_ENABLED=1
   enabled: true
   # compact: lifecycle lines plus notable file lists; verbose: every file;
-  # summary_only: only the final S4 summary block (which may span several lines).
-  style: verbose    # compact | verbose | summary_only
+  # summary_only: only the final S4 summary block (which may span several lines);
+  # stage_only: only numbered stage start/done lines;
+  # llm_debug: verbose plus backend prompt payload traces for each LLM call.
+  style: verbose    # compact | verbose | summary_only | stage_only | llm_debug

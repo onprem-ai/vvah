@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Offline unit tests for vvaharness.backends.claude_cli.
+"""Offline unit tests for vvaharness.backends.llm.cli.
 
 Covers envelope parsing (dict / streamed-list / guardrail refusal), the
 TLS/proxy env builder + configure() matrix, error extraction, the argv/tail
@@ -25,7 +25,7 @@ import subprocess
 
 import pytest
 
-from vvaharness.backends import claude_cli
+from vvaharness.backends.llm import cli as claude_cli
 
 
 @pytest.fixture(autouse=True)
@@ -46,21 +46,19 @@ def _reset_cli_globals(monkeypatch):
     yield
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # _parse_envelope
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_parse_envelope_dict_shape():
     env = {"result": "  hello world  ",
            "usage": {"input_tokens": 5, "output_tokens": 7}}
-    text, usage = claude_cli._parse_envelope(json.dumps(env))
+    text, usage, *_ = claude_cli._parse_envelope(json.dumps(env))
     assert text == "hello world"          # .result, stripped
     assert usage == {"input_tokens": 5, "output_tokens": 7}
 
 
 def test_parse_envelope_dict_non_string_result_returns_empty():
     raw = json.dumps({"result": {"nested": 1}, "usage": None})
-    text, usage = claude_cli._parse_envelope(raw)
+    text, usage, *_ = claude_cli._parse_envelope(raw)
     assert text == ""
     assert usage is None
 
@@ -72,7 +70,7 @@ def test_parse_envelope_list_no_text_parts_returns_empty():
          "message": {"content": [{"type": "tool_use", "name": "Read"}]}},
         {"type": "result", "result": None, "usage": None},
     ]
-    text, usage = claude_cli._parse_envelope(json.dumps(env))
+    text, usage, *_ = claude_cli._parse_envelope(json.dumps(env))
     assert text == ""
 
 
@@ -84,7 +82,7 @@ def test_parse_envelope_list_streamed_shape():
         {"type": "result", "result": " final answer ",
          "usage": {"output_tokens": 3}},
     ]
-    text, usage = claude_cli._parse_envelope(json.dumps(env))
+    text, usage, *_ = claude_cli._parse_envelope(json.dumps(env))
     assert text == "final answer"
     assert usage == {"output_tokens": 3}
 
@@ -98,35 +96,36 @@ def test_parse_envelope_list_stitches_assistant_text_when_no_result_text():
                                  {"type": "text", "text": "bar"}]}},
         {"type": "result", "result": None, "usage": {"output_tokens": 1}},
     ]
-    text, usage = claude_cli._parse_envelope(json.dumps(env))
+    text, usage, *_ = claude_cli._parse_envelope(json.dumps(env))
     assert text == "foobar"
     assert usage == {"output_tokens": 1}
 
 
 def test_parse_envelope_non_json_returns_raw_stripped():
-    text, usage = claude_cli._parse_envelope("  not json at all  ")
+    text, usage, *_ = claude_cli._parse_envelope("  not json at all  ")
     assert text == "not json at all"
     assert usage is None
 
 
 def test_parse_envelope_top_level_scalar_returns_raw():
     # Valid JSON but neither dict nor list (a bare number).
-    text, usage = claude_cli._parse_envelope("42")
+    text, usage, *_ = claude_cli._parse_envelope("42")
     assert text == "42"
     assert usage is None
 
 
 def test_parse_envelope_usage_not_dict_becomes_none():
     raw = json.dumps({"result": "ok", "usage": "garbage"})
-    text, usage = claude_cli._parse_envelope(raw)
+    text, usage, *_ = claude_cli._parse_envelope(raw)
     assert text == "ok"
-    # dict branch returns env.get("usage") verbatim (string here).
-    assert usage == "garbage"
+    # Both branches now guard, so a non-dict usage is dropped rather than passed on; TOKENS.add
+    # discarded it anyway, and the list branch already returned None.
+    assert usage is None
 
 
 def test_parse_envelope_list_usage_not_dict_becomes_none():
     env = [{"type": "result", "result": "ok", "usage": "garbage"}]
-    text, usage = claude_cli._parse_envelope(json.dumps(env))
+    text, usage, *_ = claude_cli._parse_envelope(json.dumps(env))
     assert text == "ok"
     assert usage is None  # list branch coerces non-dict usage to None
 
@@ -139,7 +138,7 @@ def test_parse_envelope_stream_json_recovers_last_assistant_when_result_empty():
                     "message": {"content": [{"type": "text", "text": '{"modules":[]}'}]}}),
         json.dumps({"type": "result", "result": None, "usage": {"output_tokens": 9}}),
     ]
-    text, usage = claude_cli._parse_envelope("\n".join(lines))
+    text, usage, *_ = claude_cli._parse_envelope("\n".join(lines))
     assert text == '{"modules":[]}'        # last assistant event, not merged
     assert usage == {"output_tokens": 9}
 
@@ -164,7 +163,7 @@ def test_guardrail_exact_match_only_not_substring():
     # NOT be treated as a block (exact-match-only is the security property).
     env = {"result": "Your request was not allowed because of XYZ, here's why",
            "num_turns": 1, "is_error": False}
-    text, _ = claude_cli._parse_envelope(json.dumps(env))
+    text, *_ = claude_cli._parse_envelope(json.dumps(env))
     assert text.startswith("Your request was not allowed because")
 
 
@@ -172,20 +171,18 @@ def test_guardrail_not_triggered_when_is_error_true():
     env = {"result": "Your request was not allowed",
            "num_turns": 1, "is_error": True}
     # is_error short-circuits the guardrail check -> no raise, returns text.
-    text, _ = claude_cli._parse_envelope(json.dumps(env))
+    text, *_ = claude_cli._parse_envelope(json.dumps(env))
     assert text == "Your request was not allowed"
 
 
 def test_guardrail_not_triggered_when_multi_turn():
     env = {"result": "Your request was not allowed",
            "num_turns": 3, "is_error": False}
-    text, _ = claude_cli._parse_envelope(json.dumps(env))
+    text, *_ = claude_cli._parse_envelope(json.dumps(env))
     assert text == "Your request was not allowed"
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # _extract_envelope_error
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_extract_envelope_error_none_and_empty():
     assert claude_cli._extract_envelope_error(None) is None
@@ -237,9 +234,7 @@ def test_extract_envelope_error_unknown_error_default_message():
     assert out == "unknown error"
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # _build_tls_env / configure MATRIX
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_tls_no_cert_is_noop():
     # Pristine defaults (verify_ssl=True, nothing else) -> empty env.
@@ -332,9 +327,7 @@ def test_configure_persists_partial_updates(tmp_path):
     assert claude_cli._tls_extra["NO_PROXY"] == "example.com"
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # _tail / _short_cmd
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_tail_none_and_empty():
     assert claude_cli._tail(None) == ""
@@ -369,9 +362,7 @@ def test_short_cmd_keeps_short_args_and_strips_newlines_in_head():
     assert "<" in out and "chars>" in out
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # parse_json_response
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_parse_json_response_envelope_with_string_result():
     payload = {"findings": [1, 2, 3]}
@@ -403,15 +394,19 @@ def test_parse_json_response_no_json_raises():
         claude_cli.parse_json_response("no structured data here")
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # GuardrailBlocked type
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_guardrailblocked_is_runtimeerror():
     assert issubclass(claude_cli.GuardrailBlocked, RuntimeError)
 
 
-# ─────────────────────────────────────────────────────────────────────────────
+def test_guardrailblocked_is_one_class_across_the_family():
+    """cli re-exports models' class; two classes sharing the name made `except` silently miss."""
+    from vvaharness.backends.llm import models
+
+    assert claude_cli.GuardrailBlocked is models.GuardrailBlocked
+
+
 # _run_with_retry — structured transient classification
 #
 # The retry decision must come from the terminal result event's
@@ -419,7 +414,6 @@ def test_guardrailblocked_is_runtimeerror():
 # routinely carries a `rate_limit_event` telemetry block and numeric fields).
 # These tests drive _run_with_retry with a fake _run and a recording sleep so
 # no real subprocess or wall-clock wait occurs.
-# ─────────────────────────────────────────────────────────────────────────────
 
 def _cp(returncode, stdout="", stderr=""):
     return subprocess.CompletedProcess(args=["claude"], returncode=returncode,
@@ -549,6 +543,43 @@ def test_run_with_retry_socket_closed_is_retried(monkeypatch):
     assert res.returncode == 0
 
 
+@pytest.mark.parametrize("phrase", [
+    # RATE_LIMIT_TRANSIENT_RX — every alternative the old _RL_TRANSIENT matched
+    "got 429 from upstream", "rate limit exceeded", "rate-limited",
+    "Too Many Requests", "Overloaded", "temporarily unavailable",
+    # CLI_CONN_TRANSIENT_RX — every alternative the old _CONN_TRANSIENT matched
+    "The socket connection was closed unexpectedly", "connection reset by peer",
+    "connection closed", "connection aborted", "ECONNRESET", "EPIPE",
+    "broken pipe", "incomplete read", "incompletely read", "prematurely closed",
+    "EOF occurred in violation of protocol",
+])
+def test_run_with_retry_pre_promotion_phrases_still_retried(monkeypatch, phrase):
+    # The transient regexes moved to models.py (shared with sdk/openai); every
+    # phrase cli retried before the move must still retry after it.
+    transient = {"type": "result", "is_error": True, "api_error_status": None,
+                 "result": f"API Error: {phrase}"}
+    ok = {"type": "result", "result": "ok"}
+    calls = _seq_run(monkeypatch, [_cp(1, json.dumps(transient)),
+                                   _cp(0, json.dumps(ok))])
+    _record_sleeps(monkeypatch)
+    res = claude_cli._run_with_retry(["claude"], label="t")
+    assert calls["n"] == 2
+    assert res.returncode == 0
+
+
+def test_run_with_retry_sdk_only_phrases_still_not_retried(monkeypatch):
+    # Sharing flowed cli's regexes outward, not sdk's inward: server-error
+    # prose stays non-retryable here, because the binary's own retries already
+    # covered it (the same reasoning as the CLI_RETRYABLE_STATUS carve-out).
+    envelope = {"type": "result", "is_error": True, "api_error_status": None,
+                "result": "server_error: service unavailable"}
+    calls = _seq_run(monkeypatch, [_cp(1, json.dumps(envelope))])
+    sleeps = _record_sleeps(monkeypatch)
+    claude_cli._run_with_retry(["claude"], label="t")
+    assert calls["n"] == 1
+    assert sleeps == []
+
+
 def _seq_run_raising(monkeypatch, seq):
     """fake _run that raises BaseExceptions in `seq` and returns the rest."""
     calls = {"n": 0}
@@ -606,11 +637,9 @@ def test_terminal_result_fields_list_and_dict_and_non_json():
     assert claude_cli._terminal_result_fields("plain text") == (None, None, False)
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # --effort pinning — the scan subprocess must not inherit the operator's
 # interactive /effort default (settings.json effortLevel / CLAUDE_EFFORT);
 # some models reject levels like 'xhigh'.
-# ─────────────────────────────────────────────────────────────────────────────
 
 def _capture_cmd(monkeypatch):
     captured = {}
@@ -666,12 +695,10 @@ def test_agentic_preflight_applies_configured_effort(monkeypatch):
     assert cmd[cmd.index("--effort") + 1] == "max"
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # allowedTools — the caller's allowlist is honoured AS-GIVEN. Bash is NEVER
 # auto-added: a hostile target repo can prompt-inject the agent via files it
 # Reads/Greps, and a force-granted shell would turn that into RCE on the
 # scanning host. Operators who need Bash list it explicitly.
-# ─────────────────────────────────────────────────────────────────────────────
 
 def _allowed_tools(cmd):
     i = cmd.index("--allowedTools")
@@ -830,8 +857,6 @@ def test_prompt_uses_json_and_no_verbose(monkeypatch):
     assert cmd[oi + 1] == "json"
 
 
-# ── claude executable resolution (CWE-426/427: no bare-name PATH exec) ───────
-
 def test_find_claude_cmd_honors_existing_override(monkeypatch, tmp_path):
     binpath = tmp_path / "claude"
     binpath.write_text("#!/bin/sh\n", encoding="utf-8")
@@ -860,3 +885,56 @@ def test_find_claude_cmd_bare_fallback_when_unresolvable(monkeypatch):
     monkeypatch.setattr(claude_cli.os, "name", "posix")
     monkeypatch.setattr(claude_cli.shutil, "which", lambda n: None)
     assert claude_cli._find_claude_cmd() == ["claude"]   # last-resort, with warning
+
+
+def test_parse_envelope_carries_reported_spend():
+    """num_turns / total_cost_usd reach the caller; absent stays None, never zero."""
+    env = {"result": "ok", "usage": {"input_tokens": 5},
+           "num_turns": 4, "total_cost_usd": 0.031}
+    res = claude_cli._parse_envelope(json.dumps(env))
+    assert (res.turns, res.usd) == (4, 0.031)
+
+    bare = claude_cli._parse_envelope(json.dumps({"result": "ok"}))
+    assert bare.turns is None and bare.usd is None
+
+
+def test_parse_envelope_streamed_shape_carries_spend():
+    """The list/stream shape reads spend off the result event, same as the dict shape."""
+    env = [{"type": "assistant", "message": {"content": [{"type": "text", "text": "hi"}]}},
+           {"type": "result", "result": "ok", "num_turns": 2, "total_cost_usd": 0.5}]
+    res = claude_cli._parse_envelope(json.dumps(env))
+    assert (res.turns, res.usd) == (2, 0.5)
+
+
+_JWT = ("eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9"
+        ".eyJzdWIiOiJ2dmFoLXNjYW4iLCJleHAiOjIwMDAwMDAwMDB9"
+        + "." + "U2VjcmV0U2lnbmF0dXJlTWF0ZXJpYWw" * 4)
+
+
+def test_format_cli_error_redacts_before_tailing():
+    """REGRESSION: redact(_tail(x)) dropped a token's leading `eyJ` anchor.
+
+    _tail keeps only the LAST 1200 chars, so a JWT straddling that cut lost its
+    header, stopped matching report.redact's pattern, and the remainder reached
+    stderr verbatim. Order must be _tail(redact(x)).
+    """
+    # Geometry pin: _tail keeps the LAST 1200 chars, so the token must sit far
+    # enough from the end that the cut falls INSIDE it -- that is the only shape
+    # that ever leaked. Trailing filler pushes the token's head out of the window.
+    # Verified separately: redact() masks a whole JWT but leaves ANY suffix
+    # fragment of one completely unmasked, which is why the cut position matters.
+    trailing = "trailing diagnostic noise; " * 41          # ~1107 chars
+    stderr = "leading context\n" + _JWT + "\n" + trailing
+    tail_start = len(stderr.strip()) - 1200
+    jwt_start = stderr.strip().index(_JWT)
+    assert jwt_start < tail_start < jwt_start + len(_JWT), (
+        "test is vacuous unless the tail boundary lands inside the token")
+
+    msg = claude_cli._format_cli_error(
+        "claude failed", ["claude", "-p"],
+        subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr=stderr),
+    )
+    # No 12-char window of the token may survive anywhere in the message.
+    for i in range(len(_JWT) - 12):
+        assert _JWT[i:i + 12] not in msg, f"raw token fragment at offset {i} leaked"
+    assert "REDACTED" in msg

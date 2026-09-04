@@ -14,25 +14,24 @@
 
 """Shared in-scope file iteration for validation fact tools.
 
-Applies the production ``s1_preprocess`` directory and extension exclusions so
-the validation tools skip the same infra/vendor dirs and binary/media files, and
-refuses symlinks whose target escapes the workspace (host-file-disclosure guard).
-One walk feeds both the secret scanner and the test inventory.
+Applies the production ``s1_preprocess`` exclusions and refuses symlinks whose target
+escapes the workspace (host-file-disclosure guard); one walk feeds scanner and inventory.
 """
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterator
 from pathlib import Path
 
 from vvaharness.pipeline.stages.s1_preprocess import (
     _DEFAULT_EXCLUDE_DIRS,
     _DEFAULT_EXCLUDE_EXTS,
+    _DEFAULT_EXCLUDE_GLOBS,
+    glob_hit,
 )
 
-# The production exclude set mixes infra/vendor dirs with test dirs. The secret
-# scan wants both gone (tests aren't production surface); the test inventory
-# needs the test dirs kept. Partition the one production set into those groups.
+# The production exclude set mixes infra/vendor dirs with test dirs; partition since tests differ.
 _TEST_DIRS: frozenset[str] = frozenset({
     "test", "tests", "__tests__", "__test__", "e2e", "testdata",
     "fixtures", "__fixtures__", "mocks", "__mocks__", "stubs",
@@ -41,10 +40,7 @@ _PRODUCTION_EXCLUDE_DIRS: frozenset[str] = frozenset(d.lower() for d in _DEFAULT
 _INFRA_DIRS: frozenset[str] = _PRODUCTION_EXCLUDE_DIRS - _TEST_DIRS
 _EXCLUDE_EXTS: frozenset[str] = frozenset(e.lower() for e in _DEFAULT_EXCLUDE_EXTS)
 
-# _TEST_DIRS must stay a subset of the production set; if production adds a new
-# test dir, mirror it here or test_inventory (include_tests) will wrongly skip it.
-# A raise, not an assert: asserts are stripped under `python -O`, which would turn
-# this guard into a silent behaviour change instead of a startup failure.
+# _TEST_DIRS must stay a subset of production; raises (asserts strip under -O) not silently.
 if not _TEST_DIRS <= _PRODUCTION_EXCLUDE_DIRS:
     raise RuntimeError(
         "validation _TEST_DIRS drifted from s1_preprocess._DEFAULT_EXCLUDE_DIRS: "
@@ -52,13 +48,17 @@ if not _TEST_DIRS <= _PRODUCTION_EXCLUDE_DIRS:
     )
 
 
-def _in_excluded_dir(rel_path: Path, excluded_dirs: frozenset[str]) -> bool:
-    return any(part.lower() in excluded_dirs for part in rel_path.parts[:-1])
-
-
 def _has_excluded_ext(name: str) -> bool:
     lowered = name.lower()
     return any(lowered.endswith(ext) for ext in _EXCLUDE_EXTS)
+
+
+def _excluded_file(rel_path: Path, *, include_tests: bool) -> bool:
+    if _has_excluded_ext(rel_path.name):
+        return True
+    return not include_tests and bool(
+        glob_hit(rel_path.as_posix(), _DEFAULT_EXCLUDE_GLOBS)
+    )
 
 
 def _escapes_workspace(path: Path, root: Path) -> bool:
@@ -76,18 +76,23 @@ def iter_in_scope_files(workspace: Path, *, include_tests: bool) -> Iterator[Pat
     """Yield workspace files within the production scan scope.
 
     Always skips infra/vendor dirs, binary/media extensions, and symlinks that
-    escape *workspace*. Test dirs are skipped unless *include_tests* is set.
+    escape *workspace*. When tests are excluded, the authoritative S1 test-file
+    and repository-metadata globs are applied as well as its test directories.
     """
     root = workspace.resolve()
     excluded_dirs = _INFRA_DIRS if include_tests else (_INFRA_DIRS | _TEST_DIRS)
-    for path in workspace.rglob("*"):
-        if not path.is_file():
-            continue
-        rel_path = path.relative_to(workspace)
-        if _in_excluded_dir(rel_path, excluded_dirs):
-            continue
-        if _has_excluded_ext(rel_path.name):
-            continue
-        if _escapes_workspace(path, root):
-            continue
-        yield path
+    for current, dir_names, file_names in os.walk(workspace, followlinks=False):
+        dir_names[:] = sorted(
+            name for name in dir_names if name.lower() not in excluded_dirs
+        )
+        current_path = Path(current)
+        for name in sorted(file_names):
+            path = current_path / name
+            rel_path = path.relative_to(workspace)
+            if (
+                _excluded_file(rel_path, include_tests=include_tests)
+                or _escapes_workspace(path, root)
+                or not path.is_file()
+            ):
+                continue
+            yield path

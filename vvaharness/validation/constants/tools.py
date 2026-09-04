@@ -16,16 +16,18 @@
 
 from __future__ import annotations
 
-# Logical read-only tool names DeepAgents grants to validation subagents: the three
-# native readers plus five deterministic fact tools. Claude CLI/SDK personas receive
-# their configured built-in reader list; they do not consume this backend-specific field.
-DEFAULT_FACT_TOOLS: tuple[str, ...] = (
-    "Read",
-    "Grep",
-    "Glob",
+from typing import Final
+
+from vvaharness.backends.harness import READ_TOOLS
+
+#: Deterministic fact tools implemented in ``validation/tools/``.
+FACT_TOOLS: Final[tuple[str, ...]] = (
     "DiffTouched",
     "ChangedLines",
     "DiffImpactMap",
     "PatternScan",
     "TestInventory",
 )
+
+#: What DeepAgents grants a validation subagent; Claude CLI/SDK personas use their own readers.
+DEFAULT_FACT_TOOLS: Final[tuple[str, ...]] = (*sorted(READ_TOOLS), *FACT_TOOLS)

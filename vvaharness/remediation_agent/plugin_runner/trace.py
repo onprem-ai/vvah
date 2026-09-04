@@ -12,17 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""remediation_agent.plugin_runner.trace — --verbose stderr tracing helpers.
-
-Labelled, redacted stderr dumps for the prompt / raw response (:func:`dump`)
-and the per-finding policy decision + resolved playbook strategy
-(:func:`dump_policy`). Pure presentation; no model spend, no policy logic."""
+"""remediation_agent.plugin_runner.trace — --verbose stderr tracing helpers; pure presentation, no model spend."""
 from __future__ import annotations
 
 import sys
 
+from vvaharness.remediation_agent.target import RemediationTarget
 from vvaharness.report.redact import redact
-from vvaharness.remediation_agent.report_parser import Finding
 
 
 def dump(title: str, body: str) -> None:
@@ -34,16 +30,10 @@ def dump(title: str, body: str) -> None:
     print(f"  └{bar}", file=sys.stderr)
 
 
-def dump_policy(finding: Finding, pre) -> None:
-    """Echo the per-finding policy decision + resolved playbook strategy to
-    stderr for --verbose tracing.
-
-    The strategy block IS injected into the prompt (and thus appears in the
-    PROMPT dump), but it's buried in a large block; this surfaces the policy
-    gate's decision and the chosen playbook strategy explicitly so it's clear
-    WHAT was ingested and WHY for each finding."""
+def dump_policy(target: RemediationTarget, pre) -> None:
+    """Echo the per-finding policy decision + resolved playbook strategy to stderr for --verbose tracing."""
     decision = pre.decision
-    print(f"\n  ┌─ POLICY → finding {finding.index} "
+    print(f"\n  ┌─ POLICY → finding {target.index} "
           f"{'─' * 56}", file=sys.stderr)
     print(f"  │ CWE: {pre.cwe or '(unknown)'}", file=sys.stderr)
     print(f"  │ decision: {decision.action.value}  "
@@ -60,8 +50,7 @@ def dump_policy(finding: Finding, pre) -> None:
         print("  │ playbook strategy: (none resolved — guidance-only)",
               file=sys.stderr)
     print(f"  └{'─' * 72}", file=sys.stderr)
-    # The full injected strategy block, so verbose shows EXACTLY what the agent
-    # received.
+    # The full injected strategy block, so verbose shows exactly what the agent received.
     if pre.strategy is not None:
-        dump(f"PLAYBOOK STRATEGY → finding {finding.index}",
+        dump(f"PLAYBOOK STRATEGY → finding {target.index}",
              pre.strategy.as_prompt_block())

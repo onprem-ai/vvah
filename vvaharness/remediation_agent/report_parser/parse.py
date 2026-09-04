@@ -12,28 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""remediation_agent.report_parser.parse — finding-header parsing and the done-marker.
-
-Finds the per-finding headers (``### N. [SEVERITY] title`` followed by a
-``**File:** `path``` line) in a scan report's Markdown and turns them into
-:class:`Finding` objects the remediation loop iterates over; also stamps the
-invisible done-marker into the report once a finding is remediated."""
+"""remediation_agent.report_parser.parse — finding-header parsing and the done-marker."""
 from __future__ import annotations
 
 import re
 from pathlib import Path
 
+from vvaharness.remediation_agent.report_parser.fields import to_scan_finding
 from vvaharness.remediation_agent.report_parser.finding import Finding
+from vvaharness.remediation_agent.target import RemediationTarget
 
-# Invisible (in rendered markdown) marker appended to a finding header once it
-# has been remediated, so "done" is recorded in the report itself and survives
-# across runs. HTML comments don't render, are trivial to detect, and the append
-# is idempotent.
+# Invisible marker appended to a finding header once remediated, so "done" survives across runs in the report itself.
 DONE_MARKER = "<!-- remediation-agent:done -->"
 
 # Finding header, e.g. ``### 1. [CRITICAL] Stored JQL injection via …``.
-# The trailing group optionally captures the done marker so parsing strips it
-# from the title and records ``done``.
+# The trailing group optionally captures the done marker so parsing strips it from the title and records ``done``.
 _HEADER_RE = re.compile(
     r"^###\s+(\d+)\.\s*\[(CRITICAL|HIGH|MEDIUM|LOW|INFO)\]\s*(.+?)\s*"
     r"(<!--\s*remediation-agent:done\s*-->)?\s*$",
@@ -43,13 +36,17 @@ _HEADER_RE = re.compile(
 _FILE_RE = re.compile(r"^\*\*File:\*\*\s*`([^`]+)`")
 
 
-def parse_findings(md_text: str) -> list[Finding]:
-    """Extract findings from a scan report's Markdown.
+def parse_findings(md_text: str) -> list[RemediationTarget]:
+    """Extract findings from a scan report's Markdown as typed remediation targets."""
+    return [
+        RemediationTarget(finding=to_scan_finding(parsed), index=parsed.index,
+                          done=parsed.done)
+        for parsed in _parse_blocks(md_text)
+    ]
 
-    Walks the lines, opening a new :class:`Finding` at each ``### N. [SEV] …``
-    header and attaching the first ``**File:**`` line plus the full markdown
-    block (header through the line before the next header) so the remediation
-    agent receives the complete description / impact / exploit / fix guidance."""
+
+def _parse_blocks(md_text: str) -> list[Finding]:
+    """Split *md_text* into the per-finding markdown blocks, as parse intermediates."""
     findings: list[Finding] = []
     current: Finding | None = None
     buf: list[str] = []
@@ -81,19 +78,16 @@ def parse_findings(md_text: str) -> list[Finding]:
     return findings
 
 
-def mark_done(report_path: Path, finding: Finding) -> bool:
-    """Append :data:`DONE_MARKER` to *finding*'s header line in *report_path*,
-    in place. Idempotent (no-op if already marked). Returns True if the file was
-    modified. Matches the header by index + severity so it targets exactly the
-    right ``### N. [SEV] …`` line."""
+def mark_done(report_path: Path, target: RemediationTarget) -> bool:
+    """Append :data:`DONE_MARKER` to *target*'s header line in *report_path*, in place; idempotent, matched by index + severity."""
     report_path = Path(report_path)
     text = report_path.read_text(encoding="utf-8")
     out: list[str] = []
     changed = False
     for line in text.splitlines():
         m = _HEADER_RE.match(line)
-        if (m and int(m.group(1)) == finding.index
-                and m.group(2).upper() == finding.severity
+        if (m and int(m.group(1)) == target.index
+                and m.group(2).upper() == target.severity
                 and not m.group(4)):
             line = f"{line.rstrip()}  {DONE_MARKER}"
             changed = True

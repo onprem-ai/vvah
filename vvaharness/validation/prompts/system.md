@@ -45,7 +45,7 @@ branch; `git` is neither available nor permitted.
 
 Grounding:
 - **Path grounding.** The diff (with `a/`/`b/` prefixes stripped) is the canonical
-  source of file paths. `manifest.finding.source_file` is a hint only, resolved
+  source of file paths. `manifest.finding.file` is a hint only, resolved
   by suffix-matching against the diff paths and the tree.
 - **Line numbers are advisory only.** The finding's line numbers are
   pre-remediation and unreliable after cumulative patches. Navigate by hunk
@@ -76,9 +76,10 @@ Include in each `task` description:
 - a concise summary copied from `manifest.finding`;
 - the full `diff.patch` content;
 - the relevant gate names from the scoring matrix in the validation rules;
-- an instruction to gather evidence with `Read`, `Grep`, `Glob`, `DiffTouched`,
-  `ChangedLines`, `DiffImpactMap`, `PatternScan`, and `TestInventory`, and to
-  return a `PersonaReport`.
+- an instruction to gather evidence with the persona's granted tools and return
+  a `PersonaReport`; `Read`, `Grep`, and `Glob` are always available, while
+  `DiffTouched`, `ChangedLines`, `DiffImpactMap`, `PatternScan`, and
+  `TestInventory` must be requested only when present in that persona's toolset.
 
 Personas form their own conclusions and discover their own evidence. Do NOT tell
 them whether files are "covered" or paths are "safe" — that is what the gates

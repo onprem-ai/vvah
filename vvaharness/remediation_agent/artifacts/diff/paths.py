@@ -31,8 +31,8 @@ log = logging.getLogger(__name__)
 # string on. ``Path.is_absolute()`` only recognises them when running ON Windows,
 # so on a POSIX runner a Windows-style ``\\attacker\share`` ref would slip past
 # the absolute check and reach a git pathspec — and on a Windows runner that git
-# call opens an outbound SMB connection that leaks the runner's NetNTLMv2 hash
-# (MV-27). Reject them explicitly and host-independently.
+# call opens an outbound SMB connection that leaks the runner's NetNTLMv2 hash.
+# Reject them explicitly and host-independently.
 _UNC_OR_DRIVE = re.compile(r"^(?:[\\/]{2}|[A-Za-z]:)")
 
 
@@ -59,8 +59,9 @@ def _safe_repo_path(repo: Path, ref: str) -> Path | None:
     the tree would otherwise let :func:`snapshot_files` / :func:`synth_unified_diff`
     READ arbitrary host or CI-workspace files and copy their contents into the
     remediation diff artifacts (CWE-22). Resolving both sides and requiring
-    containment fails closed on every such escape (mirrors
-    ``policy._within_repo``)."""
+    containment fails closed on every such escape; :func:`revert_files` in
+    ``remediation_agent.policy.revert`` reuses this helper for the same check
+    before reverting a file on disk."""
     rel = _norm_path(ref)
     if not rel or Path(rel).is_absolute() or _UNC_OR_DRIVE.match(rel):
         return None

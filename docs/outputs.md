@@ -20,23 +20,27 @@ limitations under the License.
 
 Per target, under `<target>/security-scan/`:
 
+- `findings.json` — the typed `FinalReport` JSON used by downstream tools so
+  they do not have to re-parse Markdown and lose structured fields
 - `<module>_<ts>_report.md`
 - `<module>_<ts>_report.sarif`
-- `<module>_<ts>_errors.jsonl` (only written if a recoverable error was logged; absent on a clean run)
+- `<module>_<ts>_errors.jsonl` (only written if a non-fatal error was logged; absent on a clean run)
 
-Every scan also writes `run_manifest.json` in the **current working directory**
-(not under `security-scan/`). It records the tool version, detection roles,
-config/overlay hashes, target git SHA, arguments, outcome, and timing. Batch
-mode additionally writes `<workspace>/batch_summary.md`.
+Every scan also writes `run_manifest_YYYYMMDDTHHMMSSZ.json` in the **current working directory**
+(not under `security-scan/`; if a same-second name exists, `_NN` is appended)
+— see
+[Run manifest schema](#run-manifest-run_manifest_json) below for every field
+and the token-accounting identities. Batch mode additionally writes
+`<workspace>/batch_summary.md`.
 
 Remediation artifacts live separately, under
 `<repo>/security-remediation/<NN_slug>/` (written by the `remediate` command).
 The `validate` command updates each finding's DTO in place:
 
-- `remediate_report.json` — the persistent per-finding DTO at `<NN_slug>/`;
-  `validate` fills its `validation` block and advances `status` to one of
-  `validated` (fix passed), `validation_failed` (fix did not pass;
-  re-validatable), or `needs_review` (session could not produce a verdict)
+- `finding_case.json` — the persistent per-finding DTO at `<NN_slug>/`;
+  `validate` merges the verdict into the most recent attempt's `validation`
+  block. The case `state` is derived from that verdict: `validated` is
+  terminal, while `open`, `remediated`, and `failed` remain validatable.
 - `validation_report.json` — the agentic panel's per-DTO findings
 - `synthesized_gates.json` — qualitative consensus gate outcomes; host code
   applies the configured weights to compute the score and verdict
@@ -46,26 +50,191 @@ return structured output and host code writes these files to the per-finding
 staging workspace under
 `<repo>/security-remediation/validation/<finding_id>/`, folded into the DTO's
 `validation` block, and then the workspace is deleted after each finding. Only
-`remediate_report.json` survives under `<NN_slug>/`. When a source session log
+`finding_case.json` survives under `<NN_slug>/`. When a source session log
 is available and redaction/persistence succeeds, a redacted
 `validation_session_*.jsonl` transcript is also retained beside it; transcript
 persistence is best-effort.
 
 Checkpoints in the SQLite state DB at `$VVAHARNESS_STATE_DIR/vvaharness.db`
-(default `~/.vvaharness/state/vvaharness.db`; run `vvaharness gc` or delete
-the file to force a fresh run). Payloads are JSON bytes, schema-validated
+(default `~/.vvaharness/state/vvaharness.db`; run
+`vvaharness gc --run <repo-path>` to evict that repo's checkpoints, or delete
+the file, to force a fresh run — a bare `vvaharness gc` only prunes runs
+older than 5 days or beyond the 100 most recent). Payloads are JSON bytes,
+schema-validated
 via pydantic on load (no pickle / no code-execution path), and are never
-read from the scanned repo. The auto-derived `step1.yaml` (`--auto-step1`)
+read from the scanned repo. Because those payloads embed scanned-source
+snippets, on POSIX hosts the DB file is created mode `0600` inside a `0700`
+state directory, tightened back to `0600` on open if an earlier release left
+it looser, and its WAL/SHM/journal sidecars are covered too (no-op on Windows).
+A pre-existing state directory is treated two ways, because they are not the same
+decision: one you named yourself via `VVAHARNESS_STATE_DIR` is yours, so a
+group/other-accessible mode gets a warning and is left alone — you may be sharing
+it on purpose. The **default** `~/.vvaharness/state` is the tool's own, so a loose
+mode there is tightened to `0700` and the change is reported; point
+`VVAHARNESS_STATE_DIR` at a path you manage if you need the state shared. Every directory the tool creates under the state root gets the same
+`0700`, not only the DB's: `checkpoints/<run_id>/` and `stage-markers/` (batch
+mode's staged-tree binding anchors) included, and intermediate levels as well as
+leaves. The auto-derived `step1.yaml` (`--auto-step1`)
 is still a plain file under `$VVAHARNESS_STATE_DIR/checkpoints/<run_id>/`.
-Batch mode also writes `<workspace>/batch_summary.md`.
 
 > Only resume from checkpoints you produced yourself; do not `--resume` a
 > scan of an untrusted repository.
 
+## Exit codes
+
+For the named `VVAH-E001` through `VVAH-E005` errors and their recovery actions,
+see [errors.md](errors.md).
+
+The process exit code is the one-line verdict on the whole invocation — the
+value a CI gate or wrapper script branches on. It matters most for standalone
+`validate`, which writes no manifest and so has no other machine-readable
+outcome (see [validation.md](validation.md#exit-codes)); a scan additionally
+records the code in the manifest's `exit_code` field.
+
+| Code | Meaning |
+|---|---|
+| `0` | The run completed and nothing failed. |
+| `1` | The pipeline broke — a stage errored or stopped before finishing its work. |
+| `2` | Refused before spending on the work the refusal guards: bad arguments, a missing input file, a config conflict, an empty scan scope (no file survived the exclusions), or a gate that aborted before stage 2. |
+| `3` | The run itself completed, but nothing it remediated validated as fixed and at least one case failed validation. A run of only inconclusive cases exits `0`; see [validation.md](validation.md#exit-codes). |
+| `130` | Aborted by the user (SIGINT / Ctrl-C). |
+
+The distinction worth reading twice is `1` vs `3`: `1` means the harness
+failed, `3` means the harness worked and delivered a verdict — the fixes did
+not pass. Treating every non-zero code as one thing loses that difference,
+which is the reason `3` exists.
+
+Two honest caveats about `2`. It is a refusal rather than a failure, but it is
+*not* a promise that the run spent nothing overall: the validation step has its
+own preflight, so a configuration it rejects — a cross-vendor persona, for
+instance — surfaces as `2` at the end of a scan whose detection stages have
+already run and billed. And a scan that is refused at startup never reaches the
+stages it guards, so re-running it after fixing the invocation costs only the
+re-run.
+
+Non-fatal stage errors do **not** change the exit code — a stage that ran to
+completion with lost coverage surfaces through `## Scan Health` and the per-run
+`*_errors.jsonl`, not here. *Zero* coverage is the exception: a scan whose scope
+is empty analysed nothing, so it is refused with `2` rather than reported, and
+never presented as a clean run.
+
+Scope: this table is the contract for `scan`, `remediate`, `validate` and
+`batch`.
+
+## Run manifest (`run_manifest_*.json`)
+
+Written to the current working directory when a scan actually ran (`doctor`
+and `estimate` write none; a usage error or `--help` writes none). It is the
+run's audit record and the **only** artifact that sees the full run: the
+Markdown report is rendered before S10/S11 by design, so post-scan spend
+appears here and nowhere else.
+
+Top-level fields (`vvaharness/manifest.py`):
+
+| Field | Contents |
+|---|---|
+| `tool`, `version` | `"vvaharness"` and the installed package version. |
+| `started`, `ended`, `duration_sec` | UTC ISO timestamps and wall-clock duration. |
+| `argv` | The command line, secret-scrubbed (values after credential-shaped flags become `***`; secret-shaped tokens are redacted regardless of flag). |
+| `config_profile`, `config_sha256`, `config_local_sha256` | The resolved config path and its hash, plus the hash of any `config.local.yaml` overlay (`null` when absent — the manifest's convention for not-determinable). |
+| `models` | One entry per configured role: `id`, `via`, `provider` (`null` when the profile pins none), and `resolved_route` — the vendor the calls actually reach (`anthropic`/`openai`), which on the fixed `cli`/`sdk`/`openai` transports is a property of the transport, not of the model's name. |
+| `effective_scan_controls` | The non-secret config values that materially change scan output (per-step caps, specialists, validation panel, SHA-256 fingerprints of injected input files). `validation_panel` entries record `id`, `via`, `provider`, and `resolved_route`, with the route fields inherited from the orchestrator — a persona-level `via`/`provider` is ignored and warned about at validate start. |
+| `target_git_sha` | `HEAD` of the `--repo` target, `null` when not a git checkout. |
+| `exit_code`, `errors_by_stage` | The process exit code — see [Exit codes](#exit-codes) above for what each value means — and per-stage non-fatal error counts from the errlog. |
+| `stages`, `totals` | The per-stage duration/token/cost table (below). |
+| `pricing`, `pricing_status` | Provenance of the pricing table the cost columns used (`file`, `sha256`, `source`; `null` when none was configured), and a `{status, reason}` object saying whether costs are `available`, `incomplete` (a token-bearing model is missing from the table), or `unavailable` (no pricing table configured). |
+| `remediation` | Validation rollup over the run's remediation cases (below). **Omitted entirely when stage 11 did not run** — absent means *unknown*, not clean. |
+| `counters` | Every internal diagnostic counter, verbatim — the unfiltered engineer view. |
+
+Each `stages.<id>` entry carries `label`, `outcome` (`completed`,
+`completed_with_errors`, `failed`, `not_run`, or a cached/skipped marker —
+`completed_with_errors` means the stage finished but lost coverage — the console
+line marks it `⚠` rather than `✓`, and nothing else branches on it),
+`duration_sec`, `model`, `cost_usd`, `cost_estimated` (`true` only on s11,
+whose personas may run a different model than the one costed), and a `tokens`
+bucket carrying exactly five keys: `prompt`, `completion`, `cache_read`,
+`cache_write`, `calls`. The in-process per-phase accounting tracks more
+(`cache_unparsed`, `usd`, `turns`), but those keys are deliberately dropped
+before the manifest — `cache_unparsed` counts calls whose cache accounting
+arrived under names nothing parses, and an unparsed field's value can never
+be trusted enough to cost, so it surfaces only run-wide as
+`totals.cache_unparsed_calls`, never per stage. Do not hunt for
+`stages.<id>.tokens.cache_unparsed`; it does not exist.
+
+`totals` carries `prompt_tokens`, `completion_tokens`, `total_tokens`,
+`cache_read_tokens`, `cache_write_tokens`, `calls`, `calls_with_usage`,
+`completion_absent` (usage records whose completion count arrived as an
+explicit null and was coerced to 0), `cache_unparsed_calls` (below),
+`cost_usd`, and `unattributed` (tokens from phases outside any stage — e.g.
+the preflight probe — carrying the same token keys as a stage row). The
+reconciliation identity is *per key*: stage rows + `unattributed` = `totals`
+for every token column.
+
+**Token identities — read these before comparing numbers.** These have
+tripped every first-time reader of a cache-heavy run:
+
+- **`prompt_tokens` counts fresh input only** — tokens the model processed
+  anew this run, *including* the portion simultaneously written to cache. It
+  **excludes cache reads**. The input actually presented to the model is
+  `prompt_tokens + cache_read_tokens`.
+- **`total_tokens` = `prompt_tokens + completion_tokens` — it also excludes
+  cache reads.** On a cache-heavy run, cache reads can be the large majority
+  of the input traffic the model really saw, so `total_tokens` alone
+  understates traffic badly; always read `cache_read_tokens` next to it.
+  (Cache reads are excluded from the headline because they bill at ~0.1× —
+  folding them in would inflate the total the costs are computed from.)
+- **Cache writes are one quantity spelled differently per layer** — do not
+  hunt for a missing field: `totals.cache_write_tokens` here,
+  `cache_write` in the per-stage bucket, `cache_creation_input_tokens` on the
+  Anthropic wire (with a typed `cache_creation` per-TTL breakdown beside it),
+  `prompt_tokens_details.cache_write_tokens` on OpenAI-compatible wires, and
+  `cache_creation_per_mtok` as the pricing-table rate key.
+- **`cost_usd` is `null`, not `0`, when it cannot be computed** — no
+  operator pricing table (`VVAHARNESS_PRICING_FILE` / `pricing.file`), or any
+  token-bearing model missing from it, nulls that stage's cost and therefore
+  the run total. A blank cost on a third-party model is expected.
+- **`calls` vs `calls_with_usage`** counts model API requests at the same
+  granularity on every route; on the `via: deepagents` route the two move
+  together by construction, so their equality is *not* a usage-shortfall
+  check there.
+- **`cache_unparsed_calls` exists only under `totals`** — there is no
+  per-stage counterpart (see the stage-bucket note above). It counts calls
+  whose usage carried cache accounting
+  under key names no backend parses (e.g. Bedrock's camelCase). Non-zero
+  means caching may be working but is not meterable here — the cache columns
+  read zero without being a measurement.
+
+When stage 11 (validation) ran, a `remediation` block rolls up how it left
+every remediation case:
+
+```json
+"remediation": {
+  "cases": 5,
+  "states": {"failed": 5},
+  "decisions": {"not_fixed": 5}
+}
+```
+
+`cases` counts the remediation cases the rollup saw. `states` tallies each
+case's derived lifecycle state (`validated`, `failed`, `open`, `remediated`,
+`declined`, `pending`); `decisions` tallies the raw validator decision of each
+case's **latest** attempt (`fixed`, `partially_fixed`, `not_fixed`,
+`inconclusive`). Only values actually observed appear — the dicts are not
+padded with zeros, so an absent key reads as a count of zero.
+
+The block's absence is its most easily misread property: the whole key is
+**omitted** when stage 11 did not run — a `--stop-after s10` run, a config
+with the validate step disabled, or a preflight-disabled stage. A validation
+rollup with no validation is *unknown*, not clean; do not read a missing
+`remediation` as "nothing failed". In batch mode the totals are
+**invocation-wide** — one manifest covers the whole CLI invocation, so the
+counts are summed across every repo; per-repo detail lives in
+`batch_summary.md`.
+
 `output.preserve_on_cleanup` in `config.yaml` controls which folders inside
 the clone survive when cloned source is deleted. The shipped profiles preserve
 `[security-scan, security-remediation]`; if the key is omitted entirely the
-built-in fallback keeps `[security-scan]` only. Checkpoints live outside the
+built-in fallback keeps the same two folders. Checkpoints live outside the
 clone, so `--resume` works regardless of cleanup.
 
 ## Markdown report — finding block
@@ -121,25 +290,90 @@ application (i.e. CMDB enrichment ran). The SARIF `tool.driver.name` is
 `tool.driver.supportedTaxonomies` references the CWE taxonomy (by a stable guid)
 so each result's `taxa[]` resolves. The run carries one `invocations[]` entry.
 If exploit-chain analysis falls back to an unranked report,
-`executionSuccessful=false`; deep-dive chunk failures and other recoverable
+`executionSuccessful=false`; deep-dive chunk failures and other non-fatal
 stage errors instead add `toolExecutionNotifications` while leaving that flag
 true. A clean run reports `executionSuccessful=true` with no notifications.
+
+### Scan Metrics — chunk breakdown (markdown)
+
+The `## Scan Metrics` block's `- Chunks:` line itemises the chunk kinds the
+decompose stage produced:
+
+```
+- Chunks: 84 (risk=31, catch-all=12, specialist=30, taint=9, threat-fallback=2)
+```
+
+Only kinds actually present are listed. `risk` counts the chunks the ranking
+call proposed; `taint` counts deterministic entry→sink data-flow chunks and
+`threat-fallback` counts deterministic chunks added to cover a threat that no
+other chunk reached. Keeping those separate from `risk` is what lets the line
+show whether the ranking call produced anything at all — a report where `risk=0`
+but `taint` and `threat-fallback` are non-zero describes a run whose strategist
+call failed and whose coverage came entirely from the deterministic passes —
+which makes this line the recommended first check after repointing the
+`decompose` role at a new transport.
+
+Reports rendered before this breakdown existed, including ones reloaded from an
+older checkpoint, fall back to the legacy `risk` / `catch-all` / `specialist`
+trio.
+
+### Pipeline Diagnostics (markdown)
+
+A `### Pipeline Diagnostics` subsection inside `## Scan Metrics` reports what the
+detection stages did to their own inputs — the decisions that change results but
+leave no trace in the findings themselves. Lines that can appear:
+
+| Line | Meaning |
+|---|---|
+| `Threat model: **degraded**` | the s2 call failed or returned no usable threats; ranking and baseline coverage fell back to the deterministic passes |
+| `Chunk file references from the strategist:` | whether the model answered with ids, paths, or a mix — a mix is handled, but means half the output contract was ignored |
+| `Threats identified before ranking` | how many threats s2 produced |
+| `Threats truncated by the prompt cap` | how many did not reach the decompose prompt (see `step3.max_prompt_threats`) |
+| `Threats re-promoted after truncation…` | threats restored so no trust boundary lost all coverage |
+| `Baseline checklist items with no threat or open question disposing of them` | baseline items the model neither addressed nor explicitly deferred |
+| `Repository kind(s) detected` | the classification driving baseline selection |
+| `Chunk file references that matched no known file id` | ids the model invented |
+| `File references dropped (no matching file found)` | references discarded outright |
+| `File references repaired by a suffix match` | **worth reading** — the model named a file that did not exist as given and it was resolved by suffix; verify these did not land on the wrong file of the same name |
+| `Empty chunks dropped` | chunks left with no resolvable file, dropped before any model call |
+| `Files added back by the coverage backstop` | files no review pass would otherwise have reached. The backstop is best-effort, not a guarantee — see [features.md](features.md) for the skip list that can still leave a file at zero reviewers |
+| `Fallback chunks skipped (already covered by a real threat)` | deterministic fallbacks suppressed as redundant |
+| `Cohesion groups formed` / `Chunks packed into N bucket(s)` | packing shape |
+| `Deep-dive findings discarded by the per-call cap` | **worth reading** — one or more s4 calls produced more findings than `step4.max_findings_per_run` allows, so real model output was discarded; only the highest-confidence findings from each call were kept. Caveat: the ranking uses the model's *self-reported* confidence, which is coerced to a neutral default when uninterpretable, and equal-confidence ties keep emission order. If the count is large, consider raising the cap. |
+| `Calls refused as over-ceiling on the deepagents route` | **worth reading** — a `via: deepagents` prompt exceeded the route's context ceiling and was refused before dispatch (VVAH-E004), so the owning unit (an s4 chunk, a dedup or chain pass) failed loudly and its results are absent. Nothing was truncated or mutated to make the call fit; reduce what that call packs and re-run. |
+| `LLM replies cut off by the output-token budget` | **worth reading** — an sdk/openai reply hit its output-token cap and the single doubled-budget retry did too (VVAH-E005), so the owning unit failed loudly and its results are absent instead of a truncated reply passing as success. Common on reasoning models whose hidden reasoning consumes the completion budget; raise the step's `max_tokens` or reduce what the call packs. |
+
+**Every counter here defaults to zero, and a bare zero is not a measurement** —
+it is indistinguishable from "the stage never ran". Each line therefore appears
+only when its counter has something to report, and the whole subsection is
+omitted when none of them do. An absent section means nothing was worth
+reporting, not that reporting failed.
+
+Note the division of labour with `## Scan Health` below: a degraded *threat
+model* is reported here, whereas `## Scan Health`'s `DEGRADED` marker refers to
+the exploit-chain pass.
 
 ### Scan Health (markdown)
 
 When a run loses coverage — deep-dive chunks that failed or timed out, a
-chain pass that could not be computed, or any stage that logged a recoverable
+chain pass that could not be computed, or any stage that logged a non-fatal
 error — the report adds a `## Scan Health`
 section listing chunks attempted/failed, per-stage error counts, and a pointer
-to the per-run `*_errors.jsonl`. A fully clean run (no failed chunks, no chain
+to the per-run `*_errors.jsonl`. The `## Scan Metrics` file-coverage figures
+agree with it: a file whose every hosting chunk failed produced no findings
+and is **not** counted in `Files analyzed (unique)` or the `Coverage`
+percentage. A fully clean run (no failed chunks, no chain
 fallback, no logged errors) omits the section entirely. Note: a
 run that simply found no exploit chains is **not** degraded — that is a normal
 outcome and is stated as "No exploit chains were identified".
 
 ## CMDB enrichment
 
-Set `inject.cmdb_file` in `config.yaml` to a single CMDB export CSV
-(default `./inputs/cmdb.csv`) to enable AppProfile lookup and
-VulContextSeverity environmental scoring. When unset or missing, base
-CVSS and OffensivePriority are still computed; only the
-VulContextSeverity adjustment is skipped.
+Set `inject.cmdb_file` in `config.yaml` to a single CMDB export CSV to
+enable AppProfile lookup and VulContextSeverity environmental scoring.
+A relative path resolves against the directory of the config file that
+sets it, not the working directory; the shipped profiles point at an
+`inputs/cmdb.csv` beside the installed `vvaharness` package. Set an
+absolute path to be safe. When unset or missing, base CVSS and
+OffensivePriority are still computed; only the VulContextSeverity
+adjustment is skipped.

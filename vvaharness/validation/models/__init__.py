@@ -12,38 +12,36 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Pydantic data contracts and value types for the validation agent."""
+"""Engine-local data shapes for the validation agent; see vvaharness.models for its contracts."""
 
 from __future__ import annotations
 
-from vvaharness.validation.models.dto import (
-    DtoFinding,
-    DtoPatch,
-    RemediationReport,
+from vvaharness.validation.models.manifest import Manifest
+from vvaharness.validation.models.output import (
+    GateEntry,
+    OutputFinding,
+    SynthesizedGatesEntry,
+    ValidationOutput,
+    ValidationReport,
+    to_verdict,
 )
-from vvaharness.validation.models.manifest import Manifest, ManifestFinding
 from vvaharness.validation.models.persona_report import (
-    EvidenceAnchor as PersonaEvidenceAnchor,
-)
-from vvaharness.validation.models.persona_report import (
+    HarnessTerminalState,
     PersonaGateEntry,
     PersonaReport,
 )
 from vvaharness.validation.models.plans import FixValidationPlan
 from vvaharness.validation.models.results import (
-    FixFindingReport,
     RunMetadata,
-    ValidationReport,
+    SarifLocation,
     ValidationResult,
-    make_unverifiable,
+    gate_score_rows,
+    render_row,
+    unverifiable_row,
 )
 from vvaharness.validation.models.scoring import (
-    EvidenceAnchor,
-    GateResult,
     RawCriterion,
-    RawEvidence,
     RawExtra,
-    ScoredGateEntry,
     ScoreResult,
     ScoringConfig,
     ValidationScore,
@@ -51,28 +49,27 @@ from vvaharness.validation.models.scoring import (
 )
 
 __all__ = [
-    "DtoFinding",
-    "DtoPatch",
-    "EvidenceAnchor",
-    "FixFindingReport",
     "FixValidationPlan",
-    "GateResult",
+    "GateEntry",
+    "HarnessTerminalState",
     "Manifest",
-    "ManifestFinding",
-    "PersonaEvidenceAnchor",
+    "OutputFinding",
     "PersonaGateEntry",
     "PersonaReport",
     "RawCriterion",
-    "RawEvidence",
     "RawExtra",
-    "RemediationReport",
     "RunMetadata",
+    "SarifLocation",
     "ScoreResult",
-    "ScoredGateEntry",
     "ScoringConfig",
+    "SynthesizedGatesEntry",
+    "ValidationOutput",
     "ValidationReport",
     "ValidationResult",
     "ValidationScore",
     "VerdictRule",
-    "make_unverifiable",
+    "gate_score_rows",
+    "render_row",
+    "to_verdict",
+    "unverifiable_row",
 ]

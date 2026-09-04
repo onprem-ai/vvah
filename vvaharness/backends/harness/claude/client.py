@@ -16,7 +16,9 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator
+from typing import cast
 
 from claude_agent_sdk import (
     ClaudeSDKClient,
@@ -28,43 +30,32 @@ from claude_agent_sdk import (
 )
 from claude_agent_sdk._errors import MessageParseError
 
-from vvaharness.util.tokens import TOKENS
-from vvaharness.backends.harness.base import Harness
+from vvaharness.backends.harness.claude.models import SDK_ERROR_MAP
 from vvaharness.backends.harness.claude.options import (
     build_oneshot_sdk_options,
     build_streaming_sdk_options,
 )
 from vvaharness.backends.harness.claude.translate import translate
-from vvaharness.backends.harness.contract.errors import (
+from vvaharness.backends.harness.harness import Harness
+from vvaharness.backends.harness.models import (
     HarnessCLINotFoundError,
-    HarnessConnectionError,
-    HarnessJSONDecodeError,
-    HarnessMessageParseError,
+    HarnessMessage,
     HarnessProcessError,
+    HarnessResult,
+    OneShotOptions,
+    OneShotResult,
+    StreamingOptions,
 )
-from vvaharness.backends.harness.contract.messages import HarnessMessage, HarnessResult, OneShotResult
-from vvaharness.backends.harness.contract.options import OneShotOptions, StreamingOptions
-
-_SIMPLE_ERROR_MAP: tuple[tuple[type[Exception], type[Exception]], ...] = (
-    (CLINotFoundError, HarnessCLINotFoundError),
-    (CLIConnectionError, HarnessConnectionError),
-    (CLIJSONDecodeError, HarnessJSONDecodeError),
-    (MessageParseError, HarnessMessageParseError),
-)
+from vvaharness.util.tokens import TOKENS, TokenUsage
 
 
 def _extract_sdk_persona_reports(session_id: str, cwd: object) -> list[dict]:
-    """Read PersonaReport dicts from subagent transcripts written by the Claude CLI.
-
-    Each persona writes its final report as JSON in a markdown code block in the
-    last assistant message of its transcript at
-    ~/.claude/projects/<project>/<sessionId>/subagents/agent-<id>.jsonl.
-    Returns [] on any failure so the caller falls back gracefully.
-    """
-    import json as _json
-    from pathlib import Path as _Path
+    """Read PersonaReport dicts from the last assistant message's JSON block in each transcript."""
     try:
-        from claude_agent_sdk import list_subagents, get_subagent_messages
+        from claude_agent_sdk import (  # noqa: PLC0415 — optional SDK; absent build returns []
+            get_subagent_messages,
+            list_subagents,
+        )
     except ImportError:
         return []
     try:
@@ -88,18 +79,19 @@ def _extract_sdk_persona_reports(session_id: str, cwd: object) -> list[dict]:
                 if start < 0 or end <= start:
                     continue
                 try:
-                    data = _json.loads(text[start + 7:end].strip())
+                    data = json.loads(text[start + 7:end].strip())
                     if isinstance(data, dict) and "persona" in data and "gates" in data:
                         key = (data.get("persona"), data.get("tracking_id"))
                         if key not in seen:
                             seen.add(key)
                             reports.append(data)
-                except (ValueError, _json.JSONDecodeError):
+                except (ValueError, json.JSONDecodeError):
                     pass
                 break
-        return reports
     except Exception:
         return []
+    else:
+        return reports
 
 
 def _wrap_sdk_error(e: Exception) -> Exception:
@@ -110,7 +102,7 @@ def _wrap_sdk_error(e: Exception) -> Exception:
             exit_code=getattr(e, "exit_code", None),
             stderr=getattr(e, "stderr", None),
         )
-    for sdk_type, harness_type in _SIMPLE_ERROR_MAP:
+    for sdk_type, harness_type in SDK_ERROR_MAP:
         if isinstance(e, sdk_type):
             return harness_type(str(e))
     return e
@@ -123,12 +115,15 @@ class ClaudeHarness(Harness):
         self, prompt: str, options: OneShotOptions
     ) -> OneShotResult:
         """Run a single-turn invocation and return the structured result."""
+        if options.cache_prefix:
+            # No marker seam on the Agent SDK query path; the prefix is content.
+            prompt = options.cache_prefix + prompt
         sdk_opts = build_oneshot_sdk_options(options)
         result_text: str | None = None
         structured: object = None
         subtype = ""
         is_error = False
-        usage: dict[str, object] | None = None
+        usage: TokenUsage | None = None
         total_cost_usd: float | None = None
         try:
             async with ClaudeSDKClient(options=sdk_opts) as client:
@@ -139,10 +134,10 @@ class ClaudeHarness(Harness):
                         is_error = bool(message.is_error)
                         result_text = message.result
                         structured = message.structured_output
-                        usage = message.usage
+                        usage = cast("TokenUsage | None", message.usage)
                         total_cost_usd = message.total_cost_usd
                         # Feed process-wide counter; usage is cumulative per session.
-                        TOKENS.add(usage)
+                        TOKENS.add(usage, usd=total_cost_usd)
                         break
         except CLINotFoundError:
             raise HarnessCLINotFoundError(

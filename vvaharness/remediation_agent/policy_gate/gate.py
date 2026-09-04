@@ -27,11 +27,12 @@ import os
 from pathlib import Path
 
 from vvaharness.remediation_agent.policy_gate.action import (
-    _FAIL_CLOSED, Action, Decision)
-from vvaharness.remediation_agent.policy_gate.loader import (
-    _norm_cwe, parse_policy)
-from vvaharness.remediation_agent.policy_gate.matching import (
-    _first_match, _glob_match)
+    _FAIL_CLOSED,
+    Action,
+    Decision,
+)
+from vvaharness.remediation_agent.policy_gate.loader import _norm_cwe, parse_policy
+from vvaharness.remediation_agent.policy_gate.matching import _first_match, _glob_match
 from vvaharness.remediation_agent.rule_paths import locate_rule
 
 log = logging.getLogger(__name__)

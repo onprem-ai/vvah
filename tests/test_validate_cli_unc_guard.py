@@ -24,6 +24,11 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from vvaharness.validation.cli import _dispatch
+from vvaharness.validation.cli._run import ValidationRunResult
+from vvaharness.validation.models import RunMetadata
+
+# _dispatch reads .exit_code off the run result, so a stub must be the real NamedTuple.
+_CLEAN_RUN = ValidationRunResult(exit_code=0, verdicts=(), metadata=RunMetadata())
 
 
 def test_unc_workspace_rejected_before_dir_probe(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
@@ -71,7 +76,7 @@ def test_local_workspace_passes_guard(tmp_path: Path, capsys: pytest.CaptureFixt
     with (
         patch("vvaharness.validation.cli._apply_model_env", return_value=(0, {})),
         patch("vvaharness.validation.cli.load_config", return_value=MagicMock()),
-        patch("vvaharness.validation.cli.run_validation", return_value=0),
+        patch("vvaharness.validation.cli.run_validation", return_value=_CLEAN_RUN),
     ):
         rc = _dispatch(["--repo", str(tmp_path), "--all"])
     assert rc == 0

@@ -12,44 +12,37 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Deterministic host-side scoring from host-persisted ``synthesized_gates.json``.
+"""Deterministic host-side scoring from synthesized_gates.json; agent math is not authoritative."""
 
-Validation sessions return structured gate statuses; depending on the backend,
-the in-session orchestrator or host code synthesizes persona results. Host code
-writes the gates artifact and computes the verdict here via the canonical
-scoring engine, so agent-authored arithmetic is never authoritative.
-"""
 from __future__ import annotations
 
 import json
 import logging
 from collections.abc import Mapping
-from dataclasses import dataclass
+from typing import NamedTuple
 from pathlib import Path
+from typing import TYPE_CHECKING
 
+from vvaharness.models import Decision, Provenance, ScoringPolicy, Verdict
 from vvaharness.validation.constants.artifacts import SYNTHESIZED_GATES_FILENAME
-from vvaharness.validation.constants.scoring import SCORE_PRECISION
-from vvaharness.validation.enums.gates import GateStatus
-from vvaharness.validation.enums.readiness import MergeReadiness
-from vvaharness.validation.enums.verdicts import FixVerdict
-from vvaharness.validation.scoring import derive_merge_readiness, score_fix
-from vvaharness.validation.scoring._configs import FIX_CONFIG
+from vvaharness.validation.scoring import score_fix
+
+if TYPE_CHECKING:
+    from vvaharness.validation.models.output import OutputFinding
 
 log = logging.getLogger(__name__)
 
+__all__ = ["conformant", "load_synthesized_gates", "verdict_for"]
 
-@dataclass(frozen=True)
-class HostScore:
-    """Deterministic verdict the host computes from the agent's synthesized gates."""
-
-    fix_status: str
-    raw_score: float
-    merge_readiness: str
-    gate_scores: dict[str, dict[str, object]]
+#: Rationale when no gates reached the host, so a reader can tell "unscored" from "scored zero".
+_NO_GATES = (
+    "no host-verified gates were available for this finding; the agent's self-reported "
+    "verdict is not authoritative, so no score is recorded"
+)
 
 
 def _read_gates_text(workspace_dir: Path) -> str | None:
-    """Read synthesized_gates.json; None when absent — the normal, silent fail-closed case."""
+    """Read synthesized_gates.json; None when absent -- the normal, silent fail-closed case."""
     try:
         return (workspace_dir / SYNTHESIZED_GATES_FILENAME).read_text(encoding="utf-8")
     except OSError:
@@ -85,13 +78,7 @@ def _gates_by_tracking_id(data: list[object]) -> dict[str, list[Mapping[str, obj
 
 
 def load_synthesized_gates(workspace_dir: Path) -> dict[str, list[Mapping[str, object]]]:
-    """Map tracking_id -> raw gate dicts from the host-written synthesized_gates.json.
-
-    Returns {} for both an absent and a malformed file, so the caller fails closed
-    (recording UNVERIFIABLE) rather than trusting the agent's self-reported verdict.
-    An absent file is the normal case and stays silent; a present-but-unparseable or
-    non-array payload, and any dropped malformed entry, are logged as warnings.
-    """
+    """Map tracking_id -> raw gate dicts from synthesized_gates.json; {} on absent/malformed."""
     text: str | None = _read_gates_text(workspace_dir)
     if text is None:
         return {}
@@ -101,58 +88,68 @@ def load_synthesized_gates(workspace_dir: Path) -> dict[str, list[Mapping[str, o
     return _gates_by_tracking_id(data)
 
 
-def effective_score(host: HostScore | None) -> HostScore:
-    """Return *host* when present, else a fail-closed UNVERIFIABLE verdict.
+class _Narrative(NamedTuple):
+    """Everything the agent said that the host keeps, as opposed to recomputes."""
 
-    The deterministic host recompute is the sole source of the numeric verdict. When it
-    is unavailable (no or unparseable synthesized_gates.json), we fail closed to
-    UNVERIFIABLE — never the agent's self-reported fix_status. UNVERIFIABLE maps to the
-    re-validatable ``needs_review`` DTO status downstream, so the finding is not lost.
-    """
-    if host is not None:
-        return host
-    return HostScore(
-        fix_status=FixVerdict.UNVERIFIABLE.value,
-        raw_score=0.0,
-        merge_readiness=MergeReadiness.NOT_READY.value,
-        gate_scores={},
+    conditions: tuple[str, ...] = ()
+    recommendations: tuple[str, ...] = ()
+    rationale: str = ""
+
+
+def _narrative(output_finding: OutputFinding | None) -> _Narrative:
+    """Return what the agent said; its prose survives even when its score does not."""
+    if output_finding is None:
+        return _Narrative()
+    return _Narrative(
+        conditions=tuple(output_finding.conditions_for_full_fix),
+        recommendations=tuple(output_finding.recommendations),
+        rationale=output_finding.justification or "",
     )
 
 
-def _gate_scores(gates: list[Mapping[str, object]]) -> dict[str, dict[str, object]]:
-    """Per-gate {status, weight, weighted_score} computed from the canonical matrix."""
-    scores: dict[str, dict[str, object]] = {}
-    for gate in gates:
-        name = str(gate.get("gate_name", ""))
-        # Canonicalise as the engine does, or a variant like "PASS" scores 0 here while
-        # the engine scores it 1.0 -- publishing a gate table that contradicts the verdict.
-        gate_status = GateStatus.parse(gate.get("status")).value
-        weight = FIX_CONFIG.weights.get(name, 0.0)
-        multiplier = FIX_CONFIG.status_multiplier.get(gate_status, 0.0)
-        scores[name] = {
-            "status": gate_status,
-            "weight": weight,
-            "weighted_score": round(weight * multiplier, SCORE_PRECISION),
-        }
-    return scores
+def conformant(verdict: Verdict, policy: ScoringPolicy | None) -> Verdict:
+    """Harness acceptance check: a verdict silent on a required gate downgrades to INCONCLUSIVE."""
+    if policy is None:
+        return verdict
+    missing = policy.missing_from(gate.name for gate in verdict.gates)
+    if not missing:
+        return verdict
+    return verdict.model_copy(update={
+        "decision": Decision.INCONCLUSIVE,
+        "score": None,
+        "rationale": (f"verdict does not answer required gate(s): {', '.join(missing)}; "
+                      f"not scored"),
+    })
 
 
-def host_score_for(
-    finding_id: str,
-    gates_by_id: dict[str, list[Mapping[str, object]]],
-) -> HostScore | None:
-    """Deterministically re-score one finding from its synthesized gates; None if unavailable.
-
-    Matches strictly by ``finding_id`` (its own gates only); a missing key returns ``None`` so
-    the caller fails closed to UNVERIFIABLE rather than scoring this finding with another's gates.
-    """
-    gates = gates_by_id.get(finding_id)
+def verdict_for(
+    output_finding: OutputFinding | None,
+    gates: list[Mapping[str, object]] | None,
+    *,
+    provenance: Provenance,
+    policy: ScoringPolicy | None = None,
+) -> Verdict:
+    """Return the authoritative verdict: host numbers, agent narrative, never fix_status."""
+    said = _narrative(output_finding)
     if not gates:
-        return None
-    score = score_fix(gates)
-    return HostScore(
-        fix_status=score.fix_status.value,
-        raw_score=score.raw_score,
-        merge_readiness=derive_merge_readiness(score).value,
-        gate_scores=_gate_scores(gates),
+        return Verdict(
+            decision=Decision.INCONCLUSIVE,
+            rationale=_NO_GATES,
+            score=None,
+            conditions=said.conditions,
+            recommendations=said.recommendations,
+            engine_rationale=said.rationale,
+            produced_by=provenance,
+        )
+    scored = score_fix(list(gates), policy=policy)
+    return Verdict(
+        decision=scored.decision,
+        rationale=scored.justification,
+        # A refusal inside the engine also means "no number", not zero confidence.
+        score=None if scored.decision is Decision.INCONCLUSIVE else scored.raw_score,
+        gates=scored.gates,
+        conditions=said.conditions,
+        recommendations=said.recommendations,
+        engine_rationale=said.rationale,
+        produced_by=provenance,
     )

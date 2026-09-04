@@ -42,13 +42,16 @@ do not develop or repair it.**
 
 ## Run it
 ```
-pipx install vvaharness            # or: pip install vvaharness
+pipx install .                     # from the vvaharness folder; or: pip install .
 vvaharness setup                   # checks Python, agents, keys, gateway, config
 vvaharness scan --repo <path> --application-id <id> --stop-after s9
 ```
-- The shipped default is mixed: local S0, Claude CLI for S1-S9,
-  DeepAgents/Anthropic for S10, and DeepAgents/OpenAI for S11. A complete run
-  needs credentials for each enabled backend. `setup` reports missing pieces.
+- The shipped default routes DeepAgents/Anthropic throughout: S0's LLM seed
+  annotation (`callgraph_detection: llm` — S0 spends tokens), S1-S9, and both
+  S10 and S11, so one Anthropic credential covers a run. Zero tools on the
+  single-prompt roles; S1's explorer and S6's verifier keep a read-only tool
+  loop. A complete run needs credentials for each enabled backend. `setup`
+  reports missing pieces.
 - A plain default-profile `scan` continues into S10 fix mode and can edit target
   source. Keep `--stop-after s9` for detection only.
 - `sdk.yaml` spells every role `via: sdk`; its detection and S10 paths use

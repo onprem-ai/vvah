@@ -16,16 +16,22 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 
 from langchain_core.messages import (
     AIMessage,
+    BaseMessage,
     ToolMessage,
 )
+from langchain_core.messages.tool import ToolCall
 from pydantic import BaseModel
 
-from vvaharness.util.tokens import TOKENS
-from vvaharness.backends.harness.contract.messages import (
+from vvaharness.backends.harness.deepagents.models import DeepAgentsGraphState, StreamEvent
+from vvaharness.backends.harness.deepagents.usage import (
+    SessionUsage,
+    aggregate_usage_metadata,
+)
+from vvaharness.backends.harness.models import (
     HarnessAssistantText,
     HarnessMessage,
     HarnessResult,
@@ -33,128 +39,147 @@ from vvaharness.backends.harness.contract.messages import (
     HarnessToolUse,
     OneShotResult,
 )
+from vvaharness.util.tokens import TOKENS
 
 
-def _extract_text(msg: AIMessage) -> str:
-    if isinstance(msg.content, str):
-        return msg.content
-    parts: list[str] = []
-    for block in msg.content:
-        if isinstance(block, dict) and block.get("type") == "text":
-            parts.append(str(block.get("text", "")))
+def _extract_text(message: AIMessage) -> str:
+    if isinstance(message.content, str):
+        return message.content
+    parts = [
+        str(block.get("text", ""))
+        for block in message.content
+        if isinstance(block, dict) and block.get("type") == "text"
+    ]
     return "".join(parts)
 
 
-def _tool_calls(msg: AIMessage) -> list[dict]:
-    return [dict(c) for c in msg.tool_calls]
+def _tool_calls(message: AIMessage) -> list[ToolCall]:
+    return list(message.tool_calls)
 
 
-def translate_final_state(state: dict, *, oneshot: bool = False) -> OneShotResult:
+def _last_ai_text(messages: Sequence[BaseMessage]) -> str | None:
+    """Return the last non-empty assistant text found scanning messages in reverse."""
+    for message in reversed(messages):
+        if isinstance(message, AIMessage):
+            text = _extract_text(message).strip()
+            if text:
+                return text
+    return None
+
+
+def translate_final_state(state: DeepAgentsGraphState, *, oneshot: bool = False) -> OneShotResult:
     """Convert a terminal LangGraph state into a OneShotResult."""
+    messages = state.get("messages", [])
+    # state["usage"] is never populated on this route; recover per-call usage
+    # from the messages so one-shot invocations count toward stage telemetry.
+    usage = aggregate_usage_metadata(messages)
+    if usage is not None:
+        TOKENS.add(usage)
     structured = state.get("structured_response")
     if structured is not None:
-        if hasattr(structured, "model_dump_json"):
-            result_text = structured.model_dump_json()
-        elif hasattr(structured, "model_dump"):
-            result_text = structured.model_dump()
+        dump_as_json = getattr(structured, "model_dump_json", None)
+        dump_as_dict = getattr(structured, "model_dump", None)
+        if callable(dump_as_json):
+            result_text = dump_as_json()
+        elif callable(dump_as_dict):
+            result_text = dump_as_dict()
         else:
             result_text = str(structured)
         return OneShotResult(
             result_text=None,
             structured=result_text,
+            usage=usage,
         )
-    messages = state.get("messages", [])
-    for msg in reversed(messages):
-        if isinstance(msg, AIMessage):
-            text = _extract_text(msg)
-            if text.strip():
-                return OneShotResult(result_text=text.strip())
-    return OneShotResult()
+    return OneShotResult(result_text=_last_ai_text(messages), usage=usage)
 
 
-def _messages_from_event(payload: dict) -> list:
+def _messages_from_event(payload: Mapping[str, DeepAgentsGraphState]) -> list[BaseMessage]:
     """Collect new messages from a LangGraph ``stream_mode='updates'`` payload."""
-    messages: list = []
+    messages: list[BaseMessage] = []
     for update in payload.values():
         if not isinstance(update, dict):
             continue
-        msgs = update.get("messages")
-        if isinstance(msgs, Sequence):
-            messages.extend(msgs)
+        node_messages = update.get("messages")
+        if isinstance(node_messages, Sequence):
+            messages.extend(node_messages)
     return messages
 
 
 async def translate_stream_events(
-    event: tuple | dict,
+    event: StreamEvent | Mapping[str, DeepAgentsGraphState],
     seen_tool_call_ids: set[str],
-    ns_to_agent: dict[tuple, str] | None = None,
+    ns_to_agent: dict[tuple[str, ...], str] | None = None,
 ) -> AsyncIterator[HarnessMessage]:
     """Yield HarnessMessage variants for one LangGraph stream event.
 
-    With ``subgraphs=True`` each event is ``(namespace, payload)`` (namespace is
-    ``()`` for the parent, non-empty for a persona). Messages are tagged by persona
-    from ``AIMessage.name``; tool results inherit it via ``ns_to_agent``.
+    Messages are tagged by persona from AIMessage.name; tool results inherit it via ns_to_agent.
     """
     if ns_to_agent is None:
         ns_to_agent = {}
-    ns, payload = event if isinstance(event, tuple) else ((), event)
-    tag = tuple(ns) if ns else None
-    for msg in _messages_from_event(payload):
-        if isinstance(msg, AIMessage):
-            name = getattr(msg, "name", None)
+    namespace, payload = event if isinstance(event, tuple) else ((), event)
+    namespace_tag = tuple(namespace) if namespace else None
+    for message in _messages_from_event(payload):
+        if isinstance(message, AIMessage):
+            name = getattr(message, "name", None)
             if name:
-                ns_to_agent[ns] = name
-            agent = name or ns_to_agent.get(ns)
-            text = _extract_text(msg)
+                ns_to_agent[namespace] = name
+            agent = name or ns_to_agent.get(namespace)
+            text = _extract_text(message)
             if text.strip():
-                yield HarnessAssistantText(text=text, agent=agent, namespace=tag)
-            for call in _tool_calls(msg):
-                tid = call.get("id", "")
-                if not tid:
+                yield HarnessAssistantText(text=text, agent=agent, namespace=namespace_tag)
+            for call in _tool_calls(message):
+                tool_call_id = call.get("id", "")
+                if not tool_call_id:
                     continue
-                if tid in seen_tool_call_ids:
+                if tool_call_id in seen_tool_call_ids:
                     continue
-                seen_tool_call_ids.add(tid)
+                seen_tool_call_ids.add(tool_call_id)
                 yield HarnessToolUse(
-                    tool_id=tid,
+                    tool_id=tool_call_id,
                     name=call.get("name", ""),
                     input=call.get("args", {}),
                     agent=agent,
-                    namespace=tag,
+                    namespace=namespace_tag,
                 )
-        elif isinstance(msg, ToolMessage):
+        elif isinstance(message, ToolMessage):
             yield HarnessToolResult(
-                content=msg.content,
-                is_error=getattr(msg, "status", "success") == "error",
-                agent=ns_to_agent.get(ns),
-                namespace=tag,
+                content=message.content,
+                is_error=getattr(message, "status", "success") == "error",
+                agent=ns_to_agent.get(namespace),
+                namespace=namespace_tag,
             )
 
 
 def make_terminal_result(
-    state: dict, session_id: str | None = None
+    state: DeepAgentsGraphState,
+    session_id: str | None = None,
+    stream_usage: SessionUsage | None = None,
 ) -> HarnessResult:
-    """Synthesize a terminal HarnessResult from the final LangGraph state."""
+    """Synthesize a terminal HarnessResult from the final LangGraph state.
+
+    ``stream_usage`` is a UsageAccumulator snapshot collected while streaming;
+    it is preferred over final-state aggregation because it includes persona
+    subagent turns, which never reach the parent graph state.
+    """
     messages = state.get("messages", [])
-    final_text = ""
-    for msg in reversed(messages):
-        if isinstance(msg, AIMessage):
-            text = _extract_text(msg)
-            if text.strip():
-                final_text = text.strip()
-                break
+    final_text = _last_ai_text(messages)
     structured = state.get("structured_response")
     if isinstance(structured, BaseModel):
         structured = structured.model_dump()
-    # Mirror the Claude backend token counter hook when usage metadata is present.
-    usage = state.get("usage")
-    if isinstance(usage, dict):
+    # Mirror the Claude backend token counter hook. state["usage"] is never
+    # populated on this route, so fall back to stream accumulation, then to
+    # aggregating the final state's messages.
+    raw_usage = state.get("usage")
+    usage = raw_usage if isinstance(raw_usage, dict) else None
+    if usage is None:
+        usage = stream_usage if stream_usage is not None else aggregate_usage_metadata(messages)
+    if usage is not None:
         TOKENS.add(usage)
 
     return HarnessResult(
         subtype="success",
         session_id=session_id,
-        result_text=final_text or None,
+        result_text=final_text,
         structured=structured,
         usage=usage,
         total_cost_usd=None,
@@ -162,4 +187,4 @@ def make_terminal_result(
     )
 
 
-__all__ = ["translate_final_state", "translate_stream_events", "make_terminal_result"]
+__all__ = ["make_terminal_result", "translate_final_state", "translate_stream_events"]

@@ -22,7 +22,7 @@ from typing import Any
 from langchain_core.messages import ToolMessage
 from pydantic import ValidationError
 
-from vvaharness.validation.models.persona_report import PersonaReport
+from vvaharness.validation.models.persona_report import HarnessTerminalState, PersonaReport
 
 
 def _validate_candidates(
@@ -48,18 +48,12 @@ def _validate_candidates(
 
 
 def extract_subagent_reports(
-    final_state: dict[str, Any],
+    final_state: HarnessTerminalState,
 ) -> list[PersonaReport]:
     """Pull persona reports from either a DeepAgents or SDK/CLI terminal state.
 
-    DeepAgents path: ``state["messages"]`` contains LangChain ``ToolMessage``
-    objects whose content is JSON-serialized ``PersonaReport``.
-
-    SDK/CLI path: ``state["sdk_persona_reports"]`` is a plain ``list[dict]``
-    populated by ``ClaudeHarness`` from on-disk subagent transcripts.
-
-    Callers must treat an empty result as a failure and fail closed to
-    ``UNVERIFIABLE``.
+    DeepAgents: LangChain ``ToolMessage`` content in ``state["messages"]``; SDK/CLI:
+    ``state["sdk_persona_reports"]``. Callers must fail closed to UNVERIFIABLE on empty.
     """
     # SDK/CLI: ClaudeHarness pre-parsed the persona reports from transcript files.
     if "sdk_persona_reports" in final_state:

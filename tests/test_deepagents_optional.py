@@ -14,10 +14,12 @@
 
 """The package must import without the ``deepagents`` distribution.
 
-``deepagents`` requires Python 3.11, so ``pyproject.toml`` marks it
-``python_version >= '3.11'`` while the project floor is 3.10. On 3.10 the package
-is absent, and the cli/sdk/openai backends must still work: nothing outside the
-deepagents backend may import it at module scope.
+The project floor is Python 3.11 (``pyproject.toml`` ``requires-python``), and
+the ``deepagents`` dependency carries a matching ``python_version >= '3.11'``
+marker to stay aligned with DeepAgents' own floor. The distribution can still
+be absent at runtime (a partial or hand-rolled install, or an environment
+built before the floor moved), and the cli/sdk/openai backends must still
+work: nothing outside the deepagents backend may import it at module scope.
 
 Run in a subprocess so blocking the import cannot leak into other tests.
 """
@@ -28,7 +30,7 @@ import subprocess
 import sys
 import textwrap
 
-# Importable on 3.10; the last four regressed previously via an eager re-export.
+# Importable without deepagents; the last four regressed previously via an eager re-export.
 MUST_IMPORT = (
     "vvaharness.cli",
     "vvaharness.backends.harness",
@@ -99,7 +101,7 @@ def test_package_imports_without_deepagents_installed() -> None:
 
 
 def test_selecting_deepagents_backend_reports_the_python_floor() -> None:
-    """A 3.10 user picking ``via: deepagents`` needs a message naming the cause."""
+    """A user without deepagents picking ``via: deepagents`` needs a message naming the 3.11 floor."""
     result = _run_without_deepagents()
     guarded = [ln for ln in result.stdout.splitlines() if ln.startswith("GUARDED ")]
     assert guarded, result.stdout + result.stderr

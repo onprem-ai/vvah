@@ -35,11 +35,18 @@ Split into focused modules, re-exported here so callers keep using
 """
 from __future__ import annotations
 
-from vvaharness.remediation_agent.select.topspec import (  # noqa: F401
-    ALL_FINDINGS, _coerce_top_value, cfg_top_n_findings, parse_top_arg,
-    resolve_top)
 from vvaharness.remediation_agent.select.pq import (  # noqa: F401
-    band_score, select_top_by_cvss, select_top_logged)
+    band_score,
+    select_top_by_cvss,
+    select_top_logged,
+)
+from vvaharness.remediation_agent.select.topspec import (  # noqa: F401
+    ALL_FINDINGS,
+    _coerce_top_value,
+    cfg_top_n_findings,
+    parse_top_arg,
+    resolve_top,
+)
 
 __all__ = [
     "ALL_FINDINGS", "_coerce_top_value", "cfg_top_n_findings", "parse_top_arg",

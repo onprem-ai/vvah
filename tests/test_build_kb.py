@@ -14,9 +14,11 @@
 
 """rules.build_kb — corpus extractors emit *.kb.yaml that CweKB can load."""
 from __future__ import annotations
+
 import hashlib
 import json
 import textwrap
+import time
 
 import yaml
 
@@ -29,8 +31,6 @@ def _w(p, body):
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(textwrap.dedent(body), encoding="utf-8")
 
-
-# ── semgrep ─────────────────────────────────────────────────────────────────
 
 def test_extract_semgrep_taint_rule(tmp_path):
     _w(tmp_path / "python" / "sqli.yaml", """
@@ -56,8 +56,6 @@ def test_extract_semgrep_taint_rule(tmp_path):
     assert e["sanitizers"] == ["python: int()"]
 
 
-# ── findsecbugs ─────────────────────────────────────────────────────────────
-
 def test_extract_findsecbugs_sink_file(tmp_path):
     _w(tmp_path / "plugin" / "src" / "main" / "resources" /
        "injection-sinks" / "sql-jdbc.txt", """
@@ -72,8 +70,6 @@ def test_extract_findsecbugs_sink_file(tmp_path):
     assert "java: java.sql.Statement.executeQuery" in e["sinks"]
     assert "java: org.hibernate.Session.createSQLQuery" in e["sinks"]
 
-
-# ── codeql ──────────────────────────────────────────────────────────────────
 
 def test_extract_codeql_qll(tmp_path):
     _w(tmp_path / "java" / "ql" / "lib" / "semmle" / "code" / "java" /
@@ -93,7 +89,21 @@ def test_extract_codeql_qll(tmp_path):
     assert "java: org.owasp.encoder.Encode.forHtml" in e["sanitizers"]
 
 
-# ── round-trip: build → write → CweKB.load ──────────────────────────────────
+def test_extract_codeql_qll_malformed_header_is_linear():
+    malformed = "class Broken extends Sink" + " " * 100_000 + "!"
+    valid = '''
+class GoodSink extends Sink {
+  GoodSink() { x = "executeQuery" }
+}
+'''
+
+    started = time.perf_counter()
+    classes = list(bk._iter_ql_classes(malformed + valid))
+    elapsed = time.perf_counter() - started
+
+    assert classes == [("Sink", '\n  GoodSink() { x = "executeQuery" }')]
+    assert elapsed < 0.5
+
 
 def test_round_trip_all_three_into_cwe_kb(tmp_path):
     # minimal fixture for each corpus

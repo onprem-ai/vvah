@@ -14,34 +14,25 @@
 
 """Validation-specific harness policy values (read-only tool allow-list + write gate).
 
-These are the validation-domain values the shared harness contract deliberately
-does not own: the read-only tool policy and the two host-owned workspace artifact
-names retained in the defence-in-depth permission gate. The generic ``ToolPolicy`` /
-``PermissionsPolicy`` classes live in ``vvaharness.backends.harness.contract``; this
-module supplies the values.
+The shared harness contract deliberately doesn't own these: the read-only tool policy and
+the workspace artifact names retained in the defence-in-depth permission gate.
 """
 
 from __future__ import annotations
 
-from vvaharness.backends.harness.contract.tool_policy import ToolPolicy
+from vvaharness.backends.harness import ToolPolicy
 from vvaharness.validation.constants.artifacts import (
     SYNTHESIZED_GATES_FILENAME,
     VALIDATION_REPORT_FILENAME,
 )
 
-# Read + orchestration tools only; Edit/NotebookEdit/Bash are denied outright.
-# No Write: the agent returns its verdict as structured output and the host persists
-# every artifact. Granting Write would let an agent-authored validation_report.json
-# survive and be scored, which is the self-reported verdict host-side scoring exists
-# to prevent.
+# No Write: the agent returns structured output; the host persists artifacts and scores them.
 VALIDATION_POLICY = ToolPolicy(
     allowed_tools=("Read", "Grep", "Glob", "Agent"),
     disallowed_tools=("Write", "Edit", "NotebookEdit", "Bash"),
 )
 
-# Defence in depth for the SDK permission callback: if a future adapter exposes Write,
-# these are the only workspace files it could target. The current ToolPolicy withholds
-# Write entirely; the host creates both artifacts from structured output.
+# Defence in depth: if a future adapter exposes Write, these are the only files it could target.
 DEFAULT_ALLOWED_OUTPUT_FILES: frozenset[str] = frozenset({
     VALIDATION_REPORT_FILENAME,
     SYNTHESIZED_GATES_FILENAME,

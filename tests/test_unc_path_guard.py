@@ -46,9 +46,7 @@ LOCAL_PATHS = [
 ]
 
 
-# --------------------------------------------------------------------------
 # is_network_path classifier
-# --------------------------------------------------------------------------
 @pytest.mark.parametrize("p", NETWORK_PATHS)
 def test_is_network_path_true_for_unc(p):
     assert is_network_path(p) is True
@@ -59,9 +57,7 @@ def test_is_network_path_false_for_local(p):
     assert is_network_path(p) is False
 
 
-# --------------------------------------------------------------------------
 # apply_step1_overlay  (--step1-config — the originally reported vector)
-# --------------------------------------------------------------------------
 @pytest.mark.parametrize("p", NETWORK_PATHS)
 def test_apply_step1_overlay_rejects_network_path(p):
     c = Config({"step1": {"exclude_dirs": ["a"]}})
@@ -80,9 +76,7 @@ def test_apply_step1_overlay_guard_precedes_filesystem_touch():
         apply_step1_overlay(c, r"\\attacker\share\does-not-exist.yaml")
 
 
-# --------------------------------------------------------------------------
 # _resolve_against  (inject.cve/controls/cmdb + TLS ca_cert/client_cert)
-# --------------------------------------------------------------------------
 @pytest.mark.parametrize("p", NETWORK_PATHS)
 def test_resolve_against_rejects_network_value(p):
     with pytest.raises(ValueError, match="network/UNC"):
@@ -102,9 +96,7 @@ def test_resolve_against_allows_local():
     assert out  # non-empty
 
 
-# --------------------------------------------------------------------------
 # _resolve_input  (step_remediate policy_file / playbook_file)
-# --------------------------------------------------------------------------
 @pytest.mark.parametrize("p", NETWORK_PATHS)
 def test_resolve_input_rejects_network_path_without_cfg_dir(p):
     # cfg=None -> cfg_dir is None -> the value would otherwise pass through

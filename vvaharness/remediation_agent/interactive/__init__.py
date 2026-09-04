@@ -35,11 +35,18 @@ Split into focused modules, re-exported here so callers keep using
 from __future__ import annotations
 
 from vvaharness.remediation_agent.interactive.keys import (  # noqa: F401
-    DOWN, ENTER, OTHER, QUIT, UP, decode_key)
+    DOWN,
+    ENTER,
+    OTHER,
+    QUIT,
+    UP,
+    decode_key,
+)
+from vvaharness.remediation_agent.interactive.loop import run_interactive  # noqa: F401
 from vvaharness.remediation_agent.interactive.render import (  # noqa: F401
-    parse_selection, render_rows)
-from vvaharness.remediation_agent.interactive.loop import (  # noqa: F401
-    run_interactive)
+    parse_selection,
+    render_rows,
+)
 
 __all__ = [
     "run_interactive", "parse_selection", "decode_key", "render_rows",

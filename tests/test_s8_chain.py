@@ -14,9 +14,10 @@
 
 """Unit tests for vvaharness.pipeline.stages.s8_chain.
 
-Offline & deterministic: the LLM call (s8_chain.prompt) is monkeypatched, no
-network, no real `claude`. errlog is redirected into tmp_path so the shared
-module singleton (_errlog._path) never escapes a test.
+Offline & deterministic: the LLM call is monkeypatched at the stage's shared
+dispatch seam (s8_chain._deepagents.dispatch_prompt), no network, no real
+`claude`. errlog is redirected into tmp_path so the shared module singleton
+(_errlog._path) never escapes a test.
 """
 from __future__ import annotations
 
@@ -24,16 +25,20 @@ import json
 
 import pytest
 
+from vvaharness.models import (
+    Chain,
+    ContextPackage,
+    DroppedFinding,
+    FinalReport,
+    Finding,
+    RankedFinding,
+    Severity,
+    VulnClass,
+)
 from vvaharness.pipeline.stages import s8_chain
 from vvaharness.util import errlog as _errlog
-from vvaharness.models import (
-    ContextPackage, Finding, DroppedFinding, FinalReport, Chain,
-    RankedFinding, Severity, VulnClass,
-)
 
 
-
-# ── builders ─────────────────────────────────────────────────────────────────
 def _finding(line_start: int, vc: VulnClass = VulnClass.OTHER,
              title: str = "f") -> Finding:
     return Finding(
@@ -77,9 +82,8 @@ def _patch_prompt(monkeypatch, payload):
         calls["kwargs"] = kwargs
         return raw
 
-    monkeypatch.setattr(s8_chain, "prompt", fake_prompt)
+    monkeypatch.setattr(s8_chain._deepagents, "dispatch_prompt", fake_prompt)
     return calls
-
 
 
 def test_coerce_sev_allows_critical():
@@ -154,12 +158,11 @@ def test_coerce_sev_now_returns_critical():
     assert s8_chain._coerce_sev(Severity.CRITICAL.value) is Severity.CRITICAL
 
 
-# ── empty findings short-circuit ─────────────────────────────────────────────
 def test_run_no_findings_returns_empty_report(monkeypatch):
-    # prompt() must NOT be called when there are no findings.
+    # dispatch_prompt() must NOT be called when there are no findings.
     def boom(*a, **k):  # pragma: no cover - would fail the test if hit
-        raise AssertionError("prompt() called with no findings")
-    monkeypatch.setattr(s8_chain, "prompt", boom)
+        raise AssertionError("dispatch_prompt() called with no findings")
+    monkeypatch.setattr(s8_chain._deepagents, "dispatch_prompt", boom)
 
     dropped = [DroppedFinding(file="a.c", line=1, vuln_class=VulnClass.OTHER,
                               title="t", chunk_id="c", reason="FALSE_POSITIVE")]
@@ -173,7 +176,6 @@ def test_run_no_findings_returns_empty_report(monkeypatch):
     assert "No findings survived" in rep.summary
 
 
-# ── happy path: ranked findings + chain hydration ───────────────────────────
 def test_run_ranks_findings_and_builds_chain(monkeypatch):
     findings = [_finding(10, title="A"), _finding(20, title="B"),
                 _finding(30, title="C")]
@@ -230,9 +232,13 @@ def test_run_uncovered_findings_default_to_info(monkeypatch):
     assert by_title["A"].severity is Severity.HIGH
     assert by_title["B"].severity is Severity.INFO
     assert by_title["B"].exploitability_notes == "(not ranked by chaining pass)"
+    # Both codepaths stamp the band onto the Finding too. It used to live only on the wrapper,
+    # so anything holding a bare Finding -- a remediator, a validator, a case file -- had no
+    # severity and silently defaulted to MEDIUM.
+    assert by_title["A"].finding.severity is Severity.HIGH
+    assert by_title["B"].finding.severity is Severity.INFO
 
 
-# ── hydration guards: in-range step filter + narrative annotation ────────────
 def test_chain_out_of_range_step_filtered_and_annotated(monkeypatch):
     findings = [_finding(10, title="A"), _finding(20, title="B")]
     payload = {
@@ -303,7 +309,6 @@ def test_chain_non_int_steps_filtered(monkeypatch):
     assert rep.chains[0].narrative == "n"
 
 
-# ── hydration guards: off-schema ranked_findings entries skipped ─────────────
 def test_ranked_findings_off_schema_entries_skipped(monkeypatch):
     findings = [_finding(10, title="A"), _finding(20, title="B")]
     payload = {
@@ -340,7 +345,6 @@ def test_null_lists_do_not_crash(monkeypatch):
     assert rep.chains == []
 
 
-# ── duplicate canonical_idx remap after sort ─────────────────────────────────
 def test_dropped_duplicate_canonical_idx_remapped(monkeypatch):
     # Findings supplied in order [low, high]; sort reorders so orig idx 1
     # (high) becomes sorted idx 0. A DUPLICATE pointing at canonical_idx=1
@@ -391,23 +395,73 @@ def test_dropped_canonical_idx_not_remapped_when_hydration_fails(monkeypatch):
     assert rep.dropped[0].canonical_idx == 1
 
 
-# ── degraded fallbacks ───────────────────────────────────────────────────────
 def test_run_llm_failure_returns_unranked_report(monkeypatch, capsys):
     findings = [_finding(10, title="A"), _finding(20, title="B")]
 
     def boom(*a, **k):
         raise RuntimeError("provider down")
-    monkeypatch.setattr(s8_chain, "prompt", boom)
+    monkeypatch.setattr(s8_chain._deepagents, "dispatch_prompt", boom)
 
     rep = s8_chain.run(findings, _ctx(), _Cfg(), raw_findings_count=2)
     assert len(rep.findings) == 2
     assert all(rf.severity is Severity.INFO for rf in rep.findings)
+    # The degraded path stamps the Finding too, so a consumer downstream of it is not left
+    # reading MEDIUM for something the report calls INFO.
+    assert all(rf.finding.severity is Severity.INFO for rf in rep.findings)
     assert rep.chains == []
     assert "Chain analysis call failed" in rep.summary
     assert "provider down" in rep.summary
     # warning went to stderr, not stdout.
     err = capsys.readouterr().err
     assert "chain LLM call failed" in err
+
+
+def test_llm_failure_summary_is_redacted(monkeypatch):
+    """A provider error body can quote request fragments — credential-shaped
+    material or repository source — and the summary ships in the DELIVERED
+    report. It must pass through redact(), never raw `{e}`."""
+    findings = [_finding(10, title="A")]
+
+    def boom(*a, **k):
+        raise RuntimeError("401 unauthorized; request used key "
+                           "sk-ant-api03-verysecretmaterial")
+    monkeypatch.setattr(s8_chain._deepagents, "dispatch_prompt", boom)
+
+    rep = s8_chain.run(findings, _ctx(), _Cfg())
+    assert "Chain analysis call failed" in rep.summary
+    assert "verysecretmaterial" not in rep.summary
+    assert "[REDACTED-ANTHROPIC-KEY]" in rep.summary
+
+
+def test_none_response_degrades_instead_of_aborting(monkeypatch):
+    """A backend that yields None makes extract_json raise TypeError; the old
+    `except ValueError`-only parse handler let that escape and kill the run at
+    the FINAL stage, after all detection spend. It must degrade to the
+    unranked report like every other malformed-output shape."""
+    findings = [_finding(10, title="A")]
+    monkeypatch.setattr(s8_chain._deepagents, "dispatch_prompt",
+                        lambda *a, **k: None)
+    rep = s8_chain.run(findings, _ctx(), _Cfg())
+    assert rep.degraded is True
+    assert "failed to parse" in rep.summary
+    assert len(rep.findings) == 1
+
+
+def test_raw_tail_redacted_before_truncation(monkeypatch, capsys):
+    """Ordering hazard: truncating BEFORE redacting can bisect a secret so
+    its pattern no longer matches. A key whose start lies outside the
+    raw[-200:] window used to leak its body into stderr/errlog; the full text
+    must be redacted first, then sliced."""
+    findings = [_finding(10, title="A")]
+    secret = "sk-ant-api03-verysecretmaterial"
+    # tail window starts mid-secret: the truncated "t-api03-…" no longer
+    # matches the sk-ant- pattern under the old order.
+    raw = "no json here " + secret + ("y" * 175)
+    _patch_prompt(monkeypatch, raw)
+    rep = s8_chain.run(findings, _ctx(), _Cfg())
+    err = capsys.readouterr().err
+    assert "verysecretmaterial" not in err
+    assert "verysecretmaterial" not in rep.summary
 
 
 def test_run_unparseable_response_returns_unranked_report(monkeypatch):
@@ -495,3 +549,43 @@ def test_degraded_report_renders_banner_even_without_metrics(monkeypatch):
     assert "## Scan Health" in md
     assert "DEGRADED" in md
     assert "No exploit chains were identified" not in md
+
+
+def test_zero_coverage_is_not_reported_as_a_clean_result(monkeypatch):
+    # An empty findings list over an empty scope must not borrow the "nothing survived verification" sentence.
+    from vvaharness.models import ScanMetrics
+    monkeypatch.setattr(s8_chain._deepagents, "dispatch_prompt",
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            AssertionError("no dispatch with no findings")))
+    rep = s8_chain.run([], _ctx(), _Cfg(),
+                       metrics=ScanMetrics(total_files_in_scope=0))
+    assert rep.degraded is True
+    assert "0 files analysed" in rep.summary
+    assert "no conclusion can be drawn" in rep.summary
+    assert "survived adversarial verification" not in rep.summary
+    assert rep.degraded_reason == "scope was empty: 0 files reached analysis"
+    assert "DEGRADED" in rep.to_markdown()
+
+
+def test_no_findings_with_real_coverage_stays_clean(monkeypatch):
+    # The opposite state: files were read and cleared, so the report is clean.
+    from vvaharness.models import ScanMetrics
+    monkeypatch.setattr(s8_chain._deepagents, "dispatch_prompt",
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            AssertionError("no dispatch with no findings")))
+    rep = s8_chain.run([], _ctx(), _Cfg(),
+                       metrics=ScanMetrics(total_files_in_scope=19,
+                                           analyzed_files_unique=18))
+    assert rep.degraded is False
+    assert rep.summary == "No findings survived adversarial verification."
+    assert rep.degraded_reason == ""
+
+
+def test_no_findings_without_metrics_stays_clean(monkeypatch):
+    # metrics=None carries no coverage claim, so it must not be read as empty.
+    monkeypatch.setattr(s8_chain._deepagents, "dispatch_prompt",
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            AssertionError("no dispatch with no findings")))
+    rep = s8_chain.run([], _ctx(), _Cfg())
+    assert rep.degraded is False
+    assert rep.summary == "No findings survived adversarial verification."

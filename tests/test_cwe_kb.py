@@ -16,24 +16,20 @@
 CWE knowledge-base loader (vvaharness.rules.CweKB) — load/merge/filter/render.
 """
 from __future__ import annotations
+
 import textwrap
 
 import pytest
 
-from vvaharness.rules import CweKB, RULES_DIR, _norm_cwe, _filter_lang
+from vvaharness.rules import RULES_DIR, CweKB, _filter_lang, _norm_cwe
 
-
-# ─────────────────────────────────────────────────────────────────────────────
 # helpers
-# ─────────────────────────────────────────────────────────────────────────────
 
 def _write(d, name, body):
     (d / name).write_text(textwrap.dedent(body), encoding="utf-8")
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # unit: normalisation + lang filter
-# ─────────────────────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("raw,want", [
     ("CWE-89", "CWE-89"), ("cwe-089", "CWE-89"), ("CWE 89", "CWE-89"),
@@ -61,9 +57,7 @@ def test_filter_lang_keeps_unprefixed_and_matching():
         "free text: with a colon and more"]
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # shipped KB sanity — every committed *.kb.yaml must parse + be well-formed
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_shipped_kb_loads_and_is_well_formed():
     kb = CweKB.load(RULES_DIR)       # explicit dir → bypass class cache
@@ -84,9 +78,7 @@ def test_shipped_kb_lang_filter_on_sqli():
                for s in ctx["sanitizers"])
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # merge: builtin + extension corpus, aliases, dedup
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_extension_corpus_is_auto_merged(tmp_path):
     _write(tmp_path, "cwe_kb.yaml", """
@@ -142,9 +134,7 @@ def test_malformed_file_is_skipped_not_fatal(tmp_path, capsys):
     assert "WARN" in capsys.readouterr().err  # bad file warned, not raised
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # prompt_block rendering
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_prompt_block_shape():
     kb = CweKB.load(RULES_DIR)
@@ -159,9 +149,7 @@ def test_prompt_block_shape():
     assert kb.prompt_block([]) == ""
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # s4 integration — confirm/refute prompt carries the KB block
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_s4_confirm_refute_prompt_includes_kb_block():
     from vvaharness.models import Chunk, ChunkSize, ContextPackage

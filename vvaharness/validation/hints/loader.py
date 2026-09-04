@@ -14,9 +14,8 @@
 
 """Load per-CWE adversarial bypass hints from the operator-supplied ``inputs/`` file.
 
-The sole source is ``./inputs/validator_hints.yaml`` (cwd-relative, operator-editable).
-There is no bundled fallback: if the file is absent the validator simply runs without
-per-CWE bypass hints, and a malformed file is ignored with a warning rather than aborting.
+Sole source is ``./inputs/validator_hints.yaml``; no bundled fallback — an absent file
+means no hints, and a malformed one is ignored with a warning rather than aborting.
 """
 from __future__ import annotations
 

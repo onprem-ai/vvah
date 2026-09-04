@@ -27,22 +27,22 @@ applies whichever lens(es) a code chunk matches. Depth varies by lens.
 
 | Skill category | Count | Prompt lines (approx) |
 |---|---|---|
-| Scan-pipeline stages (s1–s9) | 9 (7 LLM + s5/s9 deterministic) | ~461 |
-| Specialist security lenses | 6 | ~239 |
+| Scan-pipeline stages (s1–s9) | 9 (7 LLM + s9 deterministic; s5 gates deterministic, plus a default-on LLM pre-dedup reusing the s7 prompt) | ~461 |
+| Specialist security lenses | 11 | ~619 |
 | Language security lenses | 42 | ~650 |
 | Threat-model baselines | 5 repo-kinds + STRIDE | 30 items |
-| Shared prompt fragments | 4 | ~89 |
+| Shared prompt fragments | 4 | ~101 |
 | Remediation Agent (s10, `remediate` cmd) | 1 LLM skill | 46 ln (4,779 ch) |
 | Validation panel subagents (s11, `validate` cmd) | 2 always-on + 1 conditional | `security-architect` + `penetration-tester` (+ `cross-repo-analyzer`, only on 2+ repo fixes) |
-| **Total distinct scan-side skills** | **~61** | **~1,439 prompt lines** |
+| **Total distinct scan-side skills** | **~66** | **~1,831 prompt lines** |
 
-(The **61** is the scan-side total: 9 scan-pipeline stages + 6 specialists +
-42 languages + 4 fragments. The prompt-line total (1,439) sums the LLM-stage
-system prompts (461), specialist lenses (239), language lenses (650), and shared
-fragments (89); baseline items are counted separately. Stage numbers run to s11:
+(The **66** is the scan-side total: 9 scan-pipeline stages + 11 specialists +
+42 languages + 4 fragments. The prompt-line total (1,831) sums the LLM-stage
+system prompts (461), specialist lenses (619), language lenses (650), and shared
+fragments (101); baseline items are counted separately. Stage numbers run to s11:
 **s10 — Remediate** (the `remediate` command, an LLM skill on `models.remediate`)
 and **s11 — Validate** (the `validate` command's agentic panel) are post-scan
-command stages — listed separately above, not folded into the 61. With the
+command stages — listed separately above, not folded into the 66. With the
 default profile both also run automatically at the end of `scan`.)
 
 ---
@@ -52,14 +52,14 @@ default profile both also run automatically at the end of `scan`.)
 
 | # | Skill | File | Code LOC | System prompt | Purpose |
 |---|---|---|---|---|---|
-| s1 | Pre-process / recon | `s1_preprocess.py` | 950 | 27 ln (1,374 ch) | File inventory, call-graph (LLM seed + regex supplement), entry points & sinks |
-| s2 | Threat modeling | `s2_threatmodel.py` | 523 | 52 ln (2,766 ch) | STRIDE threats, assets, trust boundaries, baseline checklists |
-| s3 | Decompose | `s3_decompose.py` | 885 | 37 ln (1,617 ch) | Taint chunks, catch-all sweep, specialist scoping |
-| s4 | Deep-dive (discovery) | `s4_deepdive.py` | 763 | 151 ln (8,065 ch) | Per-chunk vulnerability discovery + research lens |
-| s5 | Pre-filter | `s5_prefilter.py` | 170 | — (deterministic) | Confidence + evidence gates |
-| s6 | Adversarial verify | `s6_verify.py` | 347 | 92 ln (4,767 ch) | Second-opinion reviewer; false-positive suppression |
-| s7 | Dedup | `s7_dedup.py` | 313 | 33 ln (1,630 ch) | Semantic + deterministic dedup |
-| s8 | Exploit-chain | `s8_chain.py` | 464 | 69 ln (2,968 ch) | Multi-hop chains, severity ranking |
+| s1 | Pre-process / recon | `s1_preprocess.py` | 1,998 | 27 ln (1,374 ch) | File inventory, call-graph (LLM seed + regex supplement), entry points & sinks |
+| s2 | Threat modeling | `s2_threatmodel.py` | 1,546 | 52 ln (2,766 ch) | STRIDE threats, assets, trust boundaries, baseline checklists |
+| s3 | Decompose | `s3_decompose.py` | 2,707 | 37 ln (1,617 ch) | Taint chunks, catch-all sweep, specialist scoping |
+| s4 | Deep-dive (discovery) | `s4_deepdive.py` | 2,093 | 151 ln (8,065 ch) | Per-chunk vulnerability discovery + research lens |
+| s5 | Pre-filter | `s5_prefilter.py` | 335 | — (deterministic gates; the default profile's pre-verify pass reuses the s7 dedup prompt) | Confidence + evidence gates |
+| s6 | Adversarial verify | `s6_verify.py` | 710 | 92 ln (4,767 ch) | Second-opinion reviewer; false-positive suppression |
+| s7 | Dedup | `s7_dedup.py` | 468 | 33 ln (1,630 ch) | Semantic + deterministic dedup |
+| s8 | Exploit-chain | `s8_chain.py` | 565 | 69 ln (2,968 ch) | Multi-hop chains, severity ranking |
 | s9 | SARIF / CVSS / CWE | `report/enrich.py` | — | — (deterministic) | CVSS 3.1, CWE mapping, SARIF 2.1.0 emit |
 
 Two further stages run **after** the scan, each owned by a standalone command —
@@ -73,42 +73,58 @@ also run automatically at the end of `scan` (an 11-step run):
   `<repo>/security-remediation/`. In fix mode (the in-scan path forces it) it
   applies the edits to the repo; an opt-in deny-list/playbook policy gate can
   post-filter forbidden-path edits.
-- **s11 — Validate** (`validate` command · bundled Claude Agent SDK ·
+- **s11 — Validate** (`validate` command · DeepAgents runtime by default ·
   `vvaharness/validation/`). A deterministic discovery pass (no model spend) locates DTOs awaiting
   validation, then an
-  agentic adversarial panel — two always-on personas, a `security-architect` and
-  a `penetration-tester` (the shared exploration brief passed to the panel is
-  augmented with per-CWE bypass cheatsheets from
-  `./inputs/validator_hints.yaml`, available to all personas), plus a conditional `cross-repo-analyzer`
-  spawned only when a fix spans 2+ repositories — scores each fix against weighted
+  agentic adversarial panel — two always-on personas, a `security-architect`
+  and a `penetration-tester` (the shared exploration brief passed to the panel
+  is augmented with per-CWE bypass cheatsheets from
+  `./inputs/validator_hints.yaml`, available to all personas), plus a
+  `cross-repo-analyzer` the orchestrator is instructed to spawn only when the
+  fix spans two or more repositories, returning `skip` for gates outside its
+  multi-repo perspective — scores each fix against weighted
   gates (root_cause, instance_coverage, no_new_vulnerabilities,
   security_best_practices) and writes a Fixed / Partially Fixed / Not Fixed /
-  UNVERIFIABLE verdict into the DTO. It runs in the SDK permission sandbox —
-  read-only against the repo, no patch application, no Docker.
+  Inconclusive verdict into the DTO. The default runtime is the DeepAgents
+  backend (`via: deepagents`, as shipped in `default.yaml`); the `cli` and
+  `sdk` backends run the bundled Claude Agent SDK instead. On either runtime
+  the panel is read-only against the repo — no patch application, no Docker.
 
-An optional **`autoexclude`** role (`s1_autoexclude.py`, 367 LOC) runs ahead of
+An optional **`autoexclude`** role (`s1_autoexclude.py`, 511 LOC) runs ahead of
 s1 when `--auto-step1` is passed **or** when `step1.auto_exclude` is truthy in
-the active profile — and the shipped profiles (`default`, `sdk`, `full`, `taint`) all set
-`auto_exclude: true`, so it runs by default unless disabled with
+the active profile. All four shipped profiles set `auto_exclude: true`, so the
+role runs by default on every one of them — the registered code default is
+`false`, so each profile is an explicit opt-in. It can be disabled with
 `--no-auto-step1` (which wins over both) or by supplying `--step1-config` (an
 explicit Step-1 overlay also suppresses the auto-derivation). It is a cheap
 one-shot survey that
-derives a per-target Step-1 exclusion overlay.
+derives a per-target Step-1 exclusion overlay. Its proposals pass a
+deterministic language-erasure veto before being applied — see
+[configuration.md → step1](configuration.md#step1--repo-intake--file-inventory).
 
 ## 2. Specialist security lenses
 `vvaharness/lang/hints.py` → `SPECIALIST_HINTS` (selected via `config…step3.specialists`)
 
 | Specialist | Prompt LOC | Chars | Focus |
 |---|---|---|---|
-| access-control | 40 | 2,526 | AuthZ, IDOR, privilege escalation, forced browsing |
+| injection | 106 | 5,223 | Injection (SQL, command, LDAP, XPath, XML/XXE, SSRF, path traversal, SSTI, open redirect, header injection, ReDoS) |
 | iac | 83 | 4,624 | Terraform / Dockerfile / k8s / Helm / GH-Actions / Ansible |
+| sensitive-data | 82 | 4,517 | Error-message leakage, PII in logs/responses, plaintext storage |
+| csrf | 79 | 4,267 | State-changing endpoints missing CSRF token / SameSite |
+| hardcoded-creds | 53 | 3,261 | Literal secrets in source and config |
+| log-injection | 58 | 3,134 | Attacker-controlled data in log calls; missing security-event logging |
+| access-control | 40 | 2,526 | AuthZ, IDOR, privilege escalation, forced browsing |
 | batch-etl | 36 | 2,174 | Batch/ETL pipeline & data-flow issues |
 | logic-bug | 31 | 1,856 | Business-logic flaws, race conditions, TOCTOU |
 | deserialization | 28 | 1,725 | Unsafe deserialization / object injection |
-| crypto | 21 | 1,201 | Weak/missing crypto, key & secret handling |
+| crypto | 23 | 1,301 | Weak/missing crypto, key & secret handling |
 
-Default-active: `crypto, logic-bug, access-control, batch-etl, iac`.
-`deserialization` is defined and available to enable.
+Default-active in all four shipped profiles: all eleven. Ten of the eleven are
+surface-gated before any model call — `logic-bug` has no gate entry and always
+runs — and the ten gates are not equally narrow: `deserialization`,
+`hardcoded-creds` and `iac` drop out entirely on a repository without that
+surface, while `csrf` runs on any authorization surface and `sensitive-data` /
+`log-injection` on any repository with entry points.
 
 ## 3. Threat-model baselines (s2)
 `vvaharness/pipeline/stages/s2_threatmodel.py` → `_BASELINES`, `_STRIDE_BY_KIND`
@@ -121,7 +137,7 @@ Default-active: `crypto, logic-bug, access-control, batch-etl, iac`.
 | iac | 5 | IaC misconfiguration |
 | library | 4 | API / supply-chain |
 
-STRIDE mapping over 6 entry-point kinds: `network, ipc, file, cli, deserialization, other`.
+STRIDE mapping over 7 entry-point kinds: `network, framework, ipc, file, cli, deserialization, other`.
 
 ## 4. Language security lenses (42)
 `vvaharness/lang/hints.py` → `LANG_HINTS` (42 languages); `EXT_TO_LANG` maps 132 extensions; `LANG_DISPLAY` 47 kinds.
@@ -138,7 +154,7 @@ web-templates, Zig.
 
 | Fragment | LOC | Used by |
 |---|---|---|
-| `EXCLUSION_RULES` | 41 | s4, s6 (what NOT to flag) |
+| `EXCLUSION_RULES` | 53 | s4, s6 (what NOT to flag) |
 | `SEVERITY_GUIDANCE` | 24 | s4, s8 |
 | `SELF_VERIFICATION` | 17 | s4 |
 | `EXHAUSTIVENESS` | 7 | s4 |
@@ -146,7 +162,7 @@ web-templates, Zig.
 ---
 
 ## 6. Taint analysis engine
-`vvaharness/taint/` — structured dataflow evidence layered on top of the s1/s3 call graph.
+`vvaharness/pipeline/stages/callgraph_engine/` — structured dataflow evidence layered on top of the s1/s3 call graph.
 
 The engine produces **typed transfer edges** (not just reachability hops) that trace how tainted data moves through code. Evidence is attached to each finding as a labelled step sequence so s4 and s6 reason over full paths, not summaries.
 
@@ -162,7 +178,7 @@ The engine produces **typed transfer edges** (not just reachability hops) that t
 | `container_put` | Taint inserted into a list, dict, set, or array |
 | `container_get` | Taint extracted from a container |
 | `sanitize` | Explicit neutralization — flow is suppressed from findings |
-| `condition` | Branch-gated taint (propagates only along a specific CFG branch) |
+| `condition` | Branch-gated taint. The type is defined in the models, but the current scanner does not emit condition transfers (see [models.md](models.md)) |
 | `reflect` | Dynamic dispatch via reflection. **Java:** `getMethod`/`getDeclaredMethod`/`getDeclaredField`/`forName`/`invoke`/`newInstance`/`MethodHandles.lookup()`. **Python:** `getattr`/`setattr`/`__import__`/`eval`/`exec`/`compile`/`vars`/`type`. **C#:** `GetMethod`/`GetType`/`Invoke`/`CreateDelegate`/`Activator.CreateInstance`/`Assembly.Load`/`Type.InvokeMember`. |
 | `framework` | Framework lifecycle source — parameter injected by the runtime |
 | `source` | Marks the initial taint source |

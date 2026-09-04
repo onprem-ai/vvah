@@ -20,14 +20,13 @@ configured binary is resolved to an absolute path and (b) it reaches the SDK as
 ClaudeAgentOptions.cli_path, so the override is actually effective."""
 from pathlib import Path
 
-from vvaharness.backends.harness.contract.options import (
-    OneShotOptions, StreamingOptions)
+from vvaharness.backends.harness import OneShotOptions, StreamingOptions
 from vvaharness.backends.harness.claude.options import (
-    build_oneshot_sdk_options, build_streaming_sdk_options)
+    build_oneshot_sdk_options,
+    build_streaming_sdk_options,
+)
 from vvaharness.validation.session import launcher
 
-
-# ── _resolve_binary ──────────────────────────────────────────────────────────
 
 def test_resolve_binary_explicit_existing_path(tmp_path):
     p = tmp_path / "claude"
@@ -45,8 +44,6 @@ def test_resolve_binary_unresolvable_passthrough(monkeypatch):
     # SDK resolves as before — never break a working setup.
     assert launcher._resolve_binary("claude-nope") == "claude-nope"
 
-
-# ── cli_path reaches the SDK options ─────────────────────────────────────────
 
 def test_oneshot_options_sets_cli_path():
     o = OneShotOptions(model="m", cwd=Path("."), cli_path="/abs/claude")

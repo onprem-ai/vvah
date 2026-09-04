@@ -19,13 +19,11 @@ from types import SimpleNamespace
 
 import pytest
 
+from vvaharness.models import Provenance
 from vvaharness.validation.ingest.errors import IngestError
 from vvaharness.validation.ingest.workspace import assert_remediation_applied
 
-
-# ---------------------------------------------------------------------------
 # Marker gate removed: a touched file that exists is enough; empty/missing refused
-# ---------------------------------------------------------------------------
 
 
 def test_touched_file_without_marker_is_accepted(tmp_path) -> None:
@@ -44,9 +42,7 @@ def test_missing_touched_path_refused(tmp_path) -> None:
         assert_remediation_applied(tmp_path, ["does/not/exist.py"])
 
 
-# ---------------------------------------------------------------------------
 # Persona/validate model must run on an Anthropic-compatible endpoint
-# ---------------------------------------------------------------------------
 
 
 def test_persona_openai_endpoint_accepted_for_deepagents(tmp_path, capsys) -> None:
@@ -92,35 +88,58 @@ def test_persona_all_anthropic_ok(tmp_path) -> None:
     assert overrides.get("penetration_tester_model") == "claude-sonnet-4-6"
 
 
-# ---------------------------------------------------------------------------
-# A hard failure (unverifiable result) is reported FAILED and forces non-zero exit
-# ---------------------------------------------------------------------------
+# A session failure is reported FAILED and forces a non-zero exit
 
 
-def test_run_reports_marks_unverifiable_as_failure(monkeypatch, capsys) -> None:
+def _loaded_case(case_id: str = "F-1"):
+    """A minimal validatable case, paired with the path its verdict would be written to."""
+    from vvaharness.models import Finding, FindingCase, Remediation, RemediationKind
+    from vvaharness.validation.ingest.case_loader import LoadedCase
+
+    case = FindingCase(
+        case_id=case_id,
+        finding=Finding(title=case_id, file="app/x.py", line_start=1, vuln_class="injection"),
+    ).with_attempt(
+        Remediation(
+            kind=RemediationKind.EDITS_APPLIED, summary="s", files_touched=("app/x.py",)
+        )
+    )
+    return LoadedCase(case=case, path=Path("/tmp") / case_id / "finding_case.json")
+
+
+def test_run_cases_marks_session_failure_as_failure(monkeypatch, capsys) -> None:
+    from vvaharness.models import Decision, Verdict
     from vvaharness.validation.cli import _run
-    from vvaharness.validation.models import RemediationReport, make_unverifiable
+    from vvaharness.validation.models import unverifiable_row
 
-    rep = RemediationReport(finding_id="F-1", status="awaiting_validation")
-    unver = make_unverifiable(tracking_id="F-1", title="F-1", reason="agent crashed")
-    monkeypatch.setattr(_run, "_process_report", lambda report, run: unver)
+    loaded = _loaded_case()
+    # session_failed is carried explicitly, not sniffed out of the rationale prose.
+    failed = _run.ValidatedCase(
+        loaded=loaded,
+        verdict=Verdict(
+            decision=Decision.INCONCLUSIVE, rationale="agent crashed", score=None
+        ),
+        row=unverifiable_row(tracking_id="F-1", title="F-1", reason="agent crashed"),
+        session_failed=True,
+    )
+    monkeypatch.setattr(_run, "_process_case", lambda case, run: failed)
     run = _run.ValidationRun(
-        repo=Path("/tmp"), workspace_root=Path("/tmp"),
-        config=None, run_id="x",
+        repo=Path("/tmp"), workspace_root=Path("/tmp"), config=None, run_id="x",
+        provenance=Provenance(), policy=None,
     )
 
-    rc, pairs = _run._run_reports([rep], run)
+    failures, validated = _run._run_cases([loaded], run)
 
     out = capsys.readouterr().err
-    assert rc == 1                       # non-zero so a failure isn't mistaken for success
+    assert failures == 1                 # non-zero so a failure isn't mistaken for success
     assert "FAILED: F-1" in out
     assert "agent crashed" in out
-    assert len(pairs) == 1               # still recorded in the combined report
+    assert len(validated) == 1           # still recorded in the combined report
+    # An unrecorded score must stay absent, never collapse to zero confidence.
+    assert validated[0].verdict.score is None
 
 
-# ---------------------------------------------------------------------------
 # CLI boundary turns any failure into a clean message + non-zero (no traceback)
-# ---------------------------------------------------------------------------
 
 
 def _raiser(exc):
@@ -147,9 +166,7 @@ def test_cli_unexpected_error_is_clean(monkeypatch, capsys) -> None:
     assert "validate: unexpected error (RuntimeError): boom" in capsys.readouterr().err
 
 
-# ---------------------------------------------------------------------------
 # Hints: sole source is ./inputs/validator_hints.yaml — no bundled fallback
-# ---------------------------------------------------------------------------
 
 
 def test_hints_loaded_from_inputs(monkeypatch, tmp_path) -> None:

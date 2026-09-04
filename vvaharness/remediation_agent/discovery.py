@@ -12,37 +12,33 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""remediation_agent.discovery — locate the scan report and select findings.
+"""Locates the scan report and selects findings for the ``remediate`` command."""
 
-Pure(-ish) input handling for the ``remediate`` command, kept separate from the
-processing loop:
-
-  * :func:`locate_report`  — find the newest ``*_report.md`` (or an exit code).
-  * :func:`cvss_score_of`  — per-finding score accessor for ``--top N``.
-  * :func:`load_findings`  — parse findings + apply the ``--top N`` selection.
-  * :class:`Layout` / :func:`prepare_layout` — per-repo output + checkpoints.
-"""
 from __future__ import annotations
 
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from vvaharness.remediation_agent.report_parser import (
-    REMEDIATION_DIR_NAME, SCAN_DIR_NAME, Finding,
-    find_scan_dir, latest_report, parse_findings, cvss_score_only)
-from vvaharness.remediation_agent.select import select_top_logged
 from vvaharness.orchestrator.checkpoints import run_id_for
+from vvaharness.remediation_agent.report_parser import (
+    REMEDIATION_DIR_NAME,
+    SCAN_DIR_NAME,
+    find_scan_dir,
+    latest_report,
+    parse_findings,
+)
+from vvaharness.remediation_agent.select import select_top_logged
+from vvaharness.remediation_agent.target import RemediationTarget
 
+__all__ = ["Findings", "Layout", "cvss_score_of", "load_findings", "locate_report",
+           "prepare_layout"]
 
 CHECKPOINTS_DIR_NAME = "checkpoints"
 
 
 def locate_report(repo_path: Path) -> tuple[Path | None, int]:
-    """Find the newest scan report under ``<repo>/security-scan/``.
-
-    Returns ``(report_path, 0)`` on success or ``(None, exit_code)`` with the
-    error already printed, so the caller can ``return`` the code directly."""
+    """Find the newest scan report under ``<repo>/security-scan/``, returning ``(None, exit_code)`` with the error already printed on failure."""
     scan_dir = find_scan_dir(repo_path)
     if scan_dir is None:
         print(f"  ✗ no '{SCAN_DIR_NAME}' folder found under {repo_path} — run "
@@ -57,25 +53,25 @@ def locate_report(repo_path: Path) -> tuple[Path | None, int]:
     return report, 0
 
 
-def cvss_score_of(finding: Finding) -> float | None:
-    """Numeric CVSS base score for a parsed markdown finding, or ``None`` when
-    the report rendered only a vector / bare severity band. Used as the
-    ``score_of`` accessor for ``--top N`` selection.
-
-    Uses the cheap single-line :func:`cvss_score_only` extractor — selection
-    only needs the score, so the full :func:`parse_finding_fields` (section
-    split) is deferred to the findings that actually get remediated."""
-    return cvss_score_only(finding)
+def cvss_score_of(target: RemediationTarget) -> float | None:
+    """Numeric CVSS base score accessor for ``--top N`` selection, or ``None`` when the report carried only a vector / bare severity band."""
+    return target.finding.cvss_score
 
 
-def load_findings(report: Path, top: int | None) -> list[Finding]:
-    """Parse findings from *report* and, when ``top`` is set, keep only the N
-    highest-CVSS findings (limit & reorder) via the SAME shared PQ helper the
-    in-pipeline ``scan --remediate --top N`` path uses. The ``--top`` gate and
-    its log line live in :func:`select_top_logged` so both paths stay in sync."""
-    findings = parse_findings(report.read_text(encoding="utf-8"))
-    return select_top_logged(findings, top, score_of=cvss_score_of,
-                             log_prefix="[Remediation Agent]")
+@dataclass(frozen=True)
+class Findings:
+    """What a report yielded: the findings this run will work on (``selected``), and every one it had (``discovered``, still needed for checkpoint pruning)."""
+
+    selected: list[RemediationTarget]
+    discovered: list[RemediationTarget]
+
+
+def load_findings(report: Path, top: int | None) -> Findings:
+    """Parse findings from *report* and, when ``top`` is set, narrow to the N highest-CVSS findings via the shared :func:`select_top_logged` helper."""
+    discovered = parse_findings(report.read_text(encoding="utf-8"))
+    selected = select_top_logged(discovered, top, score_of=cvss_score_of,
+                                 log_prefix="[Remediation Agent]")
+    return Findings(selected=selected, discovered=discovered)
 
 
 @dataclass(frozen=True)
@@ -87,11 +83,7 @@ class Layout:
 
 
 def prepare_layout(repo_path: Path) -> Layout:
-    """Resolve (and create) the per-repo remediation output dir, and reuse the
-    SAME checkpoint folder the scan pipeline writes to (``<repo>/checkpoints``)
-    rather than carving out a private one under security-remediation/, so a
-    target's scan + remediation state live together and the cleanup
-    preserve-list already covers them."""
+    """Resolve (and create) the per-repo remediation output dir, reusing the scan pipeline's ``<repo>/checkpoints`` folder rather than a private one."""
     rem_dir = repo_path / REMEDIATION_DIR_NAME
     rem_dir.mkdir(parents=True, exist_ok=True)
     return Layout(

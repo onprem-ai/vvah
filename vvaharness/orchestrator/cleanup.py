@@ -22,13 +22,11 @@ import stat
 import sys
 from pathlib import Path
 
-
-
+from vvaharness.orchestrator.artifacts import CASE_DIR_NAME, SCAN_DIR_NAME
 
 
 def _rmtree_rw(path: Path) -> None:
-    """shutil.rmtree that clears the read-only bit on Windows (.git/objects/*
-    are RO and make ignore_errors=True silently leave the tree behind)."""
+    """shutil.rmtree that clears the read-only bit on Windows, where RO .git/objects/* make ignore_errors=True silently leave the tree behind."""
     def _on_err(func, p, exc_info):
         try:
             os.chmod(p, stat.S_IWRITE)
@@ -38,9 +36,8 @@ def _rmtree_rw(path: Path) -> None:
     shutil.rmtree(path, onerror=_on_err)
 
 
-# Checkpoints no longer live under the cloned repo, so only the report output
-# dir is preserved on cleanup.
-_CLONE_KEEP_DEFAULT = ("security-scan",)
+# A profile that doesn't set output.preserve_on_cleanup falls back to this tuple; anything absent from it is deleted outright by the batch clone purge — a case file not listed here is data loss, not a stale artefact.
+_CLONE_KEEP_DEFAULT = (SCAN_DIR_NAME, CASE_DIR_NAME)
 
 
 def _preserve_set(cfg) -> set[str]:
@@ -49,14 +46,7 @@ def _preserve_set(cfg) -> set[str]:
 
 
 def _purge_clone(root: Path, keep: set[str]) -> None:
-    """Delete the cloned source under `root` but PRESERVE the named artifact
-    folders (security-scan/ by default). Replaces a blanket rmtree so the
-    scan outputs survive clone cleanup. Checkpoints live in
-    $VVAHARNESS_STATE_DIR, not the clone, so they are unaffected.
-
-    Grouped mode: each repo is a subfolder of `root` → repos go, artifacts stay.
-    Single mode:  source files sit alongside the artifact folders inside `root`
-                  → source goes, `root` remains holding only the kept folders."""
+    """Delete the cloned source under `root` but preserve the named artifact folders (security-scan/ and security-remediation/ by default)."""
     if not root.exists():
         return
     for child in root.iterdir():
@@ -71,8 +61,7 @@ def _purge_clone(root: Path, keep: set[str]) -> None:
                 pass
             child.unlink(missing_ok=True)
 
-    # A failed delete (locked file, perms) would otherwise leave a secret-bearing
-    # clone on disk with no signal. Surface any survivor so the operator knows.
+    # A failed delete would otherwise leave a secret-bearing clone on disk with no signal; surface any survivor so the operator knows.
     leftover = [c.name for c in root.iterdir() if c.name not in keep]
     if leftover:
         print(f"  [cleanup] WARN: {len(leftover)} item(s) survived purge under "

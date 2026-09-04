@@ -23,7 +23,7 @@ import os
 import shutil
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from vvaharness.backends.harness import (
     Harness,
@@ -34,13 +34,12 @@ from vvaharness.backends.harness import (
     StreamingOptions,
     get_harness,
 )
+from vvaharness.backends.harness.capabilities import capabilities_for
 from vvaharness.report.redact import redact_tree
 from vvaharness.validation.config import Config
 from vvaharness.validation.constants.artifacts import (
     ANTHROPIC_API_KEY,
     ANTHROPIC_AUTH_TOKEN,
-    CLAUDE_CONFIG_BACKENDS,
-    HOST_GATE_SYNTHESIS_BACKENDS,
     LOGGING_DIRNAME,
     MANIFEST_FILENAME,
     ORCHESTRATOR_LOG_DIRNAME,
@@ -57,13 +56,10 @@ from vvaharness.validation.constants.artifacts import (
     SYNTHESIZED_GATES_FILENAME,
     VALIDATION_REPORT_FILENAME,
 )
-from vvaharness.validation.constants.paths import (
-    VALIDATION_PATHS,
-    resolve_path,
-)
+from vvaharness.validation.constants.paths import FIX_VALIDATION
 from vvaharness.validation.io.message_logger import stream_and_log
 from vvaharness.validation.io.persona_report_stash import extract_subagent_reports
-from vvaharness.validation.models import Manifest
+from vvaharness.validation.models import HarnessTerminalState, Manifest
 from vvaharness.validation.session.config_inject import inject_claude_config
 from vvaharness.validation.session.errors import ValidationSessionError
 from vvaharness.validation.session.launch_prompt import build_launch_prompt
@@ -85,8 +81,7 @@ from vvaharness.validation.synthesis._consensus import synthesize_gates_for_find
 
 log = logging.getLogger(__name__)
 
-# Environment variables propagated into validation sessions when the profile
-# does not override them. Covers Anthropic and OpenAI-compatible endpoints.
+# Environment variables propagated into validation sessions when the profile does not override them.
 _DEFAULT_VALIDATE_ENV_VARS: tuple[str, ...] = (
     ANTHROPIC_API_KEY,
     ANTHROPIC_AUTH_TOKEN,
@@ -114,7 +109,7 @@ def _build_env(
         SESSION_ENV_OUTPUT_DIR: str(output_dir),
         SESSION_ENV_MANIFEST: str(workspace / MANIFEST_FILENAME),
         SESSION_ENV_LOG_DIR: str(workspace / LOGGING_DIRNAME),
-        SESSION_ENV_JIRA_KEY: manifest.jira_key,
+        SESSION_ENV_JIRA_KEY: manifest.case_id,
         SESSION_ENV_SESSION_ID: manifest.session_id,
         SESSION_ENV_PROJECT_DIR: str(workspace),
     }
@@ -143,13 +138,7 @@ def _persona_overrides(config: Config) -> dict[str, str]:
 
 
 def _resolve_binary(binary: str) -> str:
-    """Resolve the configured agent binary to an absolute, pinned path.
-
-    Pinning matters because the SDK would otherwise resolve a bare name against
-    PATH at launch time (CWE-426/427). An explicit path that exists is used
-    as-is; a bare name is resolved via PATH. On miss the input is returned
-    unchanged so this never breaks an otherwise working setup.
-    """
+    """Resolve agent binary to an absolute, pinned path; else SDK resolves a bare name via PATH."""
     if Path(binary).is_file():
         return str(binary)
     found = shutil.which(binary)
@@ -160,11 +149,7 @@ def _resolve_binary(binary: str) -> str:
 
 
 def _write_workspace_json(workspace: Path, filename: str, payload: Any) -> None:
-    """Write *payload* to *workspace/filename* atomically, redacting first.
-
-    Warnings are logged on failure; callers rely on downstream scoring to fail
-    closed when the file is absent.
-    """
+    """Write *payload* to *workspace/filename* atomically, redacted; warn, not raise, on failure."""
     dest = workspace / filename
     tmp = dest.with_suffix(f"{dest.suffix}.tmp")
     try:
@@ -197,15 +182,10 @@ def _write_validation_outputs(workspace: Path, structured: Any) -> None:
 
 def _write_host_synthesized_gates(
     workspace: Path,
-    terminal_state: object,
+    terminal_state: HarnessTerminalState,
     tracking_ids: list[str],
 ) -> None:
-    """Synthesize persona reports host-side and write synthesized_gates.json.
-
-    The deterministic synthesis path for backends whose subagents return
-    schema-validated reports. On failure nothing is written or deleted, so whatever
-    the orchestrator's own structured response left in the file stands.
-    """
+    """Synthesize persona reports, write synthesized_gates.json; failure leaves prior output."""
     if not isinstance(terminal_state, dict):
         log.warning("terminal harness state is not a dict; skipping host synthesis")
         return
@@ -235,15 +215,12 @@ def build_validation_options(
     system_prompt: str | None,
 ) -> StreamingOptions:
     """Compose a StreamingOptions instance for the validation session."""
-    try:
-        path_cfg = VALIDATION_PATHS[resolve_path(manifest.validation_path)]
-    except KeyError:
-        log.exception("Unregistered validation_path for %s", manifest.jira_key)
-        raise
+    path_cfg = FIX_VALIDATION
     injects_claude = _injects_claude_config(config)
     return StreamingOptions(
         model=config.agent.model,
         model_provider=config.agent.provider,
+        use_responses_api=config.agent.use_responses_api,
         cwd=workspace,
         env=_build_env(config, manifest, workspace, output_dir),
         effort=config.agent.effort,
@@ -265,20 +242,17 @@ def build_validation_options(
             tools_override=config.agent.validate_tools,
             prompt_suffix=None if injects_claude else persona_rules_text(),
         ),
+        cache_markers=config.agent.cache_markers,
     )
 
 
 def _injects_claude_config(config: Config) -> bool:
     """Whether this backend receives the injected ``.claude/`` directory."""
-    return config.agent.via in CLAUDE_CONFIG_BACKENDS
+    return capabilities_for(config.agent.via).reads_injected_claude_config
 
 
 def _rules_section(config: Config) -> str:
-    """Build the prompt's Rules section for this backend.
-
-    Backends given ``.claude/`` auto-load the rules; the rest cannot see that
-    directory, so the same files are inlined here instead.
-    """
+    """Build the prompt's Rules section, inlining rules for backends skipping ``.claude/``."""
     if _injects_claude_config(config):
         return (
             "## Rules\n\n"
@@ -295,17 +269,11 @@ def _rules_section(config: Config) -> str:
 
 def _synthesizes_gates_on_host(config: Config) -> bool:
     """Whether the host synthesizes gates from this backend's subagent reports."""
-    return config.agent.via in HOST_GATE_SYNTHESIS_BACKENDS
+    return capabilities_for(config.agent.via).returns_schema_validated_reports
 
 
 def _synthesis_section(config: Config) -> str:
-    """Build the prompt's gate-synthesis section for this backend.
-
-    Where subagents return schema-validated reports the host synthesizes gates from
-    them, so the orchestrator must stay out of it. Everywhere else the orchestrator
-    is the only validated channel, so it reports the consensus itself and the host
-    writes exactly what it returns. Scoring stays on the host either way.
-    """
+    """Build the prompt's gate-synthesis section, stating whether host or agent owns synthesis."""
     if _synthesizes_gates_on_host(config):
         return (
             "## Synthesis boundary\n\n"
@@ -372,9 +340,7 @@ async def _run_and_check(
     host_gate_synthesis: bool = True,
 ) -> int:
     """Stream the session, log it, and raise ValidationSessionError on failure."""
-    # Log the live stream (session.jsonl is flushed line-by-line as messages
-    # arrive, tailable during the run) while collecting messages so the terminal
-    # HarnessResult can be recovered afterwards -- no nonlocal closure needed.
+    # Collect every message alongside the flushed live log to recover the terminal HarnessResult.
     messages: list[HarnessMessage] = []
     try:
         exit_code, observed_sid = await stream_and_log(
@@ -394,11 +360,7 @@ async def _run_and_check(
     terminal = next(
         (m for m in reversed(messages) if isinstance(m, HarnessResult)), None
     )
-    # The exit-code check precedes both artifact writes: a failed session must leave no
-    # verdict in the workspace. write_back_validation reads these two files, so persisting
-    # them first let a failed run fold a terminal "validated" status into the DTO -- a
-    # status excluded from re-validation. The caller attempts best-effort redacted
-    # transcript persistence before deleting the workspace, but no transcript is guaranteed.
+    # The exit-code check precedes both writes: a failed session must leave no verdict in workspace.
     if exit_code != 0:
         log.error("Session %s exited with code %d", session_id, exit_code)
         raise ValidationSessionError(
@@ -407,15 +369,12 @@ async def _run_and_check(
         )
     if terminal is not None and terminal.structured is not None:
         _write_validation_outputs(workspace, terminal.structured)
-    # Backends whose subagents return schema-validated reports get deterministic
-    # host synthesis from the terminal graph state, overwriting the gates the
-    # orchestrator emitted. Elsewhere the orchestrator's own gates are the only
-    # validated ones, so leave what it returned in place.
+    # Backends whose subagents return schema-validated reports get deterministic host synthesis.
     if host_gate_synthesis and terminal is not None and terminal.state is not None:
-        _write_host_synthesized_gates(workspace, terminal.state, tracking_ids)
-    # A "success" result can still carry nothing to persist. state only counts where
-    # host synthesis actually writes from it; elsewhere it is set but unused, and
-    # checking it would mask exactly the empty-verdict case this guard exists for.
+        _write_host_synthesized_gates(
+            workspace, cast(HarnessTerminalState, terminal.state), tracking_ids
+        )
+    # A "success" result can persist nothing; state counts only if synthesis wrote it.
     if (
         terminal is not None
         and terminal.structured is None
@@ -434,12 +393,7 @@ async def _log_stream(
     source: AsyncIterator[HarnessMessage],
     collected: list[HarnessMessage],
 ) -> AsyncIterator[HarnessMessage]:
-    """Yield each streamed message while appending it to *collected*.
-
-    Lets ``stream_and_log`` drive the live session (writing/flushing session.jsonl
-    per message) in a single pass, while the caller keeps every message to recover
-    the terminal ``HarnessResult`` afterwards.
-    """
+    """Yield each streamed message, appending to *collected* so caller recovers the final result."""
     async for msg in source:
         collected.append(msg)
         yield msg
@@ -456,7 +410,7 @@ async def launch_session(
     if _injects_claude_config(config):
         inject_claude_config(workspace_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    path_cfg = VALIDATION_PATHS[resolve_path(manifest.validation_path)]
+    path_cfg = FIX_VALIDATION
     options = build_validation_options(
         config=config,
         manifest=manifest,
@@ -466,15 +420,10 @@ async def launch_session(
     )
     log.info(
         "Launching validation session %s for %s in %s",
-        manifest.session_id, manifest.jira_key, workspace_dir,
+        manifest.session_id, manifest.case_id, workspace_dir,
     )
-    tracking_ids = list(manifest.finding_ids)
-    if (
-        manifest.finding is not None
-        and manifest.finding.tracking_id
-        and manifest.finding.tracking_id not in tracking_ids
-    ):
-        tracking_ids.append(manifest.finding.tracking_id)
+    # One case per session, so its id is the only tracking id the personas can report under.
+    tracking_ids = [manifest.case_id] if manifest.case_id else []
     return await _run_and_check(
         harness=harness if harness is not None else get_harness(config.agent.via),
         prompt=build_launch_prompt(manifest),

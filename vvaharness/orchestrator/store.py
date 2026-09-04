@@ -12,33 +12,70 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""orchestrator.store — SQLite state store.
-
-Single-file SQLite database under ``$VVAHARNESS_STATE_DIR`` (or
-``~/.vvaharness/state``) holding per-run checkpoint blobs and run metadata.
-Replaces the per-step JSON files; payloads are still pydantic
-``TypeAdapter.dump_json()`` bytes, so the CWE-502 guarantee (no constructor
-opcodes, validate-on-load) is preserved unchanged.
-
-The schema is created idempotently on every ``connect()`` — there is no
-"first run" branch: ``sqlite3.connect`` creates the file if absent and
-``CREATE TABLE IF NOT EXISTS`` is a no-op thereafter. Changing
-``$VVAHARNESS_STATE_DIR`` therefore yields a fresh, empty database; the old
-file is simply orphaned.
-"""
+"""orchestrator.store — single-file SQLite state store under ``$VVAHARNESS_STATE_DIR`` holding per-run checkpoint blobs, callgraph snapshots, and run metadata."""
 from __future__ import annotations
-from collections import defaultdict
+
 import hashlib
 import json
 import os
 import sqlite3
+import stat
+from collections import defaultdict
+from collections.abc import Collection
 from pathlib import Path
+
+from vvaharness.util.warn_once import warn_once
 
 _SCHEMA_VERSION = 2
 
-# auto_vacuum MUST precede the first CREATE TABLE or it is silently ignored;
-# journal_mode=WAL persists once set. foreign_keys / busy_timeout /
-# synchronous are per-connection and set separately in connect().
+# ── State-DB confidentiality ──────────────────────────────────────────────────
+# Hazard: checkpoint payloads embed ContextPackage data and findings — i.e.
+# scanned REPOSITORY SOURCE snippets. sqlite3.connect() creates files at the
+# umask default (typically 0644, world-readable), so the DB, its WAL/SHM/
+# journal sidecars (which carry the same payload bytes), and the state
+# directory are pinned to owner-only modes here. Tightening 0644 → 0600 does
+# not change behaviour for the owning user — the only legitimate reader; every
+# consumer of this DB (scan --resume, gc, S10/S11 checkpoints) runs in-process
+# as that same user — it only removes group/other read access.
+_DB_FILE_MODE = 0o600
+_STATE_DIR_MODE = 0o700
+_SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
+# Windows has no meaningful chmod/POSIX mode bits: every hardening step below
+# is gated on this so the code degrades gracefully instead of raising there.
+_POSIX = os.name == "posix"
+_PERM_WARNED: set[str] = set()
+
+
+def _warn_once(key: str, message: str) -> None:
+    """Permission problems degrade to a single stderr warning per path per
+    process — a confidentiality hardening step must never crash a scan."""
+    warn_once(_PERM_WARNED, key, f"  [store] WARN: {message}")
+
+
+def _tighten_mode(path: Path, mode: int) -> None:
+    """Best-effort chmod of *path* down to *mode* when it is looser.
+
+    Never raises: a chmod failure (e.g. a file owned by another user) warns
+    instead of aborting, an already-tighter mode is left alone (never
+    loosened), and non-POSIX platforms (Windows has no meaningful chmod) are
+    skipped entirely.
+    """
+    if not _POSIX:
+        return
+    try:
+        current = stat.S_IMODE(path.stat().st_mode)
+    except OSError:
+        return  # absent (e.g. no sidecar yet) — nothing to tighten
+    if not (current & ~mode):
+        return  # already at least as tight as the target
+    try:
+        os.chmod(path, mode)
+    except OSError as e:
+        _warn_once(str(path),
+                   f"could not tighten permissions on {path} (mode "
+                   f"{current:o}; it holds scanned-source snippets): {e}")
+
+# auto_vacuum MUST precede the first CREATE TABLE or it is silently ignored; journal_mode=WAL persists once set.
 _DDL = """
 PRAGMA auto_vacuum  = INCREMENTAL;
 PRAGMA journal_mode = WAL;
@@ -182,41 +219,104 @@ CREATE INDEX IF NOT EXISTS ix_callgraph_edges_callee
 """
 
 
-def db_path() -> Path:
-    """Resolve the state DB path the same way scan.py resolves the legacy
-    ``checkpoints/`` root — keep these in lockstep so ``--resume`` and the
-    in-target safety check (scan.py) see the same location."""
-    root = Path(os.environ.get("VVAHARNESS_STATE_DIR")
+
+def state_root() -> Path:
+    """Where scan state lives, resolved and nothing more.
+
+    Deliberately performs NO I/O, because two callers only need to compose a path:
+    scan.py builds its checkpoint path before the in-target safety check runs and
+    before a metadata-only run returns, so a resolver that created the directory as
+    a side effect would have a ``--stop-after`` run write into the operator's home
+    for no reason. Use `ensure_state_dir` when the directory has to exist.
+    """
+    return Path(os.environ.get("VVAHARNESS_STATE_DIR")
                 or Path.home() / ".vvaharness" / "state")
-    root.mkdir(parents=True, exist_ok=True)
-    return root / "vvaharness.db"
+
+
+def ensure_state_dir(*parts: str) -> Path:
+    """Return ``state_root()/ *parts``, creating each level owner-only.
+
+    The single place any directory under the state root is created, so one policy
+    covers all of them: the DB's root here, batch's stage markers, and the per-run
+    checkpoint directory. Every level is tightened, not just the leaf --
+    ``parents=True`` would otherwise leave an intermediate at the umask default,
+    and an intermediate is in the same confidentiality class as its children.
+    """
+    root = state_root()
+    if root.is_dir():
+        # A pre-existing root splits into two cases that are NOT the same decision:
+        #
+        #   VVAHARNESS_STATE_DIR set — the operator named this directory, so its mode
+        #   is theirs. They may be sharing it deliberately, and silently undoing that
+        #   on every run would fight a supported configuration we cannot see the
+        #   reason for. Warn and leave it. The DB and its sidecars are 0600 anyway
+        #   (see connect()), so what a group/other reader gains is a filename.
+        #
+        #   default root — nobody chose this mode. The operator never named the
+        #   path, so a loose one is an older release's leftover (from before this
+        #   module hardened anything) or an accident, not a decision. Repair it.
+        if _POSIX:
+            try:
+                mode = stat.S_IMODE(root.stat().st_mode)
+            except OSError:
+                mode = 0
+            if mode & 0o077:
+                if os.environ.get("VVAHARNESS_STATE_DIR"):
+                    _warn_once(
+                        str(root),
+                        f"state directory {root} is group/other-accessible "
+                        f"(mode {mode:o}) and holds scanned-source snippets — "
+                        "consider `chmod 700` if it is not shared on purpose")
+                else:
+                    _tighten_mode(root, _STATE_DIR_MODE)
+                    _warn_once(
+                        str(root),
+                        f"tightened {root} from mode {mode:o} to 700 — it holds "
+                        "scanned-source snippets. Set VVAHARNESS_STATE_DIR to a "
+                        "path you manage if you need to share this state")
+    else:
+        root.mkdir(parents=True, exist_ok=True)
+        # A directory this process created is owner-only by construction.
+        _tighten_mode(root, _STATE_DIR_MODE)
+    path = root
+    for part in parts:
+        path = path / part
+        path.mkdir(parents=True, exist_ok=True)
+        _tighten_mode(path, _STATE_DIR_MODE)
+    return path
+
+
+def db_path() -> Path:
+    """Resolve the state DB path the same way scan.py resolves the legacy ``checkpoints/`` root, so ``--resume`` and the in-target safety check see the same location."""
+    return ensure_state_dir() / "vvaharness.db"
 
 
 def connect() -> sqlite3.Connection:
-    """Open the state DB, ensure the schema exists, and return a connection.
-
-    Concurrency model: WAL gives N readers + 1 writer with no reader/writer
-    blocking; ``busy_timeout`` makes a second concurrent writer wait up to
-    30 s for the single write lock instead of failing. SQLite has one write
-    lock per DB (not per row), so there is no lock-ordering deadlock to
-    avoid — the only failure mode is timeout, and our transactions are
-    sub-second. ``synchronous=NORMAL`` is the documented WAL companion:
-    still crash-safe (the WAL is fsynced on checkpoint), ~10× faster than
-    the FULL default, and appropriate for disposable resume-state.
-
-    Cheap enough to call per operation; a fresh connection per call avoids
-    cross-thread/process reuse (sqlite3 connections are thread-affine)."""
-    con = sqlite3.connect(db_path())
+    """Open the state DB, ensure the schema exists, and return a connection — cheap enough to call per operation since sqlite3 connections are thread-affine."""
+    path = db_path()
+    if _POSIX and not path.exists():
+        # Create the DB file owner-only BEFORE sqlite3 can create it at the
+        # umask default (0644): a zero-length file is a valid empty database,
+        # and the umask can only mask O_CREAT's 0600 tighter, never looser.
+        try:
+            os.close(os.open(path, os.O_CREAT | os.O_RDWR, _DB_FILE_MODE))
+        except OSError:
+            pass  # sqlite3.connect() below surfaces the real error
+    con = sqlite3.connect(path)
     # Per-connection pragmas — must be set on every handle.
     con.execute("PRAGMA foreign_keys = ON")
     con.execute("PRAGMA busy_timeout = 30000")
     con.execute("PRAGMA synchronous  = NORMAL")
-    # Schema bootstrap — skipped entirely once user_version matches, so the
-    # hot path is three pragmas + one integer read; no executescript, no
-    # CREATE-IF-NOT-EXISTS lock churn on every save_ckpt().
+    # Schema bootstrap — skipped entirely once user_version matches, so the hot path is three pragmas + one integer read, no executescript on every save_ckpt().
     have = con.execute("PRAGMA user_version").fetchone()[0]
     if have != _SCHEMA_VERSION:
         _migrate(con, have)
+    # Tighten a DB a previous release left at 0644, plus any lingering WAL/
+    # SHM/journal sidecars (a WAL carries the same payload bytes). SQLite's
+    # unix VFS gives NEW sidecars the main DB's mode, so 0600 propagates.
+    for p in (path, *(path.with_name(path.name + s)
+                      for s in _SIDECAR_SUFFIXES)):
+        _tighten_mode(p, _DB_FILE_MODE)
     return con
 
 
@@ -232,9 +332,7 @@ def _migrate(con: sqlite3.Connection, have: int) -> None:
 def register_run(run_id: str, *, repo_root: str,
                  repo_name: str | None = None,
                  app_id: str | None = None) -> None:
-    """Upsert the per-run metadata row. Called once at the top of
-    ``scan_repo()`` so ``gc`` can rank runs by recency and so a future
-    ``findings`` table has something to FK against."""
+    """Upsert the per-run metadata row, called once at the top of ``scan_repo()`` so ``gc`` can rank runs by recency."""
     con = connect()
     with con:
         con.execute(
@@ -257,10 +355,7 @@ def _qnode(file_path: str, function_name: str) -> str:
 
 
 def _split_qnode(qnode: str) -> tuple[str, str]:
-    # Split on the LAST "::" to match the canonical q_split in s1_preprocess
-    # (rpartition). File paths and qualified member names that themselves
-    # contain "::" (C++, C#) must decode identically on the SQLite persistence
-    # path and the in-memory path, or a hydrated graph points at the wrong file.
+    # Split on the LAST "::" to match the canonical q_split in s1_preprocess, or a hydrated graph points at the wrong file for a name that itself contains "::" (C++, C#).
     if "::" not in qnode:
         return "", qnode
     f, _, n = qnode.rpartition("::")
@@ -351,11 +446,7 @@ def _graph_rows(obj) -> tuple[list[dict], list[tuple[str, str]]] | None:
 
 
 def save_callgraph(run_id: str, step: str, obj) -> str | None:
-    """Persist a normalized callgraph snapshot and bind the current step to it.
-
-    Unlike checkpoint blobs, this path stores rows rather than a single BLOB,
-    so large graphs remain resumable and queryable.
-    """
+    """Persist a normalized callgraph snapshot and bind the current step to it, storing rows rather than a single BLOB so large graphs remain queryable."""
     rows = _graph_rows(obj)
     if rows is None:
         return None
@@ -426,10 +517,7 @@ def save_callgraph(run_id: str, step: str, obj) -> str | None:
 
 
 def load_callgraph(run_id: str, step: str) -> dict | None:
-    """Load a normalized callgraph snapshot bound to ``(run_id, step)``.
-
-    Returns ``None`` when the step has no bound graph.
-    """
+    """Load a normalized callgraph snapshot bound to ``(run_id, step)``, or ``None`` when the step has no bound graph."""
     con = connect()
     try:
         ref = con.execute(
@@ -487,8 +575,7 @@ def load_callgraph(run_id: str, step: str) -> dict | None:
     for caller, callee in ordered_edges:
         call_graph[caller].append(callee)
 
-    # Preserve isolated nodes as keys to keep graph shape stable across
-    # save/load even when a function currently has no outgoing edge.
+    # Preserve isolated nodes as keys to keep graph shape stable across save/load even when a function currently has no outgoing edge.
     for qn in node_meta:
         call_graph.setdefault(qn, [])
 
@@ -503,20 +590,9 @@ def load_callgraph(run_id: str, step: str) -> dict | None:
 
 
 def reset_run(run_id: str) -> int:
-    """Delete every checkpoint row for one run — the fixed s1..s9 steps AND the
-    dynamic ``remediate_<idx>`` / ``validate_<id>`` steps.
-
-    Called by a FRESH (non ``--resume``) scan. ``run_id`` is derived purely from
-    the repo path, so a rescan of the same project reuses the prior run's rows;
-    ``save_ckpt`` (INSERT OR REPLACE) overwrites only the steps the new scan
-    reaches, leaving stale rows (steps a stopped run skipped, plus per-finding
-    remediate/validate rows whose keys don't recur) for a later ``--resume`` to
-    load. Clearing them here makes "fresh scan" mean a genuinely empty slate.
-
-    The ``runs`` metadata row is intentionally kept (``register_run`` upserts
-    it just before this call); only its checkpoints are removed. No vacuum is
-    issued — the freed pages are immediately reused by this scan's own writes,
-    so the per-scan cost is a single DELETE. Returns rows deleted."""
+    """Delete every checkpoint row for one run (fixed s1..s9 steps and dynamic remediate_/validate_ steps), called
+    by a FRESH (non ``--resume``) scan. Returns rows deleted.
+    """
     con = connect()
     try:
         with con:
@@ -530,11 +606,36 @@ def reset_run(run_id: str) -> int:
         con.close()
 
 
+def steps_with_prefix(run_id: str, prefix: str) -> list[str]:
+    """Return *run_id*'s checkpoint step keys starting with *prefix*, sorted — the dynamic keys hash engine identity and a case id, so no caller can reconstruct one to look it up directly."""
+    con = connect()
+    try:
+        rows = con.execute("SELECT step FROM checkpoints WHERE run_id = ?",
+                           (run_id,)).fetchall()
+        return sorted(r[0] for r in rows if r[0].startswith(prefix))
+    finally:
+        con.close()
+
+
+def delete_steps(run_id: str, prefix: str, keep: Collection[str]) -> list[str]:
+    """Delete *run_id*'s checkpoint rows whose step starts with *prefix* and is not in *keep* — the complement of :func:`reset_run` for the standalone remediate/validate commands. Returns the deleted keys, sorted."""
+    con = connect()
+    try:
+        with con:
+            rows = con.execute("SELECT step FROM checkpoints WHERE run_id = ?",
+                               (run_id,)).fetchall()
+            victims = sorted(r[0] for r in rows
+                             if r[0].startswith(prefix) and r[0] not in keep)
+            con.executemany("DELETE FROM checkpoints WHERE run_id = ? AND step = ?",
+                            [(run_id, v) for v in victims])
+        return victims
+    finally:
+        con.close()
+
+
 def delete_run(run_id: str) -> bool:
-    """Fully evict a single run: delete its ``runs`` row, which drops its
-    ``checkpoints`` via ON DELETE CASCADE. Reclaims freed pages afterwards
-    (unlike :func:`reset_run`, this is an on-demand ``gc`` operation, not a
-    per-scan hot path). Returns True if a run row was deleted."""
+    """Fully evict a single run: delete its ``runs`` row (dropping ``checkpoints`` via ON DELETE CASCADE) and reclaim
+    freed pages. Returns True if a run row was deleted."""
     con = connect()
     try:
         with con:

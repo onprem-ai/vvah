@@ -29,7 +29,6 @@ _PROFILES = Path(__file__).resolve().parents[1] / "vvaharness" / "config" / "pro
 _FAKE_AWS_KEY = "AKIAIOSFODNN7EXAMPLE"
 
 
-# ── Profiles ship the full pipeline ON by default (opt-out) ────────────────────
 @pytest.mark.parametrize("profile", ["default.yaml", "sdk.yaml", "full.yaml"])
 def test_profiles_enable_remediate_and_validate_by_default(profile: str) -> None:
     cfg = harness_config.load(_PROFILES / profile)
@@ -37,14 +36,12 @@ def test_profiles_enable_remediate_and_validate_by_default(profile: str) -> None
     assert cfg.step_validate.enabled is True, f"{profile}: step_validate should be on by default"
 
 
-# ── F34: default.yaml no longer claims "no SDK API key required" ───────────────
 def test_default_profile_header_states_sdk_key_required() -> None:
     text = (_PROFILES / "default.yaml").read_text(encoding="utf-8")
     assert "No SDK API key is required" not in text
     assert "ANTHROPIC_SDK_API_KEY" in text
 
 
-# ── F29: persisted session logs are redacted; raw transcript hook is opt-in ────
 def _make_workspace(tmp_path: Path) -> Path:
     workspace = tmp_path / "ws"
     log_dir = workspace / "logging" / "orchestrator"
@@ -57,12 +54,12 @@ def _make_workspace(tmp_path: Path) -> Path:
 
 def test_persisted_session_log_is_redacted(tmp_path: Path) -> None:
     workspace = _make_workspace(tmp_path)
-    # The session log lands next to the finding's remediate_report.json (report.source_path).
+    # The session log lands next to the finding's finding_case.json (loaded.path).
     finding_dir = tmp_path / "security-remediation" / "01_some-finding"
     finding_dir.mkdir(parents=True)
     report = SimpleNamespace(
-        finding_id="VULN-001",
-        source_path=finding_dir / "remediate_report.json",
+        case_id="VULN-001",
+        path=finding_dir / "finding_case.json",
     )
 
     dest = _persist_session_log(workspace, report)  # type: ignore[arg-type]  # duck-typed stub
@@ -85,8 +82,8 @@ def test_session_log_failure_leaves_no_unredacted_dest(tmp_path: Path) -> None:
     finding_dir = tmp_path / "security-remediation" / "01_some-finding"
     finding_dir.mkdir(parents=True)
     report = SimpleNamespace(
-        finding_id="VULN-001",
-        source_path=finding_dir / "remediate_report.json",
+        case_id="VULN-001",
+        path=finding_dir / "finding_case.json",
     )
 
     dest = _persist_session_log(workspace, report)  # type: ignore[arg-type]  # duck-typed stub

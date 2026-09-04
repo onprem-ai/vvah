@@ -22,18 +22,15 @@ import pytest
 
 from vvaharness.report import redact as R
 from vvaharness.report.redact import (
+    _cc_network,
+    _luhn,
+    _ssn_valid,
     redact,
     redact_counts,
     redact_tree,
-    _luhn,
-    _cc_network,
-    _ssn_valid,
 )
 
-
-# ─────────────────────────────────────────────────────────────────────────────
 # Low-level validators
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_luhn_accepts_valid_check_digit():
     assert _luhn("4111111111111111") is True
@@ -128,9 +125,7 @@ def test_bare_9_digits_without_keyword_not_masked():
         assert "SSN" not in redact.last_counts
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # PAN: Luhn + IIN gating
-# ─────────────────────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize(
     "pan",
@@ -146,6 +141,24 @@ def test_valid_pan_is_masked(pan):
     assert pan.replace(" ", "") not in out.replace(" ", "")
     assert "[REDACTED-PAN]" in out
     assert redact.last_counts.get("PAN") == 1
+
+
+@pytest.mark.parametrize("suffix", [".", ".)", ". ", ",", "!",
+                                     "/receipt", "-request", "_status", ".json"])
+def test_valid_pan_with_punctuation_delimiter_is_masked(suffix):
+    pan = "4111111111111111"
+    out = redact(f"card {pan}{suffix}")
+    assert pan not in out
+    assert "[REDACTED-PAN]" in out
+
+
+@pytest.mark.parametrize("prefix, suffix", [("x", ""), ("", "y"),
+                                               ("prefix", "suffix")])
+def test_valid_pan_in_alphanumeric_token_is_not_masked(prefix, suffix):
+    pan = "4111111111111111"
+    text = f"ref {prefix}{pan}{suffix}"
+    assert redact(text) == text
+    assert "PAN" not in redact.last_counts
 
 
 def test_random_16_digits_not_masked():
@@ -164,9 +177,7 @@ def test_non_luhn_pan_not_masked():
     assert "PAN" not in redact.last_counts
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # SSN
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_valid_ssn_is_masked():
     out = redact("SSN 078-05-1120 on record")
@@ -182,9 +193,7 @@ def test_invalid_ssn_area_not_masked():
     assert "SSN" not in redact.last_counts
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # Cloud / SaaS credential patterns
-# ─────────────────────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize(
     "label,secret",
@@ -220,9 +229,7 @@ def test_short_aws_lookalike_not_masked():
     assert "AWS-KEY" not in redact.last_counts
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # JWT / Bearer / Basic / private key
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_jwt_masked():
     jwt = "eyJ" + "abcdefghij" + "." + "klmnopqrst" + "." + "uvwxyz0123"
@@ -244,9 +251,7 @@ def test_private_key_block_masked():
     assert redact.last_counts.get("PRIVATE-KEY") == 1
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # SECRET value-shape gate
-# ─────────────────────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize(
     "text",
@@ -360,8 +365,6 @@ def test_secret_code_expression_not_redacted(text):
     assert "SECRET" not in redact.last_counts
 
 
-# ── D10: BEARER must not mangle prose ────────────────────────────────────────
-
 @pytest.mark.parametrize(
     "text",
     [
@@ -376,9 +379,7 @@ def test_bearer_prose_not_redacted(text):
     assert "BEARER" not in redact.last_counts
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # NUL handling, counts, empty input
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_nul_bytes_stripped_no_indexerror():
     # A literal "\x00<digits>\x00" must not collide with the reinsertion pass.
@@ -412,9 +413,7 @@ def test_clean_text_unchanged():
     assert redact.last_counts == {}
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # redact_tree recursion
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_redact_tree_recurses_strings_only():
     tree = {
@@ -440,7 +439,6 @@ def test_redact_tree_preserves_structure():
     assert out == ["a", ["b", {"c": "d"}], 1]
 
 
-# ── over-match: trailing delimiter / sentence boundary must survive ──────────
 def test_secret_does_not_swallow_trailing_period():
     out = redact("token=mysecretvalue9.")
     assert out == "token=[REDACTED-SECRET]."
@@ -482,9 +480,7 @@ def test_strong_keyword_value_always_masked():
     assert "[REDACTED-SECRET]" in out
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # redact_counts: thread-safe variant used for OUTBOUND (prompt / tool) scrubbing
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_redact_counts_returns_text_and_counts():
     text, counts = redact_counts("SSN 078-05-1120 and card 4111111111111111")
@@ -553,3 +549,93 @@ def test_ssn_unicode_space_separators_masked():
     assert "[REDACTED-SSN]" in redact("id 078\u00a005\u00a01120 x")
     assert "[REDACTED-SSN]" in redact("id 078\u202f05\u202f1120 x")
     assert "[REDACTED-SSN]" not in redact("078\n05\n1120")
+
+
+def test_redact_tree_traverses_tuples():
+    """A secret inside a tuple must not survive redaction.
+
+    Tuples used to fall through to the passthrough branch, so a string leaf in one was
+    returned verbatim. That is reachable now that the contract models in vvaharness.models
+    use tuples throughout: only ``model_dump(mode="json")`` -- which happens to convert them
+    to lists -- stood between a tuple-carrying payload and a secret on disk.
+    """
+    from vvaharness.report.redact import redact_tree
+
+    secret = 'password="hunter2seekrit"'
+    assert "hunter2seekrit" not in redact_tree((secret,))[0]
+    # Nested, and the container type is preserved rather than coerced to a list.
+    out = redact_tree({"a": ({"b": [secret]},)})
+    assert isinstance(out["a"], tuple)
+    assert "hunter2seekrit" not in out["a"][0]["b"][0]
+
+
+def test_upper_snake_env_var_names_are_recognised():
+    """`api_key=` matched but `ANTHROPIC_API_KEY=` did not — the spelling logs actually contain.
+
+    `_` is a word character, so there is no \\b before API, and the camelCase lookbehind only
+    accepted a lowercase letter."""
+    for line in ("ANTHROPIC_API_KEY=sk-ant-api03-REALKEY0000000000",
+                 "MY_AUTH_TOKEN=hunter2trustme",
+                 "DB_PASSWORD=hunter2trustme"):
+        out = redact(line)
+        assert "REALKEY" not in out and "hunter2trustme" not in out, out
+        assert "REDACTED" in out
+
+
+def test_anthropic_key_shape_is_masked_without_a_key_prefix():
+    """The credential this product authenticates with had no pattern of its own.
+
+    Stripe and Google key shapes were covered; a bare `sk-ant-…` with nothing to anchor the
+    assignment pattern on survived verbatim."""
+    assert "REALKEY" not in redact("sk-ant-api03-REALKEY0000000000")
+    assert redact("sk-ant-api03-REALKEY0000000000") == "[REDACTED-ANTHROPIC-KEY]"
+
+
+def test_ordinary_prose_about_api_design_is_untouched():
+    """The anchor widening must not turn every mention of an api into a redaction."""
+    text = "just a normal sentence about api design and token economics"
+    assert redact(text) == text
+
+
+def test_log_records_are_redacted_before_they_reach_a_handler():
+    """Diagnostic logging must not become a new credential egress.
+
+    31 modules log and nothing configured a handler, so enabling it is new egress: a log line
+    quotes config values, file contents and exception text."""
+    import io
+    import logging
+
+    from vvaharness.util.logs import configure
+
+    logging.getLogger("vvaharness").handlers.clear()
+    assert configure("info") is True
+    buf = io.StringIO()
+    logging.getLogger("vvaharness").handlers[0].stream = buf
+    logging.getLogger("vvaharness.t").warning(
+        "loaded ANTHROPIC_API_KEY=sk-ant-api03-REALKEY0000000000 for %s", "AKIAIOSFODNN7EXAMPLE")
+    out = buf.getvalue()
+    # Restore the import-time logger state BEFORE asserting: configure() sets
+    # propagate=False (logs.py, deliberate in production), and leaking that
+    # would silence caplog for every later test file in the session -- which is
+    # exactly how tests/test_validate_collect.py's caplog assertions broke.
+    # Mirrors _reset_channel() in tests/test_cli_logging.py.
+    _pkg = logging.getLogger("vvaharness")
+    _pkg.handlers.clear()
+    _pkg.setLevel(logging.NOTSET)
+    _pkg.propagate = True
+    assert "REALKEY" not in out and "AKIAIOSFODNN7EXAMPLE" not in out, out
+    assert "REDACTED" in out
+
+
+def test_logging_is_off_unless_asked_for():
+    """Default silence is the point: the curated stderr interleaves with an in-place spinner."""
+    import logging
+    import os
+
+    from vvaharness.util.logs import configure
+
+    for var in ("VVAHARNESS_LOG_LEVEL", "VVAHARNESS_LOG_FILE"):
+        os.environ.pop(var, None)
+    logging.getLogger("vvaharness").handlers.clear()
+    assert configure() is False
+    assert configure("shout") is False       # a bad level degrades, never raises

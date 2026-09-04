@@ -31,11 +31,16 @@ pipeline see [architecture.md](architecture.md); for the model role see
 
 ```
 <repo>/security-remediation/<NN_slug>/
-  remediate_report.json     # the canonical DTO (finding + proposed fix + status)
+  finding_case.json         # the canonical DTO (finding + proposed fix + derived state)
   evidence/                 # triage.json (structured verdict + meta), summary.md (human-readable), diff.patch (unified diff of the change)
 ```
 
 These DTOs are exactly what [`validate`](validation.md) (step 11) later grades.
+Secret-bearing diff content is redacted before it is persisted in both
+`finding_case.json` and `evidence/diff.patch`; the raw diff remains in memory for
+the remediation policy and post-gate only. A persisted patch containing
+redaction markers is validation evidence, not an application artifact, and may
+not be accepted by `git apply`.
 
 > ⚠️ **Default-on in the main profile and runs in fix mode.** With the shipped `default.yaml`
 > (`step_remediate.enabled: true`), a plain `vvaharness scan` runs the
@@ -76,13 +81,22 @@ permission gate denies Bash even if it is re-added to `allowed_tools`; the
 
 The default profile routes remediation and validation through DeepAgents per
 model: set `via: deepagents` plus `provider: anthropic` or `provider: openai`
-on the `models.remediate` / `models.validate` role.
+on the `models.remediate` / `models.validate` role. (The same spelling is also
+accepted on every detection role — `threatmodel`, `decompose`, `deepdive`,
+`dedup`, `chain`,
+`autoexclude`, and `graph_annotate` run a one-shot harness call offering the
+model no tools, and `preprocess` and `verify` a read-only agentic loop — not
+this fix-capable agent graph; see
+[architecture.md](architecture.md).)
 - `provider: anthropic` — Anthropic Messages API (`ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`).
-- `provider: openai` — OpenAI Chat Completions API (`OPENAI_API_KEY`). Also
+- `provider: openai` — OpenAI-compatible API (`OPENAI_API_KEY`): the Responses
+  API by default, with a learned fallback and a per-model `use_responses_api:`
+  override onto Chat Completions (see [deepagents.md](deepagents.md)). Also
   accepts **any OpenAI-compatible endpoint** (open-weight models via vLLM,
   Together AI, Ollama, Azure OpenAI, etc.) by setting `OPENAI_BASE_URL` to
   your endpoint. When `provider` is omitted, the backend infers from the model
-  name (`claude-*` → Anthropic, anything else → OpenAI-compatible).
+  name (an id containing `claude` → Anthropic, anything else →
+  OpenAI-compatible).
 
 ## Running it standalone
 
@@ -113,7 +127,7 @@ vvaharness remediate --repo /path/to/target --top 10 -i --mode report-only
 | `max_budget_usd` | `10.0` | Per-finding cap passed to the backend. Compatible Claude CLI and Claude Agent SDK routes enforce it; raw SDK/OpenAI and DeepAgents routes ignore it. Token accounting does not enforce this value. |
 | `max_turns` | `40` | Per-finding loop cap: forwarded to compatible Claude CLI builds and Claude Agent SDK, enforced by raw SDK/OpenAI loops, and mapped to a DeepAgents recursion limit. |
 | `allowed_tools` | `[Read, Glob, Grep, Edit, Write]` | Fix-mode tools; Bash denied. |
-| `enforce_policy` | `true` in `default.yaml` / `taint.yaml`; `false` in `sdk.yaml` / `full.yaml` | Opt-in deny-list/playbook gate + diff post-gate (reverts forbidden-path edits). |
+| `enforce_policy` | `true` in every shipped profile and for custom profiles that omit it | Default-on deny-list/playbook gate + diff post-gate (reverts forbidden-path edits). Set `false` only for a trusted target. |
 | `policy_file` / `playbook_file` | bundled files when unset/unresolved | Optional paths under `step_remediate` to `remediation_policy.yaml` / `remediation_playbook.yaml`; paths resolve relative to the active config. |
 
 ## Policy gate & kill-switch (`enforce_policy: true`)
@@ -121,7 +135,9 @@ vvaharness remediate --repo /path/to/target --top 10 -i --mode report-only
 When `enforce_policy` is on, every fix decision passes through the policy gate
 (`remediation_policy.yaml` + `remediation_playbook.yaml`): deny/allow CWE maps,
 forbidden-path globs, and a diff post-gate that reverts edits to forbidden
-paths.
+paths. The bundled policy blocks autonomous edits to version-control metadata,
+repository hooks, and CI/build automation; findings in those paths are routed
+to human review.
 
 An emergency **kill-switch** is checked on *every* gate decision and forces
 GUIDANCE_ONLY (no edits):
@@ -134,7 +150,7 @@ enforced when `enforce_policy: true`.
 
 ## Output & safety summary
 
-- Writes `<repo>/security-remediation/<NN_slug>/{remediate_report.json, evidence/}`.
+- Writes `<repo>/security-remediation/<NN_slug>/{finding_case.json, evidence/}`.
 - In **fix mode**, a successful remediation may edit source files in the target
   repo — only run against repos you authored/trust (see [security.md](security.md)).
 - `--resume` skips findings already remediated in a prior run. (Note: `--force`

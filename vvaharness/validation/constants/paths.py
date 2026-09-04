@@ -12,39 +12,27 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Validation-path registry. Only the fix-validation path is supported."""
+"""Agent config for the fix-validation path: a module constant, since only one path exists."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Final
 
 from vvaharness.validation.constants.artifacts import SYSTEM_PROMPT_FILENAME
-from vvaharness.validation.enums.paths import ValidationPath
 
-__all__ = ["VALIDATION_PATHS", "PathConfig", "ValidationPath", "resolve_path"]
+__all__ = ["FIX_VALIDATION", "PathConfig"]
 
 
 @dataclass(frozen=True)
 class PathConfig:
-    """Immutable agent configuration for a single validation path."""
+    """Immutable agent configuration for the fix-validation path."""
 
-    path: ValidationPath
     agent_names: tuple[str, ...]
     system_prompt_file: str
 
 
-VALIDATION_PATHS: dict[ValidationPath, PathConfig] = {
-    ValidationPath.FIX_VALIDATION: PathConfig(
-        path=ValidationPath.FIX_VALIDATION,
-        agent_names=("security-architect", "penetration-tester", "cross-repo-analyzer"),
-        system_prompt_file=SYSTEM_PROMPT_FILENAME,
-    ),
-}
-
-
-def resolve_path(value: str) -> ValidationPath:
-    """Coerce a serialized path string to the enum, defaulting to fix validation."""
-    try:
-        return ValidationPath(value)
-    except ValueError:
-        return ValidationPath.FIX_VALIDATION
+FIX_VALIDATION: Final[PathConfig] = PathConfig(
+    agent_names=("security-architect", "penetration-tester", "cross-repo-analyzer"),
+    system_prompt_file=SYSTEM_PROMPT_FILENAME,
+)

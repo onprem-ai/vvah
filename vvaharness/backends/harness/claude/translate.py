@@ -28,8 +28,7 @@ from claude_agent_sdk import (
     UserMessage,
 )
 
-from vvaharness.util.tokens import TOKENS
-from vvaharness.backends.harness.contract.messages import (
+from vvaharness.backends.harness.models import (
     HarnessAssistantText,
     HarnessMessage,
     HarnessResult,
@@ -37,6 +36,7 @@ from vvaharness.backends.harness.contract.messages import (
     HarnessToolResult,
     HarnessToolUse,
 )
+from vvaharness.util.tokens import TOKENS, TokenUsage
 
 
 def translate_init(message: SystemMessage) -> list[HarnessMessage]:
@@ -77,8 +77,8 @@ def translate_tool_result(message: UserMessage) -> list[HarnessMessage]:
 
 def translate_result(message: ResultMessage) -> list[HarnessMessage]:
     """Translate a terminal ResultMessage and feed the process-wide token counter."""
-    # usage is cumulative for the session; add once per terminal result.
-    TOKENS.add(message.usage)
+    # Cumulative per session; added once here, using the SDK's own measured cost.
+    TOKENS.add(cast("TokenUsage | None", message.usage), usd=message.total_cost_usd)
     return [HarnessResult(
         subtype=message.subtype,
         is_error=bool(message.is_error),
@@ -86,7 +86,7 @@ def translate_result(message: ResultMessage) -> list[HarnessMessage]:
         result_text=message.result,
         structured=message.structured_output,
         errors=message.errors,
-        usage=message.usage,
+        usage=cast("TokenUsage | None", message.usage),
         total_cost_usd=message.total_cost_usd,
     )]
 

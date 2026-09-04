@@ -31,12 +31,11 @@ import pytest
 from vvaharness.report import enrich
 from vvaharness.report.enrich import (
     Finding,
-    md_to_sarif,
-    generate_sarif,
     _cvss_rating,
     _security_severity,
+    generate_sarif,
+    md_to_sarif,
 )
-
 
 # A standard CVSS:3.1 vector used by several tests. AV:N/AC:L/PR:N/UI:N
 # /S:U/C:H/I:H/A:H is the canonical "Critical" base score (9.8).
@@ -60,9 +59,7 @@ def _only_result(doc):
     return results[0]
 
 
-# ---------------------------------------------------------------------------
 # rank: 0-10 CVSS base score scaled into [0, 100]
-# ---------------------------------------------------------------------------
 def test_rank_scaled_into_0_100(tmp_path):
     f = Finding(severity="HIGH", title="SQLi", file="a.py", line_no=5,
                 cvss=CRIT_VECTOR, cvss_score=9.8)
@@ -92,9 +89,7 @@ def test_rank_zero_score_present_and_in_range(tmp_path):
     assert res["rank"] == 0.0
 
 
-# ---------------------------------------------------------------------------
 # informationUri: set from metadata (MITRE taxonomy) or omitted, never ""
-# ---------------------------------------------------------------------------
 def test_cwe_taxonomy_information_uri_set_from_metadata(tmp_path):
     f = Finding(severity="HIGH", title="xss", file="a.py", cwe="CWE-79",
                 cvss_score=7.0)
@@ -137,6 +132,8 @@ def test_driver_has_no_empty_information_uri(tmp_path):
     driver = doc["runs"][0]["tool"]["driver"]
     # The driver carries name+version but intentionally omits informationUri.
     assert "informationUri" not in driver
+    # SARIF 2.1.0 driver.name is the plain tool name; the release lives in
+    # driver.version (the package version), so name must never embed one.
     assert driver["name"] == "Agentic SAST"
     assert driver["version"]  # non-empty package version
 
@@ -215,9 +212,7 @@ def test_sarif_clean_scan_health_marks_success_no_notes(tmp_path):
     assert "toolExecutionNotifications" not in inv
 
 
-# ---------------------------------------------------------------------------
 # cvssRating / severity / region behavior preserved
-# ---------------------------------------------------------------------------
 def test_cvss_rating_uses_score_when_present(tmp_path):
     f = Finding(severity="HIGH", title="t", file="a.py", cvss_score=9.8)
     res = _only_result(_write_sarif(tmp_path, [f]))
@@ -290,9 +285,7 @@ def test_related_locations_region_endline(tmp_path):
     assert res["properties"]["dedupRelatedLocationCount"] == 2
 
 
-# ---------------------------------------------------------------------------
 # Redaction applied at the SARIF boundary
-# ---------------------------------------------------------------------------
 def test_redaction_masks_pan_in_description(tmp_path):
     # 4111111111111111 is a canonical public test PAN (passes Luhn + IIN gate).
     pan = "4111111111111111"
@@ -341,9 +334,7 @@ def test_redaction_leaves_benign_text_intact(tmp_path):
     )
 
 
-# ---------------------------------------------------------------------------
 # Run-level properties + md_to_sarif end-to-end
-# ---------------------------------------------------------------------------
 def test_run_properties_application_id(tmp_path):
     f = Finding(severity="HIGH", title="t", file="a.py", cvss_score=7.0)
     doc = _write_sarif(tmp_path, [f], app_id="007")
@@ -423,3 +414,38 @@ def test_md_to_sarif_schema_and_version(tmp_path):
     assert doc["$schema"] == "https://json.schemastore.org/sarif-2.1.0.json"
     # app_id None → empty applicationId string (explicit, documented behavior).
     assert doc["runs"][0]["properties"]["applicationId"] == ""
+
+
+# ---------------------------------------------------------------------------
+# ALT_FILE_LINE: the pipeline's `**File:** \`path:start-end\`` location line
+# ---------------------------------------------------------------------------
+def test_alt_file_line_parses_benign_pipeline_location():
+    m = enrich.ALT_FILE_LINE.match("**File:** `app/svc.py:134-140`")
+    assert m is not None
+    assert m.group(1) == "app/svc.py"
+    assert m.group(2) == "134"
+
+
+def test_alt_file_line_recovers_full_path_after_backtick_folding(tmp_path):
+    # A hostile filename with a backtick is folded to the U+02CB lookalike by
+    # models.FinalReport.to_markdown before it reaches this line; the regex
+    # must recover the FULL folded path — a raw backtick would truncate the
+    # SARIF artifactLocation.uri at the break-out point.
+    m = enrich.ALT_FILE_LINE.match("**File:** `weirdˋfile.py:10-10`")
+    assert m is not None
+    assert m.group(1) == "weirdˋfile.py"
+    assert m.group(2) == "10"
+    # End-to-end: md_to_sarif carries the folded path into the SARIF uri.
+    md = tmp_path / "r.md"
+    md.write_text(
+        "### 1. [HIGH] hostile name\n"
+        "**File:** `weirdˋfile.py:10-10`\n"
+        "**Class:** injection\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "r.sarif"
+    md_to_sarif(str(md), None, None, str(out))
+    doc = json.loads(out.read_text(encoding="utf-8"))
+    res = _only_result(doc)
+    uri = res["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+    assert uri == "weirdˋfile.py"

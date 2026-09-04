@@ -25,71 +25,95 @@
 #                 tool-loop — no Bash.
 #   via: openai → OpenAI Chat Completions API (auth: OPENAI_API_KEY).
 #                 Same agentic Read/Glob/Grep tool-loop as `sdk`; no Bash.
+#   via: deepagents → dual meaning: agent graph on preprocess/verify/
+#                 remediate/validate, zero-tool single-shot on the
+#                 single-prompt detection roles. See the full legend in
+#                 default.yaml.
 #
 # A bare string (e.g. `deepdive: claude-opus-4-6`) is still accepted and
 # defaults to `via: cli` for backward compatibility.
 
 models:
   # ── Credential and static-analysis summary ────────────────────────────
-  # This mixed profile needs Claude Code auth for CLI roles,
-  # ANTHROPIC_SDK_API_KEY for direct-SDK roles and S10, and OPENAI_API_KEY for
-  # OpenAI roles. S11 via:sdk pins external `claude`; it does not translate the
-  # SDK-named key and instead uses Claude login/OAuth or a standard Anthropic
-  # API key/auth token.
-  # Step 0 and step1.call_graph are omitted: S0 is disabled and S1 inherits
-  # the regex graph. Use default.yaml or taint.yaml for shipped tree-sitter S0/S1.
-  # --auto-step1: repo survey is pre-packed in Python → single CLI prompt
-  autoexclude: {id: claude-opus-4-8,       via: cli}
+  # This profile is the example to COPY AND EDIT for a multi-backend layout: the
+  # legend above documents all four routes, and commented alternatives sit next
+  # to the roles that accept them. As SHIPPED, however, every model role is
+  # via:deepagents (provider anthropic) — the same routing as default.yaml — so
+  # one Anthropic credential (ANTHROPIC_SDK_API_KEY, ANTHROPIC_API_KEY or
+  # ANTHROPIC_AUTH_TOKEN) covers a full run out of the box, with no `claude`
+  # binary and no OPENAI_API_KEY needed.
+  # Uncomment a via:cli role and you must add Claude Code auth; uncomment a
+  # via:openai role and you must add OPENAI_API_KEY. Note the ANTHROPIC_API_KEY
+  # fallback for ANTHROPIC_SDK_API_KEY applies only while a run's backends stay
+  # limited to sdk/deepagents — adding a via:cli role disqualifies it (the CLI
+  # token is a gateway JWT), and then ANTHROPIC_SDK_API_KEY must be set
+  # explicitly.
+  # This profile enables S0 and sets step1.call_graph: tree_sitter explicitly,
+  # as default.yaml and taint.yaml do; only sdk.yaml omits the key and inherits
+  # the regex supplement.
+  # --auto-step1: repo survey is pre-packed in Python → single SDK prompt
+  # autoexclude: {id: claude-opus-4-7,       via: sdk}
+  autoexclude: {id: claude-opus-4-7,     via: deepagents, provider: anthropic}
+  # Primary role for step0 callgraph annotator mode.
+  # Used when step0.callgraph_detection='llm'.
+  # graph_annotate: {id: claude-opus-4-7, via: sdk}
+  graph_annotate: {id: claude-opus-4-7, via: deepagents, provider: anthropic}
 
-  # Step 1: agentic repo exploration needs filesystem tools. via:sdk and
-  # via:openai use the sandboxed Read/Glob/Grep loop in
-  # vvaharness/backends/localtools.py. via:cli uses the CLI-native tool surface,
-  # but Bash is available only when it is explicitly added to
-  # step1.allowed_tools. Temperature support is irrelevant to this stage.
-
-  preprocess:  {id: claude-opus-4-8, via: sdk}
-
-  # Step 2: threat model — one direct OpenAI request over packed evidence.
-  threatmodel: {id: gpt-5.5, via: openai}
-
-  # Step 3: strategic decomposition — a direct OpenAI request over the packed
-  # ContextPackage; no filesystem tools are needed.
-  decompose:   {id: gpt-5.5, via: openai}
-
-  # Step 4: deep-dive — Sonnet 4.6 via sdk @ T0.4 enables repeated-run majority
-  # voting (step4.runs / vote_threshold below). Set step4.runs: 1 for an explicit
-  # single pass. With runs > 1, CLI routes and known temperature-rejecting SDK
-  # models auto-collapse to one run; OpenAI routes retain the configured runs.
-  # All three backend selectors are supported here, with those voting differences:
-  #   {id: claude-opus-4-7, via: cli}     ← Claude CLI subprocess
-  #   {id: claude-opus-4-7,       via: sdk,}     ← Anthropic SDK
-  #   {id: gpt-4o, via: openai}  ← OpenAI SDK
-
-  deepdive:    {id: claude-sonnet-4-6, via: sdk, temperature: 0.4}  # Step-4 deep dive (risk/catchall/specialist chunk analysis); T>0 enables step4 majority voting (runs/vote_threshold)
-
-  # Step 6: adversarial verification needs Read/Glob/Grep; cli, sdk, and openai
-  # routes all provide those tools.
-  verify:      {id: gpt-5.5, via: openai}
-
+  # Step 1: agentic repo exploration — needs filesystem tools.
+  # via:openai uses sandboxed Read/Glob/Grep (no Bash — keep it out of
+  # step1.allowed_tools below). via:cli also works but requires claude auth.
+  # Options:
+  #   {id: claude-opus-4-7, via: cli}      ← CLI subprocess (needs auth)
+  #   {id: gpt-5.5, via: openai}                  ← OpenAI/gateway (sandboxed tools)
+  # preprocess:  {id: claude-sonnet-4-6, via: sdk}
+  preprocess:  {id: claude-sonnet-4-6, via: deepagents, provider: anthropic}  # read-only harness tool loop
+  # Step 2: threat model — single-shot SDK reasoning over packed evidence
+  # threatmodel: {id: claude-opus-4-7,       via: sdk}
+  threatmodel: {id: claude-opus-4-7,     via: deepagents, provider: anthropic}
+  # threatmodel: {id: glm-5.2,             via: deepagents, provider: openai}   # + OPENAI_BASE_URL
+  # Step 3: strategic decomposition — pure reasoning over the ContextPackage,
+  # no tools needed → SDK for direct max_tokens / connection pooling.
+  # decompose:   {id: claude-opus-4-7,       via: sdk}
+  decompose:   {id: claude-opus-4-7,     via: deepagents, provider: anthropic}
+  # decompose:   {id: glm-5.2,             via: deepagents, provider: openai}   # + OPENAI_BASE_URL
+  # Step 4: deep-dive (deterministic single-pass; raise runs+temperature for vote mode)
+  # Swap the line below to switch backend — all four are interchangeable here:
+  #   {id: claude-opus-4-7,       via: sdk}     ← Anthropic SDK
+  # deepdive:    {id: claude-opus-4-7,       via: sdk}
+  deepdive:    {id: claude-opus-4-7,     via: deepagents, provider: anthropic}
+  # Step 6: adversarial verification — needs Read/Glob/Grep.
+  # cli and openai both provide them; swap freely:
+  #   {id: claude-opus-4-7, via: cli}
+  #   {id: gpt-5.5, via: openai}
+  # verify:      {id: claude-opus-4-7, via: sdk}
+  verify:      {id: claude-opus-4-7,     via: deepagents, provider: anthropic}
   # Step 7: semantic deduplication
-  dedup:       {id: claude-opus-4-8,   via: sdk}
-
+  # dedup:       {id: claude-opus-4-7,       via: sdk}
+  dedup:       {id: claude-opus-4-7,     via: deepagents, provider: anthropic}
   # Step 8: chain analysis
-  chain:       {id: claude-opus-4-8,  via: cli}
+  # chain:       {id: claude-opus-4-7,       via: sdk}
+  chain:       {id: claude-opus-4-7,     via: deepagents, provider: anthropic}
 
-  # Step 10: enabled both in `scan` and through standalone `remediate`. It
-  # selects up to step_remediate.top_n_findings, can edit target source in fix
-  # mode, and writes artefacts under <repo>/security-remediation/.
-  remediate:   {id: claude-opus-4-8, via: sdk}
+  # Step 10: enabled both in `scan` and through the standalone `remediate`
+  # command. It selects up to step_remediate.top_n_findings, can edit target
+  # source in fix mode, and writes artefacts under <repo>/security-remediation/.
+  remediate:   {id: claude-opus-4-8, via: deepagents, provider: anthropic}
 
   # models.validate: used by enabled in-scan S11 and standalone `validate`.
-  # This via:sdk S11 route pins external `claude` and uses Claude login/OAuth or
-  # ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN, not ANTHROPIC_SDK_API_KEY.
+  # orchestrator is the main model; persona overrides inherit it when unset.
+  # provider selects the deepagents endpoint: openai (Chat Completions) | anthropic (Messages).
+  #
+  # ONE VENDOR PER PANEL. `via` and `provider` are read from `orchestrator` ONLY and
+  # apply to the orchestrator and all three personas; on a persona key they are
+  # ignored (only `id` is honoured). Personas may use a different model id from the
+  # SAME vendor, but a mixed-vendor panel is refused when validate starts
+  # (exit 2) — e.g. a `gpt-*` persona under an anthropic orchestrator.
+  # See docs/models.md for persona model selection guidance.
   validate:
-    orchestrator:       {id: claude-sonnet-4-6, via: sdk}
+    orchestrator:       {id: claude-opus-5, via: deepagents, provider: anthropic}
     security_architect: {id: claude-opus-4-8}
-    penetration_tester: {id: claude-sonnet-4-6}
-    cross_repo_analyzer: {id: claude-sonnet-4-6}
+    penetration_tester: {id: claude-opus-4-8}
+    cross_repo_analyzer: {id: claude-opus-4-8}
 
 
 sdk:
@@ -97,15 +121,15 @@ sdk:
   api_key: ${ANTHROPIC_SDK_API_KEY}
   base_url:   ${ANTHROPIC_SDK_BASE_URL}
   verify_ssl: true
-  ca_cert:     ${ANTHROPIC_SDK_CA_CERT}     # absolute CA path; direct SDK detection only
-  client_cert: ${ANTHROPIC_SDK_CLIENT_CERT} # absolute mTLS cert path; direct SDK detection only
+  ca_cert:     ${ANTHROPIC_SDK_CA_CERT}     # absolute CA path; via:sdk + deepagents (anthropic)
+  client_cert: ${ANTHROPIC_SDK_CLIENT_CERT} # absolute mTLS cert path; via:sdk + deepagents (anthropic)
 
 openai:
   # Required for via:openai roles. Set in .env — NEVER hardcode here.
   api_key:    ${OPENAI_API_KEY}
   base_url:   ${OPENAI_BASE_URL}
   verify_ssl: true
-  ca_cert:    ${OPENAI_CA_CERT}        # absolute CA path; direct via:openai only
+  ca_cert:    ${OPENAI_CA_CERT}        # absolute CA path; via:openai + deepagents (openai)
   # organization: org-xxxx
 
 cli:
@@ -115,11 +139,34 @@ cli:
   # Claude login, CLAUDE_CODE_OAUTH_TOKEN, and ANTHROPIC_BASE_URL.
   verify_ssl: true
   ca_cert:    ${CLAUDE_CLI_CA_CERT}    # absolute CA path -> NODE_EXTRA_CA_CERTS; empty = off
-  # client_cert: unavailable here; only direct SDK detection exposes configured mTLS.
+  # client_cert: unavailable here (Node exposes no env path for one); the sdk:
+  # and openai: blocks expose configured mTLS to via:sdk/openai and deepagents.
   # Reasoning effort pinned for the `claude -p` subprocess so the scan never
   # inherits the operator's interactive /effort default (e.g. 'xhigh', which
   # some models reject). Opus-tier models support high|low|max|medium.
   effort: high
+
+# Step 0 — static seed (enabled in this profile, LLM mode)
+step0:
+  enabled: true
+  callgraph_detection: llm      # rules | llm
+  callgraph:
+    llm:
+      max_tokens: 16000
+      max_candidates: 400
+      max_batch_candidates: 150
+      min_source_confidence: 0.75
+      min_sink_confidence: 0.75
+      failure_mode: empty         # empty | fail
+      heuristic_supplement: true
+      min_sources: 1
+      min_sinks: 1
+      max_heuristic_specs: 10
+  # Rules mode has no implicit heuristic source/sink baseline. Blank paths mean
+  # no external source/sink rules; use absolute paths for explicit rule packs.
+  sources_yaml: ${VVA_STEP0_SOURCES_YAML:-}
+  sinks_yaml:   ${VVA_STEP0_SINKS_YAML:-}
+  call_graph_max_targets: 3    # max call-graph fanout targets per call site (step1 fallback if absent)
 
 step1:
   # ── AI auto-exclude (per-target Step-1 overlay) ──
@@ -129,6 +176,14 @@ step1:
   # hard-disables for a run; --step1-config still wins over both.
   auto_exclude: true
   auto_exclude_max_tokens: 8000     # output cap for the auto-exclude survey call (models.autoexclude)
+
+  # gap_fill: with a non-empty S0 seed, use that seed + deterministic file
+  # walk + tree-sitter graph without an S1 model call unless ALL escalation
+  # conditions hold: more than 500 source files, web-api/web-app/service
+  # classification, zero sinks OR (≥10 entry points and <5 sinks). An empty
+  # seed is falsey and takes the agentic S1 path.
+  mode: gap_fill                    # full | gap_fill
+  call_graph: tree_sitter            # default call graph mode (regex | tree_sitter)
 
   # ── Agentic-phase quality vs cost ──
   max_budget_usd: 25.0              # retained for parity; this profile's raw SDK S1 does not enforce it
@@ -221,15 +276,31 @@ step2:                              # threat-model (assets, trust boundaries, ra
   max_modules: 100                   # ctx.modules[] lines in the prompt
   max_entry_points: 400             # ctx.entry_points[] (STRIDE-tagged) lines
   max_config_reps: 80               # representative config files (post-dedup)
+  # The first max_config_rep_bodies reps are packed as redacted contents capped
+  # at max_config_rep_chars each; the remaining reps are listed by path only.
+  max_config_rep_chars: 2000        # per-file char cap for packed config-rep bodies
+  max_config_rep_bodies: 12         # reps packed as content; remainder path-only
+  # agentic: false                  # opt-in per run: S2 swaps its single prompt for a
+  #                                 # read-only Read/Glob/Grep tool-loop; max_turns (12)
+  #                                 # is the only real bound (max_budget_usd is a no-op
+  #                                 # on sdk/openai).
   max_api_artefacts: 100             # openapi/swagger/proto/graphql/wsdl/META-INF
+  # AST call-graph frontier caps for the threat-model evidence view.
+  # Visible in the `[s2] frontier` log line as `N/total edges`.
+  max_graph_files: 220              # max files in the s2 AST evidence view
+  max_graph_sinks: 80               # max sinks forwarded to the s2 prompt
+  max_graph_edges: 100              # max call-graph edges forwarded to the s2 prompt
 
 step3:
   max_tokens: 64000
   timeout: 3600                     # seconds; forwarded as the direct OpenAI request timeout
   taint_chunks: true                # emit entry→sink data-flow chunks (taint-NN) ranked above LLM risk chunks
-  taint_max_hops: 10                 # max call-graph depth when walking entry→sink
-  taint_max_chunks: 60              # cap on emitted taint chunks
-  taint_files_per_hop: 5            # max files per hop fn (ranked by package-affinity to entry/sink); 0 = uncapped
+  taint_max_hops: 10                # max call-graph depth when walking entry→sink
+  taint_max_chunks: 120             # cap on emitted taint chunks — 2x the registered default (60),
+                                    # matching default.yaml and taint.yaml; only sdk.yaml still ships
+                                    # 60. Saturation symptom + when to raise: the same key's comment
+                                    # in sdk.yaml.
+  taint_files_per_hop: 6            # max files per hop fn (ranked by package-affinity to entry/sink); 0 = uncapped
   pack_by: loc                      # loc | tokens — shard-boundary metric for risk/catchall/specialist packing.
                                     #   loc    → legacy: respects risk_chunk_loc / catchall_chunk_loc / specialist_chunk_loc below (back-compat default)
                                     #   tokens → single budget: cuts at (chunk_token_budget − chunk_overhead_tokens) × 4 bytes; *_chunk_loc caps ignored
@@ -237,45 +308,97 @@ step3:
   chunk_overhead_tokens: 80000      # (pack_by: tokens) reserved for SYSTEM + RESEARCH-LENS + neighbor-ctx + step4.max_tokens output
   
   risk_chunk_loc: 10000             # split LLM-emitted chunk-NN into chunk-NN-a/b/… if total LOC exceeds this (0 = off)
-  catchall_enabled: true            # emit catchall-NN coverage-sweep chunks for files no risk/taint chunk claimed (off for giant 3rd-party trees e.g. Hadoop)
+  catchall_enabled: true            # emit catchall-NN coverage-sweep chunks for files no lens claimed (see catchall_deduct_lens_coverage)
+  # When true, catch-all runs AFTER specialists and threat-fallback, but a
+  # specialist's file claim does NOT count as "covered" — only risk/taint/
+  # threat-fallback claims do. A specialist lens is scoped guidance, not a
+  # generic review, so every source file still gets an unscoped catch-all
+  # pass unless a risk/taint/threat-fallback chunk already claimed it.
+  # Set false to restore the legacy backstop role.
+  catchall_deduct_lens_coverage: true
+  catchall_mode: reachable_only      # all | reachable_only — bounds the wider sweep
+                                    # above to files forward/backward-reachable from
+                                    # an entry point/sink; non-source files are
+                                    # force-kept regardless (see
+                                    # catchall_reachable_min_ratio below).
+  # Fail open when reachable-only pruning is suspiciously sparse. Unsupported
+  # language files are intentionally treated as reachable, so this guard is
+  # for unexpectedly incomplete supported-language/cross-file graph coverage.
+  # Kept here so switching catchall_mode back to reachable_only is one edit.
+  catchall_reachable_min_ratio: 0.5   # revert to `all` if <50% of eligible files are reachable
+  catchall_reachable_min_files: 0  
   catchall_chunk_loc: 4000          # max LOC per auto-generated coverage chunk
   catchall_max_files: 100           # file cap for catch-all packing (separate from specialists)
-  max_files_per_chunk: 80           # hard cap for risk/specialist chunks
+  max_files_per_chunk: 30           # hard cap for risk/specialist chunks
+  taint_chunk_slice: function 
+
   specialists:                      # repo-wide specialist passes appended after risk chunks
     - crypto
     - logic-bug
     - access-control
     - batch-etl
     - iac                           # Terraform/Dockerfile/k8s/Helm/GH-Actions/Ansible — gated off if no IaC files present
+    - deserialization               # gated off when no deserializer call site is present
+    - csrf                          # state-changing endpoints missing CSRF token/SameSite — gated on web-framework surface
+    - sensitive-data                # error message leakage, PII in logs/responses, plaintext storage — gated on entry_points
+    - hardcoded-creds               # literal secrets in source/config — gated on credential pattern scan
+    - log-injection                 # attacker-controlled data in log calls; missing security event logging — gated on entry_points
+    - injection                     # SQLi/NoSQLi/cmd/LDAP/XPath/XXE/SSRF/path-traversal/XSS-server-emit/SSTI/open-redirect/CRLF/ReDoS — gated on presence of any injection-family sink
+
   specialist_chunk_loc: 10000       # shard specialist scope by this many LOC
   threat_surface_fallbacks: true    # add deterministic threat-tagged fallback chunks when threats remain uncovered
   threat_fallback_max_files: 12     # per-threat file cap for fallback chunk candidate selection
+  max_threat_fallback_chunks: 50    # ceiling on fallback chunks; matches max_prompt_threats so every
+                                    # threat reaching s3 can still get one. Lower it to bound s4 spend,
+                                    # at the cost of leaving some threats without a dedicated chunk.
+  
+  # AST prompt frontier caps — control how much of the S1 context is forwarded
+  # to the S3 strategist. Visible in the `[s3] ast frontier` log line as
+  # `before->after` per dimension. Raise a cap when it is actively trimming.
+  # NOTE: the entry-point/sink/edge caps below (200/200/200, notes 5000) raise
+  # the registered defaults in _STEP_DEFAULTS (60/80/80, notes 2500). This
+  # profile sets all six keys explicitly, matching default.yaml's raised
+  # frontier. sdk.yaml and taint.yaml omit them and therefore run the registered
+  # values, which DO trim on modest repos — tuning read from the numbers here
+  # does not transfer to those two profiles.
+  max_prompt_files: 180             # max files in the s3 decompose prompt
+  max_prompt_entry_points: 200       # max entry points forwarded to s3
+  max_prompt_sinks: 200              # max sinks forwarded to s3
+  max_prompt_modules: 24            # max modules forwarded to s3
+  max_prompt_call_edges: 200         # max call-graph edges forwarded to s3
+  max_prompt_notes_chars: 5000      # char budget for the S1 notes block in the s3 prompt
 
 step4:
   parallel: 5                       # concurrent chunks processed at once (1 = sequential)
   timeout: 1800                     # seconds; forwarded as the Anthropic SDK stream-request timeout
-  runs: 3                           # repeat each chunk N×; CLI and SDK models known to reject `temperature` auto-collapse to 1. OpenAI retains N runs.
+  runs: 3                           # repeat each chunk N×; via:cli auto-collapses to 1. SDK models that reject `temperature` still run all N (provider-default sampling; a NOTE is printed). OpenAI retains N runs.
   vote_threshold: 2                 # finding must appear in ≥N runs to survive → drops T>0 hallucinations
+  # taint chunks: 1 run, confirm/refute the seeded (CWE, source, sink).
+  taint_runs: 1
+  taint_prompt_mode: confirm_refute       # discover | confirm_refute
+
   specialist_runs: 1                # specialist chunks run once (s6 verifies them)
   line_bucket: 10                   # canonical key buckets lines to +/- this many
-  max_findings_per_run: 10          # keep top-N by confidence per run
+  max_findings_per_run: 20          # keep top-N by confidence per run — above the registered default
+                                    # (10, as shipped in sdk.yaml and taint.yaml); default.yaml goes
+                                    # further to 25. Cap-binding diagnostics: the same key's comment
+                                    # in sdk.yaml.
   max_tokens: 64000                 # output token cap per deep-dive run
   neighbor_context_lines: 25        # ±lines of out-of-chunk callers/callees appended to each prompt (0 = off)
   neighbor_context_max: 50          # cap on neighbor excerpts per chunk
 
 step5_prefilter:                    # deterministic gates applied BEFORE s6 verify
-  # These gates complement s4 majority voting (enabled in this profile): they
-  # drop hallucinated / unproven findings before paying the per-finding s6
-  # verifier budget. (They are the *primary* FP defence in profiles where voting
-  # is off — the all-cli default.yaml, or a known temperature-rejecting SDK model.)
-  min_pre_confidence: 0.6           # drop s4 findings with self-rated confidence below this
+  # Why these gates matter with voting on (as here) vs off (default/taint):
+  # the step5_prefilter header in sdk.yaml (identical setup).
+  min_pre_confidence: 0.4           # drop s4 findings with self-rated confidence below this
   require_evidence: true            # drop findings missing source_ref or sink_ref (data flow unproven)
   # Legacy: these two knobs used to live under `step6_verify`. s5 still reads
   # there as a fallback for older configs.
 
 step6_verify:                       # adversarial verification (one verifier per finding)
   parallel: 5                       # concurrent verifier subprocesses (429 backoff is automatic)
-  min_confidence: 7                 # TRUE_POSITIVE below this → dropped as UNCONFIRMED
+  progress_file: false              # write <state>/s6_progress/<run_id>/s6_progress.json after each verification
+  min_confidence: 4                 # TRUE_POSITIVE below this → dropped as UNCONFIRMED
   max_budget_usd: 10.0              # retained for parity; direct OpenAI verifier does not enforce it
   max_turns: 30                     # verifier tool-loop cap
   allowed_tools:
@@ -284,7 +407,7 @@ step6_verify:                       # adversarial verification (one verifier per
     - Grep
 
 step7_dedup:                        # deduplication (deterministic + semantic)
-  line_tolerance: 3                 # trivial-dup line distance (was 10 — too wide; collapsed distinct sinks in same method)
+  line_tolerance: 5                 # trivial-dup line distance (was 10 — too wide; collapsed distinct sinks in same method)
   semantic: true                    # set false to skip the LLM dedup pass
   max_tokens: 64000
 
@@ -294,7 +417,7 @@ step8:
 
 step_remediate:                     # Remediation Agent — ON by default. Set `enabled: false` to opt out (`--remediate` forces on).
   enabled: true
-  enforce_policy: false             # opt-in: deny-list/playbook gate + diff post-gate (revert forbidden-path edits)
+  enforce_policy: true              # default-on deny-list/playbook gate + diff post-gate (revert forbidden-path edits)
   # Optional rule overrides; null uses the files bundled with the installation.
   #policy_file: null
   #playbook_file: null
@@ -328,12 +451,14 @@ inject:
   # Optional external context. Relative paths resolve against this profile's
   # directory, not the target repo; use absolute paths in a copied profile.
   # Missing files safely mean no injected CVEs, controls, or CMDB context.
-  cve_file:       ./inputs/known_cves.json
-  controls_file:  ./inputs/design_controls.yaml
-  # Single CMDB export. Optional: if unset or the file is absent, VulContextSeverity environmental scoring is skipped
-  # (CVSS base + OffensivePriority are still computed). No legacy fallback.
-  
-  cmdb_file:      ./inputs/cmdb.csv
+  # This packaged profile lives at vvaharness/config/profiles/, so these climb
+  # 3 levels back up to the shipped repo-root inputs/ directory (see
+  # docs/SETUP_GUIDE.md) — not ./inputs/, which would resolve inside profiles/.
+  cve_file:       ../../../inputs/known_cves.json
+  controls_file:  ../../../inputs/design_controls.yaml
+  # CMDB exports. Optional: if unset or absent, VulContextSeverity environmental
+  # scoring is skipped (CVSS base + OffensivePriority are still computed).
+  cmdb_file:      ../../../inputs/cmdb.csv
   policy_file:    ./inputs/remediation_policy.yaml
   playbook_file:  ./inputs/remediation_playbook.yaml
 batch:
@@ -360,15 +485,17 @@ batch:
 
 scan_progress:
   # ── Real-time file/chunk-level progress tracking ────────────────────────
-  # Emits S0-S9 stage lifecycle lines plus detailed S1 discovery, S2 notes,
+  # Emits S0-S11 stage lifecycle lines plus detailed S1 discovery, S2 notes,
   # S3 queueing, and S4 chunk/result/summary lines to stderr. Report output is
   # unaffected.
   #
   # Environment variable override: VVAHARNESS_SCAN_PROGRESS_ENABLED=1
-  enabled: false
+  enabled: true
   # compact: lifecycle lines plus notable file lists; verbose: every file;
-  # summary_only: only the final S4 summary block (which may span several lines).
-  style: compact    # compact | verbose | summary_only
+  # summary_only: only the final S4 summary block (which may span several lines);
+  # stage_only: only numbered stage start/done lines;
+  # llm_debug: verbose plus backend prompt payload traces for each LLM call.
+  style: compact    # compact | verbose | summary_only | stage_only | llm_debug
 
 output:
   # Folders inside the clone kept when source is purged after a scan (the
@@ -376,3 +503,9 @@ output:
   # $VVAHARNESS_STATE_DIR (~/.vvaharness/state), not the clone, so --resume
   # is unaffected by cleanup.
   preserve_on_cleanup: [security-scan, security-remediation]
+  # Step 9 ingest upload destination for report.md + report.sarif.
+  ingest_url: ${VVAHARNESS_INGEST_URL:-}
+  # Bool (true/false) or path to CA bundle used for ingest TLS verification.
+  ingest_verify: ${VVAHARNESS_INGEST_VERIFY:-true}
+  # Bearer token for ingest hub upload. Keep unset to skip upload.
+  ingest_token: ${VVAHARNESS_INGEST_TOKEN:-}

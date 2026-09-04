@@ -16,9 +16,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
+from vvaharness.models import Provenance, ScoringPolicy
 from vvaharness.validation.models.manifest import Manifest
 
 __all__ = ["FixValidationPlan"]
@@ -26,10 +27,12 @@ __all__ = ["FixValidationPlan"]
 
 @dataclass(frozen=True)
 class FixValidationPlan:
-    """Everything the pipeline needs to validate one pre-staged finding."""
+    """Everything the pipeline needs to validate one pre-staged finding: provenance and scoring."""
 
-    jira_key: str
+    case_id: str
     session_id: str
     manifest: Manifest
     workspace_dir: Path
     output_dir: Path
+    provenance: Provenance = field(default_factory=Provenance)
+    policy: ScoringPolicy | None = None

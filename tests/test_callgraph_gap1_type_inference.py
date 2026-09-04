@@ -14,10 +14,15 @@
 
 
 from pathlib import Path
+
 import pytest
 
 from vvaharness.pipeline.stages.callgraph_engine._rules import MatchSpec
-from vvaharness.pipeline.stages.callgraph_engine._scan import _match_call, scan_file, get_parser
+from vvaharness.pipeline.stages.callgraph_engine._scan import (
+    _match_call,
+    get_parser,
+    scan_file,
+)
 
 
 def _java_sink_spec() -> MatchSpec:

@@ -25,9 +25,9 @@ Two enforcement points:
     :func:`guidance_verdict`); the patch agent is never invoked, so no tokens
     are spent.
   * **Post-gate** (:func:`enforce_post`) — after the agent edits files. The
-    generated diff's changed-file set is inspected; any file hitting
-    ``forbid_patch_paths`` or ``deny_paths`` is **reverted on disk**, dropped
-    from the verdict's ``changes``, and the verdict is downgraded to guidance.
+    generated diff's changed-file set is inspected; forbidden paths and unsafe
+    reusable-workflow refs are **reverted on disk**, dropped from the verdict's
+    ``changes``, and downgraded.
 
 All policy enforcement is deterministic. Split into focused modules, re-exported
 here so callers keep using ``from vvaharness.remediation_agent import policy``
@@ -41,18 +41,31 @@ here so callers keep using ``from vvaharness.remediation_agent import policy``
 from __future__ import annotations
 
 from vvaharness.remediation_agent.policy.context import (  # noqa: F401
-    PolicyContext, _resolve_input, _sr, build_context, policy_enabled)
-
+    PolicyContext,
+    _resolve_input,
+    _sr,
+    build_context,
+    policy_enabled,
+)
 from vvaharness.remediation_agent.policy.decide import (  # noqa: F401
-    PreResult, guidance_verdict, pre_decision)
+    PreResult,
+    guidance_verdict,
+    pre_decision,
+)
 from vvaharness.remediation_agent.policy.postgate import (  # noqa: F401
-    PostResult, enforce_post, worktree_forbidden_matches)
-from vvaharness.remediation_agent.policy.revert import (  # noqa: F401
-    revert_files)
+    PostResult,
+    enforce_post,
+    worktree_forbidden_matches,
+)
+from vvaharness.remediation_agent.policy.revert import revert_files  # noqa: F401
+from vvaharness.remediation_agent.policy.workflow_refs import (
+    introduced_unsafe_workflow_refs,
+    workflow_snapshot_paths,
+)
 
 __all__ = [
     "PolicyContext", "build_context", "policy_enabled",
     "PreResult", "pre_decision", "guidance_verdict",
     "PostResult", "enforce_post", "worktree_forbidden_matches",
-    "revert_files",
+    "revert_files", "introduced_unsafe_workflow_refs", "workflow_snapshot_paths",
 ]

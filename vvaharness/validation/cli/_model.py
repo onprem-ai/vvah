@@ -18,15 +18,18 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from typing import NamedTuple
 
 from vvaharness import config as harness_config
-from vvaharness.backends import llm
+from vvaharness.backends.harness.provider_routing import routes_to_anthropic
+from vvaharness.backends.llm import registry as llm
+from vvaharness.backends.llm.deepagents import markers_on
+from vvaharness.config import Config as HarnessConfig
 from vvaharness.validation.cli._parser import _tunable_overrides
-from vvaharness.validation.constants.artifacts import (
-    BACKEND_DEEPAGENTS,
-    BACKEND_OPENAI,
-    PROVIDER_ANTHROPIC,
-    PROVIDER_OPENAI,
+from vvaharness.validation.config.overrides import ValidateOverrides
+from vvaharness.validation.config.validate_role import (
+    normalize_validate_backend,
+    validate_model_spec,
 )
 
 _PERSONA_FIELDS: dict[str, str] = {
@@ -36,83 +39,35 @@ _PERSONA_FIELDS: dict[str, str] = {
 }
 
 
-def _validate_model_spec(cfg: object) -> object | None:
-    """Return ``cfg.models.validate.orchestrator``, or None when undefined."""
-    models = getattr(cfg, "models", None)
-    if models is None:
-        return None
-    validate = getattr(models, "validate", None)
-    if validate is None:
-        return None
-    return getattr(validate, "orchestrator", None)
+class LoadedValidateSpec(NamedTuple):
+    """A loaded harness config paired with its resolved ``models.validate`` orchestrator spec."""
+
+    config: HarnessConfig
+    spec: object
 
 
-def _normalize_validate_backend(via: str, provider: str | None) -> tuple[str, str | None]:
-    """Route a legacy ``via: openai`` validate role onto the DeepAgents harness.
+class PersonaModelResolution(NamedTuple):
+    """A persona's resolved model id and backend selector (``via``)."""
 
-    ``via: openai`` is a live selector for detection (S1-S9) and report-only
-    remediation, both served by the ``backends/oai.py`` dispatcher. That dispatcher has
-    no agentic Harness implementation, so the validation panel cannot run on it
-    directly. Rather than refusing the value — which made one profile spelling mean
-    "supported" at some stages and "fatal" at others — it is mapped onto DeepAgents
-    with the OpenAI provider, which is the same pair ``default.yaml`` ships as
-    ``{via: deepagents, provider: openai}``.
-
-    An explicit ``provider:`` wins, matching the precedence in
-    ``util.environment._backend_credential_ok``. Every other *via* passes through
-    untouched, so ``cli`` / ``sdk`` / ``deepagents`` behaviour is unchanged.
-
-    Args:
-        via: The validate role's resolved backend selector.
-        provider: The role's explicit DeepAgents provider, or None to infer.
-
-    Returns:
-        The ``(via, provider)`` pair the validation config layer should use.
-    """
-    if via != BACKEND_OPENAI:
-        return via, provider
-    return BACKEND_DEEPAGENTS, provider or PROVIDER_OPENAI
+    model_id: str
+    via: str
 
 
-def _routes_to_anthropic(model_id: str, provider: str | None) -> bool:
-    """True when a (model, provider) pair resolves to the Anthropic model class.
+class ModelEnvResult(NamedTuple):
+    """The exit code and settings overrides produced by resolving the validate model."""
 
-    Mirrors the DeepAgents model builder: an explicit *provider* decides, and with no
-    provider the model name does. The split is Anthropic vs everything else — any
-    non-Anthropic pair is served by an OpenAI-compatible endpoint, and there is no
-    third route — so this is a complete classification, not a guess about unfamiliar
-    model ids.
-
-    Args:
-        model_id: The resolved model id.
-        provider: An explicit provider, or None to decide by name.
-
-    Returns:
-        True for the Anthropic route, False for the OpenAI-compatible route.
-    """
-    if provider:
-        return provider == PROVIDER_ANTHROPIC
-    return "claude" in model_id.lower()
+    exit_code: int
+    overrides: ValidateOverrides
 
 
-def _check_persona_vendors(overrides: dict[str, object]) -> str | None:
+def _check_persona_vendors(overrides: ValidateOverrides) -> str | None:
     """Return an error when a persona model routes elsewhere than the panel does.
 
-    The orchestrator's backend and provider apply to the whole panel — a persona's own
-    ``via:`` / ``provider:`` is not honoured — so a persona pinned to the other route is
-    sent to an endpoint that does not serve its model. Unchecked, that stages a
-    workspace and then fails mid-run with an error naming a model id that looks
-    correct, which is hard to trace back to the profile. Refusing it costs nothing and
-    names the offending key.
-
-    Args:
-        overrides: The overrides dict from :func:`_apply_model_env`.
-
-    Returns:
-        An operator-facing message, or None when every persona routes with the panel.
+    The orchestrator's provider applies to the whole panel — a persona's own via/provider
+    is not honoured — so a mismatch would stage a workspace and fail mid-run untraceably.
     """
     provider = overrides.get("provider")
-    panel_anthropic = _routes_to_anthropic(
+    panel_anthropic = routes_to_anthropic(
         str(overrides.get("model") or ""),
         provider if isinstance(provider, str) and provider else None,
     )
@@ -121,7 +76,7 @@ def _check_persona_vendors(overrides: dict[str, object]) -> str | None:
         if not isinstance(model, str) or not model:
             continue
         # A persona spec contributes only its model id, so the name alone decides.
-        if _routes_to_anthropic(model, None) == panel_anthropic:
+        if routes_to_anthropic(model, None) == panel_anthropic:
             continue
         panel, wanted = (
             ("Anthropic", "an Anthropic") if panel_anthropic
@@ -138,50 +93,70 @@ def _check_persona_vendors(overrides: dict[str, object]) -> str | None:
     return None
 
 
-def _load_validated_spec(config_path: str) -> tuple[object, object] | None:
-    """Load config and return (cfg, spec), or None on missing path or absent models.validate."""
+def _load_validated_spec(config_path: str) -> LoadedValidateSpec | None:
+    """Load config and its spec, or None on missing path or absent models.validate."""
     if not Path(config_path).exists():
         print(f"validate: config not found: {config_path}", file=sys.stderr)
         return None
-    cfg = harness_config.load(config_path)
-    spec = _validate_model_spec(cfg)
+    try:
+        cfg = harness_config.load(config_path)
+    except harness_config.ConfigPolicyError as e:
+        print(f"validate: {e}", file=sys.stderr)
+        return None
+    spec = validate_model_spec(cfg)
     if spec is None:
         print("validate: config defines no models.validate role", file=sys.stderr)
         return None
-    return cfg, spec
+    return LoadedValidateSpec(cfg, spec)
 
 
-def _persona_spec_resolved(spec: object) -> tuple[str, str] | None:
-    """Resolve a persona model spec to ``(model_id, via)``, or None when absent/invalid."""
+def _declares_route(spec: object) -> bool:
+    """Return True when a persona spec declares the route keys the panel does not honour."""
+    return bool(getattr(spec, "via", None) or getattr(spec, "provider", None))
+
+
+def _warn_ignored_persona_routes(declared: list[str], via: str, provider: str | None) -> None:
+    """Emit one aggregated advisory naming every persona whose declared route is ignored."""
+    if not declared:
+        return
+    route = f"{via}/{provider}" if provider else via
+    print(
+        f"validate: models.validate.{{{', '.join(declared)}}} declare "
+        f"via/provider — ignored; the panel runs on the orchestrator's "
+        f"route ({route})",
+        file=sys.stderr,
+    )
+
+
+def _persona_spec_resolved(spec: object) -> PersonaModelResolution | None:
+    """Resolve a persona model spec to its model id and via, or None when absent/invalid."""
     if spec is None:
         return None
     try:
         model_id, via, _ = llm.resolve(spec)
     except (ValueError, AttributeError, KeyError, TypeError):
         return None  # malformed spec — fall back to inheriting models.validate
-    return (model_id, via or "") if model_id else None
+    return PersonaModelResolution(model_id, via or "") if model_id else None
 
 
-def _apply_model_env(config_path: str) -> tuple[int, dict[str, object]]:
+def _apply_model_env(config_path: str) -> ModelEnvResult:
     """Read the profile and return a fully-populated overrides dict for load_config().
 
-    Returns ``(0, overrides)`` on success; ``(2, {})`` if the profile is missing or
-    defines no models.validate role. All YAML-sourced values travel through the overrides
-    dict — no os.environ round-trip.
+    Returns exit code 0 with overrides on success, 2 with empty overrides if the profile is
+    missing or defines no models.validate role; all YAML-sourced, no os.environ involved.
     """
     loaded = _load_validated_spec(config_path)
     if loaded is None:
-        return 2, {}
+        return ModelEnvResult(2, ValidateOverrides())
     cfg, spec = loaded
     model_id, via, _ = llm.resolve(spec)
-    # Legacy `via: openai` is routed to DeepAgents here, before load_config, so every
-    # downstream consumer (harness registry, credential probe, session launcher) sees
-    # one consistent backend rather than a value only some of them accept.
-    via, provider = _normalize_validate_backend(via or "", getattr(spec, "provider", None))
-    overrides: dict[str, object] = _tunable_overrides(cfg)
+    # Legacy `via: openai` is routed to DeepAgents so every downstream consumer sees one backend.
+    via, provider = normalize_validate_backend(via or "", getattr(spec, "provider", None))
+    overrides: ValidateOverrides = _tunable_overrides(cfg)
     overrides["model"] = model_id
     overrides["via"] = via
     overrides["provider"] = provider
+    overrides["use_responses_api"] = llm.use_responses_api_of(spec)
 
     # Persona model overrides — read from models.validate.{security_architect, …}
     models = getattr(cfg, "models", None)
@@ -190,7 +165,11 @@ def _apply_model_env(config_path: str) -> tuple[int, dict[str, object]]:
         for short_name, field in _PERSONA_FIELDS.items():
             resolved = _persona_spec_resolved(getattr(validate, short_name, None))
             if resolved is not None:
-                overrides[field] = resolved[0]
+                overrides[field] = resolved.model_id
+        # Raw-spec check, not the resolved result, so a malformed spec still warns.
+        declared = [name for name in _PERSONA_FIELDS
+                    if _declares_route(getattr(validate, name, None))]
+        _warn_ignored_persona_routes(declared, via, provider)
 
     # validate_tools — read from step_validate.allowed_tools.
     block = getattr(cfg, "step_validate", None)
@@ -198,4 +177,7 @@ def _apply_model_env(config_path: str) -> tuple[int, dict[str, object]]:
     if isinstance(tools, list) and tools:
         overrides["validate_tools"] = ",".join(str(t) for t in tools)
 
-    return 0, overrides
+    # cache_markers — the sdk block's kill switch gates the deepagents markers too.
+    overrides["cache_markers"] = markers_on(getattr(cfg, "sdk", None))
+
+    return ModelEnvResult(0, overrides)

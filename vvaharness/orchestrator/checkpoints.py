@@ -15,43 +15,41 @@
 
 from __future__ import annotations
 
-"""orchestrator.checkpoints — see package docstring.
-
-SECURITY: checkpoint payloads are JSON, never pickle. The previous
-pickle-based implementation was vulnerable to CWE-502 (RCE on ``--resume``
-via a hostile checkpoint, irrespective of allow-listing — pickle's
-REDUCE/BUILD opcodes are an arbitrary-callable VM by design). JSON has no
-constructor opcodes: parsing yields only dict / list / str / int / float /
-bool / None, and every object is then re-hydrated through pydantic
-``model_validate``, so a tampered payload produces at worst a
-``ValidationError`` → the step is re-run. There is deliberately NO
-``import pickle`` in this module. Payloads now live as BLOB rows in the
-SQLite state store (orchestrator.store) instead of loose ``*.json`` files,
-but the bytes on disk are the same ``TypeAdapter.dump_json()`` output and
-the same validate-on-load gate applies.
-"""
+"""Checkpoint/resume key derivation and JSON-backed storage in the SQLite state store."""
 import hashlib
 import json
 import sys
+from collections.abc import Iterable
 from pathlib import Path
 
 from pydantic import TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
-from vvaharness.models import (ContextPackage, ThreatModel, TaskManifest,
-                               Finding, DroppedFinding, FinalReport)
+from vvaharness.models import (
+    ContextPackage,
+    DroppedFinding,
+    FinalReport,
+    Finding,
+    TaskManifest,
+    ThreatModel,
+)
 from vvaharness.orchestrator import store
 
 
-# ── Per-step schema ──────────────────────────────────────────────────────────
-# Each pipeline step checkpoints exactly one shape. The TypeAdapter both
-# serialises (dump_json — pydantic-aware, handles Enum/datetime/nested
-# BaseModel) and validates on load (validate_json — every field passes its
-# pydantic validator, so a tampered value is rejected with a field path
-# rather than smuggled into the pipeline). Adding a step = add one row here.
+# TypeAdapter both serialises (dump_json) and validates on load (validate_json), rejecting a tampered value instead of smuggling it into the pipeline.
 class _S4Ckpt(TypedDict):
     findings: list[Finding]
     outcomes: dict[str, str]
+
+
+class _S5Ckpt(TypedDict):
+    findings: list[Finding]
+    pre_dropped: list[DroppedFinding]
+
+
+class _S6Ckpt(TypedDict):
+    verified: list[Finding]
+    dropped: list[DroppedFinding]
 
 
 _S7Ckpt = tuple[list[DroppedFinding],   # pre_dropped
@@ -64,31 +62,32 @@ _S7Ckpt = tuple[list[DroppedFinding],   # pre_dropped
 from vvaharness.pipeline.stages.s0_seed import SeedPackage
 
 _STEP_SCHEMA: dict[str, TypeAdapter] = {
-    # s0 is a plain @dataclass; TypeAdapter serialises it (incl. the Path field)
-    # to JSON and rebuilds it on load — same no-pickle guarantee as the rest.
+    # s0 is a plain @dataclass; TypeAdapter serialises/rebuilds it too, Path field included.
     "s0": TypeAdapter(SeedPackage),
     "s1": TypeAdapter(ContextPackage),
     "s2": TypeAdapter(ThreatModel),
     "s3": TypeAdapter(TaskManifest),
     "s4": TypeAdapter(_S4Ckpt),
+    "s5": TypeAdapter(_S5Ckpt),
+    "s6": TypeAdapter(_S6Ckpt),
     "s7": TypeAdapter(_S7Ckpt),
     "s8": TypeAdapter(FinalReport),
     "s9": TypeAdapter(str),
 }
 
-# Step 10 — the Remediation Agent checkpoints one small JSON-serialisable
-# dict per finding under a dynamic ``remediate_<index>`` step key (both the
-# standalone ``vvaharness remediate`` command and the in-pipeline
-# ``--remediate`` run use this), so it can't live in the fixed table above.
-# These steps share a permissive dict adapter; the per-finding record is inert
-# data (no nested BaseModel), so validate-on-load still rejects non-JSON /
-# oversized payloads.
+# Step 10 checkpoints one dict per finding under a dynamic remediate_<digest> key, so it can't live in the fixed table above.
 _REMEDIATE_STEP_SCHEMA: TypeAdapter = TypeAdapter(dict)
 
-# s11 validation's dynamic ``validate_<finding_id>`` steps store a ValidationResult.
-# Built lazily on first use: ``ValidationResult`` lives in ``vvaharness.validation``,
-# which already imports from this package — a module-level import here would create a
-# cycle. The adapter is cached after the first resolve.
+#: The two dynamic step families; the prefix stays in plaintext so ``_schema_for`` can sniff it after the rest is hashed.
+REMEDIATE_PREFIX = "remediate_"
+VALIDATE_PREFIX = "validate_"
+
+_DYNAMIC_PREFIXES: tuple[str, ...] = (REMEDIATE_PREFIX, VALIDATE_PREFIX)
+
+#: 96 bits of digest; names a checkpoint row, not a directory, so it only needs collision-freedom within one run's finding set.
+_STEP_DIGEST_CHARS = 24
+
+# Built lazily: ValidationResult lives in vvaharness.validation, which already imports this package, so a module-level import here would cycle.
 _VALIDATE_STEP_SCHEMA: TypeAdapter | None = None
 
 
@@ -104,31 +103,53 @@ def _validate_schema() -> TypeAdapter:
 def _schema_for(step: str) -> TypeAdapter:
     """Resolve the TypeAdapter for a checkpoint step. Fixed pipeline steps come
     from ``_STEP_SCHEMA``; the Remediation Agent's dynamic ``remediate_<N>`` steps
-    and the validator's ``validate_<id>`` steps use their dynamic adapters."""
+    and the validator's ``validate_<id>`` steps use their own adapters."""
     if step in _STEP_SCHEMA:
         return _STEP_SCHEMA[step]
-    if step.startswith("remediate_"):
+    if step.startswith(REMEDIATE_PREFIX):
         return _REMEDIATE_STEP_SCHEMA
-    if step.startswith("validate_"):
+    if step.startswith(VALIDATE_PREFIX):
         return _validate_schema()
     return _STEP_SCHEMA[step]   # unknown step → KeyError (caller bug, fail loud)
 
 
-# No legitimate checkpoint produced by this pipeline approaches this size; an
-# oversized payload is either corruption or a deliberate resource-exhaustion
-# attempt. Enforced at save time (refuse to persist) AND by a CHECK constraint
-# on checkpoints.size, so a hostile direct INSERT is also rejected.
+def step_key_for(prefix: str, *, engine_id: str, engine_version: str,
+                 case_id: str, model: str = "", backend: str = "") -> str:
+    """Build the dynamic checkpoint step key for one case under one engine, so ``--resume`` cannot republish another producer's result as this run's."""
+    if prefix not in _DYNAMIC_PREFIXES:
+        msg = (f"unknown dynamic checkpoint prefix {prefix!r}; expected one of "
+               f"{_DYNAMIC_PREFIXES} so _schema_for can still route the key")
+        raise ValueError(msg)
+    material = "\n".join((engine_id, engine_version, case_id, model, backend)).encode()
+    return prefix + hashlib.sha256(material).hexdigest()[:_STEP_DIGEST_CHARS]
+
+
+# One prune per (run_id, prefix) per process: the standalone remediate/validate commands never call reset_run, so without this their rows accumulate forever.
+_PRUNED: set[tuple[str, str]] = set()
+
+
+def prune_stale_steps(run_id: str, prefix: str, live_keys: Iterable[str]) -> list[str]:
+    """Delete this run's *prefix* rows that no live case claims, at most once per ``(run_id, prefix)`` per process. Returns the keys removed."""
+    once = (run_id, prefix)
+    if once in _PRUNED:
+        return []
+    _PRUNED.add(once)
+    removed = store.delete_steps(run_id, prefix, set(live_keys))
+    if removed:
+        print(f"  [ckpt] pruned {len(removed)} stale {prefix}* checkpoint row(s) for "
+              f"{run_id[:12]}… — written by an earlier engine or finding set",
+              file=sys.stderr)
+    return removed
+
+
+# Oversized payload is corruption or a resource-exhaustion attempt; enforced here AND by a CHECK constraint on checkpoints.size so a direct INSERT can't bypass it.
 _CKPT_MAX_BYTES = 100 * 1024 * 1024
 
 
 def save_ckpt(ckpt_dir: Path, run_id: str, step: str, obj) -> None:
-    """Persist ``obj`` for ``(run_id, step)`` to the SQLite state store.
-
-    ``ckpt_dir`` is retained for call-site compatibility (scan.py passes it
-    at every stage) and ignored — the DB path comes from
-    ``$VVAHARNESS_STATE_DIR`` via :func:`store.db_path`."""
+    """Persist ``obj`` for ``(run_id, step)`` to the SQLite state store; ``ckpt_dir`` is kept only for call-site compatibility."""
     del ckpt_dir
-    blob = _schema_for(step).dump_json(obj)
+    blob = _schema_for(step).dump_json(obj)  # JSON, never pickle — avoids CWE-502 RCE on a hostile checkpoint
     if len(blob) > _CKPT_MAX_BYTES:
         print(f"  [ckpt] WARN: {step} payload {len(blob)} bytes exceeds "
               f"{_CKPT_MAX_BYTES}; not persisted", file=sys.stderr)
@@ -136,9 +157,7 @@ def save_ckpt(ckpt_dir: Path, run_id: str, step: str, obj) -> None:
     con = store.connect()
     try:
         with con:   # one transaction == atomic; replaces .tmp + os.replace()
-            # Ensure a parent runs row exists so the FK + ON DELETE CASCADE
-            # hold even when scan.py's register_run() was skipped (tests,
-            # ad-hoc callers).
+            # Ensure a parent runs row exists even when register_run() was skipped (tests, ad-hoc callers), so the FK + ON DELETE CASCADE hold.
             con.execute("INSERT OR IGNORE INTO runs(run_id, repo_root) "
                         "VALUES (?, '')", (run_id,))
             con.execute("UPDATE runs SET updated_at = datetime('now') "
@@ -154,11 +173,7 @@ def save_ckpt(ckpt_dir: Path, run_id: str, step: str, obj) -> None:
 
 
 def load_ckpt(ckpt_dir: Path, run_id: str, step: str):
-    """Return the rehydrated checkpoint for ``(run_id, step)`` or ``None``.
-
-    ``None`` means: not present, schema-invalid, oversized, or otherwise
-    untrusted — in every case the caller re-runs the step. ``ckpt_dir`` is
-    ignored (kept for call-site compatibility)."""
+    """Return the rehydrated checkpoint for ``(run_id, step)``, or ``None`` if absent, oversized, or schema-invalid — the caller re-runs the step."""
     del ckpt_dir
     con = store.connect()
     try:
@@ -182,25 +197,16 @@ def load_ckpt(ckpt_dir: Path, run_id: str, step: str):
     try:
         obj = _schema_for(step).validate_json(payload)
     except (ValidationError, ValueError) as e:
-        # Both branches degrade the same safe way — re-run the step instead of
-        # crashing or trusting a bad payload — but the diagnostics differ, and
-        # the only distinction the bytes actually support is "is this valid
-        # JSON at all?". Payloads carry no schema-version field and no
-        # signature, so a version bump cannot be told apart from a value-level
-        # tamper once the JSON parses; claiming otherwise would be fiction.
+        # Both branches re-run the step; only distinction the bytes support is "is this valid JSON at all?".
         try:
             json.loads(payload)
         except (ValueError, TypeError):
-            # Not even well-formed JSON: truncated, corrupt, or a substituted
-            # non-checkpoint blob — i.e. genuinely unreadable and untrusted.
+            # Not even well-formed JSON: truncated, corrupt, or a substituted non-checkpoint blob.
             print(f"  [ckpt] WARN: {step} unreadable — payload is not valid "
                   f"JSON (corrupt or untrusted) ({e}); ignoring and "
                   f"re-running", file=sys.stderr)
         else:
-            # Well-formed JSON that fails the pydantic schema: almost always a
-            # checkpoint written by a different tool version whose model
-            # fields moved/renamed (a value-level tamper is indistinguishable
-            # here and equally inert). Not a tampering signal on its own.
+            # Well-formed JSON failing the pydantic schema is usually a checkpoint from a different tool version, not a tampering signal.
             print(f"  [ckpt] WARN: {step} schema mismatch — likely written by "
                   f"an incompatible tool version ({e}); discarding and "
                   f"re-running", file=sys.stderr)
@@ -210,23 +216,13 @@ def load_ckpt(ckpt_dir: Path, run_id: str, step: str):
 
 
 def run_id_for(repo: str | Path) -> str:
-    """Stable, non-reversible run id per repo path. SHA-256 so the on-disk
-    checkpoint filename leaks nothing about the host's directory layout and
-    cannot be trivially predicted by a hostile target repo. Accepts ``str``
-    or ``Path`` — callers pass ``ContextPackage.repo_root`` (str) as well as
-    the orchestrator's ``Path`` repo handle."""
+    """Stable, non-reversible SHA-256 run id per repo path, so the checkpoint filename leaks nothing about the host's directory layout."""
     return hashlib.sha256(str(Path(repo).resolve()).encode()).hexdigest()[:32]
 
 
-# ── gc ──────────────────────────────────────────────────────────────────────
 def prune_checkpoints(*, keep_runs: int = 100, max_age_days: int = 5,
                       dry_run: bool = False) -> dict:
-    """Delete ``runs`` rows (and their checkpoints, via ON DELETE CASCADE)
-    older than ``max_age_days`` OR beyond the ``keep_runs`` most-recent by
-    ``updated_at``. ``dry_run`` reports without touching the DB. Only the
-    state store under ``$VVAHARNESS_STATE_DIR`` is touched — reports under
-    ``<repo>/security-scan/`` are never affected. Returns
-    ``{'root', 'kept', 'deleted': [run_id, …]}``."""
+    """Delete ``runs`` rows (and their checkpoints, via ON DELETE CASCADE) older than ``max_age_days`` or beyond the ``keep_runs`` most-recent; ``dry_run`` reports without touching the DB."""
     con = store.connect()
     try:
         total = con.execute("SELECT COUNT(*) FROM runs").fetchone()[0]
@@ -243,9 +239,7 @@ def prune_checkpoints(*, keep_runs: int = 100, max_age_days: int = 5,
             with con:
                 con.executemany("DELETE FROM runs WHERE run_id = ?",
                                 [(v,) for v in victims])
-            # Reclaim freed pages from the main DB file, then truncate the
-            # -wal file back to zero — without the second step the WAL can
-            # sit at the high-water-mark of the largest deleted blob.
+            # Truncate the -wal file too, or it can sit at the high-water-mark of the largest deleted blob.
             con.execute("PRAGMA incremental_vacuum")
             con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     finally:

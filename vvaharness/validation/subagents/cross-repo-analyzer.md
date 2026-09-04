@@ -52,11 +52,13 @@ Multi-repo fixes fail at the boundaries. Find where the repos disagree.
 
 Evaluate these 4 criteria. You evaluate root_cause and instance_coverage from a cross-repo perspective. The other 2 criteria are outside your scope -- return "skip" for them.
 
-Use the deterministic fact tools when they help ground your reasoning across repos:
+Use deterministic fact tools when they are present in your granted toolset:
 - **DiffTouched** / **ChangedLines** to anchor claims to what diff.patch actually changed.
 - **DiffImpactMap** to see whether trust-boundary files are touched.
-- **PatternScan("secret_exposure")** / **PatternScan("insecure_value")** to verify claims about creds or insecure config values.
+- **PatternScan("secret_exposure")** / **PatternScan("insecure_value")** to verify claims about creds or insecure config values. Its results contain safe location metadata plus a final count/limits/truncation summary, never candidate text.
 - **TestInventory** to judge whether negative/adversarial regression tests exist.
+
+When a fact tool is unavailable, use `Read`, `Grep`, and `Glob` instead and do not claim that the fact tool ran. For secret-exposure findings, follow the secret-evidence procedure in the validation rules and never reconstruct or report a plaintext candidate.
 
 Do NOT compute a score, a verdict, or synthesize other personas. Emit only your own per-gate qualitative judgment.
 

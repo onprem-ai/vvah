@@ -62,4 +62,24 @@ deny_paths: []
 # changed-file set, not the finding location. A post-gate hit reverts the
 # offending file on disk and downgrades the verdict to guidance.
 # ----------------------------------------------------------------------------
-forbid_patch_paths: []
+forbid_patch_paths:
+  # Repository automation and version-control metadata execute with privileges
+  # outside the scanned application. Keep autonomous fixes in ordinary source.
+  - "**/.git"
+  - "**/.git/**"
+  - "**/.github/**"
+  - "**/.gitlab/**"
+  - "**/.gitlab-ci.*"
+  - "**/.circleci/**"
+  - "**/.buildkite/**"
+  - "**/Jenkinsfile*"
+  - "**/azure-pipelines*.yml"
+  - "**/azure-pipelines*.yaml"
+  - "**/bitbucket-pipelines.yml"
+  - "**/bitbucket-pipelines.yaml"
+  - "**/cloudbuild.yml"
+  - "**/cloudbuild.yaml"
+  - "**/buildspec.yml"
+  - "**/buildspec.yaml"
+  - "**/.githooks/**"
+  - "**/.husky/**"

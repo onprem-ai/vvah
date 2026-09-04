@@ -39,15 +39,14 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from vvaharness import __version__ as _PKG_VERSION
+from vvaharness.report.cvss import score as _cvss31_score
+from vvaharness.report.cwe import cwe_for, cwe_label, cwe_name
 from vvaharness.report.redact import redact_tree
-from vvaharness.report.cwe import cwe_name, cwe_label, cwe_for
 
 csv.field_size_limit(2**31 - 1)
 
-# ---------------------------------------------------------------------------
 # Line regexes for parsing the findings markdown (finding header, location
 # line, CWE/CVSS lines, etc.).
-# ---------------------------------------------------------------------------
 FINDING_HDR = re.compile(
     r"^[#\s\d.]*\[(CRITICAL|HIGH|MEDIUM|LOW|INFO)]\s+(.+)$"
 )
@@ -91,10 +90,8 @@ DROPPED_BOUNDARY = re.compile(
     r"^#{0,3}\s*(?:Dropped Findings|Exploit Chains|Appendix)\b", re.IGNORECASE
 )
 
-# ---------------------------------------------------------------------------
 # Temporal preset for AI-SAST findings: Exploit-code-maturity = Proof-of-Concept,
 # Remediation-Level = Official-fix, Report-Confidence = Confirmed.
-# ---------------------------------------------------------------------------
 SAST_E, SAST_RL, SAST_RC = "P", "O", "C"
 
 OFFENSIVE_LABELS = {
@@ -149,9 +146,7 @@ KW_NO_AUTH = (
 )
 
 
-# ---------------------------------------------------------------------------
 # CMDB
-# ---------------------------------------------------------------------------
 @dataclass
 class AppInfo:
     id: str = ""
@@ -345,9 +340,7 @@ def lookup_app(app_id: str, cmdb: dict[str, AppInfo],
     )
 
 
-# ---------------------------------------------------------------------------
 # CVSS 3.1 base + environmental
-# ---------------------------------------------------------------------------
 def _cia(v: str) -> float:
     return {"H": 0.56, "L": 0.22, "N": 0.0}.get(v, -1.0)
 
@@ -385,31 +378,9 @@ def parse_vector(vector: str) -> dict[str, str]:
 
 
 def cvss31_base_score(vector: Optional[str]) -> float:
-    if not vector:
-        return -1.0
-    m = parse_vector(vector)
-    av, ac, pr, ui = m.get("AV"), m.get("AC"), m.get("PR"), m.get("UI")
-    s, c, i, a = m.get("S"), m.get("C"), m.get("I"), m.get("A")
-    if None in (av, ac, pr, ui, s, c, i, a):
-        return -1.0
-    av_v = {"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.2}.get(av, -1.0)
-    ac_v = {"L": 0.77, "H": 0.44}.get(ac, -1.0)
-    scope_changed = s == "C"
-    pr_v = {"N": 0.85,
-            "L": 0.68 if scope_changed else 0.62,
-            "H": 0.50 if scope_changed else 0.27}.get(pr, -1.0)
-    ui_v = {"N": 0.85, "R": 0.62}.get(ui, -1.0)
-    c_v, i_v, a_v = _cia(c), _cia(i), _cia(a)
-    if min(av_v, ac_v, pr_v, ui_v, c_v, i_v, a_v) < 0:
-        return -1.0
-    iss = 1 - (1 - c_v) * (1 - i_v) * (1 - a_v)
-    impact = (7.52 * (iss - 0.029) - 3.25 * math.pow(iss - 0.02, 15)
-              if scope_changed else 6.42 * iss)
-    if impact <= 0:
-        return 0.0
-    exploit = 8.22 * av_v * ac_v * pr_v * ui_v
-    raw = 1.08 * (impact + exploit) if scope_changed else impact + exploit
-    return round_up1(min(raw, 10.0))
+    """Return the canonical CVSS 3.1 base score, or this module's -1 sentinel."""
+    score = _cvss31_score(vector)
+    return score if score is not None else -1.0
 
 
 @dataclass
@@ -460,6 +431,7 @@ def vsvs_score(base_vector: Optional[str], app: Optional[AppInfo]) -> Optional[V
     e_v = _temporal_e(SAST_E)
     rl_v = _temporal_rl(SAST_RL)
     rc_v = _temporal_rc(SAST_RC)
+    # CVSS 3.1 environmental scoring caps MISS at 0.915 before modified impact.
     miss = min(1 - (1 - cr_v * c_v) * (1 - ir_v * i_v) * (1 - ar_v * a_v), 0.915)
     m_impact = (7.52 * (miss - 0.029) - 3.25 * math.pow(miss * 0.9731 - 0.02, 13)
                 if scope_changed else 6.42 * miss)
@@ -472,9 +444,7 @@ def vsvs_score(base_vector: Optional[str], app: Optional[AppInfo]) -> Optional[V
     return VsvsResult(_env_vector(base_vector, mav, app), env, qualitative(env))
 
 
-# ---------------------------------------------------------------------------
 # OffensivePriority
-# ---------------------------------------------------------------------------
 def _contains_any(haystack: str, needles) -> bool:
     return any(n in haystack for n in needles)
 
@@ -498,8 +468,8 @@ class Finding:
     confidence: float = -1.0
     votes: int = 0
     # Additional call sites collapsed into this canonical by s7_dedup.
-    # Emitted as SARIF `relatedLocations` and rendered in markdown as an "Also at:" list. 
-    
+    # Emitted as SARIF `relatedLocations` and rendered in markdown as an "Also at:" list.
+
     also_at: list[tuple[str, int, int]] = field(default_factory=list)
 
 
@@ -582,9 +552,7 @@ def compute_offensive_priority(f: Finding, app: Optional[AppInfo]) -> None:
         f.title, f.category, f.description, f.cvss, app)
 
 
-# ---------------------------------------------------------------------------
 # MD annotation (idempotent)
-# ---------------------------------------------------------------------------
 def annotate_md_cvss_vsvs(md_path: str, app: Optional[AppInfo]) -> bool:
     with open(md_path, encoding="utf-8") as fh:
         lines = fh.read().splitlines()
@@ -702,9 +670,7 @@ def annotate_md_offensive(md_path: str, findings: list[Finding]) -> bool:
     return changed
 
 
-# ---------------------------------------------------------------------------
 # MD parse -> Findings
-# ---------------------------------------------------------------------------
 def parse_findings(md_path: str, app: Optional[AppInfo]) -> list[Finding]:
     with open(md_path, encoding="utf-8") as fh:
         lines = fh.read().splitlines()
@@ -809,9 +775,7 @@ def parse_findings(md_path: str, app: Optional[AppInfo]) -> list[Finding]:
     return findings
 
 
-# ---------------------------------------------------------------------------
 # SARIF
-# ---------------------------------------------------------------------------
 # Stable identity for the CWE taxonomy component so result `taxa[].toolComponent`
 # references resolve against `tool.driver.supportedTaxonomies`. Fixed literal
 # (not derived) — it must stay constant across runs for consumers to correlate.
@@ -921,6 +885,8 @@ def generate_sarif(md_path: str, findings: list[Finding],
             props["offensivePriority"] = f.offensive_priority
             props["offensivePriorityLabel"] = OFFENSIVE_LABELS.get(f.offensive_priority, "")
             props["offensivePriorityReason"] = f.offensive_reason
+        # SARIF results carry no verification output: the verifier's verdict has
+        # no key or property here. It lives in the Markdown report instead.
         if f.confidence >= 0:
             props["confidence"] = round(f.confidence, 2)
             if f.votes:
@@ -994,9 +960,17 @@ def generate_sarif(md_path: str, findings: list[Finding],
     if scan_health is not None:
         notifications = []
         for stg, n in sorted((scan_health.get("errors_by_stage") or {}).items()):
+            # "Non-fatal", not "unrecovered": these counts are the caller's
+            # metrics.errors_by_stage (errlog.counts_by_stage() at its
+            # include_recovered=True default), so they include transients the
+            # pipeline already recovered from — the console's "unrecovered"
+            # wording names the include_recovered=False subset and would
+            # misdescribe this population. This string must agree with the
+            # report's Scan Health line (models/_scan.py) since both render
+            # the same counts.
             notifications.append({
                 "level": "warning",
-                "message": {"text": f"{stg}: {n} recoverable error(s) logged"},
+                "message": {"text": f"{stg}: {n} non-fatal error(s) logged"},
             })
         cf = int(scan_health.get("chunks_failed", 0) or 0)
         if cf:
@@ -1030,9 +1004,7 @@ def generate_sarif(md_path: str, findings: list[Finding],
         fh.write("\n")
 
 
-# ---------------------------------------------------------------------------
 # Programmatic entrypoint (called from orchestrator.scan_repo)
-# ---------------------------------------------------------------------------
 # Single CMDB export (app data). The pipeline supplies the path via
 # config.yaml -> inject.cmdb_file; this constant is only the default location
 # for the standalone `python -m vvaharness.report.enrich` CLI.
@@ -1095,9 +1067,7 @@ def enrich(md_path: str, app_id: Optional[str],
     return findings, app
 
 
-# ---------------------------------------------------------------------------
 # CLI
-# ---------------------------------------------------------------------------
 def main() -> int:
     ap = argparse.ArgumentParser(
         description="Enrich findings MD with CVSS base score, VulContextSeverity, "

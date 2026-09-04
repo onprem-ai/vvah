@@ -12,99 +12,140 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""A malformed remediate_report.json must be skipped (named), not abort the run.
+"""A malformed finding_case.json must be skipped (named), not abort the run.
 
 Regression for the validator crashing with a bare json.JSONDecodeError that did
-not identify which security-remediation/*/remediate_report.json was corrupt.
+not identify which security-remediation/*/finding_case.json was corrupt.
 """
-import json
 from pathlib import Path
 
 import pytest
 
-from vvaharness.validation.ingest.dto_loader import select_reports
+from vvaharness.models import (
+    Decision,
+    Disposition,
+    Finding,
+    FindingCase,
+    Remediation,
+    RemediationKind,
+    Verdict,
+)
+from vvaharness.validation.ingest.case_loader import select_cases
 from vvaharness.validation.ingest.errors import IngestError
-from vvaharness.validation.models import RemediationReport
 
 
-def _report(fid: str, status: str) -> str:
-    return json.dumps({
-        "finding_id": fid, "status": status,
-        "finding": {"title": "t", "cvss_score": "5.0"}, "patch": {},
-    })
+def _finding(case_id: str, cvss: float = 5.0) -> Finding:
+    return Finding(
+        title="t", file="app/x.py", line_start=3, vuln_class="injection",
+        severity="high", case_id=case_id, cvss_score=cvss,
+    )
 
 
-def _write(dir_: Path, name: str, text: str) -> Path:
+def _remediated(case_id: str, cvss: float = 5.0) -> FindingCase:
+    """One applied-edits attempt, unjudged -> derived state REMEDIATED."""
+    return FindingCase(case_id=case_id, finding=_finding(case_id, cvss)).with_attempt(
+        Remediation(
+            kind=RemediationKind.EDITS_APPLIED, summary="s",
+            files_touched=("app/x.py",), diff="--- a\n+++ b\n",
+        )
+    )
+
+
+def _judged(case_id: str, decision: Decision) -> FindingCase:
+    """A remediated case whose latest attempt carries *decision*."""
+    return _remediated(case_id).with_verdict(Verdict(decision=decision, rationale="r"))
+
+
+def _declined(case_id: str) -> FindingCase:
+    """A case the engine declined outright -> derived state DECLINED, not validatable."""
+    return FindingCase(case_id=case_id, finding=_finding(case_id)).with_attempt(
+        Remediation(
+            kind=RemediationKind.NO_ACTION, summary="s",
+            disposition=Disposition.FALSE_POSITIVE,
+        )
+    )
+
+
+def _write(dir_: Path, name: str, case: FindingCase) -> Path:
     sub = dir_ / "security-remediation" / name
     sub.mkdir(parents=True)
-    path = sub / "remediate_report.json"
+    path = sub / "finding_case.json"
+    case.write(path)
+    return path
+
+
+def _write_text(dir_: Path, name: str, text: str) -> Path:
+    sub = dir_ / "security-remediation" / name
+    sub.mkdir(parents=True)
+    path = sub / "finding_case.json"
     path.write_text(text, encoding="utf-8")
     return path
 
 
-def _good(fid: str) -> str:
-    return json.dumps({
-        "finding_id": fid, "status": "awaiting_validation",
-        "finding": {"title": "t", "cvss_score": "7.5"}, "patch": {},
-    })
-
-
 # "Expecting ',' delimiter" — the exact field-level failure mode reported.
-_MALFORMED = '{\n  "finding_id": "bad-1"\n  "status": "awaiting_validation"\n}'
+_MALFORMED = '{\n  "case_id": "bad-1"\n  "finding": {}\n}'
 
 
-def test_malformed_report_is_skipped_not_fatal(tmp_path, capsys) -> None:
-    _write(tmp_path, "01_good", _good("good-1"))
-    _write(tmp_path, "02_bad", _MALFORMED)
+def test_malformed_case_is_skipped_not_fatal(tmp_path: Path, capsys) -> None:
+    _write(tmp_path, "01_good", _remediated("good-1", cvss=7.5))
+    _write_text(tmp_path, "02_bad", _MALFORMED)
 
-    reports = select_reports(tmp_path, None, None)
+    cases = select_cases(tmp_path, None, None)
 
-    assert [r.finding_id for r in reports] == ["good-1"]          # good one survives
+    assert [c.case_id for c in cases] == ["good-1"]          # good one survives
     warning = capsys.readouterr().err
-    assert "skipping finding '02_bad'" in warning                 # names the finding
+    assert "skipping finding '02_bad'" in warning            # names the finding
+    assert "unreadable finding case" in warning
 
 
-def test_from_file_error_names_the_path(tmp_path) -> None:
-    path = _write(tmp_path, "02_bad", _MALFORMED)
-    with pytest.raises(ValueError, match="malformed JSON in remediation report"):
-        RemediationReport.from_file(path)
+def test_schema_invalid_case_is_skipped_not_fatal(tmp_path: Path, capsys) -> None:
+    """Valid JSON that is not a FindingCase is skipped the same way, not raised."""
+    _write(tmp_path, "01_good", _remediated("good-1"))
+    _write_text(tmp_path, "02_bad", '{"case_id": "bad-1"}')  # no `finding` -> ValidationError
+
+    assert [c.case_id for c in select_cases(tmp_path, None, None)] == ["good-1"]
+    assert "skipping finding '02_bad'" in capsys.readouterr().err
 
 
-def test_null_cvss_fields_coerced_not_rejected() -> None:
-    # Remediation may emit cvss_* as JSON null; that must parse (coerced to ""),
-    # not raise a pydantic ValidationError that aborts the whole load.
-    report = RemediationReport.model_validate({
-        "finding_id": "n-1", "status": "awaiting_validation",
-        "finding": {"title": "t", "cvss_vector": None,
-                    "cvss_score": None, "cvss_rating": None},
+def test_read_error_names_the_path(tmp_path: Path) -> None:
+    path = _write_text(tmp_path, "02_bad", _MALFORMED)
+    with pytest.raises(ValueError, match="malformed JSON in finding case"):
+        FindingCase.read(path)
+
+
+def test_null_cvss_fields_survive_as_none() -> None:
+    # Remediation may emit cvss_* as JSON null; that must parse (staying None, which means
+    # "not computed"), not raise a pydantic ValidationError that aborts the whole load.
+    finding = Finding.model_validate({
+        "title": "t", "file": "app/x.py", "line_start": 3, "vuln_class": "injection",
+        "cvss_vector": None, "cvss_score": None, "cvss_rating": None,
     })
-    assert report.finding.cvss_vector == ""
-    assert report.finding.cvss_score == ""
-    assert report.finding.cvss_rating == ""
+    assert finding.cvss_vector is None
+    assert finding.cvss_score is None
+    assert finding.cvss_rating is None
 
 
-# ---------------------------------------------------------------------------
-# Dual-status: both awaiting_validation and needs_review are validatable
-# ---------------------------------------------------------------------------
+# Derived state, not a stored status: REMEDIATED and FAILED both re-drive validation
 
 
-def test_needs_review_and_awaiting_both_selected(tmp_path) -> None:
-    _write(tmp_path, "01_await", _report("AW-1", "awaiting_validation"))
-    _write(tmp_path, "02_review", _report("NR-1", "needs_review"))
-    _write(tmp_path, "03_proposed", _report("PR-1", "proposed"))  # not validatable
+@pytest.mark.parametrize("decision", [Decision.NOT_FIXED, Decision.PARTIALLY_FIXED])
+def test_remediated_and_failed_both_selected(tmp_path: Path, decision: Decision) -> None:
+    _write(tmp_path, "01_remediated", _remediated("RM-1"))
+    _write(tmp_path, "02_failed", _judged("FL-1", decision))
+    _write(tmp_path, "03_declined", _declined("DC-1"))          # not validatable
 
-    ids = {r.finding_id for r in select_reports(tmp_path, None, None)}
+    ids = {c.case_id for c in select_cases(tmp_path, None, None)}
 
-    assert ids == {"AW-1", "NR-1"}        # needs_review now included; proposed excluded
-
-
-def test_finding_with_non_validatable_status_reports_clearly(tmp_path) -> None:
-    _write(tmp_path, "03_proposed", _report("PR-1", "proposed"))
-    with pytest.raises(IngestError, match="no validatable status.*PR-1.*proposed"):
-        select_reports(tmp_path, ["PR-1"], None)
+    assert ids == {"RM-1", "FL-1"}   # failed re-drives; declined is closed
 
 
-def test_needs_review_finding_selectable_by_id(tmp_path) -> None:
-    _write(tmp_path, "02_review", _report("NR-1", "needs_review"))
-    sel = select_reports(tmp_path, ["NR-1"], None)
-    assert [r.finding_id for r in sel] == ["NR-1"]
+def test_finding_in_non_validatable_state_reports_clearly(tmp_path: Path) -> None:
+    _write(tmp_path, "01_validated", _judged("V-1", Decision.FIXED))
+    with pytest.raises(IngestError, match=r"not in a validatable state.*V-1 \(state 'validated'\)"):
+        select_cases(tmp_path, ["V-1"], None)
+
+
+def test_failed_finding_selectable_by_id(tmp_path: Path) -> None:
+    _write(tmp_path, "01_failed", _judged("FL-1", Decision.NOT_FIXED))
+    sel = select_cases(tmp_path, ["FL-1"], None)
+    assert [c.case_id for c in sel] == ["FL-1"]

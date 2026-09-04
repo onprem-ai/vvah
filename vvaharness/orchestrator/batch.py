@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from __future__ import annotations
+
 """orchestrator.batch — see package docstring."""
 import csv
 import fnmatch
@@ -25,14 +26,22 @@ import sys
 import time
 import traceback
 from pathlib import Path
-from vvaharness.backends import claude_cli as cli
-from vvaharness.util.tokens import TOKENS
-from vvaharness.util import errlog as _errlog
-from vvaharness.orchestrator.cleanup import (_rmtree_rw, _preserve_set,
-    _purge_clone)
-from vvaharness.orchestrator.cmdb import _load_app_profile
-from vvaharness.orchestrator.scan import scan_repo
 
+from vvaharness.backends.harness.models import AuthenticationError, ProxyError
+from vvaharness.backends.llm import cli
+# The single audited Markdown neutraliser — a hardening fix there must never leave this path behind.
+from vvaharness.models import _md_cell
+from vvaharness.orchestrator import store as _store
+from vvaharness.orchestrator.case_rollup import EXIT_NOT_REMEDIATED
+from vvaharness.orchestrator.cleanup import _preserve_set, _purge_clone, _rmtree_rw
+from vvaharness.orchestrator.cmdb import _load_app_profile
+from vvaharness.orchestrator.scan import ScanOutcome, scan_repo
+from vvaharness.util import errlog as _errlog
+from vvaharness.util.counters import COUNTERS
+from vvaharness.util.response_quality import reset_counters as _reset_quality_counters
+from vvaharness.util.stage_telemetry import STAGES
+from vvaharness.util.tokens import TOKENS
+from vvaharness.util.warn_once import reset_warn_once_registries as _reset_warn_once
 
 
 def _module_name_from(ref: str) -> str:
@@ -46,10 +55,7 @@ def _is_remote(ref: str) -> bool:
     return ref.startswith(("http://", "https://", "git@", "ssh://")) or ref.endswith(".git")
 
 
-# Strip `scheme://user:token@host` userinfo down to `scheme://***@host` so an
-# inline credential carried in a repo URL never reaches stderr, the error
-# string, or the on-disk batch summary. Token-in-URL is HTTP Basic auth, so the
-# whole userinfo segment (everything between "://" and the first "@") is masked.
+# Strip `scheme://user:token@host` userinfo down to `scheme://***@host` so an inline credential in a repo URL never reaches stderr, an error string, or the batch summary.
 _URL_USERINFO_RX = re.compile(r"(\w[\w+.\-]*://)[^/@\s]+@")
 
 
@@ -59,45 +65,18 @@ def _scrub_url_secrets(s: str) -> str:
     return _URL_USERINFO_RX.sub(r"\1***@", s)
 
 
-def _md_cell(text) -> str:
-    """Neutralise Markdown-breaking chars in an untrusted value before it is
-    interpolated into the batch summary (table cells AND headings/list items).
-
-    Operator-supplied app_id / repo_name (and exception text) flow into the
-    summary; a raw ``|`` forges/shifts cells, a newline forges rows or
-    terminates a table/heading to append attacker-chosen Markdown. A backslash is
-    escaped before ``|`` so a supplied backslash cannot consume the escape added
-    for the delimiter. Mirrors the audited escaper in
-    vvaharness/remediation_agent/report_augment/mdsafe.py."""
-    if text is None:
-        return ""
-    return (str(text).replace("\r", " ").replace("\n", " ")
-            .replace("\\", "\\\\").replace("|", "\\|").strip())
-
-
 def _stash_url_for(repo_name: str, base: str) -> str:
     """RepoName is the full repo slug — '{base}/{repo_name}.git'."""
     return f"{base.rstrip('/')}/{repo_name}.git"
 
 
-# ── Stage-binding markers ────────────────────────────────────────────────────
-# A staged repo at workspace/<app>/<slug> is bound to the repo it was created
-# from via a marker kept OUTSIDE the (shared, possibly stale- or attacker-
-# writable) workspace — in the operator-private state dir. On reuse we require a
-# marker whose ref-hash matches the requested repo; otherwise the dir is
-# re-staged. This stops silent reuse of a stale/wrong-repo checkout and a
-# slug-collision dir, and defeats a *pre-seeded* workspace dir: a writer who
-# controls only the workspace cannot forge a marker in the state dir they don't
-# control. It is NOT a guarantee against an attacker who also controls the state
-# dir / host — for that, use a fresh per-run --workspace only you can write.
+# A staged repo is bound to the repo it was created from via a marker kept in the operator-private state dir, so a writer who controls only the (shared) workspace cannot forge reuse of a stale/foreign/pre-seeded dir.
 def _state_root() -> Path:
-    return Path(os.environ.get("VVAHARNESS_STATE_DIR")
-                or (Path.home() / ".vvaharness" / "state"))
+    return _store.state_root()
 
 
 def _ref_id(ref: str) -> str:
-    """Stable, token-free id for a repo ref — the original csv URL / local path
-    (NOT the token-bearing clone URL)."""
+    """Stable, token-free id for a repo ref — the original csv URL / local path, not the token-bearing clone URL."""
     return hashlib.sha256(str(ref).encode("utf-8")).hexdigest()[:32]
 
 
@@ -107,12 +86,13 @@ def _stage_marker_path(dest: Path) -> Path:
 
 
 def _write_stage_marker(dest: Path, ref: str, kind: str) -> None:
-    """Record that `dest` was staged from `ref`. Best-effort: a marker-write
-    failure must not abort staging (the marker is a reuse-safety aid, not
-    load-bearing for the scan itself) — it just means the next run re-stages."""
+    """Record that `dest` was staged from `ref`. Best-effort — a marker-write failure just means the next run re-stages."""
     mp = _stage_marker_path(dest)
     try:
-        mp.parent.mkdir(parents=True, exist_ok=True)
+        # Through store, so this integrity control is not the one directory under
+        # the state root created at the umask default: a marker a foreign writer can
+        # read is a marker they can learn to forge around.
+        _store.ensure_state_dir("stage-markers")
         mp.write_text(json.dumps({"v": 1, "kind": kind, "ref_id": _ref_id(ref)}),
                       encoding="utf-8")
     except OSError as e:
@@ -121,9 +101,7 @@ def _write_stage_marker(dest: Path, ref: str, kind: str) -> None:
 
 
 def _stage_dir_bound(dest: Path, ref: str) -> bool:
-    """True iff `dest` carries a state-dir marker proving it was staged from
-    `ref` by a prior run. Missing / mismatched / corrupt marker → not bound →
-    the caller must re-stage."""
+    """True iff `dest` carries a state-dir marker proving it was staged from `ref` by a prior run; missing/mismatched/corrupt means the caller must re-stage."""
     try:
         data = json.loads(_stage_marker_path(dest).read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -132,12 +110,7 @@ def _stage_dir_bound(dest: Path, ref: str) -> bool:
 
 
 def _assign_slugs(repos: list[dict]) -> list[str]:
-    """Map each repo in an app group to a UNIQUE staging slug. Two repo names
-    with the same tail (e.g. ``org-a/service`` and ``org-b/service`` both →
-    ``service``) would otherwise collide at ``app_dir/<slug>``: the second
-    silently reuses the first's dir and is never scanned. The first keeps the
-    clean tail; each later collider is disambiguated with a short, stable hash
-    of its full repo_name so every repo gets its own directory."""
+    """Map each repo in an app group to a UNIQUE staging slug, so two repo names with the same tail don't collide and silently reuse one dir."""
     slugs: list[str] = []
     used: set[str] = set()
     for r in repos:
@@ -152,20 +125,13 @@ def _assign_slugs(repos: list[dict]) -> list[str]:
     return slugs
 
 
-# A batch manifest is a tiny control file — a few hundred bytes per repo row.
-# These caps bound the decode/parse so an oversized or pathological manifest
-# fails fast with a clear error instead of OOM-killing the batch runner (the
-# parsers must NOT pull an unbounded file fully into memory). The manifest is
-# operator/scheduler-supplied in this single-tenant CLI, so this guards an
-# accidental/runaway file — availability self-DoS — not a hostile party. The
-# caps are deliberately generous: ~orders of magnitude above any real batch.
+# Bounds the decode/parse so an oversized or pathological manifest fails fast instead of OOM-killing the batch runner; caps are deliberately generous.
 _MANIFEST_MAX_BYTES = 64 * 1024 * 1024      # 64 MiB on disk
 _MANIFEST_MAX_ROWS = 200_000                # data rows / physical lines
 
 
 def _check_manifest_size(list_file: Path) -> None:
-    """Reject a manifest larger than the byte cap BEFORE it is decoded into
-    memory. Raises ValueError (caught by run_batch -> exit 2)."""
+    """Reject a manifest larger than the byte cap before it is decoded into memory; raises ValueError (caught by run_batch -> exit 2)."""
     try:
         size = list_file.stat().st_size
     except OSError as e:
@@ -178,19 +144,9 @@ def _check_manifest_size(list_file: Path) -> None:
 
 
 def _parse_repo_csv(list_file: Path, git_base_url: str | None) -> list[dict]:
-    """
-    Parse a .csv batch sheet. Accepted column layouts (header row required,
-    case-insensitive):
-
-        AppID , RepoName               → path derived from batch.git_base_url
-        AppID , RepoName , Path        → path is git URL or local dir (as .txt)
-
-    Header aliases: AppID/application_id, RepoName/repository_name, Path/url.
-    """
+    """Parse a .csv batch sheet with an AppID/RepoName[/Path] header (case-insensitive aliases accepted)."""
     _check_manifest_size(list_file)
-    # Stream the reader rather than list(csv.reader(fh)): a manifest must never
-    # be fully materialized into memory before validation. The file stays open
-    # for the parse loop; rows are consumed lazily under a hard row cap.
+    # Stream the reader rather than list(csv.reader(fh)) so a manifest is never fully materialized into memory before validation.
     with open(list_file, newline="", encoding="utf-8-sig") as fh:
         rows = csv.reader(fh)
         try:
@@ -235,9 +191,7 @@ def _parse_repo_csv(list_file: Path, git_base_url: str | None) -> list[dict]:
                 errors.append(f"row {lineno}: AppID and RepoName are both required")
                 continue
             if not ref:
-                # A blank Path cell can only be resolved when git_base_url is set;
-                # otherwise this is a validation error caught up-front (per
-                # docs/repos-csv.md), NOT an opaque AttributeError mid-derive.
+                # A blank Path cell can only be resolved when git_base_url is set; otherwise this is a validation error caught up-front, not an opaque AttributeError mid-derive.
                 if not git_base_url:
                     errors.append(
                         f"row {lineno}: Path is blank and batch.git_base_url is "
@@ -245,8 +199,7 @@ def _parse_repo_csv(list_file: Path, git_base_url: str | None) -> list[dict]:
                     continue
                 ref = _stash_url_for(repo_name, git_base_url)
             if ref.lstrip().startswith("-"):
-                # A leading "-" would be consumed by `git clone` as an option
-                # (e.g. --upload-pack=…) rather than a URL operand. Reject up front.
+                # A leading "-" would be consumed by `git clone` as an option rather than a URL operand. Reject up front.
                 errors.append(f"row {lineno}: path '{ref}' may not start with '-'")
                 continue
             if not _is_remote(ref) and not Path(ref).is_dir():
@@ -270,23 +223,13 @@ def _parse_repo_csv(list_file: Path, git_base_url: str | None) -> list[dict]:
 
 
 def _parse_repo_file(list_file: Path) -> list[dict]:
-    """
-    Parse the batch input file. Each non-blank, non-comment line must be:
-
-        application_id,repository_name,path
-
-    where `path` is either a git URL (http/https/ssh/git@…/.git) or a local
-    directory. Validates structure up-front so a bad line fails the batch
-    before any scan starts.
-    """
+    """Parse the batch input file: each non-blank, non-comment line is ``application_id,repository_name,path``, validated up-front so a bad line fails before any scan starts."""
     _check_manifest_size(list_file)
     entries: list[dict] = []
     errors: list[str] = []
     seen: set[str] = set()
 
-    # Stream lines rather than read_text().splitlines(): a manifest must never
-    # be fully materialized into memory. Lines are consumed lazily under a hard
-    # row cap.
+    # Stream lines rather than read_text().splitlines() so a manifest is never fully materialized into memory.
     with open(list_file, encoding="utf-8") as fh:
         for lineno, raw in enumerate(fh, 1):
             if lineno > _MANIFEST_MAX_ROWS:
@@ -314,8 +257,7 @@ def _parse_repo_file(list_file: Path) -> list[dict]:
                 continue
 
             if ref.lstrip().startswith("-"):
-                # A leading "-" would be consumed by `git clone` as an option
-                # (e.g. --upload-pack=…) rather than a URL operand. Reject up front.
+                # A leading "-" would be consumed by `git clone` as an option rather than a URL operand. Reject up front.
                 errors.append(f"line {lineno}: path '{ref}' may not start with '-'")
                 continue
             if not _is_remote(ref) and not Path(ref).is_dir():
@@ -360,8 +302,7 @@ def _acquire_repo(ref: str, workspace: Path, git_token: str | None,
     workspace.mkdir(parents=True, exist_ok=True)
     safe = "".join(c if c.isalnum() or c in "._-" else "_"
                    for c in (dest_name or _module_name_from(ref)))
-    # "." and ".." survive the per-char allowlist (dot is permitted) and would
-    # escape the workspace, after which _purge_clone deletes the PARENT. Refuse.
+    # "." and ".." survive the per-char allowlist and would escape the workspace, after which _purge_clone deletes the PARENT. Refuse.
     if safe in (".", "..") or not safe.strip("."):
         raise RuntimeError(
             f"refusing unsafe clone dest name {safe!r} derived from "
@@ -369,8 +310,7 @@ def _acquire_repo(ref: str, workspace: Path, git_token: str | None,
     dest = workspace / safe
     if dest.exists():
         has_content = any(p for p in dest.iterdir() if p.name != ".git")
-        # Reuse ONLY a dir that is both non-empty AND bound (by a state-dir
-        # marker) to THIS ref — never a stale/foreign/pre-seeded dir.
+        # Reuse ONLY a dir that is both non-empty AND bound (by a state-dir marker) to THIS ref — never a stale/foreign/pre-seeded dir.
         if has_content and _stage_dir_bound(dest, ref):
             print(f"  [batch] reusing verified checkout {dest}", file=sys.stderr)
             return dest
@@ -388,9 +328,7 @@ def _acquire_repo(ref: str, workspace: Path, git_token: str | None,
     print(f"  [batch] git clone {_scrub_url_secrets(ref)} -> {dest}",
           file=sys.stderr)
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
-    # Bound the clone so a network stall / unresponsive remote / connection
-    # held open by the server cannot hang the whole batch indefinitely.
-    # GIT_TERMINAL_PROMPT=0 only suppresses interactive auth, not stalls.
+    # Bound the clone so a network stall / unresponsive remote cannot hang the whole batch; GIT_TERMINAL_PROMPT=0 only suppresses interactive auth, not stalls.
     try:
         r = subprocess.run(["git", "-c", "core.longpaths=true",
                             "clone", "--depth", "1", "--", clone_url, str(dest)],
@@ -404,12 +342,51 @@ def _acquire_repo(ref: str, workspace: Path, git_token: str | None,
         err = (r.stderr.strip() or r.stdout.strip())
         if git_token:
             err = err.replace(git_token, "***")
-        # Mask any inline userinfo credential the remote echoed back before the
-        # RuntimeError reaches stderr / errlog / the batch summary.
+        # Mask any inline userinfo credential the remote echoed back before the RuntimeError reaches stderr / errlog / the batch summary.
         err = _scrub_url_secrets(err)
         raise RuntimeError(f"git clone failed: {err}")
     _write_stage_marker(dest, ref, "remote")
     return dest
+
+
+def _outcome_status(outcome: ScanOutcome) -> dict[str, object]:
+    """Fold one repo's scan outcome into the summary row's status fields; a stage that exited non-zero is DEGRADED, while a run that finished and validated nothing it remediated is NOT_REMEDIATED."""
+    if outcome.exit_code == 0:
+        status, error = "OK", ""
+    elif outcome.exit_code == EXIT_NOT_REMEDIATED:
+        # An outcome claim, not a health claim: every stage ran. Reporting this row as
+        # "a scan stage exited 3" would rebuild at the batch layer the exact conflation
+        # between a broken run and an unsuccessful one that the exit code removes.
+        status = "NOT_REMEDIATED"
+        error = "the scan completed but nothing it remediated validated as fixed"
+    else:
+        status = "DEGRADED"
+        error = f"a scan stage exited {outcome.exit_code}; see the per-repo log"
+    return {
+        "status": status,
+        "findings": outcome.finding_count,
+        "report": str(outcome.report_path) if outcome.report_path else "",
+        "error": error,
+    }
+
+
+def _split_non_ok(results: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Partition the non-OK rows into ``(unremediated, failures)``.
+
+    One function because the ``status != "OK"`` fold exists three times — both
+    invocation returns and the summary's Failures section — and all three now need the
+    same three-way answer. Fixing two of them and not the third would leave
+    batch_summary.md contradicting the exit code it was written beside.
+
+    A deny-list on purpose: any status this has never heard of lands in *failures*, so a
+    sixth status added later cannot fall out of both buckets and silently turn a failure
+    into "all repos OK". That is also why ABORTED needs no mention here — it is set per
+    repo on KeyboardInterrupt, and an interrupted batch did not run fine and validate
+    nothing.
+    """
+    unremediated = [r for r in results if r["status"] == "NOT_REMEDIATED"]
+    failures = [r for r in results if r["status"] not in ("OK", "NOT_REMEDIATED")]
+    return unremediated, failures
 
 
 def run_batch(list_file: Path, args, cfg) -> int:
@@ -425,9 +402,7 @@ def run_batch(list_file: Path, args, cfg) -> int:
         print(f"ERROR: {e}", file=sys.stderr)
         return 2
 
-    # ── Drop test-automation / non-production repos by name pattern ─────
-    # so they are never cloned or scanned. Patterns are case-insensitive
-    # fnmatch globs against RepoName (e.g. "*automation*", "*-karate*").
+    # Filtered out here, before cloning/scanning, via case-insensitive fnmatch globs against RepoName (e.g. "*automation*", "*-karate*").
     skip_pats = [p.lower() for p in
                  (getattr(batch_cfg, "skip_repo_patterns", None) or [])]
     if skip_pats:
@@ -469,6 +444,13 @@ def run_batch(list_file: Path, args, cfg) -> int:
               f"app_id={app_id}  ({_scrub_url_secrets(ref)})\n{'='*72}",
               file=sys.stderr)
         TOKENS.reset()  # fresh accounting per repo
+        STAGES.reset()
+        COUNTERS.reset()
+        _reset_quality_counters()
+        # Re-arm the one-shot diagnostics too: without this, repo N>1 loses
+        # every warn-once (including the deepagents "no token usage recorded"
+        # WARN — the only signal that a stage's usage went unrecorded there).
+        _reset_warn_once()
         cli.reset_abort()  # don't let a prior repo's guardrail abort poison this one
         t0 = time.time()
         cloned: Path | None = None
@@ -484,14 +466,12 @@ def run_batch(list_file: Path, args, cfg) -> int:
                     "elapsed": time.time() - t0, "error": "",
                 })
                 continue
-            report_path, n_findings = scan_repo(local, repo_name, app_id,
-                                                args, cfg,
-                                                path_prefix=repo_name)
+            outcome = scan_repo(local, repo_name, app_id, args, cfg,
+                                path_prefix=repo_name)
             results.append({
                 "ref": ref, "module": repo_name, "app_id": app_id,
-                "status": "OK", "findings": n_findings,
-                "report": str(report_path) if report_path else "",
-                "elapsed": time.time() - t0, "error": "",
+                **_outcome_status(outcome),
+                "elapsed": time.time() - t0,
             })
         except KeyboardInterrupt:
             results.append({"ref": ref, "module": repo_name, "app_id": app_id,
@@ -499,7 +479,12 @@ def run_batch(list_file: Path, args, cfg) -> int:
                             "elapsed": time.time() - t0,
                             "error": "interrupted by user"})
             raise
+        except (AuthenticationError, ProxyError):
+            # VVAH-E001 / VVAH-E002 are environment-wide — every remaining repo would fail identically.
+            raise
         except Exception as e:
+            # Ordinary failures are repo-scoped: record them and keep the rest
+            # of the batch moving.
             traceback.print_exc(file=sys.stderr)
             _errlog.log("batch", repo_name, e, app_id=app_id, ref=ref)
             results.append({"ref": ref, "module": repo_name, "app_id": app_id,
@@ -516,15 +501,25 @@ def run_batch(list_file: Path, args, cfg) -> int:
                             encoding="utf-8")
     print(f"\n[batch] summary written to {summary_path}", file=sys.stderr)
 
-    failed = [r for r in results if r["status"] != "OK"]
+    unremediated, failed = _split_non_ok(results)
+    if not (unremediated or failed):
+        print(f"\n[batch] all {len(results)} repos OK", file=sys.stderr)
+        return 0
+    if unremediated:
+        print(f"\n[batch] {len(unremediated)}/{len(results)} repos validated nothing "
+              f"they remediated:", file=sys.stderr)
+        for r in unremediated:
+            print(f"  - {r['module']} ({_scrub_url_secrets(r['ref'])})",
+                  file=sys.stderr)
     if failed:
         print(f"\n[batch] {len(failed)}/{len(results)} repos FAILED:", file=sys.stderr)
         for r in failed:
             print(f"  - {r['module']} ({_scrub_url_secrets(r['ref'])}): "
                   f"{_scrub_url_secrets(r['error'])}", file=sys.stderr)
+        # Health outranks outcome, the same precedence the single-repo path applies: a
+        # batch with a real failure in it reports the failure, not the shortfall.
         return 1
-    print(f"\n[batch] all {len(results)} repos OK", file=sys.stderr)
-    return 0
+    return EXIT_NOT_REMEDIATED
 
 
 def _stage_repo(ref: str, app_dir: Path, slug: str, git_token: str | None) -> None:
@@ -537,8 +532,7 @@ def _stage_repo(ref: str, app_dir: Path, slug: str, git_token: str | None) -> No
         raise RuntimeError(f"local path does not exist: {ref}")
     dest = app_dir / slug
     if dest.exists():
-        # Reuse ONLY a copy bound (by a state-dir marker) to THIS ref — never a
-        # stale/foreign/pre-seeded dir that happens to sit at the same path.
+        # Reuse ONLY a copy bound (by a state-dir marker) to THIS ref — never a stale/foreign/pre-seeded dir that happens to sit at the same path.
         if _stage_dir_bound(dest, ref):
             print(f"  [batch] reusing verified local copy {dest}", file=sys.stderr)
             return
@@ -577,8 +571,7 @@ def _run_batch_grouped(entries: list[dict], workspace: Path,
     batch_t0 = time.time()
 
     for n, (app_id, repos) in enumerate(sorted(groups.items()), 1):
-        # app_id is operator/CMDB-supplied; sanitise before using as a path
-        # component so "../x" / "." cannot escape the workspace root.
+        # app_id is operator/CMDB-supplied; sanitise before using as a path component so "../x" / "." cannot escape the workspace root.
         safe_app = "".join(c if c.isalnum() or c in "._-" else "_"
                            for c in str(app_id)).strip(".") or "app"
         app_dir = workspace / safe_app
@@ -587,6 +580,10 @@ def _run_batch_grouped(entries: list[dict], workspace: Path,
               f"({len(repos)} repos → {app_dir})\n  repos: {', '.join(slugs)}\n"
               f"{'='*72}", file=sys.stderr)
         TOKENS.reset()
+        STAGES.reset()
+        COUNTERS.reset()
+        _reset_quality_counters()
+        _reset_warn_once()  # re-arm one-shot diagnostics for this app-group
         cli.reset_abort()  # don't let a prior app's guardrail abort poison this one
         t0 = time.time()
         try:
@@ -614,18 +611,20 @@ def _run_batch_grouped(entries: list[dict], workspace: Path,
                     "error": "",
                 })
                 continue
-            report_path, n_findings = scan_repo(app_dir, module, app_id, args, cfg)
+            outcome = scan_repo(app_dir, module, app_id, args, cfg)
             results.append({
                 "ref": f"{len(repos)} repos", "module": module, "app_id": app_id,
-                "status": "OK", "findings": n_findings,
-                "report": str(report_path) if report_path else "",
-                "elapsed": time.time() - t0, "error": "",
+                **_outcome_status(outcome),
+                "elapsed": time.time() - t0,
             })
         except KeyboardInterrupt:
             results.append({"ref": f"{len(repos)} repos", "module": str(app_id),
                             "app_id": app_id, "status": "ABORTED", "findings": 0,
                             "report": "", "elapsed": time.time() - t0,
                             "error": "interrupted by user"})
+            raise
+        except (AuthenticationError, ProxyError):
+            # VVAH-E001 / VVAH-E002 are environment-wide — every remaining app would fail identically.
             raise
         except Exception as e:
             traceback.print_exc(file=sys.stderr)
@@ -645,44 +644,69 @@ def _run_batch_grouped(entries: list[dict], workspace: Path,
                             encoding="utf-8")
     print(f"\n[batch] summary written to {summary_path}", file=sys.stderr)
 
-    failed = [r for r in results if r["status"] != "OK"]
+    unremediated, failed = _split_non_ok(results)
+    if not (unremediated or failed):
+        print(f"\n[batch] all {len(results)} apps OK", file=sys.stderr)
+        return 0
+    if unremediated:
+        print(f"\n[batch] {len(unremediated)}/{len(results)} apps validated nothing "
+              f"they remediated:", file=sys.stderr)
+        for r in unremediated:
+            print(f"  - app_id={r['app_id']}", file=sys.stderr)
     if failed:
         print(f"\n[batch] {len(failed)}/{len(results)} apps FAILED:", file=sys.stderr)
         for r in failed:
             print(f"  - app_id={r['app_id']}: {_scrub_url_secrets(r['error'])}",
                   file=sys.stderr)
         return 1
-    print(f"\n[batch] all {len(results)} apps OK", file=sys.stderr)
-    return 0
+    return EXIT_NOT_REMEDIATED
 
 
 def _render_batch_summary(results: list[dict], list_file: Path, elapsed: float) -> str:
     ok = sum(1 for r in results if r["status"] == "OK")
+    # The same three-way split the invocation returns use. Without it this report calls an
+    # unremediated repo failed while the exit code beside it says otherwise.
+    unremediated, failed = _split_non_ok(results)
+    counts = f"{ok} OK"
+    if unremediated:
+        counts += f", {len(unremediated)} not remediated"
+    counts += f", {len(failed)} failed"
     out = [
         "# Agentic SAST batch summary",
         "",
         f"- Input list: `{list_file}`",
-        f"- Repos: {len(results)} ({ok} OK, {len(results) - ok} failed)",
+        f"- Repos: {len(results)} ({counts})",
         f"- Total elapsed: {elapsed:.0f}s",
         "",
         "| # | App ID | Repo | Status | Findings | Elapsed (s) | Report | Source |",
         "|--:|---|---|---|--:|--:|---|---|",
     ]
     for i, r in enumerate(results, 1):
-        # Every operator-supplied / influenced field is credential-scrubbed (where
-        # it may carry an inline URL token) then Markdown-neutralised via _md_cell
-        # so a crafted app_id / repo_name / ref / error can't forge cells, shift a
-        # FAILED status to OK, or terminate the table and append fake Markdown.
-        rep = f"`{_md_cell(r['report'])}`" if r["report"] else ""
+        # Every operator-supplied field is credential-scrubbed then Markdown-neutralised via _md_cell, so a crafted value can't forge cells or append fake Markdown.
+        # Inside a code span a backslash escape is inert, so an embedded backtick is folded to U+02CB — nothing else can stop it closing the span early.
+        rep = (f"`{_md_cell(r['report']).replace(chr(96), chr(0x2CB))}`"
+               if r["report"] else "")
         src = _md_cell(_scrub_url_secrets(r["ref"]))
         out.append(f"| {i} | {_md_cell(r['app_id'])} | {_md_cell(r['module'])} | "
                    f"{_md_cell(r['status'])} | {r['findings']} | {r['elapsed']:.0f} | "
                    f"{rep} | {src} |")
-    failed = [r for r in results if r["status"] != "OK"]
+    # Its own section, not an entry under Failures and not only a status cell: the table
+    # carries no error column, so dropping these rows from the fold below would leave the
+    # report with no prose at all saying what happened.
+    if unremediated:
+        out.extend(["", "## Not remediated", "",
+                    "These scans ran to completion. Nothing they remediated validated as "
+                    "fixed.", ""])
+        for r in unremediated:
+            out.extend([f"### {_md_cell(r['module'])} (app {_md_cell(r['app_id'])})",
+                        f"- Source: `"
+                        f"{_md_cell(_scrub_url_secrets(r['ref'])).replace(chr(96), chr(0x2CB))}`",
+                        ""])
     if failed:
         out.extend(["", "## Failures", ""])
         for r in failed:
             out.extend([f"### {_md_cell(r['module'])} (app {_md_cell(r['app_id'])})",
-                        f"- Source: `{_md_cell(_scrub_url_secrets(r['ref']))}`",
+                        f"- Source: `"
+                        f"{_md_cell(_scrub_url_secrets(r['ref'])).replace(chr(96), chr(0x2CB))}`",
                         f"- Error: {_md_cell(_scrub_url_secrets(r['error']))}", ""])
     return "\n".join(out) + "\n"

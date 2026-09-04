@@ -21,19 +21,17 @@ independent.
 """
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
 
+from vvaharness.backends.llm import cli, registry
+from vvaharness.backends.llm.cli import GuardrailBlocked
 from vvaharness.models import ContextPackage, Finding, VulnClass
 from vvaharness.pipeline.stages import s6_verify
-from vvaharness.backends import claude_cli as cli
-from vvaharness.backends.claude_cli import GuardrailBlocked
 
-
-# ─────────────────────────────────────────────────────────────────────────────
 # Global-state isolation (the full suite runs every file together).
-# ─────────────────────────────────────────────────────────────────────────────
 
 @pytest.fixture(autouse=True)
 def _isolate():
@@ -46,9 +44,7 @@ def _isolate():
     cli.reset_abort()
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # Builders
-# ─────────────────────────────────────────────────────────────────────────────
 
 def _finding(**kw) -> Finding:
     base = dict(
@@ -72,23 +68,56 @@ def _ctx(**kw) -> ContextPackage:
     return ContextPackage(**base)
 
 
-def _cfg(**step6) -> SimpleNamespace:
+def _cfg(via: str | None = None, **step6) -> SimpleNamespace:
+    # A bare-string model resolves to the default via ("cli"); pass `via=` to
+    # pin the verifier role to sdk/openai for the allowlist-guard tests.
+    verify_model = ("model-verify-test" if via is None
+                    else SimpleNamespace(id="model-verify-test", via=via))
     step6_defaults = dict(parallel=2, min_confidence=7,
                           allowed_tools=["Read", "Grep"],
                           max_budget_usd=1.0, max_turns=None)
     step6_defaults.update(step6)
     return SimpleNamespace(
         step6_verify=SimpleNamespace(**step6_defaults),
-        models=SimpleNamespace(verify="model-verify-test"),
+        models=SimpleNamespace(verify=verify_model),
     )
+
+
+def test_s6_progress_file_records_each_verification(tmp_path, monkeypatch):
+    monkeypatch.setenv("VVAHARNESS_STATE_DIR", str(tmp_path))
+    cfg = _cfg(progress_file=True)
+    progress = s6_verify._S6Progress(2, cfg, "run/with unsafe id")
+
+    progress.record("FALSE_POSITIVE")
+    path = tmp_path / "s6_progress" / "run_with_unsafe_id" / "s6_progress.json"
+    assert json.loads(path.read_text()) == {
+        "status": "running",
+        "total": 2,
+        "completed": 1,
+        "remaining": 1,
+        "outcomes": {"FALSE_POSITIVE": 1},
+        "updated_at": json.loads(path.read_text())["updated_at"],
+    }
+
+    progress.record("VERIFY_ERROR")
+    payload = json.loads(path.read_text())
+    assert payload["status"] == "completed"
+    assert payload["completed"] == payload["total"] == 2
+    assert payload["remaining"] == 0
+    assert payload["outcomes"] == {"FALSE_POSITIVE": 1, "VERIFY_ERROR": 1}
+
+
+def test_s6_progress_file_disabled_does_not_write(tmp_path, monkeypatch):
+    monkeypatch.setenv("VVAHARNESS_STATE_DIR", str(tmp_path))
+    progress = s6_verify._S6Progress(1, _cfg(), "run-id")
+    progress.record("FALSE_POSITIVE")
+    assert not list(tmp_path.rglob("s6_progress.json"))
 
 
 _GOOD_CVSS = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # _CVSS_RE — accepts 3.0 and 3.1, rejects 2.0
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_cvss_re_accepts_31():
     m = s6_verify._CVSS_RE.search("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H")
@@ -117,9 +146,7 @@ def test_cvss_re_rejects_malformed_metric():
         "CVSS:3.1/AV:X/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H") is None
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # _parse_verdict — pure helper: verdict/conf/reason/cvss/reasoning extraction
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_parse_verdict_true_positive_with_cvss():
     raw = (
@@ -216,9 +243,7 @@ def test_parse_verdict_accepts_30_vector():
     assert cvss == v30
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # _build_user_prompt — callgraph-first context with explicit fallback guidance
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_build_user_prompt_includes_sqlite_callgraph_context():
     f = _finding(
@@ -257,9 +282,7 @@ def test_build_user_prompt_includes_callgraph_fallback_when_candidates_missing()
     assert "action: use Grep on file/class symbols to recover callers/callees from code" in prompt
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # run() — empty short-circuit
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_run_empty_returns_empty():
     verified, dropped = s6_verify.run([], _ctx(), _cfg())
@@ -267,16 +290,14 @@ def test_run_empty_returns_empty():
     assert dropped == []
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # run() — happy path: TP above gate is verified; CVSS scored
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_run_true_positive_above_gate(monkeypatch):
     def fake_agentic(user, **kw):
         return ("traced it\n"
                 "VERDICT: TRUE_POSITIVE (confidence: 9/10) — reachable\n"
                 f"CVSS: {_GOOD_CVSS}\n")
-    monkeypatch.setattr(s6_verify, "agentic", fake_agentic)
+    monkeypatch.setattr(registry, "agentic", fake_agentic)
 
     verified, dropped = s6_verify.run([_finding()], _ctx(), _cfg(min_confidence=7))
     assert len(verified) == 1
@@ -291,15 +312,13 @@ def test_run_true_positive_above_gate(monkeypatch):
     assert "traced it" in f.verifier_reasoning
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # run() — TP below the confidence gate is dropped as UNCONFIRMED
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_run_true_positive_below_gate_is_unconfirmed(monkeypatch):
     def fake_agentic(user, **kw):
         return ("VERDICT: TRUE_POSITIVE (confidence: 4/10) — weak\n"
                 f"CVSS: {_GOOD_CVSS}\n")
-    monkeypatch.setattr(s6_verify, "agentic", fake_agentic)
+    monkeypatch.setattr(registry, "agentic", fake_agentic)
 
     verified, dropped = s6_verify.run([_finding()], _ctx(), _cfg(min_confidence=7))
     assert verified == []
@@ -308,15 +327,13 @@ def test_run_true_positive_below_gate_is_unconfirmed(monkeypatch):
     assert "below gate 7" in dropped[0].detail
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # run() — FALSE_POSITIVE is dropped with the verdict reason
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_run_false_positive_dropped(monkeypatch):
     def fake_agentic(user, **kw):
         return ("VERDICT: FALSE_POSITIVE (confidence: 9/10) — input is sanitised\n"
                 f"CVSS: {_GOOD_CVSS}\n")
-    monkeypatch.setattr(s6_verify, "agentic", fake_agentic)
+    monkeypatch.setattr(registry, "agentic", fake_agentic)
 
     verified, dropped = s6_verify.run([_finding()], _ctx(), _cfg())
     assert verified == []
@@ -325,16 +342,14 @@ def test_run_false_positive_dropped(monkeypatch):
     assert dropped[0].detail == "input is sanitised"
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # run() — an UNPARSEABLE verifier reply (no VERDICT line) is UNDETERMINED and
 # must be recorded as VERIFY_ERROR, never laundered into the FALSE_POSITIVE
 # tally (which would hide a possibly-real finding as "verified clean").
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_run_unparseable_reply_is_verify_error_not_false_positive(monkeypatch):
     def fake_agentic(user, **kw):
         return "I read the code but did not reach a conclusion.\n"
-    monkeypatch.setattr(s6_verify, "agentic", fake_agentic)
+    monkeypatch.setattr(registry, "agentic", fake_agentic)
 
     verified, dropped = s6_verify.run([_finding()], _ctx(), _cfg())
     assert verified == []
@@ -344,14 +359,131 @@ def test_run_unparseable_reply_is_verify_error_not_false_positive(monkeypatch):
     assert "unparseable" in dropped[0].detail
 
 
-# ─────────────────────────────────────────────────────────────────────────────
+# run() — the UNPARSEABLE fallback echoes raw[:200] to stderr and hands
+# raw[:600] to errlog. Both must receive redact()ed-while-WHOLE text: errlog
+# redacts its string fields internally but only AFTER the caller's slice, so a
+# key bisected by the cut lands in errors.jsonl unmasked, and the stderr echo
+# had no redaction at all. Each key straddles its cut — a key sitting entirely
+# inside the window is masked under both orderings and proves nothing.
+
+def test_unparseable_echo_and_errlog_redact_keys_straddling_the_cuts(
+        monkeypatch, capsys):
+    from vvaharness.report.redact import redact
+    from vvaharness.util import errlog
+
+    key_stderr = "AKIATESTKEYLEAK00042"     # straddles the [:200] stderr cut
+    key_errlog = "AKIAERRLOGLEAK007742"     # straddles the [:600] errlog cut
+    for k in (key_stderr, key_errlog):
+        # Guard the fixtures: an 18-char "key" matches no redaction pattern
+        # and would make this test pass for the wrong reason.
+        assert len(k) == 20 and k not in redact(k)
+
+    # 14 chars of each key land before its cut, 6 after. Space-separated:
+    # glued padding defeats the AWS pattern's word boundary.
+    raw = ("x" * 185 + " " + key_stderr + " "        # index 186..205
+           + "z" * 378 + " " + key_errlog + " "      # index 586..605
+           + "y" * 40)                                # no VERDICT line
+    for k, cut in ((key_stderr, 200), (key_errlog, 600)):
+        start = raw.index(k)
+        assert start < cut < start + len(k) and cut - start >= 12  # straddles
+
+    monkeypatch.setattr(registry, "agentic", lambda user, **kw: raw)
+
+    verified, dropped = s6_verify.run([_finding()], _ctx(), _cfg())
+    assert dropped and dropped[0].reason == "VERIFY_ERROR"
+
+    err = capsys.readouterr().err
+    assert "UNPARSEABLE" in err              # the fallback path did fire
+    logged = (errlog.current_path().read_text(encoding="utf-8")
+              if errlog.current_path().exists() else "")
+    assert logged, "the unparseable reply must be errlogged"
+    for k in (key_stderr, key_errlog):
+        for i in range(len(k) - 11):
+            w = k[i:i + 12]
+            assert w not in err, f"key fragment {w!r} reached stderr"
+            assert w not in logged, f"key fragment {w!r} reached errors.jsonl"
+
+
+# run() — VVAH-E003 floors on the PRIMARY dispatch. The stage's whole mandatory
+# output is the two-line VERDICT/CVSS footer (~92-140 chars), under the global
+# 150-char / 30-token defaults, so without a stage_floors scope keyed on the
+# per-index tag a fully conforming verdict logs as a degenerate response. The
+# fake backend below mimics the ONE route that actually runs the gate on the
+# agentic path — deepagents' agentic() calls check_response_quality(stage=tag)
+# inside the dispatch; sdk/openai/cli agentic() skip it — which is why the live
+# campaign saw nothing (verify ran on sdk): the defect is latent, not absent.
+
+def test_primary_conforming_verdict_not_flagged_degenerate(monkeypatch, capsys):
+    from vvaharness.util import response_quality
+
+    response_quality.reset_counters()
+    reply = ("VERDICT: TRUE_POSITIVE (confidence: 9/10) — direct unauth path\n"
+             f"CVSS: {_GOOD_CVSS}\n")
+    # Fixture guards: the reply must sit in the trap band — at/above the
+    # stage floors (else the fix under test would flag it too) and under the
+    # global defaults (else this test could not observe the fix's absence).
+    assert s6_verify._PRIMARY_MIN_CHARS <= len(reply.strip()) < 150
+    tokens = 28  # plausible visible-footer count: >= the 10-token floor, < 30
+    assert s6_verify._PRIMARY_MIN_TOKENS <= tokens < 30
+
+    seen_tags = []
+
+    def fake_agentic(user, **kw):
+        seen_tags.append(kw.get("tag"))
+        response_quality.check_response_quality(
+            reply.strip(), stage=kw.get("tag") or "", output_tokens=tokens)
+        return reply
+    monkeypatch.setattr(registry, "agentic", fake_agentic)
+
+    verified, dropped = s6_verify.run([_finding()], _ctx(), _cfg())
+
+    # The floors must be keyed on the exact tag the backend received —
+    # stage_floors keyed on any other string would be a silent no-op here.
+    assert seen_tags == ["s6 verify#0"]
+    assert len(verified) == 1 and verified[0].verdict == "TRUE_POSITIVE"
+    assert dropped == []
+    err = capsys.readouterr().err
+    assert "VVAH-E003" not in err, "conforming verdict flagged as degenerate"
+    # The scope must not outlive the dispatch (save/restore, not a leak).
+    assert "s6 verify#0" not in response_quality._stage_floors
+
+
+def test_primary_near_empty_reply_still_flagged_at_stage_floor(monkeypatch, capsys):
+    # The lowered floor must still catch the degenerate archetypes it exists
+    # for. "ok" is the one-word-acknowledgement archetype (2 chars, ~1-2
+    # tokens) — below 40/10 as well as the defaults.
+    from vvaharness.util import response_quality
+
+    response_quality.reset_counters()
+
+    def fake_agentic(user, **kw):
+        reply = "ok"
+        response_quality.check_response_quality(
+            reply, stage=kw.get("tag") or "", output_tokens=2)
+        return reply
+    monkeypatch.setattr(registry, "agentic", fake_agentic)
+
+    verified, dropped = s6_verify.run([_finding()], _ctx(), _cfg())
+
+    err = capsys.readouterr().err
+    assert "VVAH-E003[s6 verify#0]" in err
+    # The WARN must cite the STAGE floor, proving the override was active for
+    # this tag when the check ran (threshold=150 would mean the scope never
+    # applied and the archetype was only caught by the default by luck).
+    assert f"threshold={s6_verify._PRIMARY_MIN_CHARS}" in err
+    # And a verdict-free reply still lands in the visible VERIFY_ERROR bucket
+    # via the structural check (_parse_verdict + run()'s reclassification) —
+    # never a silent FALSE_POSITIVE.
+    assert verified == []
+    assert dropped and dropped[0].reason == "VERIFY_ERROR"
+
+
 # run() — a raised Exception is captured as VERIFY_ERROR, not propagated
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_run_verify_error_captured(monkeypatch):
     def boom(user, **kw):
         raise ValueError("backend exploded")
-    monkeypatch.setattr(s6_verify, "agentic", boom)
+    monkeypatch.setattr(registry, "agentic", boom)
 
     verified, dropped = s6_verify.run([_finding()], _ctx(), _cfg())
     assert verified == []
@@ -360,10 +492,38 @@ def test_run_verify_error_captured(monkeypatch):
     assert "backend exploded" in dropped[0].detail
 
 
-# ─────────────────────────────────────────────────────────────────────────────
+# run() — the VERIFY_ERROR detail is str(e)[:200] and ships in the report's
+# Dropped Findings table. The report's write-boundary redact() cannot re-match
+# a key that slice already bisected, so the detail must be redact()ed while
+# whole and only then cut. The key straddles the [:200] cut — one entirely
+# inside the window is masked under both orderings and proves nothing.
+
+def test_verify_error_detail_redacts_a_key_straddling_the_cut(monkeypatch):
+    from vvaharness.report.redact import redact
+
+    secret = "AKIATESTKEYLEAK00042"          # canonical 20-char AWS key id
+    assert len(secret) == 20 and secret not in redact(secret)
+    cut, before = 200, 14
+    start = cut - before
+    # Space-separated: glued padding defeats the pattern's word boundary.
+    msg = "x" * (start - 1) + " " + secret + " " + "y" * 40
+    assert msg.index(secret) == start
+    assert start < cut < start + len(secret) and cut - start >= 12  # straddles
+
+    def boom(user, **kw):
+        raise ValueError(msg)
+    monkeypatch.setattr(registry, "agentic", boom)
+
+    verified, dropped = s6_verify.run([_finding()], _ctx(), _cfg())
+    assert dropped and dropped[0].reason == "VERIFY_ERROR"
+    for i in range(len(secret) - 11):
+        w = secret[i:i + 12]
+        assert w not in dropped[0].detail, (
+            f"key fragment {w!r} reached the report-bound drop detail")
+
+
 # run() — GUARDRAIL_BLOCKED counted separately in the summary
 # (single block, below the abort gate → recorded as a dropped finding)
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_run_single_guardrail_block_recorded(monkeypatch):
     # One guardrail block among several successes: gate = max(3, parallel).
@@ -375,7 +535,7 @@ def test_run_single_guardrail_block_recorded(monkeypatch):
             raise GuardrailBlocked("Your request was not allowed")
         return ("VERDICT: TRUE_POSITIVE (confidence: 9/10) — ok\n"
                 f"CVSS: {_GOOD_CVSS}\n")
-    monkeypatch.setattr(s6_verify, "agentic", fake_agentic)
+    monkeypatch.setattr(registry, "agentic", fake_agentic)
 
     verified, dropped = s6_verify.run(findings, _ctx(), _cfg(parallel=4))
     gb = [d for d in dropped if d.reason == "GUARDRAIL_BLOCKED"]
@@ -386,9 +546,7 @@ def test_run_single_guardrail_block_recorded(monkeypatch):
     assert cli.aborted() is False
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # run() — guardrail gate trips: enough blocks AND zero successes → abort
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_run_guardrail_gate_aborts_with_zero_successes(monkeypatch):
     # parallel=3 → guardrail_gate = max(3, 3) = 3. Every call blocks, so
@@ -397,7 +555,7 @@ def test_run_guardrail_gate_aborts_with_zero_successes(monkeypatch):
 
     def always_block(user, **kw):
         raise GuardrailBlocked("Your request was not allowed")
-    monkeypatch.setattr(s6_verify, "agentic", always_block)
+    monkeypatch.setattr(registry, "agentic", always_block)
 
     with pytest.raises(RuntimeError) as ei:
         s6_verify.run(findings, _ctx(), _cfg(parallel=3))
@@ -406,9 +564,7 @@ def test_run_guardrail_gate_aborts_with_zero_successes(monkeypatch):
     assert cli.aborted() is True
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # run() — summary label logic: GUARDRAIL_BLOCKED is NOT counted as an error
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_run_summary_separates_guardrail_from_errors(monkeypatch, capsys):
     # Mix: 1 TP, 1 FP, 1 UNCONFIRMED, 1 GUARDRAIL, 1 VERIFY_ERROR.
@@ -436,7 +592,7 @@ def test_run_summary_separates_guardrail_from_errors(monkeypatch, capsys):
         if "Line: 55-" in user:
             raise RuntimeError("kaboom")
         raise AssertionError("unexpected prompt")
-    monkeypatch.setattr(s6_verify, "agentic", router)
+    monkeypatch.setattr(registry, "agentic", router)
 
     verified, dropped = s6_verify.run(findings, _ctx(), _cfg(parallel=5, min_confidence=7))
 
@@ -457,14 +613,12 @@ def test_run_summary_separates_guardrail_from_errors(monkeypatch, capsys):
     assert "1 errors" in err
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # run() — when cli is already aborted, _verify_one raises → VERIFY_ERROR
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_run_respects_prior_abort(monkeypatch):
     def fake_agentic(user, **kw):  # pragma: no cover - should not be reached
         raise AssertionError("agentic must not be called once aborted")
-    monkeypatch.setattr(s6_verify, "agentic", fake_agentic)
+    monkeypatch.setattr(registry, "agentic", fake_agentic)
     cli.abort()  # set the global stop flag before run()
 
     verified, dropped = s6_verify.run([_finding()], _ctx(), _cfg())
@@ -472,3 +626,41 @@ def test_run_respects_prior_abort(monkeypatch):
     assert len(dropped) == 1
     assert dropped[0].reason == "VERIFY_ERROR"
     assert "aborted" in dropped[0].detail.lower()
+
+
+# run() — the detection allowlist guard (shared with s1/s2, defined beside
+# DEFAULT_READ_TOOLS in backends/llm/models.py). The guard's own truth table
+# (per-via rejections, the cli exemption, the default trio, YAML-shape
+# errors) is pinned once in tests/test_backend_llm.py. What is
+# stage-specific — and pinned here — is the WIRING: run() calls the guard
+# with the `step6_verify.allowed_tools` key and the resolved verify via
+# BEFORE any model call — a bad allowlist raises, and is NOT laundered into
+# VERIFY_ERROR drops — and forwards the guard's output verbatim to agentic().
+
+def test_allowlist_guard_fires_through_run_before_any_model_call(monkeypatch):
+    calls = []
+
+    def fake_agentic(user, **kw):
+        calls.append(kw)
+        return ("VERDICT: TRUE_POSITIVE (confidence: 9/10) — reachable\n"
+                f"CVSS: {_GOOD_CVSS}\n")
+    monkeypatch.setattr(registry, "agentic", fake_agentic)
+
+    # Rejection half: on `via: sdk` a mutating tool must raise THROUGH run()
+    # (never become a VERIFY_ERROR drop), naming the stage key, with zero
+    # agentic calls preceding the guard.
+    with pytest.raises(ValueError, match="step6_verify.allowed_tools"):
+        s6_verify.run([_finding()], _ctx(),
+                      _cfg(via="sdk", allowed_tools=["Read", "Bash"]))
+    assert calls == [], "no agentic call may precede the guard"
+
+    # Acceptance half: run() threads the RESOLVED via into the guard and
+    # forwards the guard's output verbatim — Bash on a `via: cli` role is a
+    # shipped, documented capability and must survive intact (the guard's
+    # cli-exemption rule itself is unit-pinned in tests/test_backend_llm.py).
+    verified, dropped = s6_verify.run(
+        [_finding()], _ctx(),
+        _cfg(via="cli", allowed_tools=["Read", "Glob", "Grep", "Bash"]))
+    assert calls and calls[-1]["allowed_tools"] == ["Read", "Glob", "Grep", "Bash"]
+    assert len(verified) == 1
+    assert dropped == []

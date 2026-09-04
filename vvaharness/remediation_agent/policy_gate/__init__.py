@@ -47,13 +47,22 @@ Split into focused modules, re-exported here so callers keep using
 from __future__ import annotations
 
 from vvaharness.remediation_agent.policy_gate.action import (  # noqa: F401
-    Action, Decision)
-from vvaharness.remediation_agent.policy_gate.matching import (  # noqa: F401
-    _first_match, _glob_match)
-from vvaharness.remediation_agent.policy_gate.gate import (  # noqa: F401
-    DEFAULT_POLICY_PATH, RULES_DIR, RemediationGate)
+    Action,
+    Decision,
+)
 from vvaharness.remediation_agent.policy_gate.diffscan import (  # noqa: F401
-    cap_verdict, inspect_diff)
+    cap_verdict,
+    inspect_diff,
+)
+from vvaharness.remediation_agent.policy_gate.gate import (  # noqa: F401
+    DEFAULT_POLICY_PATH,
+    RULES_DIR,
+    RemediationGate,
+)
+from vvaharness.remediation_agent.policy_gate.matching import (  # noqa: F401
+    _first_match,
+    _glob_match,
+)
 
 __all__ = [
     "Action", "Decision",

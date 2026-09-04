@@ -18,19 +18,17 @@ Mirrors the OR-precedence --remediate uses with step_remediate.enabled: the
 flag only turns it ON, config can default it on, and a profile sets
 auto_exclude:false to opt out.
 """
+import vvaharness.config as config_mod
 from vvaharness.config import Config
 from vvaharness.orchestrator.config_paths import _packaged_default
 from vvaharness.orchestrator.entry import _resolve_auto_step1
-import vvaharness.config as config_mod
 
 
 def _cfg(step1: dict | None) -> Config:
     return Config({} if step1 is None else {"step1": step1})
 
 
-# --------------------------------------------------------------------------
 # _resolve_auto_step1 — flag vs config OR-precedence
-# --------------------------------------------------------------------------
 
 def test_flag_set_wins_regardless_of_config():
     # Explicit flag turns it on; source is the flag even if config also true.
@@ -77,12 +75,49 @@ def test_non_bool_truthy_config_value_enables():
     assert _resolve_auto_step1(False, _cfg({"auto_exclude": None}))[0] is False
 
 
-# --------------------------------------------------------------------------
-# Shipped default profile actually ships the new default ON
-# --------------------------------------------------------------------------
+# What the shipped profiles actually ship
 
-def test_packaged_default_profile_enables_auto_exclude():
+def test_packaged_default_profile_ships_auto_exclude_on():
+    """The bundled default profile ships auto-exclude ON.
+
+    This assertion has been inverted twice, so state the current ground truth
+    plainly: `default.yaml` sets `step1.auto_exclude: true`, and so do
+    sdk/full/taint — all four shipped profiles now enable it. It was `false` for
+    one cost-reduction pass (which is what the previous version of this test
+    pinned), but the profiles were re-enabled since. The registered code default
+    in `config/__init__` remains `False`, so the profile is an explicit opt-in
+    rather than an inherited value.
+
+    Cost note, because this is not free: enabling it adds one
+    `models.autoexclude` call per target per fresh scan and the resulting
+    overlay changes which files EVERY later stage sees — so flipping it is a
+    coverage/reproducibility change, not just a spend change. Update
+    docs/configuration.md, docs/USER_GUIDE.md and docs/SKILLS.md alongside.
+
+    `src` is "step1.auto_exclude" (not None) because `_resolve_auto_step1`
+    labels the source whenever something actively turned the feature ON.
+    """
     cfg = config_mod.load(_packaged_default())
     enabled, src = _resolve_auto_step1(False, cfg)
     assert enabled is True
     assert src == "step1.auto_exclude"
+
+
+def test_sdk_and_full_profiles_still_ship_auto_exclude_on():
+    """The other bundled profiles still opt IN.
+
+    Kept alongside the inverted assertion above so this file still guards what
+    the shipped profiles DO, rather than only what the default one does not. It
+    also pins the surface where the s1 language-erasure veto is reachable at
+    all: with the default profile off, the veto only runs under these profiles
+    or an explicit `--auto-step1`.
+    """
+    from pathlib import Path
+    profiles = Path(_packaged_default()).parent
+    for name in ("sdk.yaml", "full.yaml"):
+        path = profiles / name
+        if not path.exists():          # profile set may differ across builds
+            continue
+        enabled, src = _resolve_auto_step1(False, config_mod.load(str(path)))
+        assert enabled is True, f"{name} should ship auto-exclude ON"
+        assert src == "step1.auto_exclude", f"{name} source label"

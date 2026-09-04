@@ -42,30 +42,37 @@ Design notes
   with a single warning.
 """
 from __future__ import annotations
+
+import re
 import sys
 from collections import defaultdict
 from pathlib import Path
 
 from vvaharness.lang.hints import EXT_TO_LANG
 from vvaharness.pipeline.stages.s1_preprocess import (
-    q_join, q_name, q_split, MODULE_SCOPE, _NOT_A_DEF, _CALL_TOKEN_RX, _scan_defs,
+    _CALL_TOKEN_RX,
+    _NOT_A_DEF,
+    MODULE_SCOPE,
     _resolve_callee_files,
+    _scan_defs,
+    q_join,
+    q_name,
+    q_split,
 )
 
-# ── lazy import: allow graceful fallback if runtime deps are broken ─────────
 _TS_ERR: str | None = None
 try:  # pragma: no cover - import guarded
-    from tree_sitter_language_pack import get_parser, get_language
+    from tree_sitter_language_pack import get_language, get_parser
 except Exception as _e:  # noqa: BLE001
     get_parser = get_language = None  # type: ignore[assignment]
     _TS_ERR = repr(_e)
 try:  # pragma: no cover - only present on tree-sitter >=0.23
-    from tree_sitter import Query as _TSQuery, QueryCursor as _TSQueryCursor
+    from tree_sitter import Query as _TSQuery
+    from tree_sitter import QueryCursor as _TSQueryCursor
 except Exception:  # noqa: BLE001
     _TSQuery = _TSQueryCursor = None  # type: ignore[assignment]
 
 
-# ── per-language tree-sitter queries ────────────────────────────────────────
 # Keys are vvaharness language ids (EXT_TO_LANG values). ``grammar`` is the
 # name passed to tree-sitter-language-pack. Queries are intentionally
 # permissive — false-positive callees are pruned by the def-site lookup, same
@@ -83,9 +90,15 @@ _QUERIES: dict[str, dict] = {
     "java": {
         "grammar": "java",
         "defs": """
+            (class_declaration name: (identifier) @name) @def
             (method_declaration name: (identifier) @name) @def
             (constructor_declaration name: (identifier) @name) @def""",
-        "calls": "(method_invocation name: (identifier) @callee)",
+        "calls": """
+            (method_invocation name: (identifier) @callee)
+            (object_creation_expression type: (type_identifier) @ctor_type)
+            (object_creation_expression type: (scoped_type_identifier) @ctor_type)
+            (object_creation_expression type: (generic_type (type_identifier) @ctor_type))
+            (method_reference) @method_ref""",
     },
     "kotlin": {
         "grammar": "kotlin",
@@ -159,6 +172,9 @@ _QUERIES: dict[str, dict] = {
     "csharp": {
         "grammar": "c_sharp",
         "defs": """
+            (class_declaration name: (identifier) @name) @def
+            (struct_declaration name: (identifier) @name) @def
+            (interface_declaration name: (identifier) @name) @def
             (method_declaration name: (identifier) @name) @def
             (constructor_declaration name: (identifier) @name) @def
             (local_function_statement name: (identifier) @name) @def""",
@@ -166,7 +182,11 @@ _QUERIES: dict[str, dict] = {
             (invocation_expression function: [
               (identifier) @callee
               (member_access_expression name: (identifier) @callee)
-            ])""",
+            ])
+            (object_creation_expression type: (identifier) @ctor_type)
+            (object_creation_expression type: (qualified_name) @ctor_type)
+            (object_creation_expression type: (generic_name (identifier) @ctor_type))
+            (query_expression) @linq_query""",
     },
     "ruby": {
         "grammar": "ruby",
@@ -207,7 +227,10 @@ _QUERIES: dict[str, dict] = {
     },
     "scala": {
         "grammar": "scala",
-        "defs": "(function_definition name: (identifier) @name) @def",
+        "defs": """
+            (function_definition name: (identifier) @name) @def
+            (val_definition pattern: (identifier) @name
+                value: [(lambda_expression) (block)]) @def""",
         "calls": """
             (call_expression function: [
               (identifier) @callee
@@ -216,12 +239,15 @@ _QUERIES: dict[str, dict] = {
     },
 }
 
+# TSX shares TypeScript's node names, so it needs the same queries against a
+# different grammar. Derived rather than copied so the two cannot drift.
+_QUERIES["tsx"] = {**_QUERIES["typescript"], "grammar": "tsx"}
+
 
 def available() -> bool:
     return get_parser is not None
 
 
-# ── compiled-query cache (one parser+queries per grammar per process) ───────
 _cache: dict[str, tuple | None] = {}
 _warned: set[str] = set()
 
@@ -230,15 +256,104 @@ def _normalize_lang_for_queries(rel: str, lang: str) -> str:
     """Map broad EXT_TO_LANG ids to concrete _QUERIES keys.
 
     ``EXT_TO_LANG`` intentionally groups C and C++ under ``c-cpp`` for
-    family-level behavior. The AST query table is keyed by concrete grammars
-    (``c``/``cpp``), so resolve by file suffix before query lookup.
+    family-level behavior, and folds ``.tsx`` into ``typescript``. The AST query
+    table is keyed by concrete grammars (``c``/``cpp``, ``typescript``/``tsx``),
+    so resolve by file suffix before query lookup.
+
+    The ``.tsx`` case is not cosmetic: the ``typescript`` grammar does not accept
+    JSX, so a React/Next component parses with errors and recovery swallows most
+    of the file. The return value is used only to pick the parser and query set;
+    the caller keeps its own language label.
     """
+    if lang == "typescript" and Path(rel).suffix.lower() == ".tsx":
+        return "tsx"
     if lang != "c-cpp":
         return lang
     suf = Path(rel).suffix.lower()
     if suf in {".cc", ".cpp", ".cxx", ".hpp"}:
         return "cpp"
     return "c"
+
+
+def _text(src: bytes, node) -> str:
+    return src[node.start_byte:node.end_byte].decode("utf-8", "replace")
+
+
+def _normalize_type(raw: str) -> str:
+    txt = str(raw or "").strip()
+    txt = re.sub(r"<[^>]*>", "", txt)
+    txt = txt.replace("[]", "").strip()
+    if not txt:
+        return ""
+    return txt.split(".")[-1].split()[-1]
+
+
+def _simple_name(sym: str) -> str:
+    base = str(sym or "").strip()
+    if not base:
+        return ""
+    base = base.split("(", 1)[0]
+    base = base.split("::", 1)[-1]
+    base = base.rsplit(".", 1)[-1]
+    return base
+
+
+def _enclosing_class_path(node) -> str:
+    names: list[str] = []
+    cur = node.parent
+    while cur is not None:
+        if cur.type in {"class_declaration", "struct_declaration", "interface_declaration"}:
+            n = cur.child_by_field_name("name")
+            if n is not None:
+                names.append(n.text.decode("utf-8", "replace"))
+        cur = cur.parent
+    names.reverse()
+    return ".".join(names)
+
+
+def _java_param_sig(def_node, src: bytes) -> str:
+    params = def_node.child_by_field_name("parameters")
+    if params is None:
+        return "()"
+    out: list[str] = []
+    for p in params.named_children:
+        if p.type not in {"formal_parameter", "spread_parameter"}:
+            continue
+        tn = p.child_by_field_name("type")
+        out.append(_normalize_type(_text(src, tn)) if tn is not None else "")
+    return "(" + ", ".join(out) + ")"
+
+
+def _cs_param_sig(def_node, src: bytes) -> str:
+    params = def_node.child_by_field_name("parameters")
+    if params is None:
+        return "()"
+    out: list[str] = []
+    for p in params.named_children:
+        if p.type != "parameter":
+            continue
+        tn = p.child_by_field_name("type")
+        out.append(_normalize_type(_text(src, tn)) if tn is not None else "")
+    return "(" + ", ".join(out) + ")"
+
+
+def _qnode_for_def(lang: str, name: str, def_node, src: bytes) -> str:
+    if lang == "java":
+        cls = _enclosing_class_path(def_node)
+        prefix = f"{cls}." if cls else ""
+        return f"{prefix}{name}{_java_param_sig(def_node, src)}"
+    if lang == "csharp":
+        cls = _enclosing_class_path(def_node)
+        prefix = f"{cls}." if cls else ""
+        return f"{prefix}{name}{_cs_param_sig(def_node, src)}"
+    return name
+
+
+def _normalize_ctor_type(raw: str) -> str:
+    txt = _normalize_type(raw)
+    if txt:
+        return txt
+    return ""
 
 
 def _captures(query, node):
@@ -295,7 +410,7 @@ def _compile(lang: str):
 def _parse_file(rel: str, text: str, lang: str):
     """Return (defs, calls) for one file.
 
-    defs  : list[(name, start_line, end_line, start_byte, end_byte)]
+    defs  : list[(simple_name, qnode, start_line, end_line, start_byte, end_byte)]
     calls : list[(callee_name, byte_offset)]
 
     Falls back to regex when no tree-sitter query is available for ``lang``.
@@ -307,7 +422,7 @@ def _parse_file(rel: str, text: str, lang: str):
     if bundle is None:
         lines = text.splitlines()
         rdefs = _scan_defs(lines)
-        defs = [(name, ln, ln, -1, -1) for ln, name in rdefs]
+        defs = [(name, name, ln, ln, -1, -1) for ln, name in rdefs]
         calls = [(m.group(1), m.start()) for m in _CALL_TOKEN_RX.finditer(text)]
         return defs, calls
     parser, qd, qc = bundle
@@ -331,7 +446,7 @@ def _parse_file(rel: str, text: str, lang: str):
     # contains it — exact under AST ranges.
     def_ranges = sorted(((d.start_byte, d.end_byte, d) for d in def_nodes),
                         key=lambda t: t[1] - t[0])
-    defs: list[tuple[str, int, int, int, int]] = []
+    defs: list[tuple[str, str, int, int, int, int]] = []
     for nn in name_nodes:
         name = src[nn.start_byte:nn.end_byte].decode("utf-8", "replace")
         if not name or name in _NOT_A_DEF:
@@ -344,25 +459,152 @@ def _parse_file(rel: str, text: str, lang: str):
         if host is None:
             # Skip unmatched names instead of emitting identifier-only spans.
             continue
-        defs.append((name,
+        qnode = _qnode_for_def(lang, name, host, src)
+        defs.append((name, qnode,
                      host.start_point[0] + 1, host.end_point[0] + 1,
                      host.start_byte, host.end_byte))
 
     calls: list[tuple[str, int]] = []
     for node, cap in _captures(qc, root):
-        if cap != "callee":
+        if cap == "callee":
+            name = src[node.start_byte:node.end_byte].decode("utf-8", "replace")
+            if name and name not in _NOT_A_DEF and len(name) >= 2:
+                calls.append((name, node.start_byte))
+        elif cap == "ctor_type":
+            name = _normalize_ctor_type(src[node.start_byte:node.end_byte].decode("utf-8", "replace"))
+            if name and len(name) >= 1:
+                calls.append((name, node.start_byte))
+        elif cap == "method_ref":
+            raw = src[node.start_byte:node.end_byte].decode("utf-8", "replace")
+            name = _simple_name(raw)
+            if name and name not in _NOT_A_DEF:
+                calls.append((name, node.start_byte))
+        elif cap == "linq_query":
+            txt = src[node.start_byte:node.end_byte].decode("utf-8", "replace").lower()
+            wrapped = f" {txt} "
+            if " from " in wrapped:
+                calls.append(("From", node.start_byte))
+            if " where " in wrapped:
+                calls.append(("Where", node.start_byte))
+            if " select " in wrapped:
+                calls.append(("Select", node.start_byte))
+            if " join " in wrapped:
+                calls.append(("Join", node.start_byte))
+            if " group " in wrapped:
+                calls.append(("GroupBy", node.start_byte))
+            if " orderby " in wrapped:
+                calls.append(("OrderBy", node.start_byte))
+
+    if lang in {"javascript", "typescript"}:
+        extra_defs, extra_calls = _js_ts_extra_defs_calls(root, src)
+        if extra_defs:
+            seen_defs = {(n, qn, sb, eb) for n, qn, _sl, _el, sb, eb in defs}
+            for d in extra_defs:
+                key = (d[0], d[1], d[4], d[5])
+                if key not in seen_defs:
+                    defs.append(d)
+                    seen_defs.add(key)
+        if extra_calls:
+            seen_calls = set(calls)
+            for c in extra_calls:
+                if c not in seen_calls:
+                    calls.append(c)
+                    seen_calls.add(c)
+
+    return defs, calls
+
+
+def _first_named_child(node):
+    if node is None:
+        return None
+    for c in getattr(node, "named_children", ()):
+        return c
+    return None
+
+
+def _strip_js_string(text: str) -> str:
+    return str(text or "").strip().strip('"\'`')
+
+
+def _js_ts_callee_name(fn_node, src: bytes) -> tuple[str, str]:
+    cur = fn_node
+    while cur is not None and cur.type == "parenthesized_expression":
+        cur = _first_named_child(cur)
+
+    while cur is not None:
+        t = cur.type
+        if t == "identifier":
+            return "", _text(src, cur)
+        if t == "member_expression":
+            obj = cur.child_by_field_name("object")
+            prop = cur.child_by_field_name("property")
+            method = _text(src, prop) if prop is not None else ""
+            receiver = _text(src, obj) if obj is not None else ""
+            return receiver, _strip_js_string(method)
+        if t == "subscript_expression":
+            obj = cur.child_by_field_name("object")
+            idx = cur.child_by_field_name("index")
+            receiver = _text(src, obj) if obj is not None else ""
+            if idx is None:
+                return receiver, ""
+            if idx.type in {"identifier", "property_identifier"}:
+                return receiver, _text(src, idx)
+            return receiver, _strip_js_string(_text(src, idx))
+        if t == "call_expression":
+            cur = cur.child_by_field_name("function")
             continue
-        name = src[node.start_byte:node.end_byte].decode("utf-8", "replace")
-        if name and name not in _NOT_A_DEF and len(name) >= 2:
-            calls.append((name, node.start_byte))
+        break
+    return "", ""
+
+
+def _js_ts_extra_defs_calls(root, src: bytes):
+    defs: list[tuple[str, str, int, int, int, int]] = []
+    calls: list[tuple[str, int]] = []
+
+    def _visit(node):
+        t = node.type
+
+        if t in {"public_field_definition", "field_definition", "property_definition"}:
+            name_node = node.child_by_field_name("name")
+            value_node = node.child_by_field_name("value")
+            if name_node is None or value_node is None:
+                for c in node.named_children:
+                    if name_node is None and c.type in {"property_identifier", "identifier"}:
+                        name_node = c
+                        continue
+                    if value_node is None and c.type in {"arrow_function", "function_expression", "function"}:
+                        value_node = c
+            if (name_node is not None and value_node is not None
+                    and value_node.type in {"arrow_function", "function_expression", "function"}):
+                name = _text(src, name_node)
+                if name and name not in _NOT_A_DEF:
+                    defs.append((
+                        name,
+                        name,
+                        value_node.start_point[0] + 1,
+                        value_node.end_point[0] + 1,
+                        value_node.start_byte,
+                        value_node.end_byte,
+                    ))
+
+        if t == "call_expression":
+            fn = node.child_by_field_name("function")
+            _recv, method = _js_ts_callee_name(fn, src)
+            if method and method not in _NOT_A_DEF:
+                calls.append((method, node.start_byte))
+
+        for c in node.children:
+            _visit(c)
+
+    _visit(root)
     return defs, calls
 
 
 def _enclosing(defs_sorted, byte_off: int) -> str | None:
     """Innermost def name containing byte_off (defs sorted by span width asc)."""
-    for name, _sl, _el, sb, eb in defs_sorted:
+    for _name, qnode, _sl, _el, sb, eb in defs_sorted:
         if sb >= 0 and sb <= byte_off < eb:
-            return name
+            return qnode
     return None
 
 
@@ -387,6 +629,7 @@ def build(data: dict, all_files: list[str], repo_root: Path, cfg) -> bool:
     parsed: list[tuple[str, list, list]] = []
     fn_locs: dict[str, set[str]] = defaultdict(set)
     def_files: dict[str, set[str]] = defaultdict(set)
+    def_qnodes_by_file_name: dict[tuple[str, str], set[str]] = defaultdict(set)
     def_spans: dict[str, list[int]] = {}
     n_ts = n_rx = 0
     for rel in all_files:
@@ -404,19 +647,27 @@ def build(data: dict, all_files: list[str], repo_root: Path, cfg) -> bool:
             n_ts += 1
         else:
             n_rx += 1
-        for name, sl, el, _sb, _eb in defs:
+        for name, qnode, sl, el, _sb, _eb in defs:
             fn_locs[name].add(f"{rel}:{sl}")
             def_files[name].add(rel)
-            qn = q_join(rel, name)
-            # Keep a union span for same-name defs in one file (e.g. Java/C#
-            # overloads) so downstream slicing does not lose one overload body.
+            def_qnodes_by_file_name[(rel, name)].add(qnode)
+            qn = q_join(rel, qnode)
+            # Union span for overloads in the same file: merge only when the
+            # two definitions are adjacent (gap ≤ 50 lines) so far-apart
+            # overloads don't engulf unrelated code between them. A far-apart
+            # overload wins if its individual span is larger than the existing
+            # union (replaces with the larger body as the canonical slice anchor).
             prev = def_spans.get(qn)
             if prev is None:
                 def_spans[qn] = [sl, el]
             else:
-                def_spans[qn] = [min(prev[0], sl), max(prev[1], el)]
+                gap = sl - prev[1] if sl > prev[1] else prev[0] - el
+                if gap <= 50:
+                    def_spans[qn] = [min(prev[0], sl), max(prev[1], el)]
+                elif (el - sl) > (prev[1] - prev[0]):
+                    def_spans[qn] = [sl, el]  # keep larger overload body
         # sort defs by span width asc so _enclosing() returns the innermost
-        defs_sorted = sorted(defs, key=lambda d: (d[4] - d[3]) if d[3] >= 0
+        defs_sorted = sorted(defs, key=lambda d: (d[5] - d[4]) if d[4] >= 0
                              else 1 << 30)
         parsed.append((rel, defs_sorted, calls))
 
@@ -428,14 +679,16 @@ def build(data: dict, all_files: list[str], repo_root: Path, cfg) -> bool:
             if callee not in def_files:
                 continue   # not defined anywhere we scanned → external/builtin
             caller = _enclosing(defs_sorted, off) or MODULE_SCOPE
-            if caller == callee:
+            if _simple_name(caller) == callee:
                 continue
             qcaller = q_join(rel, caller)
             for tf in _resolve_callee_files(callee, rel, def_files, max_targets):
-                qcallee = q_join(tf, callee)
-                if qcallee not in cg[qcaller]:
-                    cg[qcaller].add(qcallee)
-                    n_edges += 1
+                callee_qnodes = def_qnodes_by_file_name.get((tf, callee)) or {callee}
+                for callee_qn in callee_qnodes:
+                    qcallee = q_join(tf, callee_qn)
+                    if qcallee not in cg[qcaller]:
+                        cg[qcaller].add(qcallee)
+                        n_edges += 1
 
     # Preserve existing edges only when both qnode endpoints still resolve to
     # real defs in their original files. This avoids name-only re-grafting on
@@ -443,11 +696,13 @@ def build(data: dict, all_files: list[str], repo_root: Path, cfg) -> bool:
     n_agent = 0
     for k, vs in (data.get("call_graph") or {}).items():
         kf, kn = q_split(k)
-        if not kf or kn not in def_files or kf not in def_files.get(kn, set()):
+        kn_simple = _simple_name(kn)
+        if not kf or kn_simple not in def_files or kf not in def_files.get(kn_simple, set()):
             continue
         for v in vs or ():
             vf, vn = q_split(v)
-            if not vf or vn not in def_files or vf not in def_files.get(vn, set()):
+            vn_simple = _simple_name(vn)
+            if not vf or vn_simple not in def_files or vf not in def_files.get(vn_simple, set()):
                 continue
             qcaller = q_join(kf, kn)
             qcallee = q_join(vf, vn)

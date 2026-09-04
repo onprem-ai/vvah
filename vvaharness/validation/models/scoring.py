@@ -12,30 +12,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Value types shared between the scoring engine and the rest of the package."""
+"""Value types shared by scoring engine and package; gate outcomes live on GateAssessment."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import NotRequired
+from typing import TYPE_CHECKING
 
-# TypedDict stays on typing_extensions: pydantic requires its variant below 3.12.
-from typing_extensions import TypedDict
+from vvaharness.models import Decision, GateAssessment, ScoringPolicy
 
-from vvaharness.validation.enums.gates import GateName, GateStatus
-from vvaharness.validation.enums.readiness import MergeReadiness
-from vvaharness.validation.enums.verdicts import FixVerdict
+if TYPE_CHECKING:
+    from vvaharness.models import EvidenceAnchor
 
 __all__ = [
-    "EvidenceAnchor",
-    "GateResult",
-    "MergeReadiness",
     "RawCriterion",
-    "RawEvidence",
     "RawExtra",
     "ScoreResult",
-    "ScoredGateEntry",
     "ScoringConfig",
     "ValidationScore",
     "VerdictRule",
@@ -46,15 +39,6 @@ RawExtra = Mapping[str, object]
 
 
 @dataclass(frozen=True)
-class RawEvidence:
-    """Typed view of one evidence item attached to a criterion."""
-
-    file: str = ""
-    line: int | None = None
-    snippet: str = ""
-
-
-@dataclass(frozen=True)
 class RawCriterion:
     """Typed view of a single gate/criterion emitted by the agent (name-folded across paths)."""
 
@@ -62,78 +46,85 @@ class RawCriterion:
     status: str
     summary: str = ""
     details: str = ""
-    evidence: tuple[RawEvidence, ...] = field(default_factory=tuple)
+    evidence: tuple[EvidenceAnchor, ...] = field(default_factory=tuple)
+    confidence: str = ""
 
 
 @dataclass(frozen=True)
 class VerdictRule:
-    """Threshold-to-label mapping entry in a ScoringConfig."""
+    """Threshold-to-decision mapping entry in a ScoringConfig."""
 
     min_score: float
-    label: str
+    decision: Decision
 
 
 @dataclass(frozen=True)
 class ScoreResult:
-    """Raw output of the scoring engine before verdict mapping."""
+    """Raw output of the scoring engine; ``decision`` is shared vocabulary, not a prompt label."""
 
     raw_score: float
-    verdict_label: str
+    decision: Decision
     justification: str
 
 
 @dataclass(frozen=True)
 class ScoringConfig:
-    """Full specification of one scoring path (e.g. fix-validation)."""
+    """Full spec of one scoring path, interconvertible with ScoringPolicy via to/from_policy."""
 
     name: str
     criterion_name_field: str
-    expected_criteria: frozenset[str]
-    weights: dict[str, float]
-    status_multiplier: dict[str, float]
+    weights: Mapping[str, float]
+    status_multiplier: Mapping[str, float]
     verdicts: tuple[VerdictRule, ...]
-    unverifiable_label: str
     justify: Callable[[ScoreResult, list[RawCriterion], RawExtra], str]
-    # Gates that may not be skipped/garbled (-> UNVERIFIABLE) and cap the verdict below the
-    # top label on FAIL, regardless of the numeric score.
+    # Gate set the agent must emit, from required_gates; required so config can't accept nothing.
+    expected_criteria: frozenset[str]
+    # Gates that cannot be skipped/garbled (-> INCONCLUSIVE); cap the decision on FAIL regardless.
     critical_criteria: frozenset[str] = frozenset()
 
+    @classmethod
+    def from_policy(
+        cls,
+        policy: ScoringPolicy,
+        *,
+        name: str,
+        criterion_name_field: str,
+        status_multiplier: Mapping[str, float],
+        justify: Callable[[ScoreResult, list[RawCriterion], RawExtra], str],
+    ) -> ScoringConfig:
+        """Build the engine config from a host policy; its thresholds become the decision bands."""
+        return cls(
+            name=name,
+            criterion_name_field=criterion_name_field,
+            weights=dict(policy.weights),
+            expected_criteria=frozenset(policy.required_gates),
+            status_multiplier=dict(status_multiplier),
+            verdicts=(
+                VerdictRule(min_score=policy.ready_at, decision=Decision.FIXED),
+                VerdictRule(min_score=policy.conditional_at, decision=Decision.PARTIALLY_FIXED),
+                VerdictRule(min_score=0.0, decision=Decision.NOT_FIXED),
+            ),
+            justify=justify,
+            critical_criteria=frozenset(policy.critical),
+        )
 
-class ScoredGateEntry(TypedDict):
-    """Wire-shape entry for a single scored gate in the JSON output."""
-
-    status: str
-    weight: float
-    weighted_score: float
-    score: NotRequired[float]
-
-
-@dataclass
-class EvidenceAnchor:
-    """File/line reference pinning a gate verdict to source evidence."""
-
-    file: str
-    line: int | None
-    snippet: str
+    def to_policy(self) -> ScoringPolicy:
+        """Express this config as a policy, so a host can read the gates it must fill."""
+        return ScoringPolicy(
+            required_gates=tuple(sorted(self.expected_criteria)),
+            weights=dict(self.weights),
+            critical=self.critical_criteria,
+            ready_at=self.verdicts[0].min_score if self.verdicts else 0.0,
+            conditional_at=self.verdicts[1].min_score if len(self.verdicts) > 1 else 0.0,
+        )
 
 
-@dataclass
-class GateResult:
-    """Scored result for a single validation gate."""
-
-    gate: GateName
-    status: GateStatus
-    summary: str
-    evidence: list[EvidenceAnchor]
-    details: str
-
-
-@dataclass
+@dataclass(frozen=True)
 class ValidationScore:
     """Aggregate scoring output for one fix-validation run."""
 
     raw_score: float
-    fix_status: FixVerdict
+    decision: Decision
     justification: str
-    gate_results: list[GateResult]
+    gates: tuple[GateAssessment, ...]
     has_critical_failure: bool

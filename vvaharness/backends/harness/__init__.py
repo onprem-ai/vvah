@@ -14,15 +14,31 @@
 
 """Shared agent-harness abstraction.
 
-A backend-neutral contract (:class:`Harness`, the ``contract`` dataclasses, and
-the ``get_harness`` registry) plus concrete backends (deepagents, claude).
+A backend-neutral contract (:class:`Harness`, the ``models`` dataclasses, the permission
+gate, and the ``get_harness`` registry) plus concrete backends (deepagents, claude).
 Any consumer — validation, remediation, orchestrator — configures a run purely
 through the contract types here; validation-specific values (its output schema,
 fact tools, read-only policy) are injected by the caller, never hardwired.
+
+This module is the family's public surface: import from ``vvaharness.backends.harness``
+rather than reaching into a submodule, so a later reshuffle inside the family cannot
+break consumers.
 """
 
-from vvaharness.backends.harness.base import Harness
-from vvaharness.backends.harness.contract import (
+from vvaharness.backends.harness.harness import Harness
+from vvaharness.backends.harness.models import (
+    DEFAULT_GRAPH_NAME,
+    LEGACY_AGENT_TOOL,
+    LOGICAL_TO_NATIVE,
+    MCP_TOOL_PREFIX,
+    MUTATING_TOOLS,
+    NATIVE_CONTENT_TOOLS,
+    NATIVE_WRITE_TOOLS,
+    ORCHESTRATION_TOOLS,
+    READ_ONLY_TOOLS,
+    READ_TOOLS,
+    UNCONDITIONALLY_DENIED_TOOLS,
+    EffortLevel,
     HarnessAssistantText,
     HarnessCLINotFoundError,
     HarnessConnectionError,
@@ -38,14 +54,32 @@ from vvaharness.backends.harness.contract import (
     OneShotOptions,
     OneShotResult,
     PermissionDecision,
-    PermissionsPolicy,
+    Provider,
+    SessionOptions,
+    SettingSource,
     StreamingOptions,
     SubagentDefinition,
+    ToolBuilder,
     ToolPolicy,
 )
+from vvaharness.backends.harness.permission_rules import evaluate_write
+from vvaharness.backends.harness.permissions import PermissionsPolicy
+from vvaharness.backends.harness.provider_routing import routes_to_anthropic
 from vvaharness.backends.harness.registry import get_harness
 
 __all__ = [
+    "DEFAULT_GRAPH_NAME",
+    "LEGACY_AGENT_TOOL",
+    "LOGICAL_TO_NATIVE",
+    "MCP_TOOL_PREFIX",
+    "MUTATING_TOOLS",
+    "NATIVE_CONTENT_TOOLS",
+    "NATIVE_WRITE_TOOLS",
+    "ORCHESTRATION_TOOLS",
+    "READ_ONLY_TOOLS",
+    "READ_TOOLS",
+    "UNCONDITIONALLY_DENIED_TOOLS",
+    "EffortLevel",
     "Harness",
     "HarnessAssistantText",
     "HarnessCLINotFoundError",
@@ -63,8 +97,14 @@ __all__ = [
     "OneShotResult",
     "PermissionDecision",
     "PermissionsPolicy",
+    "Provider",
+    "SessionOptions",
+    "SettingSource",
     "StreamingOptions",
     "SubagentDefinition",
+    "ToolBuilder",
     "ToolPolicy",
+    "evaluate_write",
     "get_harness",
+    "routes_to_anthropic",
 ]

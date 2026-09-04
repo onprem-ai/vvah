@@ -12,62 +12,62 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""remediation_agent.interactive.loop — the interactive remediation loops.
-
-:func:`run_interactive` chooses the arrow-key TUI (real terminal) or the
-numbered-prompt fallback (CI/pipes/tests); both funnel selected findings through
-the SAME per-finding runner + checkpoint + mark-done logic in
-:func:`_remediate_one`."""
+"""The interactive remediation loops: :func:`run_interactive` picks the arrow-key TUI or numbered-prompt fallback, both funneling through :func:`_remediate_one`."""
 from __future__ import annotations
 
 import sys
 
+from vvaharness.orchestrator.checkpoints import save_ckpt
+from vvaharness.remediation_agent import policy as _policy
+from vvaharness.remediation_agent import report_parser
+from vvaharness.remediation_agent.interactive.keys import (
+    DOWN,
+    ENTER,
+    QUIT,
+    UP,
+    _read_key,
+)
+from vvaharness.remediation_agent.interactive.render import (
+    _clear_and_draw,
+    parse_selection,
+    render_rows,
+)
+from vvaharness.remediation_agent.plugin_runner import apply_plugin, checkpoint_record
+from vvaharness.remediation_agent.runner import step_key_of
 from vvaharness.report.redact import redact
 from vvaharness.util.status import stage
-from vvaharness.orchestrator.checkpoints import save_ckpt
-from vvaharness.remediation_agent.plugin_runner import apply_plugin
-from vvaharness.remediation_agent import report_parser
-from vvaharness.remediation_agent import policy as _policy
-from vvaharness.remediation_agent.interactive.keys import (
-    DOWN, ENTER, QUIT, UP, _read_key)
-from vvaharness.remediation_agent.interactive.render import (
-    _clear_and_draw, parse_selection, render_rows)
 
 
-def _remediate_one(finding, *, report_path, rem_dir, ckpt_dir, run_id,
+def _remediate_one(target, *, report_path, rem_dir, ckpt_dir, run_id,
                    cfg, mode, verbose=False, policy_ctx=None) -> bool:
-    """Run the agent for one finding, checkpoint it, and mark it done in the
-    report markdown. Returns True on success. Never raises — a failure logs and
-    returns False so the menu keeps running."""
-    out_dir = rem_dir / finding.slug
-    step = f"remediate_{finding.index}"
-    label = redact(finding.label)
+    """Run the agent for one finding, checkpoint it, and mark it done; never raises, returns False on failure so the menu keeps running."""
+    out_dir = rem_dir / target.slug
+    step = step_key_of(target, cfg)
+    label = redact(target.label)
     try:
-        # Animate the spinner for clarity, EXCEPT in verbose mode where the live
-        # agent trace streams many stderr lines that would shred an in-place
-        # spinner. Non-verbose: only a couple of [cli] lines compete, so the
-        # spinner reads cleanly.
-        with stage(label, n=finding.index, total=None, animate=not verbose):
-            record = apply_plugin(finding, out_dir, cfg=cfg, repo=rem_dir.parent,
-                                  mode=mode, verbose=verbose, policy_ctx=policy_ctx)
-            save_ckpt(ckpt_dir, run_id, step, record)
+        # Verbose output must stay plain; otherwise defer to stage()'s TTY gate so
+        # the numbered non-TTY fallback never emits spinner frames or cursor escapes.
+        animate = False if verbose else None
+        with stage(label, n=target.index, total=None, animate=animate):
+            remediation = apply_plugin(target, out_dir, cfg=cfg, repo=rem_dir.parent,
+                                       mode=mode, verbose=verbose,
+                                       policy_ctx=policy_ctx)
+            save_ckpt(ckpt_dir, run_id, step,
+                      checkpoint_record(target, out_dir, remediation))
 
-        report_parser.mark_done(report_path, finding)
-        finding.done = True
+        report_parser.mark_done(report_path, target)
+        target.done = True
         print(f"    → {out_dir}", file=sys.stderr)
         return True
     except Exception as e:  # noqa: BLE001
-        print(f"    WARN: remediation failed for finding {finding.index} "
+        print(f"    WARN: remediation failed for finding {target.index} "
               f"({redact(str(e))}); continuing.", file=sys.stderr)
         return False
 
 
 def run_interactive(findings, *, report_path, rem_dir, ckpt_dir, run_id,
                     cfg, mode, out=None, verbose=False) -> int:
-    """Interactive loop. Uses the arrow-key TUI on a real terminal, else the
-    numbered-prompt fallback. Returns a process exit code (always 0 — exiting is
-    a normal user action). When *verbose*, each remediation echoes the prompt +
-    raw LLM response."""
+    """Interactive loop: arrow-key TUI on a real terminal, else the numbered-prompt fallback; always returns exit code 0."""
     out = out or sys.stderr
     session = 0
     # Build the policy context once (no-op unless step_remediate.enforce_policy).

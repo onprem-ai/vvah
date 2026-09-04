@@ -20,6 +20,7 @@ Given a vector string like
 returns the 0.0–10.0 base score and the qualitative rating.
 """
 from __future__ import annotations
+
 import re
 
 _VECTOR_RE = re.compile(

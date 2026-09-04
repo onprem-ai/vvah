@@ -21,16 +21,31 @@ from collections.abc import Iterable
 
 from pydantic import BaseModel
 
-from vvaharness.validation.constants.synthesis import (
-    CONFIDENCE_FLAGGED,
-    CONFIDENCE_HIGH,
-    MIN_CONSENSUS_VOTES,
-)
-from vvaharness.validation.enums.gates import _STATUS_CONSERVATIVE_RANK, GateStatus
+from vvaharness.models import GateStatus
+from vvaharness.validation.constants.synthesis import MIN_CONSENSUS_VOTES
+from vvaharness.validation.enums.synthesis import SynthesisConfidence
 from vvaharness.validation.models.persona_report import (
     PersonaGateEntry,
     PersonaReport,
 )
+
+# Most-severe-first ordering for persona synthesis; this panel's tie-break policy, not vocabulary.
+_STATUS_CONSERVATIVE_RANK: tuple[GateStatus, ...] = (
+    GateStatus.FAIL,
+    GateStatus.PARTIAL,
+    GateStatus.PASS,
+    GateStatus.SKIP,
+    GateStatus.INVALID,
+)
+
+
+class SynthesizedEvidence(BaseModel):
+    """One persona's file/line evidence, carried onto a synthesized gate verdict."""
+
+    persona: str
+    file: str
+    line: int | None
+    snippet: str
 
 
 class SynthesizedGate(BaseModel):
@@ -38,40 +53,28 @@ class SynthesizedGate(BaseModel):
 
     tracking_id: str
     gate_name: str
-    status: str
-    confidence: str  # CONFIDENCE_HIGH | CONFIDENCE_FLAGGED
+    status: GateStatus
+    confidence: SynthesisConfidence
     summary: str
     details: str
-    evidence: list[dict]
-    persona_votes: dict[str, str]
+    evidence: list[SynthesizedEvidence]
+    persona_votes: dict[str, GateStatus]
 
 
-def _most_conservative_status(statuses: Iterable[str]) -> str:
+def _most_conservative_status(statuses: Iterable[GateStatus]) -> GateStatus:
     """Return the most conservative status in *statuses*."""
     present = set(statuses)
     for status in _STATUS_CONSERVATIVE_RANK:
-        if status.value in present:
-            return status.value
-    return GateStatus.INVALID.value
+        if status in present:
+            return status
+    return GateStatus.INVALID
 
 
 def synthesize_gates_for_finding(
     reports: list[PersonaReport],
     tracking_id: str,
 ) -> list[SynthesizedGate]:
-    """Apply deterministic conservative consensus to persona reports.
-
-    Rules:
-      * ``skip`` is an abstention, not an opinion: it is excluded from the tally, so
-        personas that did not evaluate a gate can never outvote one that did. Only
-        when nobody evaluated it does the gate stay ``skip`` -- which matters because
-        the engine drops a skipped gate from both sides of the score, so letting a
-        skip majority bury a ``fail`` would erase that failure from the verdict.
-      * a single most-common status with 2+ votes -> that status, confidence HIGH
-      * a tie for most-common (incl. an even split) -> most conservative of the
-        tied statuses, confidence FLAGGED (never an insertion-order winner)
-      * one persona / all disagree -> most conservative status, FLAGGED
-    """
+    """Apply conservative consensus: 2+ votes win at HIGH, else most conservative wins FLAGGED."""
     by_gate: dict[str, list[tuple[str, PersonaGateEntry]]] = {}
     for report in reports:
         if report.tracking_id != tracking_id:
@@ -81,43 +84,37 @@ def synthesize_gates_for_finding(
 
     synthesized: list[SynthesizedGate] = []
     for gate_name, entries in sorted(by_gate.items()):
-        # One vote per persona: a report listing the same gate twice would otherwise
-        # be last-write-wins, dropping a fail and faking a second agreeing vote.
-        votes: dict[str, str] = {}
+        # One vote per persona: listing the same gate twice would be last-write-wins, faking a vote.
+        votes: dict[str, GateStatus] = {}
         for persona, gate in entries:
             prior = votes.get(persona)
             votes[persona] = (
                 _most_conservative_status([prior, gate.status]) if prior else gate.status
             )
 
-        evaluated = [s for s in votes.values() if s != GateStatus.SKIP.value]
+        evaluated = [s for s in votes.values() if s != GateStatus.SKIP]
         if not evaluated:
-            chosen_status, confidence = GateStatus.SKIP.value, CONFIDENCE_FLAGGED
+            chosen_status, confidence = GateStatus.SKIP, SynthesisConfidence.FLAGGED
         else:
             counter = Counter(evaluated)
             top_frequency = max(counter.values())
             top_statuses = [s for s, freq in counter.items() if freq == top_frequency]
             if len(top_statuses) == 1 and top_frequency >= MIN_CONSENSUS_VOTES:
-                chosen_status, confidence = top_statuses[0], CONFIDENCE_HIGH
+                chosen_status, confidence = top_statuses[0], SynthesisConfidence.HIGH
             else:
                 chosen_status = _most_conservative_status(top_statuses)
-                confidence = CONFIDENCE_FLAGGED
+                confidence = SynthesisConfidence.FLAGGED
 
         summaries: list[str] = []
         details_pieces: list[str] = []
-        evidence: list[dict] = []
+        evidence: list[SynthesizedEvidence] = []
         for persona, gate in sorted(entries, key=lambda item: item[0]):
             if gate.summary:
                 summaries.append(f"{persona}: {gate.summary}")
             if gate.details:
                 details_pieces.append(f"{persona}: {gate.details}")
             evidence.extend(
-                {
-                    "persona": persona,
-                    "file": ev.file,
-                    "line": ev.line,
-                    "snippet": ev.snippet,
-                }
+                SynthesizedEvidence(persona=persona, file=ev.file, line=ev.line, snippet=ev.snippet)
                 for ev in gate.evidence
             )
 
@@ -131,7 +128,7 @@ def synthesize_gates_for_finding(
                 details=" | ".join(details_pieces),
                 evidence=sorted(
                     evidence,
-                    key=lambda item: (item["file"] or "", item["line"] or 0),
+                    key=lambda item: (item.file or "", item.line or 0),
                 ),
                 persona_votes=dict(sorted(votes.items())),
             )

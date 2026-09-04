@@ -44,6 +44,15 @@ Severity ordering for contradictions: fail < partial < pass < skip.
 
 Every gate evaluation MUST cite at least one file:line reference. Gates evaluated without examining the actual code must be marked "skip" with a note explaining why evidence could not be gathered. Never mark a gate "pass" or "fail" without evidence.
 
+## Secret-Exposure Evidence
+
+For hardcoded credential, API-key, token, password, private-key, connection-string, and OAuth-secret findings, the persisted diff is intentionally redacted. Never reconstruct the removed value or place it in a tool query.
+
+- Inspect each reported location in the patched tree and determine whether a literal credential remains and whether the replacement uses the framework's normal config-time secret source.
+- If `PatternScan` is present in your granted tools, call `PatternScan("secret_exposure")`. Its match records contain only paths and line numbers; its final summary record reports counts, limits, and truncation. Treat truncation or skipped files as incomplete coverage and inspect the affected paths with available read-only tools.
+- If `PatternScan` is not present, use `Read`, `Grep`, and `Glob` with credential names or PEM delimiters, never with the removed plaintext value. Do not claim that PatternScan ran.
+- Evidence and details may include safe paths, line numbers, counts, and non-secret replacement code. Never copy a secret candidate or tool-output snippet into a persona report.
+
 ## Signal-to-Noise
 
 Report only:

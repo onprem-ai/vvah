@@ -67,4 +67,4 @@ team is obligated to maintain confidentiality with respect to the reporter.
 ## Attribution
 
 This Code of Conduct is adapted from the
-[Contributor Covenant](https://www.contributor-covenant.org), version 2.1.
+[Contributor Covenant](https://www.contributor-covenant.org).

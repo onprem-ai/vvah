@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""MV-04: repo-relative file references in diff capture are confined to the repo.
+"""Repo-relative file references in diff capture are confined to the repo.
 
 ``snapshot_files`` and ``synth_unified_diff`` take file references that originate
 from the scan ``Finding`` and from LLM/plugin-controlled ``verdict.changes`` /
@@ -27,10 +27,11 @@ import subprocess
 from pathlib import Path
 
 from vvaharness.remediation_agent.artifacts.diff import (
-    snapshot_files, synth_unified_diff, _safe_repo_path, capture_git_diff)
-
-
-# ───────────────────────────── _safe_repo_path ──────────────────────────────
+    _safe_repo_path,
+    capture_git_diff,
+    snapshot_files,
+    synth_unified_diff,
+)
 
 
 def test_safe_repo_path_accepts_in_repo(tmp_path: Path) -> None:
@@ -68,7 +69,7 @@ def test_safe_repo_path_rejects_symlink_escape(tmp_path: Path) -> None:
 
 # START GENAI
 def test_safe_repo_path_rejects_unc_and_drive(tmp_path: Path) -> None:
-    """MV-27: UNC and Windows drive-letter refs are host-rooted and must be
+    """UNC and Windows drive-letter refs are host-rooted and must be
     rejected on ANY platform — Path.is_absolute() only flags them when running
     on Windows, so a Windows-style ref slips through on a POSIX runner."""
     repo = tmp_path / "repo"
@@ -79,7 +80,7 @@ def test_safe_repo_path_rejects_unc_and_drive(tmp_path: Path) -> None:
 
 
 def test_capture_git_diff_drops_unsafe_paths(tmp_path: Path, monkeypatch) -> None:
-    """MV-27: capture_git_diff must confine every ref to the repo before it
+    """capture_git_diff must confine every ref to the repo before it
     reaches a git pathspec. An absolute / UNC / drive-letter / ../ ref (e.g.
     ``\\\\attacker\\share`` — an outbound SMB auth leak on a Windows runner)
     must never appear in the ``git add`` / ``git diff`` argv; only the in-repo
@@ -114,10 +115,35 @@ def test_capture_git_diff_drops_unsafe_paths(tmp_path: Path, monkeypatch) -> Non
     for bad in malicious:
         assert bad not in argv, f"unsafe ref reached git argv: {bad!r}"
     assert "app/x.py" in argv          # the legit in-repo path WAS scoped
+
+
+def test_capture_git_diff_pins_deterministic_safe_git_options(
+    tmp_path: Path, monkeypatch
+) -> None:
+    repo = tmp_path / "repo"
+    (repo / "app").mkdir(parents=True)
+    (repo / "app" / "x.py").write_text("v=2\n")
+    calls: list[tuple[list[str], dict]] = []
+
+    def fake_run(cmd, *args, **kwargs):
+        calls.append((list(cmd), kwargs))
+        stdout = "true\n" if "rev-parse" in cmd else ""
+        if "diff" in cmd:
+            stdout = "diff --git a/app/x.py b/app/x.py\n"
+        return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+
+    monkeypatch.setattr(
+        "vvaharness.remediation_agent.artifacts.diff.gitcapture.subprocess.run",
+        fake_run,
+    )
+
+    assert capture_git_diff(repo, ["app/x.py"]) is not None
+    assert all(kwargs["env"]["LC_ALL"] == "C" for _, kwargs in calls)
+    assert all("color.ui=false" in command for command, _ in calls)
+    diff_command = next(command for command, _ in calls if "diff" in command)
+    assert "--no-ext-diff" in diff_command
+    assert diff_command[-3:] == ["--no-ext-diff", "--", "app/x.py"]
 # END GENAI
-
-
-# ───────────────────────────── snapshot_files ───────────────────────────────
 
 
 def test_snapshot_skips_absolute_path(tmp_path: Path) -> None:
@@ -149,9 +175,6 @@ def test_snapshot_skips_symlink_escape(tmp_path: Path) -> None:
     (repo / "link.txt").symlink_to(outside)
     snap = snapshot_files(repo, ["link.txt"])
     assert snap == {}
-
-
-# ──────────────────────────── synth_unified_diff ────────────────────────────
 
 
 def test_synth_diff_does_not_read_out_of_repo_extra_file(tmp_path: Path) -> None:

@@ -33,8 +33,7 @@ HUNK_NEW_START_GROUP: int = 1
 
 # Unified-diff line markers.
 GIT_HEADER_PREFIX: str = "diff --git "
-# A well-formed "diff --git a/<old> b/<new>" header splits into at least 4 tokens;
-# fewer means the header is truncated and carries no usable new-side path.
+# A well-formed "diff --git" header splits into 4+ tokens; fewer means it is truncated.
 GIT_HEADER_MIN_TOKENS: int = 4
 OLD_FILE_MARKER: str = "--- "
 NEW_FILE_MARKER: str = "+++ "

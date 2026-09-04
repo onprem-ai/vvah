@@ -31,6 +31,7 @@ import weakref
 from collections import defaultdict
 
 from vvaharness.models import (
+    CFG,  # noqa: F401 – re-exported for callers
     ConditionTaintEdge,
     ContextPackage,
     FrameworkMarkerFact,
@@ -40,7 +41,6 @@ from vvaharness.models import (
     RouteTaintFact,
     TaintEvidencePath,
 )
-from vvaharness.models import CFG  # noqa: F401 – re-exported for callers
 from vvaharness.pipeline.stages.callgraph_engine._scan import FileIndex
 
 
@@ -50,7 +50,6 @@ def _q_file(qn: str) -> str:
 
 def _q_name(qn: str) -> str:
     return qn.rpartition("::")[2]
-
 
 
 def parse_hop(hop: str) -> tuple[str, int | None]:
@@ -192,6 +191,12 @@ def entry_anchor_lines(ctx: ContextPackage) -> dict[str, list[int]]:
       3) fallback line 1 in entry.file
     """
     by_file: dict[str, set[int]] = defaultdict(set)
+
+    def _base_name(qnode: str) -> str:
+        tail = qnode.rpartition("::")[-1]
+        tail = tail.split("(", 1)[0]
+        return tail.rsplit(".", 1)[-1]
+
     for ep in ctx.entry_points:
         matched = False
         for site in (ctx.call_graph_files or {}).get(ep.function, ()):
@@ -202,16 +207,13 @@ def entry_anchor_lines(ctx: ContextPackage) -> dict[str, list[int]]:
         if not matched:
             for qn, span in (ctx.def_spans or {}).items():
                 qf, _, qname = qn.rpartition("::")
-                if qf == ep.file and qname == ep.function and span:
+                if qf == ep.file and (_base_name(qname) == ep.function) and span:
                     by_file[ep.file].add(max(1, int(span[0])))
                     matched = True
-                    break
         if not matched and ep.file:
             by_file[ep.file].add(1)
     return {f: sorted(lines) for f, lines in by_file.items()}
 
-
-# ── Shared graph index: single source of truth for s3/s4/s5/s6/s7/s8 ─────────
 
 def build_span_index(ctx: ContextPackage) -> dict[str, list[tuple[int, int, str]]]:
     """``file -> [(lo, hi, qnode)]`` sorted by ``lo``. Built once per run.
@@ -357,8 +359,6 @@ def graph_view(ctx: ContextPackage) -> GraphView:
     return view
 
 
-# ── CFG / reflection helpers ────────────────────────────────────────────────────
-
 def cfgs_for_function(
     function_qnode: str,
     file_indices: list[FileIndex],
@@ -475,8 +475,6 @@ def reflection_edges_in_evidence(
             out.append(edge)
     return out
 
-
-# ── Framework-level source detection helpers ─────────────────────────────────────
 
 def framework_markers_for_function(
     function_qnode: str,

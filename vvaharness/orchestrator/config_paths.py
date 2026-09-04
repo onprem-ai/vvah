@@ -13,15 +13,12 @@
 # limitations under the License.
 
 
+"""orchestrator.config_paths — see package docstring."""
 from __future__ import annotations
 
-"""orchestrator.config_paths — see package docstring."""
 from pathlib import Path
 
 from vvaharness.config import is_network_path
-
-
-
 
 
 def _app_root() -> Path:
@@ -72,15 +69,53 @@ def _resolve_against(base: Path, p: str) -> str:
     return str(resolved)
 
 
-_MODEL_ROLES = ("autoexclude", "preprocess", "threatmodel", "decompose",
-                "deepdive", "verify", "dedup", "chain", "remediate", "validate")
+# Every model role a profile can configure. The single definition — doctor
+# (util.environment) imports it from here rather than keeping its own copy,
+# which had already drifted (it omitted graph_annotate).
+_MODEL_ROLES = ("graph_annotate", "callgraph_creation", "autoexclude",
+                "preprocess", "threatmodel", "decompose", "deepdive", "verify",
+                "dedup", "chain", "remediate", "validate")
+
+# The S0 callgraph-annotator roles, live only under step0.callgraph_detection:
+# llm. In rules mode their models are never called at runtime (taint.yaml ships
+# exactly that shape), so probing/credential-checking them would fatally fail a
+# config that scans fine today.
+_CALLGRAPH_ROLES = frozenset({"graph_annotate", "callgraph_creation"})
+
+
+def _callgraph_llm_selected(cfg) -> bool:
+    """True when ``step0.callgraph_detection`` selects the LLM annotator.
+
+    Mirrors the callgraph engine's own mode predicate
+    (pipeline/stages/callgraph_engine/__init__.py): the value is stripped and
+    lower-cased, and an absent, empty, or unrecognised value falls back to
+    ``"rules"`` — i.e. anything that is not exactly ``llm`` means the annotator
+    model is dead config and must not be preflighted.
+    """
+    step0 = getattr(cfg, "step0", None)
+    mode = str(getattr(step0, "callgraph_detection", "rules")
+               or "rules").strip().lower()
+    return mode == "llm"
 
 
 def _iter_model_roles(cfg):
+    """Yield ``(role, model_cfg_node)`` for every configured, ACTIVE model role.
+
+    Skips the S0 callgraph roles unless ``step0.callgraph_detection: llm``, so
+    preflight/doctor only ever probe models a scan under this config could
+    actually call: in rules mode those roles are dead config and probing them
+    would fail a profile that scans fine.
+    """
     for r in _MODEL_ROLES:
+        if r in _CALLGRAPH_ROLES and not _callgraph_llm_selected(cfg):
+            continue
         m = getattr(cfg.models, r, None)
         if m is None:
             continue
+        # `validate` is a map of sub-roles; the whole panel runs on the orchestrator's
+        # backend, so that is the only node to check. It keeps reporting under the parent
+        # name because callers classify roles by it (`llm.POST_SCAN_ROLES` /
+        # `preflight._post_scan_only` downgrade a post-scan credential gap to a WARN).
         if r == "validate":
             m = getattr(m, "orchestrator", None)
             if m is None:

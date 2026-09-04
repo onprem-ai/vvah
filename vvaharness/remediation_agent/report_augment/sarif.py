@@ -12,18 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""remediation_agent.report_augment.sarif — add remediation blocks to the SARIF copy.
-
-Matches each remediation DTO to a SARIF result (by (file, line_start), else by
-title prefix) and adds its ``remediation`` block; every other result gets an
-explicit ``skipped`` block so no finding is left ambiguous."""
+"""remediation_agent.report_augment.sarif — add remediation blocks to the SARIF copy."""
 from __future__ import annotations
 
 import json
 from pathlib import Path
 
 from vvaharness.remediation_agent.report_augment.dto import (
-    _finding_of, _remediation_block, _skipped_dto)
+    CaseRecord,
+    _finding_of,
+    _remediation_block,
+    _skipped_record,
+)
 
 
 def _result_loc(sarif_result: dict) -> tuple[str, int]:
@@ -51,36 +51,32 @@ def _match_by_title(results: list[dict], title: str) -> dict | None:
     return None
 
 
-def _match_sarif(results: list[dict], dto: dict) -> dict | None:
-    """Match a SARIF result to a DTO by (file, line_start), else by title prefix."""
-    finding = _finding_of(dto)
-    file = str(finding.get("file") or "")
-    line = finding.get("line_start")
-    by_loc = (_match_by_loc(results, file, int(line))
-              if file and isinstance(line, int) else None)
+def _match_sarif(results: list[dict], record: CaseRecord) -> dict | None:
+    """Match a SARIF result to a case by (file, line_start), else by title prefix."""
+    finding = _finding_of(record)
+    if finding is None:
+        return None
+    by_loc = (_match_by_loc(results, finding.file, finding.line_start)
+              if finding.file else None)
     if by_loc is not None:
         return by_loc
-    title = str(finding.get("title") or "").strip()
+    title = finding.title.strip()
     return _match_by_title(results, title) if title else None
 
 
-def _augment_sarif(path: Path, dtos: list[dict]) -> None:
-    """Add a ``remediation`` block to every SARIF result.
-
-    Results matching a remediation DTO get that DTO's status/reason; every other
-    result (a finding that was never processed for remediation) gets an explicit
-    ``skipped`` block so no finding is left ambiguous."""
+def _augment_sarif(path: Path, records: list[CaseRecord]) -> None:
+    """Add a ``remediation`` block to every SARIF result — matched cases get their status, everything else gets an explicit ``skipped`` block."""
     doc = json.loads(path.read_text(encoding="utf-8"))
     runs = doc.get("runs") or [{}]
     results = runs[0].get("results", []) if runs else []
     matched_ids: set[int] = set()
-    for dto in dtos:
-        match = _match_sarif(results, dto)
+    for record in records:
+        match = _match_sarif(results, record)
         if match is not None:
-            match["remediation"] = _remediation_block(dto)
+            match["remediation"] = _remediation_block(record)
             matched_ids.add(id(match))
     # Unprocessed findings → explicit skipped block.
-    skipped = _remediation_block(_skipped_dto())
+    skipped = _remediation_block(_skipped_record())
     for r in results:
         if id(r) not in matched_ids:
             r["remediation"] = dict(skipped)

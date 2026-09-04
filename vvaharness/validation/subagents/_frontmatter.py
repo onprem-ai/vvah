@@ -19,19 +19,7 @@ from __future__ import annotations
 import re
 from typing import cast
 
-from typing_extensions import TypedDict
-
-
-class SubagentFrontmatterMeta(TypedDict, total=False):
-    """Typed representation of parsed subagent YAML frontmatter."""
-
-    name: str
-    model: str
-    description: str
-    allowedTools: list[str]
-    deniedTools: list[str]
-    skills: list[str]
-
+from vvaharness.validation.subagents.models import ParsedFrontmatter, SubagentFrontmatterMeta
 
 _FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n(.*)\Z", re.DOTALL)
 _SCALAR_KEYS = frozenset({"name", "model", "description"})
@@ -41,56 +29,56 @@ _LIST_KEYS = frozenset({"allowedTools", "deniedTools", "skills"})
 def _append_list_item(
     meta: dict[str, object],
     current_list_key: str | None,
-    raw: str,
+    raw_line: str,
 ) -> None:
     """Append a YAML block-list item to its parent bucket in meta."""
     if current_list_key is None:
-        raise ValueError(f"list item without parent key: {raw!r}")
-    value = raw.rstrip().split("- ", 1)[1].strip()
+        raise ValueError(f"list item without parent key: {raw_line!r}")
+    value = raw_line.rstrip().split("- ", 1)[1].strip()
     bucket = meta[current_list_key]
     if not isinstance(bucket, list):
         raise TypeError(f"expected list for key {current_list_key!r}, got {type(bucket)!r}")
     bucket.append(value)
 
 
-def _apply_key_line(meta: dict[str, object], raw: str) -> str | None:
+def _apply_key_line(meta: dict[str, object], raw_line: str) -> str | None:
     """Apply a ``key: value`` line to meta; return the new list-context key or None."""
-    key, sep, value = raw.rstrip().partition(":")
-    if not sep:
-        raise ValueError(f"malformed frontmatter line: {raw!r}")
-    key, value = key.strip(), value.strip()
-    if key in _SCALAR_KEYS:
-        meta[key] = value
+    field_key, separator, value = raw_line.rstrip().partition(":")
+    if not separator:
+        raise ValueError(f"malformed frontmatter line: {raw_line!r}")
+    field_key, value = field_key.strip(), value.strip()
+    if field_key in _SCALAR_KEYS:
+        meta[field_key] = value
         return None
-    if key in _LIST_KEYS:
+    if field_key in _LIST_KEYS:
         if value:
-            raise ValueError(f"{key} must be a block list, got inline value")
-        meta[key] = []
-        return key
-    raise ValueError(f"unknown frontmatter key: {key}")
+            raise ValueError(f"{field_key} must be a block list, got inline value")
+        meta[field_key] = []
+        return field_key
+    raise ValueError(f"unknown frontmatter key: {field_key}")
 
 
 def _classify_line(
-    meta: dict[str, object], current_list_key: str | None, raw: str,
+    meta: dict[str, object], current_list_key: str | None, raw_line: str,
 ) -> str | None:
     """Process one frontmatter line; return the updated list-context key."""
-    line = raw.rstrip()
+    line = raw_line.rstrip()
     if not line.strip():
         return None
     if line.startswith(("  - ", "\t- ")):
-        _append_list_item(meta, current_list_key, raw)
+        _append_list_item(meta, current_list_key, raw_line)
         return current_list_key
-    return _apply_key_line(meta, raw)
+    return _apply_key_line(meta, raw_line)
 
 
-def parse_frontmatter(text: str) -> tuple[SubagentFrontmatterMeta, str]:
-    """Parse YAML frontmatter and return (meta dict, stripped body text)."""
-    m = _FRONTMATTER_RE.match(text)
-    if not m:
+def parse_frontmatter(text: str) -> ParsedFrontmatter:
+    """Parse YAML frontmatter and return the meta dict and stripped body text."""
+    match = _FRONTMATTER_RE.match(text)
+    if not match:
         raise ValueError("subagent file missing YAML frontmatter")
-    head, body = m.group(1), m.group(2)
-    meta: dict[str, object] = {}
+    head, body = match.group(1), match.group(2)
+    meta: dict[str, object] = {}  # bounded to _SCALAR_KEYS/_LIST_KEYS; cast to TypedDict below
     current_list_key: str | None = None
-    for raw in head.splitlines():
-        current_list_key = _classify_line(meta, current_list_key, raw)
-    return cast(SubagentFrontmatterMeta, meta), body.strip()
+    for raw_line in head.splitlines():
+        current_list_key = _classify_line(meta, current_list_key, raw_line)
+    return ParsedFrontmatter(cast(SubagentFrontmatterMeta, meta), body.strip())

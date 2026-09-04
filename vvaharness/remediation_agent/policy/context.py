@@ -41,9 +41,10 @@ def _sr(cfg, key: str, default):
 def policy_enabled(cfg) -> bool:
     """Whether the policy gate / playbook are active for this run.
 
-    The gate is controlled by ``step_remediate.enforce_policy``; shipped
-    profiles choose their own value."""
-    return bool(_sr(cfg, "enforce_policy", False))
+    The gate is controlled by ``step_remediate.enforce_policy`` and defaults
+    on when a custom profile omits the key. Operators may still explicitly opt
+    out for a trusted target."""
+    return bool(_sr(cfg, "enforce_policy", True))
 
 
 @dataclass

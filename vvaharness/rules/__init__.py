@@ -36,6 +36,7 @@ is operator-supplied and loaded with ``yaml.safe_load``. When
 ``rules.kb_overlays`` is unset, the scan loads the built-in KB only.
 """
 from __future__ import annotations
+
 import re
 import sys
 from pathlib import Path
@@ -93,7 +94,6 @@ class CweKB:
         c = _norm_cwe(cwe)
         return c is not None and c in self._by_cwe
 
-    # ── loading ──────────────────────────────────────────────────────────
     _cache: "CweKB | None" = None
 
     @classmethod
@@ -102,10 +102,11 @@ class CweKB:
         """Load + merge the baseline CWE KB and optional overlays.
 
         Default runtime loading includes only ``cwe_kb.yaml`` (legacy, when
-        present) plus ``generic.kb.yaml``. Org-specific files such as
-        ``custom.kb.yaml`` are loaded only when passed via ``overlays``. The
-        ``include_all_extras`` switch is kept for maintainer tests/tools that
-        intentionally want the old "merge every *.kb.yaml" behavior.
+        present) plus ``generic.kb.yaml``. Org-specific files load only when
+        passed via ``overlays`` on the default path. Passing an explicit
+        ``rules_dir`` is a maintainer/test workflow and auto-merges every
+        ``*.kb.yaml`` in that directory; ``include_all_extras`` keeps that
+        behavior available without changing the directory.
         """
         use_default = rules_dir is None
         overlay_list = cls._overlay_list(overlays)
@@ -190,7 +191,6 @@ class CweKB:
             if an and an not in acc:
                 acc[an] = slot
 
-    # ── query ────────────────────────────────────────────────────────────
     def for_cwes(self, cwes, lang: str | None = None) -> dict:
         """Return a merged ``{title, origin, sources, sinks, sanitizers,
         non_sanitizers, fp_checks}`` dict for one or more CWE ids, language-

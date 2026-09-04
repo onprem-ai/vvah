@@ -12,200 +12,191 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Config-driven scoring engine; re-exports scoring dataclasses for intra-package compat."""
+"""Config-driven scoring engine; speaks Decision, fails closed to INCONCLUSIVE on any gap."""
+
+from __future__ import annotations
 
 from collections.abc import Mapping
+from typing import Final
 
-from vvaharness.validation.constants.scoring import (
-    SCORE_FLOOR,
-    SCORE_PRECISION,
-)
-from vvaharness.validation.enums.gates import GateStatus
+from vvaharness.models import Decision, EvidenceAnchor, GateStatus
+from vvaharness.validation.constants.scoring import SCORE_FLOOR, SCORE_PRECISION
+from vvaharness.validation.enums.synthesis import SynthesisConfidence
 from vvaharness.validation.models.scoring import (
     RawCriterion,
-    RawEvidence,
     RawExtra,
     ScoreResult,
     ScoringConfig,
-    VerdictRule,
 )
 
-__all__ = [
-    "RawCriterion",
-    "RawEvidence",
-    "RawExtra",
-    "ScoreResult",
-    "ScoringConfig",
-    "VerdictRule",
-    "parse_raw_criterion",
-    "score",
-]
+__all__ = ["parse_raw_criterion", "score"]
+
+#: Prefix on a fail-closed rationale. Host-facing diagnostic text, not prompt vocabulary.
+INCONCLUSIVE_PREFIX: Final = "INCONCLUSIVE"
 
 
-def _str_from(entry: Mapping[str, object], key: str, default: str = "") -> str:
-    value = entry.get(key, default)
+def _str_from(entry: Mapping[str, object], field_key: str, default: str = "") -> str:
+    """Return a string field from an agent-emitted dict, or *default* when absent/mistyped."""
+    value = entry.get(field_key, default)
     return value if isinstance(value, str) else default
 
 
 def _int_or_none(value: object) -> int | None:
+    """Narrow a line number to int, rejecting bool (a JSON ``true`` is not line 1)."""
     if isinstance(value, bool):
         return None
     return value if isinstance(value, int) else None
 
 
-def _parse_evidence(entry: Mapping[str, object]) -> RawEvidence:
-    return RawEvidence(
+def _parse_evidence(entry: Mapping[str, object]) -> EvidenceAnchor:
+    """Narrow one agent-emitted evidence dict onto the shared anchor contract."""
+    return EvidenceAnchor(
         file=_str_from(entry, "file"),
         line=_int_or_none(entry.get("line")),
         snippet=_str_from(entry, "snippet"),
     )
 
 
-def parse_raw_criterion(
-    entry: Mapping[str, object], name_field: str,
-) -> RawCriterion:
+def parse_raw_criterion(entry: Mapping[str, object], name_field: str) -> RawCriterion:
     """Narrow one agent-emitted dict into a typed RawCriterion."""
     evidence_raw = entry.get("evidence", [])
-    evidence: tuple[RawEvidence, ...] = ()
+    evidence: tuple[EvidenceAnchor, ...] = ()
     if isinstance(evidence_raw, list):
         evidence = tuple(
-            _parse_evidence(e) for e in evidence_raw if isinstance(e, Mapping)
+            _parse_evidence(evidence_entry)
+            for evidence_entry in evidence_raw
+            if isinstance(evidence_entry, Mapping)
         )
     return RawCriterion(
         name=_str_from(entry, name_field),
-        # Canonicalize status at this single choke point so a bad/case-variant
-        # agent status can never reach the strict GateStatus enum downstream.
-        status=GateStatus.parse(_str_from(entry, "status")).value,
+        # Canonicalise status here so a bad/case-variant value never reaches the multiplier.
+        status=GateStatus(_str_from(entry, "status")).value,
+        confidence=_str_from(entry, "confidence"),
         summary=_str_from(entry, "summary"),
         details=_str_from(entry, "details"),
         evidence=evidence,
     )
 
 
-def _shape_error(cfg: ScoringConfig, raw: list[RawCriterion]) -> ScoreResult | None:
-    """Return an UNVERIFIABLE result when the criteria set is malformed, else None."""
-    names: list[str] = [c.name for c in raw]
+def _inconclusive(reason: str) -> ScoreResult:
+    """Build the fail-closed result, so every refusal path reads identically."""
+    return ScoreResult(
+        raw_score=0.0,
+        decision=Decision.INCONCLUSIVE,
+        justification=f"{INCONCLUSIVE_PREFIX}: {reason}",
+    )
+
+
+def _shape_error(config: ScoringConfig, criteria: list[RawCriterion]) -> ScoreResult | None:
+    """Return an INCONCLUSIVE result when the criteria set is malformed, else None."""
+    names: list[str] = [criterion.name for criterion in criteria]
     provided: set[str] = set(names)
-    if provided != cfg.expected_criteria:
-        missing = sorted(cfg.expected_criteria - provided)
-        return ScoreResult(
-            raw_score=0.0,
-            verdict_label=cfg.unverifiable_label,
-            justification=(
-                f"{cfg.unverifiable_label}: Missing criterion evaluations: "
-                f"{', '.join(missing)}."
-            ),
-        )
+    if provided != config.expected_criteria:
+        missing = sorted(config.expected_criteria - provided)
+        return _inconclusive(f"Missing criterion evaluations: {', '.join(missing)}.")
     if len(names) != len(provided):
-        duplicates: list[str] = sorted({n for n in names if names.count(n) > 1})
-        return ScoreResult(
-            raw_score=0.0,
-            verdict_label=cfg.unverifiable_label,
-            justification=(
-                f"{cfg.unverifiable_label}: Duplicate criterion evaluations: "
-                f"{', '.join(duplicates)}."
-            ),
-        )
+        duplicates: list[str] = sorted({name for name in names if names.count(name) > 1})
+        return _inconclusive(f"Duplicate criterion evaluations: {', '.join(duplicates)}.")
     return None
 
 
-def _renormalized_score(cfg: ScoringConfig, raw: list[RawCriterion]) -> ScoreResult | float:
-    """Weighted score over evaluated (non-skip) gates.
-
-    A skip is unevaluated — its weight is dropped from the denominator so it is
-    weight-neutral, never an implicit failure. Returns the renormalized float, or an
-    UNVERIFIABLE ScoreResult when no gate was evaluated at all.
-
-    Coverage policy proper belongs to ``_critical_gate_error``: a critical gate that is
-    skipped or invalid short-circuits to UNVERIFIABLE before this runs, which is a
-    stronger guarantee than any aggregate weight threshold. The zero check below is
-    therefore the divide-by-zero guard, reachable only for a config with no critical
-    gates whose every criterion was skipped.
-    """
+def _renormalized_score(
+    config: ScoringConfig, criteria: list[RawCriterion]
+) -> ScoreResult | float:
+    """Weighted score over evaluated (non-skip) gates, or INCONCLUSIVE when none was evaluated."""
     earned = 0.0
     active_weight = 0.0
-    for c in raw:
-        if c.status == GateStatus.SKIP.value:
+    for criterion in criteria:
+        if criterion.status == GateStatus.SKIP.value:
             continue
-        active_weight += cfg.weights[c.name]
-        earned += cfg.weights[c.name] * cfg.status_multiplier.get(c.status, SCORE_FLOOR)
-    if active_weight <= 0.0:
-        return ScoreResult(
-            raw_score=0.0,
-            verdict_label=cfg.unverifiable_label,
-            justification=f"{cfg.unverifiable_label}: no gates were evaluated.",
+        active_weight += config.weights[criterion.name]
+        earned += config.weights[criterion.name] * config.status_multiplier.get(
+            criterion.status, SCORE_FLOOR
         )
+    if active_weight <= 0.0:
+        return _inconclusive("no gates were evaluated.")
     # clamp: a weights misconfig must never push the score above 1.0.
     return round(min(earned / active_weight, 1.0), SCORE_PRECISION)
 
 
-_UNEVALUATED = frozenset({GateStatus.SKIP.value, GateStatus.INVALID.value})
-# evaluated but not clean: a critical gate in either state caps the verdict below the top label
-_CRITICAL_NOT_CLEAN = frozenset({GateStatus.PARTIAL.value, GateStatus.FAIL.value})
+_UNEVALUATED: Final = frozenset({GateStatus.SKIP.value, GateStatus.INVALID.value})
+# evaluated but not clean: a critical gate in either state caps the decision below the top one
+_CRITICAL_NOT_CLEAN: Final = frozenset({GateStatus.PARTIAL.value, GateStatus.FAIL.value})
 
 
-def _critical_gate_error(cfg: ScoringConfig, raw: list[RawCriterion]) -> ScoreResult | None:
-    """UNVERIFIABLE when a critical gate is unevaluated (skip) or invalid -- it cannot be waived."""
-    for c in raw:
-        if c.name in cfg.critical_criteria and c.status in _UNEVALUATED:
-            return ScoreResult(
-                raw_score=0.0,
-                verdict_label=cfg.unverifiable_label,
-                justification=(
-                    f"{cfg.unverifiable_label}: critical gate '{c.name}' was not evaluated "
-                    f"(status '{c.status}')."
-                ),
+def _critical_gate_error(
+    config: ScoringConfig, criteria: list[RawCriterion]
+) -> ScoreResult | None:
+    """INCONCLUSIVE when a critical gate is unevaluated (skip) or invalid -- never waivable."""
+    for criterion in criteria:
+        if criterion.name in config.critical_criteria and criterion.status in _UNEVALUATED:
+            return _inconclusive(
+                f"critical gate '{criterion.name}' was not evaluated "
+                f"(status '{criterion.status}')."
             )
     return None
 
 
-def _cap_critical_fail(cfg: ScoringConfig, raw: list[RawCriterion], verdict_label: str) -> str:
-    """Cap below the top label when a critical gate is not clean (fail or partial).
-
-    A partial earns half credit, so on its own it cannot drop a 3-pass fix below the Fixed
-    threshold; capping the label keeps the security gate from being out-weighted regardless
-    of the numeric score. (skip/invalid never reach here — they short-circuit to UNVERIFIABLE.)
-    """
-    if not cfg.verdicts or verdict_label != cfg.verdicts[0].label:
-        return verdict_label
-    not_clean = any(
-        c.name in cfg.critical_criteria and c.status in _CRITICAL_NOT_CLEAN for c in raw
+def _consensus_error(criteria: list[RawCriterion]) -> ScoreResult | None:
+    """Fail closed when the host panel could not reach consensus on any gate."""
+    flagged = sorted(
+        criterion.name
+        for criterion in criteria
+        if criterion.confidence == SynthesisConfidence.FLAGGED.value
     )
-    return cfg.verdicts[1].label if (not_clean and len(cfg.verdicts) > 1) else verdict_label
+    if not flagged:
+        return None
+    return _inconclusive(
+        f"Insufficient persona consensus for gate(s): {', '.join(flagged)}."
+    )
 
 
-def _precheck(cfg: ScoringConfig, raw: list[RawCriterion]) -> ScoreResult | None:
+def _cap_critical_fail(
+    config: ScoringConfig, criteria: list[RawCriterion], decision: Decision
+) -> Decision:
+    """Cap below the top decision when a critical gate isn't clean, so it can't be out-weighted."""
+    if not config.verdicts or decision is not config.verdicts[0].decision:
+        return decision
+    not_clean = any(
+        criterion.name in config.critical_criteria and criterion.status in _CRITICAL_NOT_CLEAN
+        for criterion in criteria
+    )
+    return config.verdicts[1].decision if (not_clean and len(config.verdicts) > 1) else decision
+
+
+def _precheck(config: ScoringConfig, criteria: list[RawCriterion]) -> ScoreResult | None:
     """Fail-closed gates before scoring: malformed criteria set, or an unevaluated critical gate."""
-    return _shape_error(cfg, raw) or _critical_gate_error(cfg, raw)
+    return (
+        _shape_error(config, criteria)
+        or _consensus_error(criteria)
+        or _critical_gate_error(config, criteria)
+    )
+
+
+def _apply_verdicts(config: ScoringConfig, raw_score: float) -> Decision:
+    """Band a score onto a decision; a score under every threshold is INCONCLUSIVE."""
+    for rule in config.verdicts:
+        if raw_score >= rule.min_score:
+            return rule.decision
+    return Decision.INCONCLUSIVE
 
 
 def score(
-    cfg: ScoringConfig,
-    raw: list[RawCriterion],
+    config: ScoringConfig,
+    criteria: list[RawCriterion],
     extra: RawExtra | None = None,
 ) -> ScoreResult:
     """Score a list of parsed criteria against a scoring config."""
-    extra = extra or {}
-    precheck_error: ScoreResult | None = _precheck(cfg, raw)
+    precheck_error: ScoreResult | None = _precheck(config, criteria)
     if precheck_error is not None:
         return precheck_error
-    scored: ScoreResult | float = _renormalized_score(cfg, raw)
+    scored: ScoreResult | float = _renormalized_score(config, criteria)
     if isinstance(scored, ScoreResult):
         return scored
-    raw_score: float = scored
-    verdict_label = _cap_critical_fail(cfg, raw, _apply_verdicts(cfg, raw_score))
-    partial = ScoreResult(raw_score=raw_score, verdict_label=verdict_label, justification="")
-    justification = cfg.justify(partial, raw, extra)
-
+    decision = _cap_critical_fail(config, criteria, _apply_verdicts(config, scored))
+    partial = ScoreResult(raw_score=scored, decision=decision, justification="")
     return ScoreResult(
-        raw_score=raw_score,
-        verdict_label=verdict_label,
-        justification=justification,
+        raw_score=scored,
+        decision=decision,
+        justification=config.justify(partial, criteria, extra or {}),
     )
-
-
-def _apply_verdicts(cfg: ScoringConfig, raw_score: float) -> str:
-    for rule in cfg.verdicts:
-        if raw_score >= rule.min_score:
-            return rule.label
-    return cfg.unverifiable_label

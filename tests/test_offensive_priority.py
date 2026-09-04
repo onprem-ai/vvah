@@ -19,8 +19,7 @@ Required. A stray "unauthenticated"/"public" keyword in prose must NOT promote a
 finding whose vector explicitly says PR:L/PR:H into the top unauthenticated tier.
 Pure function, no network.
 """
-from vvaharness.report.enrich import offensive_priority_for, AppInfo
-
+from vvaharness.report.enrich import AppInfo, offensive_priority_for
 
 _EXTERNAL = AppInfo(externally_facing=True)
 _PRL_VEC = "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H"

@@ -12,20 +12,39 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Host-side validation result models and the agent report contract."""
+"""Per-run counters and the flat render row the report builds from; a RENDER ROW, not a contract."""
+
+# These validation render helpers remain here because validation owns their
+# result and scoring contracts.
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field
 
-from vvaharness.report.redact import redact
-from vvaharness.validation.constants.artifacts import DEFAULT_SEVERITY
-from vvaharness.validation.constants.paths import ValidationPath
-from vvaharness.validation.enums.readiness import MergeReadiness
-from vvaharness.validation.enums.verdicts import Answer, FixVerdict
+from vvaharness.models import Decision, MergeReadiness, Severity, merge_readiness_for
+from vvaharness.validation.constants.scoring import SCORE_PRECISION
+
+if TYPE_CHECKING:
+    from vvaharness.models import ScoringPolicy, Verdict
+    from vvaharness.validation.models.output import OutputFinding
+    from vvaharness.validation.models.scoring import ScoringConfig
+
+__all__ = [
+    "RunMetadata",
+    "SarifLocation",
+    "ValidationResult",
+    "gate_score_rows",
+    "render_row",
+    "unverifiable_row",
+]
+
+# Tri-state answer flags the report row renders; the row is prose, so these stay strings.
+_YES = "Yes"
+_NO = "No"
+_UNKNOWN = "?"
 
 
 class RunMetadata(BaseModel):
@@ -60,94 +79,94 @@ class ValidationResult(BaseModel):
     fix_confidence: float = 0.0
     gate_results_json: str = ""
     justification: str = ""
-    validation_path: str = ""
 
 
-class FixFindingReport(BaseModel):
-    """One finding as emitted by the agent in ``validation_report.json``."""
+@dataclass(frozen=True)
+class SarifLocation:
+    """Location of a SARIF result, keyed by (uri, start_line)."""
 
-    model_config = ConfigDict(extra="ignore")
-
-    tracking_id: str = ""
-    finding_title: str = ""
-    finding_description: str = ""
-    affected_files: str = ""
-    severity: str = DEFAULT_SEVERITY
-    fix_status: str = FixVerdict.UNVERIFIABLE.value
-    raw_score: float = 0.0
-    justification: str = ""
-    merge_readiness: str = MergeReadiness.NOT_READY.value
-    gate_scores: dict[str, object] = Field(default_factory=dict)
-    conditions_for_full_fix: list[str] = Field(default_factory=list)
-    recommendations: list[str] = Field(default_factory=list)
-    files_needing_fixes: str = ""
-
-    @field_validator("raw_score")
-    @classmethod
-    def _clamp_raw_score(cls, value: float) -> float:
-        """Clamp the agent-reported score into [0.0, 1.0].
-
-        Clamping (not strict ``Field(ge, le)``) bounds an out-of-range value without
-        raising: a raise here would propagate through ``ValidationReport.from_file``,
-        which the collector catches as ``[]`` — dropping every finding in the report.
-        """
-        return min(1.0, max(0.0, value))
-
-    @field_validator("merge_readiness")
-    @classmethod
-    def _coerce_merge_readiness(cls, value: str) -> str:
-        """Coerce an unrecognized readiness string to the fail-closed NOT_READY value."""
-        try:
-            return MergeReadiness(value).value
-        except ValueError:
-            return MergeReadiness.NOT_READY.value
-
-    @model_validator(mode="after")
-    def _redact_narrative(self) -> FixFindingReport:
-        """Mask any secret/PII the agent echoed into free-text before it reaches disk.
-
-        Runs at the parse boundary so both the DTO write-back and the combined report inherit
-        redacted text. Identifiers (title/tracking_id) are left intact for heading matching.
-        """
-        self.justification = redact(self.justification)
-        self.finding_description = redact(self.finding_description)
-        self.affected_files = redact(self.affected_files)
-        self.files_needing_fixes = redact(self.files_needing_fixes)
-        self.conditions_for_full_fix = [redact(c) for c in self.conditions_for_full_fix]
-        self.recommendations = [redact(r) for r in self.recommendations]
-        return self
+    uri: str
+    start_line: int
 
 
-class ValidationReport(BaseModel):
-    """The agent-to-host report document (``validation_report.json``)."""
+def gate_score_rows(verdict: Verdict, config: ScoringConfig) -> dict[str, dict[str, object]]:
+    """Render per-gate ``{status, weight, weighted_score}`` cells; weight joined here, not stale."""
+    rows: dict[str, dict[str, object]] = {}
+    for gate in verdict.gates:
+        weight = config.weights.get(gate.name, 0.0)
+        multiplier = config.status_multiplier.get(gate.status.value, 0.0)
+        rows[gate.name] = {
+            "status": gate.status.value,
+            "weight": weight,
+            "weighted_score": round(weight * multiplier, SCORE_PRECISION),
+        }
+    return rows
 
-    model_config = ConfigDict(extra="ignore")
 
-    findings: list[FixFindingReport] = Field(default_factory=list)
+# How a decision fills the row's tri-state columns; INCONCLUSIVE renders "?" everywhere, not "No".
+_ANSWER_COLUMNS: dict[Decision, tuple[str, str, str]] = {
+    Decision.FIXED: (_YES, _NO, _NO),
+    Decision.PARTIALLY_FIXED: (_NO, _YES, _NO),
+    Decision.NOT_FIXED: (_NO, _NO, _YES),
+    Decision.INCONCLUSIVE: (_UNKNOWN, _UNKNOWN, _UNKNOWN),
+}
 
-    @classmethod
-    def from_file(cls, path: Path) -> ValidationReport:
-        """Parse the agent report from disk."""
-        return cls.model_validate(json.loads(path.read_text(encoding="utf-8")))
+
+def render_row(
+    verdict: Verdict,
+    output_finding: OutputFinding,
+    *,
+    finding_number: int,
+    gate_scores_json: str = "",
+    policy: ScoringPolicy | None = None,
+) -> ValidationResult:
+    """Flatten one verdict plus the agent's narrative into a report row."""
+    fixed, partially, not_fixed = _ANSWER_COLUMNS[verdict.decision]
+    score = verdict.score if verdict.score is not None else 0.0
+    return ValidationResult(
+        finding_number=finding_number,
+        tracking_id=output_finding.tracking_id,
+        finding_title=output_finding.finding_title,
+        finding_description=output_finding.finding_description,
+        affected_files=output_finding.affected_files,
+        fixed=fixed,
+        partially_fixed=partially,
+        not_fixed=not_fixed,
+        files_needing_fixes=_files_needing_fixes(output_finding),
+        reason_for_decision=f"{verdict.decision.value} (score: {score}). {verdict.rationale}",
+        severity=output_finding.severity,
+        pr_merge_readiness=merge_readiness_for(verdict, policy).value,
+        recommendations="; ".join(verdict.recommendations),
+        fix_confidence=score,
+        gate_results_json=gate_scores_json,
+        justification=verdict.rationale,
+    )
 
 
-def make_unverifiable(
+def _files_needing_fixes(output_finding: OutputFinding) -> str:
+    """Prefer the agent's full-fix conditions, falling back to the explicit field."""
+    if output_finding.conditions_for_full_fix:
+        return "; ".join(output_finding.conditions_for_full_fix)
+    return output_finding.files_needing_fixes
+
+
+def unverifiable_row(
     tracking_id: str, title: str, reason: str, finding_number: int = 0
 ) -> ValidationResult:
-    """Build an UNVERIFIABLE result for a finding that could not be validated."""
+    """Build a row for an unvalidatable finding; confidence 0.0, column can't hold "no number"."""
     return ValidationResult(
         finding_number=finding_number,
         tracking_id=tracking_id,
         finding_title=title,
         finding_description="",
         affected_files="",
-        fixed=Answer.UNKNOWN,
-        partially_fixed=Answer.UNKNOWN,
-        not_fixed=Answer.UNKNOWN,
+        fixed=_UNKNOWN,
+        partially_fixed=_UNKNOWN,
+        not_fixed=_UNKNOWN,
         files_needing_fixes="",
-        reason_for_decision=f"UNVERIFIABLE: {reason}",
-        severity=DEFAULT_SEVERITY,
+        reason_for_decision=f"{Decision.INCONCLUSIVE.value}: {reason}",
+        severity=Severity.MEDIUM.value,
+        # Explicitly NOT_READY, not blank, so matching on "not_ready" can't read this as unset.
         pr_merge_readiness=MergeReadiness.NOT_READY.value,
         recommendations=f"Manual review required: {reason}",
-        validation_path=ValidationPath.FIX_VALIDATION,
     )

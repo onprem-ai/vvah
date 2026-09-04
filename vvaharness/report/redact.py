@@ -12,29 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""
-Sensitive-data redaction for emitted reports (MD + SARIF).
-
-Applied at the write boundary in the orchestrator (markdown) and
-report.enrich.md_to_sarif (SARIF JSON) so card data, PII and credential
-material that the model quoted from source never lands in the on-disk
-report.
-
-Design goals:
-  - High precision (low false-positive): card numbers are Luhn + IIN gated,
-    SSNs are area/group/serial gated, generic secrets are keyword-gated.
-  - String-in / string-out: callers pass the fully rendered MD or JSON text
-    so every field (description, code_snippet, exploit_scenario,
-    verifier_reasoning, narrative, …) is covered without enumerating them.
-"""
+"""Sensitive-data redaction for emitted reports (MD + SARIF), applied at the write boundary."""
 from __future__ import annotations
+
 import re
-from typing import Callable
+from typing import Callable, TypeVar
 
+#: Preserves the caller's structure type through redact_tree; see its docstring for why this is a TypeVar rather than PEP 695 syntax.
+_TreeT = TypeVar("_TreeT")
 
-# ─────────────────────────────────────────────────────────────────────────────
 # Validators
-# ─────────────────────────────────────────────────────────────────────────────
 
 def _luhn(digits: str) -> bool:
     total, odd = 0, True
@@ -81,24 +68,12 @@ def _cc_network(digits: str) -> bool:
 
 def _ssn_valid(d: str) -> bool:
     a, g, s = int(d[:3]), int(d[3:5]), int(d[5:9])
-    # Reject only structurally-impossible groupings (area 000/666, group 00,
-    # serial 0000). Area 900-999 is intentionally ALLOWED: it is the ITIN range
-    # (individual taxpayer IDs, 9XX-XX-XXXX) — sensitive PII that content guards
-    # also flag, so mask it rather than let it egress.
+    # Rejects only structurally-impossible groupings; area 900-999 (ITIN) is intentionally allowed since it's still masked.
     return not (a == 0 or a == 666 or g == 0 or s == 0)
 
 
 def _bearer_credential(m: re.Match) -> bool:
-    """True only when the post-scheme value looks like a real token.
-
-    The BEARER rule matches the literal words ``Bearer``/``Basic`` followed by
-    a value; without this guard it also fires on prose such as
-    ``HTTP Basic Authentication`` (the value group captures the all-alphabetic
-    word ``Authentication``). A genuine bearer/basic credential is base64 or
-    otherwise carries at least one non-alphabetic character, so require one in
-    the captured value group. Known false-negative: an all-alphabetic 8+ char
-    credential is left intact — acceptable versus mangling ordinary prose.
-    """
+    """True only when the value has a non-alphabetic char, guarding against prose like ``HTTP Basic Authentication``."""
     return any(not c.isalpha() for c in m.group("bv"))
 
 _SECRET_CODE_SHAPE = re.compile(
@@ -108,20 +83,18 @@ _SECRET_CODE_SHAPE = re.compile(
 )
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # Patterns  (label, compiled-regex, optional validator(match)->bool)
-# ─────────────────────────────────────────────────────────────────────────────
 
 _b64u = r"[A-Za-z0-9_-]"
 
 _PATTERNS: list[tuple[str, re.Pattern, Callable[[re.Match], bool] | None]] = [
-    # ── Card / PAN ───────────────────────────────────────────────────────
     ("PAN",
-     re.compile(r"(?<![0-9A-Za-z./_-])"
-                # \s (Unicode in a str pattern) also matches NBSP/thin/figure
-                # space, so a PAN split by those separators isn't bypassed.
+        re.compile(r"(?<![0-9A-Za-z])"
+                # \s also matches Unicode NBSP/thin/figure space, so a PAN split by those isn't bypassed.
                 r"(?:\d[\s\-]?){12,18}\d"
-                r"(?![0-9A-Za-z./_-])"),
+                 # Mask PANs in punctuation-delimited paths and identifiers;
+                 # only alphanumeric adjacency makes a value non-standalone.
+                 r"(?![0-9A-Za-z])"),
      lambda m: (lambda d: _cc_network(d) and _luhn(d))(re.sub(r"\D", "", m.group(0)))),
     ("CVV",
      re.compile(r"(?i)\b(cvv2?|cvc2?|cid|csc)\b\s*[:=]?\s*\"?(\d{3,4})\"?"),
@@ -130,18 +103,13 @@ _PATTERNS: list[tuple[str, re.Pattern, Callable[[re.Match], bool] | None]] = [
      re.compile(r"%B\d{12,19}\^[^?]{2,90}\?"),
      None),
 
-    # ── PII ──────────────────────────────────────────────────────────────
     # Separated SSN/ITIN: NNN-NN-NNNN with '-', '.', tab or single space.
     ("SSN",
-     # Separator class includes Unicode spaces (NBSP / thin / narrow-no-break /
-     # figure) so an SSN/ITIN split by those isn't bypassed. \n and \r are
-     # deliberately excluded to avoid matching three numbers across table rows.
+     # Separator class includes Unicode spaces so a split SSN isn't bypassed; \n/\r excluded to avoid spanning table rows.
      re.compile(r"(?<!\d)(\d{3})[-.\t \u00a0\u2009\u202f\u2007]"
                 r"(\d{2})[-.\t \u00a0\u2009\u202f\u2007](\d{4})(?!\d)"),
      lambda m: _ssn_valid(m.group(1) + m.group(2) + m.group(3))),
-    # Keyword-gated BARE 9-digit SSN/ITIN (no separators). Gated on an
-    # SSN/ITIN/TIN keyword so we don't mask arbitrary 9-digit ids/timestamps;
-    # only the 9-digit value (group 2) is masked, the keyword is preserved.
+    # Keyword-gated BARE 9-digit SSN/ITIN, so arbitrary 9-digit ids/timestamps aren't masked.
     ("SSN-CTX",
      re.compile(
          r"(?i)\b(ssn|social[\s_-]*sec(?:urity)?(?:[\s_-]*(?:no|num|number))?"
@@ -149,7 +117,6 @@ _PATTERNS: list[tuple[str, re.Pattern, Callable[[re.Match], bool] | None]] = [
          r"(?<!\d)(\d{9})(?!\d)"),
      lambda m: _ssn_valid(m.group(2))),
 
-    # ── Cloud / SaaS credentials ────────────────────────────────────────
     ("AWS-KEY",
      re.compile(r"\b(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA)[0-9A-Z]{16}\b"),
      None),
@@ -159,6 +126,10 @@ _PATTERNS: list[tuple[str, re.Pattern, Callable[[re.Match], bool] | None]] = [
      None),
     ("SLACK-TOKEN",
      re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,72}\b"),
+     None),
+    # The credential THIS product uses; bare tokens carry no `key=` prefix for SECRET to anchor on.
+    ("ANTHROPIC-KEY",
+     re.compile(r"\bsk-ant-[A-Za-z0-9_-]{16,}\b"),
      None),
     ("STRIPE-KEY",
      re.compile(r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{24,99}\b"),
@@ -173,7 +144,6 @@ _PATTERNS: list[tuple[str, re.Pattern, Callable[[re.Match], bool] | None]] = [
      re.compile(r"\bSK[0-9a-fA-F]{32}\b"),
      None),
 
-    # ── Bearer / Basic / JWT ────────────────────────────────────────────
     ("JWT",
      re.compile(r"\beyJ" + _b64u + r"{10,}\." + _b64u + r"{10,}\." + _b64u + r"{10,}\b"),
      None),
@@ -181,41 +151,26 @@ _PATTERNS: list[tuple[str, re.Pattern, Callable[[re.Match], bool] | None]] = [
      re.compile(r"(?i)\b(?:Bearer|Basic)\s+(?P<bv>[A-Za-z0-9+/=._-]{8,})\b"),
      _bearer_credential),
 
-    # ── URL userinfo credential (scheme://user:secret@host) ─────────────
-    # Masks ONLY the password component; the scheme + username are preserved.
-    # Only fires when an '@' follows, i.e. real userinfo — a host:port URL
-    # without credentials never matches.
+    # Masks ONLY the password component; only fires on real userinfo, so a host:port URL never matches.
     ("URL-CRED",
      re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://[^\s:/@]+:)([^\s/@]{1,256})@"),
      None),
 
-    # ── Private-key material ────────────────────────────────────────────
-    # Unbounded lazy body between two fixed literal anchors — linear-safe (no
-    # catastrophic backtracking). A bounded cap used to FAIL OPEN on large keys
-    # (RSA-16384, multi-key bundles), leaving the whole block unmasked.
+    # Unbounded lazy body is linear-safe; a bounded cap used to FAIL OPEN on large keys (RSA-16384, multi-key bundles).
     ("PRIVATE-KEY",
      re.compile(r"-{5}BEGIN [A-Z ]*PRIVATE KEY-{5}[\s\S]*?-{5}END [A-Z ]*PRIVATE KEY-{5}"),
      None),
 
-    # ── Keyword-gated generic secret assignment ─────────────────────────
     ("SECRET",
      re.compile(
-         # Leading anchor also accepts a camelCase boundary (a lowercase letter
-         # immediately before the keyword) so identifiers like `superSecret`,
-         # `myApiKey`, `dbPassword` are recognised, not just `\b`-delimited names.
-         r"(?i)(?:\b|(?<=[a-z]))(pass(?:word|wd)?|pwd|secret|api[_-]?key|access[_-]?key"
+         # Also accepts camelCase (`superSecret`) and UPPER_SNAKE (`ANTHROPIC_API_KEY`) boundaries, not just `\b`-delimited names.
+         r"(?i)(?:\b|(?<=[a-z])|(?<=_))(pass(?:word|wd)?|pwd|secret|api[_-]?key|access[_-]?key"
          r"|client[_-]?secret|auth[_-]?token|token|credential)s?\b"
          r"['\"`]?\s*[:=]\s*"           # tolerate a JSON/markdown closing delimiter: "token": / `token`:
-         # \x00 excluded so SECRET never re-captures across a placeholder
-         # sentinel left by an earlier pattern (e.g. URL-CRED masking the
-         # password in `https://x-access-token:…@host`) — which would
-         # otherwise swallow the trailing host into a SECRET mask.
+         # \x00 excluded so SECRET never re-captures a placeholder sentinel left by an earlier pattern.
          r"(?P<q>['\"`]?)(?P<v>[^\s'\"`,;\x00]{6,256})(?P=q)"),
      lambda m: not re.fullmatch(
-         # `\[redacted-...]` makes redact() idempotent: a value that is already
-         # a placeholder (e.g. `token=[REDACTED-SECRET]` from a prior pass) is
-         # not re-masked — otherwise a second pass appended a stray bracket
-         # (`[REDACTED-SECRET]]`).
+         # Matching a `[REDACTED-...]` placeholder makes redact() idempotent instead of double-bracketing on a second pass.
          r"(?i)\$\{?[A-Z0-9_.]+}?|%[A-Z0-9_]+%|<[^>]+>|\*{3,}|x{3,}"
          r"|\[?redacted]?|\[redacted-[a-z0-9-]+]"
          r"|null|none|true|false|changeme|your[_-]?\w+|placeholder|example",
@@ -223,17 +178,11 @@ _PATTERNS: list[tuple[str, re.Pattern, Callable[[re.Match], bool] | None]] = [
 ]
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # Public API
-# ─────────────────────────────────────────────────────────────────────────────
 
 def _redact_impl(text: str) -> tuple[str, dict[str, int]]:
-    """Core masking pass. Returns (masked_text, counts). Pure / no globals —
-    so it is safe to call from concurrent threads (see redact_counts)."""
-    # NUL is reserved as the in-band placeholder sentinel below. Strip any
-    # NUL bytes already present in the input so a literal "\x00<digits>\x00"
-    # sequence in the source text cannot collide with the reinsertion pass
-    # and raise IndexError. NUL has no legitimate meaning in a report.
+    """Core masking pass. Returns (masked_text, counts); pure / no globals, so safe for concurrent threads."""
+    # Strip any pre-existing NUL bytes, since NUL is reserved as the in-band placeholder sentinel below.
     if "\x00" in text:
         text = text.replace("\x00", "")
     counts: dict[str, int] = {}
@@ -260,9 +209,7 @@ def _redact_impl(text: str) -> tuple[str, dict[str, int]]:
                 strong = {"password", "passwd", "pwd", "apikey",
                           "accesskey", "clientsecret", "authtoken"}
                 generic_unquoted = keyword not in strong and not quoted
-                # Don't mask prose words (`secret: management`) or code-expression
-                # RHS (`secret = (cast)x`, `token = parse(x)`) after a *generic*
-                # keyword; strong credential keywords always mask.
+                # Don't mask prose (`secret: management`) or code-expression RHS after a *generic* keyword; strong keywords always mask.
                 plain_word = (generic_unquoted
                               and v_core.isalpha() and v_core.islower()
                               and len(v_core) < 20)
@@ -275,13 +222,10 @@ def _redact_impl(text: str) -> tuple[str, dict[str, int]]:
             if _label == "CVV":
                 return m.group(0)[: m.start(2) - m.start(0)] + _mask(_label, m)
             if _label == "SSN-CTX":
-                # Mask only the 9-digit value; keep the keyword/prefix. Emit
-                # the canonical "SSN" label so the placeholder and counts match
-                # the separated-SSN rule.
+                # Mask only the 9-digit value, emitting the canonical "SSN" label so counts match the separated-SSN rule.
                 return m.group(0)[: m.start(2) - m.start(0)] + _mask("SSN", m)
             if _label == "URL-CRED":
-                # Keep "scheme://user:" (group 1), mask the password (group 2),
-                # restore the trailing "@".
+                # Keep "scheme://user:" (group 1), mask the password (group 2), restore the trailing "@".
                 return m.group(1) + _mask(_label, m) + "@"
             return _mask(_label, m)
         out = rx.sub(_sub, out)
@@ -289,20 +233,14 @@ def _redact_impl(text: str) -> tuple[str, dict[str, int]]:
     if placeholders:
         def _reinsert(m: re.Match) -> str:
             idx = int(m.group(1))
-            # Defensive: an index outside the placeholder range can only come
-            # from a sentinel collision; leave such a sequence untouched
-            # rather than raising IndexError.
+            # Defensive: an out-of-range index can only come from a sentinel collision; leave it untouched rather than raise.
             return placeholders[idx] if 0 <= idx < len(placeholders) else m.group(0)
         out = re.sub(r"\x00(\d+)\x00", _reinsert, out)
     return out, counts
 
 
 def redact(text: str) -> str:
-    """Return `text` with card data, PII and credential material masked.
-
-    Records per-label hit counts on `redact.last_counts` for the caller to
-    read afterwards. That side-channel is NOT thread-safe — concurrent callers
-    must use `redact_counts()` instead (which returns the counts directly)."""
+    """Return `text` with card data, PII and credential material masked; use `redact_counts()` under concurrency instead."""
     if not text:
         return text
     out, counts = _redact_impl(text)
@@ -311,25 +249,20 @@ def redact(text: str) -> str:
 
 
 def redact_counts(text: str) -> tuple[str, dict[str, int]]:
-    """Thread-safe variant of `redact()`: returns (masked_text, counts) and
-    never touches the shared `redact.last_counts`. Use this from concurrent
-    stages (e.g. s4 parallel chunks, the agentic tool loop) where the outbound
-    code is scrubbed before it is sent to the model."""
+    """Thread-safe variant of `redact()`: returns (masked_text, counts), never touching the shared `redact.last_counts`."""
     if not text:
         return text, {}
     return _redact_impl(text)
 
 
-def redact_tree(obj):
-    """Recursively redact every string leaf in a JSON-serialisable structure.
-
-    Use this *before* json.dumps so escaping is handled by the serialiser and
-    redaction regexes never see (or corrupt) JSON escape sequences.
-    """
+def redact_tree(obj: _TreeT) -> _TreeT:
+    """Recursively redact every string leaf (dicts, lists, tuples) in a JSON-serialisable structure, before json.dumps."""
     if isinstance(obj, dict):
-        return {k: redact_tree(v) for k, v in obj.items()}
+        return {k: redact_tree(v) for k, v in obj.items()}  # type: ignore[return-value]
     if isinstance(obj, list):
-        return [redact_tree(v) for v in obj]
+        return [redact_tree(v) for v in obj]  # type: ignore[return-value]
+    if isinstance(obj, tuple):
+        return tuple(redact_tree(v) for v in obj)  # type: ignore[return-value]
     if isinstance(obj, str):
-        return redact(obj)
+        return redact(obj)  # type: ignore[return-value]
     return obj

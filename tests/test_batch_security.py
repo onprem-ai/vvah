@@ -15,6 +15,7 @@
 """Security regressions for vvaharness.orchestrator.batch — inline-credential
 scrubbing in logs/summaries, and rejection of option-shaped clone refs."""
 from __future__ import annotations
+
 import pytest
 
 from vvaharness.orchestrator import batch
@@ -38,7 +39,6 @@ def test_parse_repo_file_rejects_option_shaped_ref(tmp_path):
     assert "may not start with '-'" in str(ei.value)
 
 
-# ── Manifest size guards (availability: no unbounded materialization) ─────────
 # Both parsers must reject an oversized manifest BEFORE decoding the whole file
 # into memory — a byte cap on stat().st_size and a row/line cap during the
 # stream. The manifest is operator-supplied (single-tenant), so this guards an

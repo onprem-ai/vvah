@@ -12,14 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""DeepAgents validation backend (additive alternative to claude_agent_sdk).
+"""DeepAgents validation backend; resolves DeepAgentHarness lazily to spare unrelated imports."""
 
-``DeepAgentHarness`` resolves lazily: an eager import pulls the ``deepagents``
-distribution (3.11+) into every sibling import, breaking 3.10 callers that never
-select this backend.
-"""
-
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from vvaharness.backends.harness.deepagents.client import DeepAgentHarness
@@ -27,10 +22,12 @@ if TYPE_CHECKING:
 __all__ = ["DeepAgentHarness"]
 
 
-def __getattr__(name: str) -> Any:
+def __getattr__(name: str) -> "type[DeepAgentHarness]":
     """Resolve ``DeepAgentHarness`` on first access (PEP 562)."""
     if name == "DeepAgentHarness":
-        from vvaharness.backends.harness.deepagents.client import DeepAgentHarness
+        from vvaharness.backends.harness.deepagents.client import (  # noqa: PLC0415 — PEP 562: deferring this import is the point
+            DeepAgentHarness,
+        )
 
         return DeepAgentHarness
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

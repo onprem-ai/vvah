@@ -20,13 +20,14 @@ from __future__ import annotations
 
 import pytest
 
-from vvaharness import config as config_mod
+from vvaharness.backends.llm.models import ResolvedModel
+
 from vvaharness import cli
+from vvaharness import config as config_mod
+from vvaharness.backends.llm import cli as cc
 from vvaharness.orchestrator import _mask
-from vvaharness.backends import claude_cli as cc
 
 
-# ── Config defaults: a partial config never crashes a stage ──────────────────
 def _write(tmp_path, text):
     p = tmp_path / "profile.yaml"
     p.write_text(text, encoding="utf-8")
@@ -56,7 +57,6 @@ def test_empty_config_still_has_all_steps(tmp_path):
     assert cfg.step1.max_file_kb == 1024
 
 
-# ── Credential output: presence only, never any key material ─────────────────
 def test_mask_never_emits_key_material():
     secret = "sk-ant-supersecret-0123456789"
     out = _mask(secret)
@@ -72,7 +72,6 @@ def test_mask_unset():
     assert _mask("") == "<unset>"
 
 
-# ── Claude CLI capability detection ──────────────────────────────────────────
 @pytest.fixture
 def fake_caps(monkeypatch):
     def _set(effort, modes):
@@ -112,7 +111,6 @@ def test_effort_capability_flag(fake_caps):
     assert cc._cli_capabilities()["effort"] is True
 
 
-# ── Bare command shows help, writes no manifest ──────────────────────────────
 def test_bare_command_prints_help_no_manifest(monkeypatch, tmp_path, capsys):
     monkeypatch.chdir(tmp_path)
     rc = cli.main([])
@@ -130,7 +128,19 @@ def test_help_flags_route_to_top_level_help(flag, monkeypatch, tmp_path, capsys)
     assert not (tmp_path / "run_manifest.json").exists()
 
 
-# ── Per-stage status reporting ───────────────────────────────────────────────
+def test_scan_help_includes_subcommand_no_manifest(monkeypatch, tmp_path, capsys):
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["scan", "--help"])
+    assert exc.value.code == 0
+    out = capsys.readouterr().out
+    assert out.startswith("usage: vvaharness scan ")
+    normalized = " ".join(out.split())
+    assert "enabled by default in all shipped profiles" in normalized
+    assert "irrespective of step1.auto_exclude in the active profile" in normalized
+    assert not (tmp_path / "run_manifest.json").exists()
+
+
 from vvaharness.util.status import stage  # noqa: E402
 
 
@@ -204,6 +214,7 @@ def test_main_passes_argv_explicitly_without_mutating_sys_argv(monkeypatch,
     is never overwritten, so a concurrent in-process main() can't consume
     another invocation's --repo/--config."""
     import sys as _sys
+
     from vvaharness import orchestrator
     seen = {}
 
@@ -222,9 +233,9 @@ def test_main_passes_argv_explicitly_without_mutating_sys_argv(monkeypatch,
     assert _sys.argv == before                # global argv untouched
 
 
-# ── structured JSON logging ──────────────────────────────────────────────────
 def test_status_json_logs_when_enabled(monkeypatch, capsys):
     import json as _json
+
     from vvaharness.util import status as st
     monkeypatch.setenv("VVAHARNESS_JSON_LOGS", "1")
     with st.stage("Step 4 — Deep-dive", n=4, total=9):
@@ -244,7 +255,234 @@ def test_status_pretty_by_default(monkeypatch, capsys):
     assert "▶" in err and "✓" in err
 
 
-# ── preflight: gateway gap fails fast (no 60s probe hang) ────────────────────
+def test_status_incomplete_has_no_success_checkmark(monkeypatch, capsys):
+    from vvaharness.util import status as st
+    monkeypatch.delenv("VVAHARNESS_JSON_LOGS", raising=False)
+    with st.stage("finding", n=1, total=1, animate=False) as result:
+        result.mark_incomplete("not fixed")
+    err = capsys.readouterr().err
+    assert "○ [1/1] finding — not fixed" in err
+    assert "✓ [1/1] finding" not in err
+
+
+def test_status_json_logs_carry_stage_id_when_passed(monkeypatch, capsys):
+    import json as _json
+
+    from vvaharness.util import status as st
+    monkeypatch.setenv("VVAHARNESS_JSON_LOGS", "1")
+    with st.stage("Step 3 — Decompose", n=3, total=11, stage_id="s3"):
+        pass
+    recs = [_json.loads(l) for l in capsys.readouterr().err.splitlines()
+            if l.strip()]
+    assert [r["stage_id"] for r in recs] == ["s3", "s3"]
+
+
+def test_status_json_logs_omit_stage_id_for_non_pipeline_callers(monkeypatch,
+                                                                capsys):
+    """emit_event drops None fields, so callers that pass no stage_id are
+    byte-identical to before."""
+    import json as _json
+
+    from vvaharness.util import status as st
+    monkeypatch.setenv("VVAHARNESS_JSON_LOGS", "1")
+    with st.stage("Ad-hoc step"):
+        pass
+    recs = [_json.loads(l) for l in capsys.readouterr().err.splitlines()
+            if l.strip()]
+    assert recs and all("stage_id" not in r for r in recs)
+
+
+def test_stage_records_duration_on_success():
+    from vvaharness.util import status as st
+    from vvaharness.util.stage_telemetry import STAGES
+    with st.stage("Step 6 — Verify", n=6, total=11, stage_id="s6"):
+        pass
+    rec = STAGES.snapshot()["s6"]
+    assert rec["outcome"] == "completed"
+    assert rec["label"] == "Step 6 — Verify"
+    assert rec["duration_sec"] is not None and rec["duration_sec"] >= 0
+
+
+def test_stage_records_error_outcome_when_body_raises():
+    import pytest as _pytest
+
+    from vvaharness.util import status as st
+    from vvaharness.util.stage_telemetry import STAGES
+    with _pytest.raises(RuntimeError), \
+            st.stage("Step 2 — Threat model", n=2, total=11, stage_id="s2"):
+        raise RuntimeError("boom")
+    rec = STAGES.snapshot()["s2"]
+    assert rec["outcome"] == "error" and rec["duration_sec"] is not None
+
+
+def test_stage_records_nothing_without_a_stage_id():
+    from vvaharness.util import status as st
+    from vvaharness.util.stage_telemetry import STAGES
+    with st.stage("Ad-hoc step"):
+        pass
+    assert STAGES.snapshot() == {}
+
+
+def test_stage_with_errlog_records_closes_completed_with_errors(capsys):
+    """A body that returns cleanly but logged a tolerated fallback must not
+    close as a plain success — that green ✓ was the invisible
+    degradation this exists to end. The stage still is not fatal, but the glyph must say so: ⚠,
+    not the ✓ a clean stage wears. The telemetry already
+    said completed_with_errors and the line already named the count, and the
+    ✓ in front of it was still what the operator's eye read."""
+    from vvaharness.util import errlog as _errlog
+    from vvaharness.util import status as st
+    from vvaharness.util.stage_telemetry import STAGES
+    with st.stage("Step 3 — Decompose", n=3, total=11, stage_id="s3"):
+        _errlog.log("s3", "task-manifest",
+                    "response unusable — deterministic fallback substituted")
+    rec = STAGES.snapshot()["s3"]
+    assert rec["outcome"] == "completed_with_errors"
+    assert rec["duration_sec"] is not None
+    err = capsys.readouterr().err
+    assert "⚠" in err and "✓" not in err and "✗" not in err
+    # "unrecovered", not "recoverable": the count this note renders is the
+    # include_recovered=False population, i.e. exactly the records that were NOT
+    # recovered. The old wording was its precise inverse, and it mattered — a run
+    # whose report ranking was permanently lost announced that loss to the
+    # operator as "recoverable".
+    assert "1 unrecovered error(s)" in err and "errors.jsonl" in err
+
+
+def test_degraded_stage_glyph_survives_a_non_tty_log(capsys, monkeypatch):
+    """The whole reason the glyph changed rather than only its colour: the
+    non-animate branch is uncoloured, and a CI log is precisely where a degraded
+    stage was being skimmed as a clean one. ⚠ must be there with no ANSI at all,
+    and _YELLOW must appear only when the stream is a TTY."""
+    from vvaharness.util import errlog as _errlog
+    from vvaharness.util import status as st
+
+    def _run(animate):
+        monkeypatch.setattr(st, "_is_tty", lambda stream: animate)
+        with st.stage("Step 6 — Verify", n=6, total=11, stage_id="s6"):
+            _errlog.log("s6", "#1", "verify ERROR — unit dropped")
+        return capsys.readouterr().err
+
+    plain = _run(False)
+    assert st.WARN_MARK in plain and st.OK_MARK not in plain
+    assert "\033[" not in plain          # a CI log carries no escape codes
+
+    coloured = _run(True)
+    assert st.WARN_MARK in coloured and st._YELLOW in coloured
+    assert st._GREEN not in coloured     # never the success colour
+
+
+def test_status_marks_are_exported_for_reuse():
+    """The marks are exported so a module printing its own summary line can consume
+    them instead of spelling a second `✓` of its own. This pins the export and that
+    status.py itself never hard-codes a glyph in a print — it cannot police other
+    modules, several of which still hand-write theirs."""
+    import pathlib
+
+    from vvaharness.util import status as st
+    assert (st.OK_MARK, st.WARN_MARK, st.FAIL_MARK) == ("✓", "⚠", "✗")
+    src = pathlib.Path(st.__file__).read_text(encoding="utf-8")
+    # The constants' own definition line is the only place the literals may live.
+    for line in src.splitlines():
+        if line.startswith("OK_MARK, WARN_MARK, FAIL_MARK"):
+            continue
+        assert "print(" not in line or not any(g in line for g in "✓⚠✗"), line
+
+
+def test_stage_without_errlog_records_stays_plain_completed(capsys):
+    """Guard against noise: a clean stage closes exactly as before, even when
+    OTHER stages already have records in the same errors.jsonl — a marker that
+    fired on healthy stages would train operators to ignore it."""
+    from vvaharness.util import errlog as _errlog
+    from vvaharness.util import status as st
+    from vvaharness.util.stage_telemetry import STAGES
+    _errlog.log("s2", "threats", "an earlier stage's record")
+    with st.stage("Step 3 — Decompose", n=3, total=11, stage_id="s3"):
+        pass
+    assert STAGES.snapshot()["s3"]["outcome"] == "completed"
+    err = capsys.readouterr().err
+    # Asserting on the CURRENT phrase, not the retired one. This assertion used
+    # to look for the absence of "recoverable error" on a stage that prints no
+    # error note whatsoever, so it passed for a reason unrelated to what it
+    # claimed to check — it would have kept passing had the note been renamed to
+    # anything at all.
+    assert "✓" in err and "unrecovered error" not in err
+
+
+def test_stage_errlog_attribution_is_boundary_aware():
+    """errlog stage labels are heterogeneous ("s1", "s1.autoexclude",
+    "s4 chunk-08"); s1 must claim its sub-labels but never s10's records.
+    The bare "s1"/"mapper" record is the contract for the second
+    silent-degradation case: once the
+    S1 mapper fallback writes it, this choke point flips the s1 outcome."""
+    from vvaharness.util import errlog as _errlog
+    from vvaharness.util import status as st
+    from vvaharness.util.stage_telemetry import STAGES
+    with st.stage("Step 1 — Preprocess", stage_id="s1"):
+        _errlog.log("s1", "mapper", "response unusable — empty context")
+        _errlog.log("s1.autoexclude", "overlay", "model YAML unparseable")
+        _errlog.log("s10", "patch", "not s1's record")
+    assert STAGES.snapshot()["s1"]["outcome"] == "completed_with_errors"
+    # s10's record predates its own stage window, so s10 still closes clean:
+    # the delta is per-stage-run, not a whole-file tally.
+    with st.stage("Step 10 — Remediate", stage_id="s10"):
+        pass
+    assert STAGES.snapshot()["s10"]["outcome"] == "completed"
+
+
+def test_stage_with_only_recovered_records_closes_plain_completed(capsys):
+    """THE dilution guard: a stage whose only records are recovered
+    transients (a parse whose repair retry succeeded) closes as a plain
+    success. Every banked healthy live run logs such records in s4 — if they
+    flipped the outcome, completed_with_errors would fire on essentially
+    every run and operators would learn to ignore it, the exact failure mode
+    the marker exists to end. RECOVERED must not flip; only LOST does."""
+    from vvaharness.util import errlog as _errlog
+    from vvaharness.util import status as st
+    from vvaharness.util.stage_telemetry import STAGES
+    with st.stage("Step 4 — Deep-dive", n=4, total=11, stage_id="s4"):
+        _errlog.log("s4", "chunk-01", "JSON parse failed; repair succeeded",
+                    recovered=True)
+        _errlog.log("s4", "chunk-07", "JSON parse failed; repair succeeded",
+                    recovered=True)
+    assert STAGES.snapshot()["s4"]["outcome"] == "completed"
+    err = capsys.readouterr().err
+    # Current phrase. Same vacuity as the sibling above: a stage that emits only
+    # recovered records prints no note, so the old absence-check could not fail.
+    assert "✓" in err and "unrecovered error" not in err
+    # The transients are still on the record for diagnosis — excluded from
+    # the outcome delta only, not from the structured tallies.
+    assert _errlog.count_for_stage("s4") == 2
+
+
+def test_stage_with_mixed_records_counts_only_unrecovered(capsys):
+    """One recovered transient + one real loss → the marker flips, and the
+    ✓ line counts only the loss."""
+    from vvaharness.util import errlog as _errlog
+    from vvaharness.util import status as st
+    from vvaharness.util.stage_telemetry import STAGES
+    with st.stage("Step 4 — Deep-dive", n=4, total=11, stage_id="s4"):
+        _errlog.log("s4", "chunk-01", "JSON parse failed; repair succeeded",
+                    recovered=True)
+        _errlog.log("s4", "chunk-02", "chunk produced no analysis")
+    assert STAGES.snapshot()["s4"]["outcome"] == "completed_with_errors"
+    # One recovered + one unrecovered record: the note counts the unrecovered one
+    # only, and now names it correctly.
+    assert "1 unrecovered error(s)" in capsys.readouterr().err
+
+
+def test_stage_unmarked_record_still_flips_outcome_failsafe():
+    """FAIL-SAFE default: a record logged without the recovered flag counts.
+    A mechanism that defaulted to 'recovered' would silently restore the
+    original silent-degradation defect — far worse than over-reporting."""
+    from vvaharness.util import errlog as _errlog
+    from vvaharness.util import status as st
+    from vvaharness.util.stage_telemetry import STAGES
+    with st.stage("Step 3 — Decompose", n=3, total=11, stage_id="s3"):
+        _errlog.log("s3", "task-manifest", "ranking discarded, no flag passed")
+    assert STAGES.snapshot()["s3"]["outcome"] == "completed_with_errors"
+
+
 def test_check_backends_fastfails_on_gateway_gap(monkeypatch):
     """JWT-shaped ANTHROPIC_API_KEY with no ANTHROPIC_BASE_URL must abort BEFORE
     the live probe (which would otherwise hang to a timeout), with the remedy."""
@@ -253,7 +491,7 @@ def test_check_backends_fastfails_on_gateway_gap(monkeypatch):
     monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
     monkeypatch.setattr(preflight, "_iter_model_roles",
                         lambda cfg: [("deepdive", "node")])
-    monkeypatch.setattr(preflight, "resolve_model", lambda m: ("m", "cli", {}))
+    monkeypatch.setattr(preflight, "resolve_model", lambda m: ResolvedModel("m", "cli", {}))
     monkeypatch.setattr(preflight.shutil, "which", lambda n: "/usr/bin/claude")
     # probe must NOT be reached
     monkeypatch.setattr(preflight, "probe_backends",
@@ -261,9 +499,10 @@ def test_check_backends_fastfails_on_gateway_gap(monkeypatch):
     assert preflight.check_backends(cfg=object()) is False
 
 
-# ── live loader: spinner on a TTY, plain line otherwise ──────────────────────
 def test_stage_spinner_on_tty():
-    import io, time as _t
+    import io
+    import time as _t
+
     from vvaharness.util import status as st
 
     class _TTY(io.StringIO):
@@ -279,7 +518,9 @@ def test_stage_spinner_on_tty():
 
 # ── setup --install-agents drops agent instructions for the installed agent ──
 def test_install_agents_writes_per_agent(monkeypatch, tmp_path):
-    import shutil, pathlib
+    import pathlib
+    import shutil
+
     from vvaharness import cli as _cli
     proj, home = tmp_path / "proj", tmp_path / "home"
     proj.mkdir(); home.mkdir()
@@ -298,7 +539,9 @@ def test_install_agents_writes_per_agent(monkeypatch, tmp_path):
 
 
 def test_install_agents_skips_codex_only(monkeypatch, tmp_path):
-    import shutil, pathlib
+    import pathlib
+    import shutil
+
     from vvaharness import cli as _cli
     proj, home = tmp_path / "p", tmp_path / "h"; proj.mkdir(); home.mkdir()
     monkeypatch.chdir(proj)

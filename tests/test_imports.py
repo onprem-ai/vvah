@@ -15,6 +15,7 @@
 """Smoke test: every package module must import cleanly."""
 import importlib
 import pkgutil
+
 import vvaharness
 
 

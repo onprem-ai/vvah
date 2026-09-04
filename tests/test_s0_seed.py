@@ -14,6 +14,7 @@
 
 """s0_seed rulepack resolution — must be local-path-only, never network."""
 from __future__ import annotations
+
 from types import SimpleNamespace
 
 from vvaharness.pipeline.stages import s0_seed as s0

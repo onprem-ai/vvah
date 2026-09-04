@@ -14,6 +14,7 @@
 
 """Pull a JSON object/array out of a model response that may have prose around it."""
 from __future__ import annotations
+
 import json
 import re
 import sys

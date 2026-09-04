@@ -11,13 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""s11_validate — thin wrapper that hooks the validation package into the pipeline.
-
-The validation package (`vvaharness/validation/`) is the engine; this module is
-only the pipeline-stage entry point that calls it with the right argv.
-"""
+"""s11_validate — thin wrapper that hooks the validation package (`vvaharness/validation/`) into the pipeline as a stage entry point."""
 from __future__ import annotations
 
+from collections.abc import MutableMapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -33,16 +30,9 @@ def run(  # noqa: PLR0913  # signature is the orchestrator's keyword contract (s
     finding_ids: list[str] | None = None,
     resume: bool = False,
     report_md: Path | str | None = None,
+    progress: MutableMapping[str, int] | None = None,
 ) -> int:
-    """Run the s11 agentic validator against awaiting remediate_report.json files.
-
-    An empty ``config_path`` makes the validator resolve its packaged default
-    profile instead (logged downstream, not silent).
-
-    ``--all`` is deliberately NOT passed. It is an operator override that would
-    make ``step_validate.max_findings`` dead config in-scan, and would also
-    re-validate needs_review / validation_failed DTOs left by earlier scans.
-    """
+    """Invoke the s11 validation package against the case records s10 left under security-remediation/."""
     from vvaharness.validation.cli import main as validate_main
     argv = ["--repo", str(repo)]
     for flag, value in (("--config", config_path), ("--scan-report", report_md)):
@@ -52,4 +42,15 @@ def run(  # noqa: PLR0913  # signature is the orchestrator's keyword contract (s
         argv += ["--finding", finding_id]
     if resume:
         argv.append("--resume")
-    return validate_main(argv)
+    code = (validate_main(argv, progress=progress)
+            if progress is not None else validate_main(argv))
+    # Best-effort, like the manifest blocks: the rollup is reporting, so a failure in
+    # it must never change the answer this stage gives. The import is inside the guard
+    # for the same reason -- reaching case_rollup pulls in the whole orchestrator
+    # package, and this stage's answer must not depend on that succeeding.
+    try:
+        from vvaharness.orchestrator import case_rollup
+        case_rollup.record(repo)
+    except Exception:
+        pass
+    return code

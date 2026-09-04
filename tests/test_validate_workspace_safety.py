@@ -20,16 +20,21 @@ and ``_cleanup_workspace`` removes the staging tree without swallowing real fail
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+
 from vvaharness.validation.cli import _dispatch, _is_nonempty_dir
-from vvaharness.validation.cli._run import _cleanup_workspace
+from vvaharness.validation.cli._run import ValidationRunResult, _cleanup_workspace
+from vvaharness.validation.models import RunMetadata
 
 _CLI = "vvaharness.validation.cli"
 
+# _dispatch reads .exit_code off the run result, so a stub must be the real NamedTuple.
+_CLEAN_RUN = ValidationRunResult(exit_code=0, verdicts=(), metadata=RunMetadata())
 
-# ── _is_nonempty_dir ───────────────────────────────────────────────────────────
+
 def test_is_nonempty_dir(tmp_path: Path) -> None:
     empty = tmp_path / "empty"
     empty.mkdir()
@@ -42,7 +47,6 @@ def test_is_nonempty_dir(tmp_path: Path) -> None:
     assert _is_nonempty_dir(tmp_path / "missing") is False  # absent path is not a dir
 
 
-# ── _dispatch refuses a non-empty --workspace before running ────────────────────
 def test_dispatch_refuses_nonempty_workspace(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -55,7 +59,7 @@ def test_dispatch_refuses_nonempty_workspace(
 
     with (
         patch(f"{_CLI}._apply_model_env", return_value=(0, {})),
-        patch(f"{_CLI}.load_config", return_value=object()),
+        patch(f"{_CLI}.load_config", return_value=SimpleNamespace(max_findings=None)),
         patch(f"{_CLI}.run_validation", side_effect=lambda **k: called.append(k) or 0),
     ):
         rc = _dispatch(["--repo", str(repo), "--workspace", str(ws)])
@@ -75,8 +79,8 @@ def test_dispatch_allows_empty_workspace(tmp_path: Path) -> None:
 
     with (
         patch(f"{_CLI}._apply_model_env", return_value=(0, {})),
-        patch(f"{_CLI}.load_config", return_value=object()),
-        patch(f"{_CLI}.run_validation", side_effect=lambda **k: called.append(k) or 0),
+        patch(f"{_CLI}.load_config", return_value=SimpleNamespace(max_findings=None)),
+        patch(f"{_CLI}.run_validation", side_effect=lambda **k: called.append(k) or _CLEAN_RUN),
     ):
         rc = _dispatch(["--repo", str(repo), "--workspace", str(ws)])
 
@@ -84,7 +88,6 @@ def test_dispatch_allows_empty_workspace(tmp_path: Path) -> None:
     assert len(called) == 1  # proceeded into validation
 
 
-# ── _cleanup_workspace removes the tree and tolerates an absent one ─────────────
 def test_cleanup_workspace_removes_tree(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     (ws / "sub").mkdir(parents=True)

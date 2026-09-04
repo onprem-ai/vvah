@@ -16,8 +16,10 @@
 import json
 from pathlib import Path
 
-from vvaharness.validation.models import RemediationReport, ValidationResult
+from vvaharness.models import Finding, MergeReadiness
+from vvaharness.validation.models import ValidationResult
 from vvaharness.validation.report.augment import augment_reports
+from vvaharness.validation.report.models import ValidatedFinding
 
 # Fixture scores asserted below; named so the comparisons avoid bare magic literals.
 _FIX_CONFIDENCE = 0.89
@@ -54,13 +56,13 @@ Confirmed.
 """
 
 
-def _report() -> RemediationReport:
-    return RemediationReport.model_validate({
-        "finding_id": "F-1",
-        "status": "awaiting_validation",
-        "finding": {"title": "Missing authz on mutations", "file": "app/svc.py", "line_start": 134},
-        "patch": {"diff": "", "files_touched": ["app/svc.py"]},
-    })
+def _finding(
+    title: str = "Missing authz on mutations", file: str = "app/svc.py", line: int = 134
+) -> Finding:
+    """The finding SARIF results are matched against, by (file, startLine) then by title."""
+    return Finding(
+        title=title, file=file, line_start=line, vuln_class="logic-flaw", case_id="F-1"
+    )
 
 
 def _result() -> ValidationResult:
@@ -69,7 +71,7 @@ def _result() -> ValidationResult:
         finding_description="", affected_files="app/svc.py",
         fixed="Yes", partially_fixed="No", not_fixed="No",
         files_needing_fixes="", reason_for_decision="Fixed (0.89)",
-        severity="High", pr_merge_readiness="Ready", recommendations="",
+        severity="High", pr_merge_readiness=MergeReadiness.READY.value, recommendations="",
         fix_confidence=_FIX_CONFIDENCE,
         gate_results_json=json.dumps(
             {"root_cause": {"status": "pass", "weight": _ROOT_CAUSE_WEIGHT,
@@ -88,24 +90,21 @@ def _combined_repo(tmp_path: Path) -> Path:
     return tmp_path
 
 
-# ---------------------------------------------------------------------------
-
-
 def test_augments_report_in_security_remediation(tmp_path: Path) -> None:
     repo = _combined_repo(tmp_path)
-    augment_reports(repo, [(_report(), _result())])
+    augment_reports(repo, [ValidatedFinding(_finding(), _result())])
     doc = json.loads((repo / "security-remediation" / "demo_report.sarif").read_text())
     assert "validation" in doc["runs"][0]["results"][0]
 
 
 def test_sarif_gains_validation_block(tmp_path: Path) -> None:
     repo = _combined_repo(tmp_path)
-    augment_reports(repo, [(_report(), _result())])
+    augment_reports(repo, [ValidatedFinding(_finding(), _result())])
     doc = json.loads((repo / "security-remediation" / "demo_report.sarif").read_text())
     block = doc["runs"][0]["results"][0]["validation"]
     assert block["validationStatus"] == "fixed"
     assert block["weightedScore"] == _FIX_CONFIDENCE
-    assert block["mergeReadiness"] == "Ready"
+    assert block["mergeReadiness"] == MergeReadiness.READY.value
     assert block["gateScores"]["root_cause"]["weighted_score"] == _ROOT_CAUSE_WEIGHT
 
 
@@ -117,7 +116,7 @@ def test_scan_dir_is_never_read(tmp_path: Path) -> None:
     scan.mkdir(parents=True)
     (scan / "demo_report.sarif").write_text(json.dumps(_SARIF, indent=2))
     (scan / "demo_report.md").write_text(_MD)
-    augment_reports(repo, [(_report(), _result())])
+    augment_reports(repo, [ValidatedFinding(_finding(), _result())])
     scan_doc = json.loads((scan / "demo_report.sarif").read_text())
     assert "validation" not in scan_doc["runs"][0]["results"][0]
     rem_doc = json.loads((repo / "security-remediation" / "demo_report.sarif").read_text())
@@ -126,7 +125,7 @@ def test_scan_dir_is_never_read(tmp_path: Path) -> None:
 
 def test_md_gains_validation_section(tmp_path: Path) -> None:
     repo = _combined_repo(tmp_path)
-    augment_reports(repo, [(_report(), _result())])
+    augment_reports(repo, [ValidatedFinding(_finding(), _result())])
     md = (repo / "security-remediation" / "demo_report.md").read_text()
     assert "### Validation" in md
     assert str(_FIX_CONFIDENCE) in md
@@ -138,8 +137,8 @@ def test_md_gains_validation_section(tmp_path: Path) -> None:
 
 def test_idempotent_no_duplicate_section(tmp_path: Path) -> None:
     repo = _combined_repo(tmp_path)
-    augment_reports(repo, [(_report(), _result())])
-    augment_reports(repo, [(_report(), _result())])
+    augment_reports(repo, [ValidatedFinding(_finding(), _result())])
+    augment_reports(repo, [ValidatedFinding(_finding(), _result())])
     md = (repo / "security-remediation" / "demo_report.md").read_text()
     assert md.count("### Validation") == 1
     doc = json.loads((repo / "security-remediation" / "demo_report.sarif").read_text())
@@ -151,14 +150,14 @@ def test_partially_fixed_status(tmp_path: Path) -> None:
     repo = _combined_repo(tmp_path)
     res = _result()
     res.fixed, res.partially_fixed = "No", "Yes"
-    augment_reports(repo, [(_report(), res)])
+    augment_reports(repo, [ValidatedFinding(_finding(), res)])
     doc = json.loads((repo / "security-remediation" / "demo_report.sarif").read_text())
     assert doc["runs"][0]["results"][0]["validation"]["validationStatus"] == "partially_fixed"
 
 
 def test_missing_combined_report_no_crash(tmp_path: Path) -> None:
     # no combined report in security-remediation/ → best-effort no-op, no exception
-    augment_reports(tmp_path, [(_report(), _result())])
+    augment_reports(tmp_path, [ValidatedFinding(_finding(), _result())])
     assert not (tmp_path / "security-remediation").exists()
 
 
@@ -190,7 +189,7 @@ def test_md_validation_stays_above_report_summary(tmp_path: Path) -> None:
     # The per-finding ``### Validation`` must land above the report-level
     # ``## Remediation Summary`` s10 appended at EOF, and the summary is preserved.
     repo = _combined_repo_with_summary(tmp_path)
-    augment_reports(repo, [(_report(), _result())])
+    augment_reports(repo, [ValidatedFinding(_finding(), _result())])
     md = (repo / "security-remediation" / "demo_report.md").read_text()
     assert "### Validation" in md
     assert "## Remediation Summary" in md
@@ -200,17 +199,15 @@ def test_md_validation_stays_above_report_summary(tmp_path: Path) -> None:
 
 def test_md_summary_ordering_idempotent(tmp_path: Path) -> None:
     repo = _combined_repo_with_summary(tmp_path)
-    augment_reports(repo, [(_report(), _result())])
-    augment_reports(repo, [(_report(), _result())])
+    augment_reports(repo, [ValidatedFinding(_finding(), _result())])
+    augment_reports(repo, [ValidatedFinding(_finding(), _result())])
     md = (repo / "security-remediation" / "demo_report.md").read_text()
     assert md.count("### Validation") == 1
     assert md.count("## Remediation Summary") == 1
     assert md.index("### Validation") < md.index("## Remediation Summary")
 
 
-# ---------------------------------------------------------------------------
 # agent-authored text is neutralized before it reaches the Markdown report
-# ---------------------------------------------------------------------------
 
 
 def test_md_escape_neutralizes_injection() -> None:
@@ -276,21 +273,46 @@ def test_md_cell_truncation_leaves_no_dangling_escape() -> None:
     assert trailing == 198      # the odd 199-run was trimmed, not left as-is
 
 
+def test_md_escape_strips_bidi_and_zero_width() -> None:
+    # Bidi overrides/isolates and zero-width chars can visually reorder or hide
+    # rendered text (Trojan-Source style); they must never reach the report.
+    from vvaharness.validation.report.augment import _md_escape
+    out = _md_escape("Fi\u202exed\u200b \u2066ok\u2069\ufeff")
+    for ch in ("\u202e", "\u200b", "\u2066", "\u2069", "\ufeff"):
+        assert ch not in out
+    assert out == "Fixed ok"
+
+
+def test_md_escape_folds_unicode_line_separators() -> None:
+    # U+2028/U+2029/NEL are not "\n" but str.splitlines() (and some renderers)
+    # break on them -- they must fold to spaces like a newline.
+    from vvaharness.validation.report.augment import _md_escape
+    out = _md_escape("a\u2028b\u2029c\x85d")
+    assert out == "a b c d"
+    assert not out.splitlines()[1:]
+
+
+def test_md_escape_and_cell_map_none_to_empty() -> None:
+    # None must render as an empty cell/field, not the literal string "None"
+    # (matches the structural cell escaper in vvaharness.models).
+    from vvaharness.validation.report.augment import _md_cell, _md_escape
+    assert _md_escape(None) == ""
+    assert _md_cell(None) == ""
+
+
 def test_malicious_justification_renders_inert(tmp_path: Path) -> None:
     repo = _combined_repo(tmp_path)
     result = _result()
     evil = result.model_copy(update={
         "justification": "Fixed </td><script>steal()</script> | extra `cmd` [x](y)",
     })
-    augment_reports(repo, [(_report(), evil)])
+    augment_reports(repo, [ValidatedFinding(_finding(), evil)])
     md = (repo / "security-remediation" / "demo_report.md").read_text()
     assert "<script>" not in md            # the raw tag never reaches the rendered report
     assert "&lt;script&gt;" in md
 
 
-# ---------------------------------------------------------------------------
 # report pinning (#2): read from security-remediation/, survive repeated cycles
-# ---------------------------------------------------------------------------
 
 
 def _write_combined(repo: Path, stem: str, md: str = _MD) -> Path:
@@ -312,7 +334,7 @@ def test_multi_run_enriches_newest(tmp_path: Path) -> None:
     # matching the current DTOs) is enriched, the older one is left untouched.
     _write_combined(tmp_path, "demo_20260101T000000Z_report")
     _write_combined(tmp_path, "demo_20260202T000000Z_report")
-    augment_reports(tmp_path, [(_report(), _result())])
+    augment_reports(tmp_path, [ValidatedFinding(_finding(), _result())])
     assert _has_validation(tmp_path, "demo_20260202T000000Z_report")
     assert not _has_validation(tmp_path, "demo_20260101T000000Z_report")
 
@@ -321,7 +343,7 @@ def test_explicit_report_md_overrides_newest(tmp_path: Path) -> None:
     _write_combined(tmp_path, "demo_20260101T000000Z_report")
     _write_combined(tmp_path, "demo_20260202T000000Z_report")
     older = tmp_path / "security-remediation" / "demo_20260101T000000Z_report.md"
-    augment_reports(tmp_path, [(_report(), _result())], report_md=older)
+    augment_reports(tmp_path, [ValidatedFinding(_finding(), _result())], report_md=older)
     assert _has_validation(tmp_path, "demo_20260101T000000Z_report")
     assert not _has_validation(tmp_path, "demo_20260202T000000Z_report")
 
@@ -334,26 +356,20 @@ def test_explicit_scan_report_md_rebased_to_remediation(tmp_path: Path) -> None:
     scan.mkdir(parents=True)
     (scan / "demo_report.sarif").write_text(json.dumps(_SARIF, indent=2))
     (scan / "demo_report.md").write_text(_MD)
-    augment_reports(repo, [(_report(), _result())], report_md=scan / "demo_report.md")
+    augment_reports(repo, [ValidatedFinding(_finding(), _result())], report_md=scan / "demo_report.md")
     rem_doc = json.loads((repo / "security-remediation" / "demo_report.sarif").read_text())
     assert "validation" in rem_doc["runs"][0]["results"][0]
     scan_doc = json.loads((scan / "demo_report.sarif").read_text())
     assert "validation" not in scan_doc["runs"][0]["results"][0]
 
 
-# ---------------------------------------------------------------------------
 # fail-closed matching (#3) + path-separator robustness (#6)
-# ---------------------------------------------------------------------------
 
 
-def _pair(title: str, justification: str, line: int = 134) -> tuple[RemediationReport, ValidationResult]:
-    report = RemediationReport.model_validate({
-        "finding_id": title, "status": "awaiting_validation",
-        "finding": {"title": title, "file": "app/svc.py", "line_start": line},
-        "patch": {"diff": "", "files_touched": ["app/svc.py"]},
-    })
-    result = _result().model_copy(update={"finding_title": title, "justification": justification})
-    return (report, result)
+def _pair(title: str, justification: str, line: int = 134) -> ValidatedFinding:
+    """A validated finding whose title and justification are distinguishable in the output."""
+    row = _result().model_copy(update={"finding_title": title, "justification": justification})
+    return ValidatedFinding(_finding(title=title, line=line), row)
 
 
 _MD_ONE_HEADING = "# R\n\n## Findings\n\n### 1. [HIGH] {t}\n\n#### Description\nx\n"
@@ -380,11 +396,7 @@ def test_overlapping_titles_attribute_correctly(tmp_path: Path) -> None:
 def test_loc_match_path_separator_insensitive(tmp_path: Path) -> None:
     # SARIF uri uses "/", the DTO file uses "\\"; location match must still succeed (title differs).
     _write_combined(tmp_path, "demo_report")
-    report = RemediationReport.model_validate({
-        "finding_id": "F-1", "status": "awaiting_validation",
-        "finding": {"title": "Totally different title", "file": "app\\svc.py", "line_start": 134},
-        "patch": {"diff": "", "files_touched": ["app\\svc.py"]},
-    })
-    augment_reports(tmp_path, [(report, _result())])
+    finding = _finding(title="Totally different title", file="app\\svc.py")
+    augment_reports(tmp_path, [ValidatedFinding(finding, _result())])
     doc = json.loads((tmp_path / "security-remediation" / "demo_report.sarif").read_text())
     assert "validation" in doc["runs"][0]["results"][0]

@@ -21,18 +21,21 @@ from dataclasses import replace
 from importlib.resources import files
 from pathlib import Path
 
-from vvaharness.backends.harness.contract.subagents import SubagentDefinition
+from vvaharness.backends.harness import SubagentDefinition
 from vvaharness.validation.models.persona_report import PersonaReport
-from vvaharness.validation.subagents._frontmatter import (
-    SubagentFrontmatterMeta,
-    parse_frontmatter,
-)
+from vvaharness.validation.subagents._frontmatter import parse_frontmatter
+from vvaharness.validation.subagents.models import SubagentFrontmatterMeta
 
 FIX_PATH_AGENTS: tuple[str, ...] = (
     "security-architect",
     "penetration-tester",
     "cross-repo-analyzer",
 )
+
+
+def _optional_str_tuple(value: list[str] | None) -> tuple[str, ...] | None:
+    """Convert a frontmatter list value to a tuple, or None if empty or absent."""
+    return tuple(value) if isinstance(value, list) and value else None
 
 
 def _build_subagent_definition(
@@ -47,21 +50,14 @@ def _build_subagent_definition(
     if not isinstance(description, str) or not description:
         raise ValueError(f"subagent {name!r} missing 'description'")
     model = meta.get("model")
-    tools_raw = meta.get("allowedTools")
-    disallowed_raw = meta.get("deniedTools")
-    skills_raw = meta.get("skills")
     return SubagentDefinition(
         name=name,
         description=description,
         prompt=prompt,
-        tools=tuple(tools_raw) if isinstance(tools_raw, list) and tools_raw else None,
-        disallowed_tools=(
-            tuple(disallowed_raw)
-            if isinstance(disallowed_raw, list) and disallowed_raw
-            else None
-        ),
+        tools=_optional_str_tuple(meta.get("allowedTools")),
+        disallowed_tools=_optional_str_tuple(meta.get("deniedTools")),
         model=model if isinstance(model, str) else None,
-        skills=tuple(skills_raw) if isinstance(skills_raw, list) and skills_raw else None,
+        skills=_optional_str_tuple(meta.get("skills")),
         # Every validation persona returns a structured PersonaReport.
         response_model=PersonaReport,
     )
@@ -81,19 +77,7 @@ def load_agents(
     tools_override: tuple[str, ...] | None = None,
     prompt_suffix: str | None = None,
 ) -> dict[str, SubagentDefinition]:
-    """Load subagent definitions from bundled .md files, filtered to names if given.
-
-    ``model_overrides`` maps a persona name to a model id; a matching persona's ``model``
-    is replaced with it. A persona absent from the map keeps its frontmatter ``model``
-    (``None`` → inherits the parent session's model).
-
-    ``tools_override`` (when given) replaces every persona's tool allow-list; ``None`` keeps
-    the frontmatter ``allowedTools``.
-
-    ``prompt_suffix`` (when given) is appended to every persona's prompt. Backends that
-    receive the injected ``.claude/`` directory auto-load the rules and pass ``None``; the
-    rest use this to deliver the same rules inline.
-    """
+    """Load subagent definitions from bundled .md files, optionally filtered and overridden."""
     wanted: set[str] | None = set(names) if names is not None else None
     overrides = model_overrides or {}
     result: dict[str, SubagentDefinition] = {}

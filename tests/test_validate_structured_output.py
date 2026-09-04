@@ -30,6 +30,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from vvaharness.backends.harness import HarnessResult, OneShotOptions, StreamingOptions
+from vvaharness.models import Decision, Provenance
 from vvaharness.backends.harness.claude.options import (
     _resolve_output_schema,
     _sanitize_schema,
@@ -37,8 +39,6 @@ from vvaharness.backends.harness.claude.options import (
     build_streaming_sdk_options,
 )
 from vvaharness.backends.harness.claude.translate import translate_result
-from vvaharness.backends.harness.contract.messages import HarnessResult
-from vvaharness.backends.harness.contract.options import OneShotOptions, StreamingOptions
 from vvaharness.validation.config import load_config
 from vvaharness.validation.config.settings import _ASSETS_ROOT
 from vvaharness.validation.constants.artifacts import SYNTHESIZED_GATES_FILENAME
@@ -47,9 +47,8 @@ from vvaharness.validation.constants.policy import (
     VALIDATION_POLICY,
 )
 from vvaharness.validation.io._host_score import (
-    effective_score,
-    host_score_for,
     load_synthesized_gates,
+    verdict_for,
 )
 from vvaharness.validation.models import Manifest
 from vvaharness.validation.models.output import ValidationOutput
@@ -66,7 +65,7 @@ from vvaharness.validation.session.launcher import (
 def _options(workspace: Path) -> StreamingOptions:
     return build_validation_options(
         config=load_config(),
-        manifest=Manifest(jira_key="TEST-1", session_id="s1"),
+        manifest=Manifest(case_id="TEST-1", session_id="s1"),
         workspace=workspace,
         output_dir=workspace / "out",
         system_prompt=None,
@@ -83,9 +82,7 @@ def _cfg(via: str) -> SimpleNamespace:
 _PATH_CFG = SimpleNamespace(system_prompt_file="system.md")
 
 
-# --------------------------------------------------------------------------
 # Schema resolution
-# --------------------------------------------------------------------------
 
 def test_no_schema_when_neither_field_is_set(tmp_path: Path) -> None:
     options = StreamingOptions(model="m", cwd=tmp_path)
@@ -127,9 +124,7 @@ def test_sanitize_strips_the_dialect_declaration_only() -> None:
     assert out["properties"] == {"a": {"$ref": "#/$defs/Inner"}}
 
 
-# --------------------------------------------------------------------------
 # The regression: a streaming validation session must request structured output
-# --------------------------------------------------------------------------
 
 def test_streaming_validation_options_request_structured_output(tmp_path: Path) -> None:
     sdk_opts = build_streaming_sdk_options(_options(tmp_path))
@@ -153,9 +148,7 @@ def test_streaming_options_omit_output_format_when_no_schema(tmp_path: Path) -> 
     assert sdk_opts.output_format is None
 
 
-# --------------------------------------------------------------------------
 # Tripwires on the schema the CLI has to accept
-# --------------------------------------------------------------------------
 
 def test_validation_schema_declares_no_dialect() -> None:
     """Declaring a dialect makes the CLI reject the schema before the run starts."""
@@ -184,9 +177,7 @@ def test_every_ref_resolves_into_defs() -> None:
     assert refs <= set(schema.get("$defs", {}))
 
 
-# --------------------------------------------------------------------------
 # Failure diagnostics
-# --------------------------------------------------------------------------
 
 def test_translate_result_carries_errors() -> None:
     message = SimpleNamespace(
@@ -221,9 +212,7 @@ def test_failure_reason_without_a_terminal_result() -> None:
     assert "no terminal result" in _failure_reason(None, 2)
 
 
-# --------------------------------------------------------------------------
 # Per-backend gate synthesis
-# --------------------------------------------------------------------------
 
 def test_only_deepagents_synthesizes_gates_on_the_host() -> None:
     assert _synthesizes_gates_on_host(_cfg("deepagents")) is True
@@ -246,9 +235,7 @@ def test_system_prompt_carries_exactly_one_synthesis_section() -> None:
         assert prompt.count("## Synthesis boundary") == 1, via
 
 
-# --------------------------------------------------------------------------
 # The main agent's own gates must score
-# --------------------------------------------------------------------------
 
 def _gate(name: str, status: str = "pass") -> dict[str, object]:
     return {"gate_name": name, "status": status, "summary": "s", "evidence": [], "details": ""}
@@ -275,9 +262,12 @@ def test_orchestrator_gates_score_end_to_end(tmp_path: Path) -> None:
 
     gates_file = tmp_path / SYNTHESIZED_GATES_FILENAME
     assert gates_file.exists()
-    score = effective_score(host_score_for("T-1", load_synthesized_gates(tmp_path)))
-    assert score.fix_status == "Fixed"
-    assert score.raw_score == pytest.approx(1.0)
+    gates = load_synthesized_gates(tmp_path).get("T-1")
+    verdict = verdict_for(None, gates, provenance=Provenance())
+    assert verdict.decision is Decision.FIXED
+    assert verdict.score == pytest.approx(1.0)
+    # Every gate the orchestrator returned is carried onto the verdict, in the order given.
+    assert tuple(gate.name for gate in verdict.gates) == GATE_NAMES
 
 
 def test_empty_orchestrator_gates_fail_closed(tmp_path: Path) -> None:
@@ -286,14 +276,14 @@ def test_empty_orchestrator_gates_fail_closed(tmp_path: Path) -> None:
         tmp_path,
         {"target_jira_status": "In Progress", "findings": [], "synthesized_gates": []},
     )
-    score = effective_score(host_score_for("T-1", load_synthesized_gates(tmp_path)))
-    assert score.fix_status == "UNVERIFIABLE"
-    assert score.raw_score == pytest.approx(0.0)
+    verdict = verdict_for(None, load_synthesized_gates(tmp_path).get("T-1"), provenance=Provenance())
+    assert verdict.decision is Decision.INCONCLUSIVE
+    # No gates reached the host, so there is no number to report -- not a zero-confidence claim.
+    assert verdict.score is None
+    assert verdict.gates == ()
 
 
-# --------------------------------------------------------------------------
 # Policy
-# --------------------------------------------------------------------------
 
 def test_validation_policy_grants_no_write() -> None:
     """The host persists artifacts; an agent-written report would be a self-report."""

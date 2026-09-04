@@ -38,6 +38,7 @@ the orchestrator calls configure() once per scan to point the log at
   <repo>/security-scan/<module>_<ts>_errors.jsonl
 """
 from __future__ import annotations
+
 import json
 import os
 import sys
@@ -63,16 +64,24 @@ def current_path() -> Path:
     return _path
 
 
-def counts_by_stage(path: str | Path | None = None) -> dict[str, int]:
+def counts_by_stage(path: str | Path | None = None, *,
+                    include_recovered: bool = True) -> dict[str, int]:
     """Re-read the errors JSONL and tally records per `stage`.
 
     Best-effort and read-only: a missing or partially-garbled file yields an
     empty/partial map rather than raising. Intentionally takes no lock — it is
-    called once at report time (single-threaded), so the latent reentrancy a
-    lock would add is not worth it. This is a COARSE per-stage error-record
+    read at stage boundaries (``status.stage`` via :func:`count_for_stage`)
+    and once at report time, all single-threaded points, so the latent
+    reentrancy a lock would add is not worth it. This is a COARSE per-stage error-record
     count (a stage may log several records per failed unit, e.g. one per run
     retry); authoritative chunk-failure counts come from the s4 chunk outcomes,
     not from here.
+
+    ``include_recovered=False`` skips records :func:`log` stamped
+    ``recovered=True`` — transients the pipeline already recovered from. The
+    check is strict (the JSON literal ``true`` only): a record with no
+    ``recovered`` field, or any other value in it, always counts, so an
+    unmarked loss can over-report but never slip back to silence.
     """
     p = Path(path) if path is not None else _path
     counts: dict[str, int] = {}
@@ -86,6 +95,8 @@ def counts_by_stage(path: str | Path | None = None) -> dict[str, int]:
                     rec = json.loads(ln)
                 except (json.JSONDecodeError, ValueError):
                     continue
+                if not include_recovered and rec.get("recovered") is True:
+                    continue
                 stage = rec.get("stage")
                 if isinstance(stage, str):
                     counts[stage] = counts.get(stage, 0) + 1
@@ -94,18 +105,66 @@ def counts_by_stage(path: str | Path | None = None) -> dict[str, int]:
     return counts
 
 
-def log(stage: str, unit: str, error: BaseException | str, **extra) -> None:
-    """Append one JSONL record. Never raises."""
+def count_for_stage(stage_id: str, path: str | Path | None = None, *,
+                    include_recovered: bool = True) -> int:
+    """Total error records attributed to pipeline stage *stage_id*.
+
+    Stage labels in the log are heterogeneous ("s3", "s4 chunk-08",
+    "s6-verify", "s1.autoexclude"), so attribution is boundary-aware prefix
+    matching: "s1" claims "s1.autoexclude" but never "s10". Best-effort and
+    read-only, like counts_by_stage(); ``include_recovered`` forwards there.
+    """
+    total = 0
+    for label, n in counts_by_stage(
+            path, include_recovered=include_recovered).items():
+        if label == stage_id or (label.startswith(stage_id)
+                                 and not label[len(stage_id)].isalnum()):
+            total += n
+    return total
+
+
+def log(stage: str, unit: str, error: BaseException | str, *,
+        recovered: bool = False, **extra) -> None:
+    """Append one JSONL record. Never raises.
+
+    When *error* is an exception that self-identifies with an ``error_code``
+    attribute (the VVAH-Exxx taxonomy in ``backends/harness/models.py``), the
+    code is stamped onto the record; an explicit ``error_code=`` in *extra*
+    wins. Generic exceptions carry no code and record without one, as before.
+
+    ``recovered=True`` marks a transient the pipeline is known to survive with
+    NOTHING lost (a parse whose repair retry succeeds, a file path relocated
+    to its real location) — or a purely informational diagnostic of designed
+    behaviour (a validator rejecting hallucinated call-graph edges, a
+    containment guard refusing an out-of-repo read, a designed empty-chunk
+    skip) whose genuine loss-paths log their own unmarked records. The record
+    keeps its full diagnostics in the log
+    and in every tally that reads it, but is excluded from the delta that
+    flips a stage to ``completed_with_errors`` (``status.stage``) — a marker
+    that fires on healthy runs is one operators learn to ignore. Only mark a
+    site whose failure path logs a second, unmarked record (or raises): the
+    default counts, so a forgotten flag over-reports rather than restoring
+    the silent-degradation defect. Every new ``log()`` call site must
+    be classified degrading-vs-informational when it is added — the guard in
+    tests/test_degradation_composition_wave1.py enforces exactly that.
+    """
     if isinstance(error, BaseException):
         msg = f"{type(error).__name__}: {error}"
-        tb = "".join(traceback.format_exception(type(error), error,
-                                                 error.__traceback__))[-4000:]
+        code = getattr(error, "error_code", None)
+        if isinstance(code, str) and "error_code" not in extra:
+            extra["error_code"] = code
+        # Redact BEFORE the tail slice. Slicing first can cut a credential at
+        # the -4000 boundary, dropping its leading anchor (`AKIA…`, `eyJ…`);
+        # the surviving suffix then matches no redaction pattern and would be
+        # written to disk in the clear. The tail itself is deliberate — a
+        # traceback's END is the informative part — so only the redaction
+        # moved inside the slice, never the slice inside the redaction.
+        tb = redact("".join(traceback.format_exception(
+            type(error), error, error.__traceback__)))[-4000:]
     else:
         msg, tb = str(error), None
 
     msg = redact(msg)
-    if tb:
-        tb = redact(tb)
     safe_extra = {k: (redact(v) if isinstance(v, str) else v)
                   for k, v in extra.items()}
     rec = {
@@ -118,6 +177,11 @@ def log(stage: str, unit: str, error: BaseException | str, **extra) -> None:
         "error": msg,
         **safe_extra,
     }
+    if recovered:
+        # Stamped only when set, and normalized to the bool literal — the
+        # counting side matches `is True` strictly, and an untouched call
+        # site keeps writing byte-identical records.
+        rec["recovered"] = True
     if tb:
         rec["traceback"] = tb
     try:

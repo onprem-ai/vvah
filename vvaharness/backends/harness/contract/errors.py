@@ -12,39 +12,45 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Harness-owned exception hierarchy wrapping SDK-specific error classes."""
+"""Re-export of the harness exception hierarchy, which is defined in ``models``.
 
+This module deliberately holds no class of its own. It briefly did: a merge
+landed a second, byte-similar copy of the hierarchy here, and because Python
+compares exception classes by identity the copies did not interoperate —
+``is_halt_error(models.AuthenticationError(...))`` returned ``False``, so the
+one caller's halt guard (``callgraph_engine``, which re-raises VVAH-E001/E002
+instead of degrading to rules mode) silently became a no-op that still read as
+protection. Anything importing from here therefore gets the same objects the
+backends actually raise.
 
-class HarnessError(Exception):
-    """Base class for all harness-level failures."""
+New code should import from ``vvaharness.backends.harness.models`` directly;
+this shim exists so the existing import site keeps working.
+"""
 
+from vvaharness.backends.harness.models import (
+    AuthenticationError,
+    DegenerateResponseError,
+    HarnessCLINotFoundError,
+    HarnessConnectionError,
+    HarnessError,
+    HarnessJSONDecodeError,
+    HarnessMessageParseError,
+    HarnessProcessError,
+    ProxyError,
+    is_halt_error,
+    is_token_error,
+)
 
-class HarnessCLINotFoundError(HarnessError):
-    """Underlying CLI binary is missing. Fatal for the whole batch."""
-
-
-class HarnessConnectionError(HarnessError):
-    """Connection to the underlying agent runtime failed."""
-
-
-class HarnessProcessError(HarnessError):
-    """Agent process exited abnormally. Carries exit_code and stderr tail."""
-
-    def __init__(
-        self,
-        message: str,
-        exit_code: int | None = None,
-        stderr: str | None = None,
-    ) -> None:
-        """Store message, exit_code, and stderr tail."""
-        super().__init__(message)
-        self.exit_code = exit_code
-        self.stderr = stderr
-
-
-class HarnessJSONDecodeError(HarnessError):
-    """JSON decode failure on agent output."""
-
-
-class HarnessMessageParseError(HarnessError):
-    """Message parsing failed mid-stream."""
+__all__ = [
+    "AuthenticationError",
+    "DegenerateResponseError",
+    "HarnessCLINotFoundError",
+    "HarnessConnectionError",
+    "HarnessError",
+    "HarnessJSONDecodeError",
+    "HarnessMessageParseError",
+    "HarnessProcessError",
+    "ProxyError",
+    "is_halt_error",
+    "is_token_error",
+]

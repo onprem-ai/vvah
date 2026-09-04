@@ -12,69 +12,71 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""remediation_agent.plugin_runner — run the remediation method for one finding.
-
-Thin orchestration layer that wires the single-purpose modules together:
-
-  - :mod:`vvaharness.remediation_agent.prompts`   — the method (SYSTEM + per-finding USER)
-  - :mod:`vvaharness.remediation_agent.models`     — the structured-output contract
-  - :mod:`vvaharness.remediation_agent.policy`     — the deterministic gate + playbook
-  - :mod:`vvaharness.remediation_agent.artifacts`  — render/persist triage.json + summary.md
-
-DeepAgents calls go through the shared hoisted harness. The established
-``backends.llm.agentic`` dispatcher remains in place for ``cli``, ``sdk``, and
-``openai`` until their hoisted implementations reach feature parity.
-
-This package keeps the model seam (:func:`agentic`, :func:`_invoke`) and the
-verbose-trace + helper functions in THIS namespace so existing tests that
-monkeypatch ``plugin_runner.agentic`` / ``plugin_runner._invoke`` keep working
-unchanged. Split into focused modules, re-exported here:
-
-  - :mod:`vvaharness.remediation_agent.plugin_runner.trace`   — --verbose stderr dumps
-  - :mod:`vvaharness.remediation_agent.plugin_runner.helpers` — tools / prompt / verdict coercion
-  - :mod:`vvaharness.remediation_agent.plugin_runner.run`     — the apply_plugin orchestration
-"""
+"""remediation_agent.plugin_runner — run the remediation method for one finding."""
 from __future__ import annotations
 
 import asyncio
 import os
 import threading
-from collections.abc import Awaitable
+from collections.abc import Coroutine
 from pathlib import Path
 from typing import Any, TypeVar
 
-from vvaharness.backends.llm import agentic
-from vvaharness.backends.llm import resolve as resolve_model
-from vvaharness.backends.claude_cli import stream_trace
 from vvaharness.backends.harness import (
     HarnessAssistantText,
     HarnessResult,
     HarnessToolResult,
     HarnessToolUse,
     StreamingOptions,
+    SubagentDefinition,
     ToolPolicy,
     get_harness,
 )
-from vvaharness.util.tokens import TOKENS
-from vvaharness.remediation_agent.models import RemediationVerdict
-from vvaharness.remediation_agent.prompts import SYSTEM
-from vvaharness.remediation_agent.report_parser import Finding
-
-from vvaharness.remediation_agent.plugin_runner.trace import (  # noqa: F401
-    dump as _dump, dump_policy as _dump_policy)
-from vvaharness.remediation_agent.plugin_runner.helpers import (  # noqa: F401
-    _build_user, _coerce_verdict, _tools)
-from vvaharness.util.json_extract import extract_json
 from vvaharness.backends.harness.deepagents.limits import RECURSION_HEADROOM
+from vvaharness.backends.harness.provider_routing import credential_env_overrides
+from vvaharness.backends.llm.cli import stream_trace
+from vvaharness.backends.llm.deepagents import markers_on
+from vvaharness.backends.llm.registry import agentic, use_responses_api_of
+from vvaharness.backends.llm.registry import resolve as resolve_model
+from vvaharness.remediation_agent.models import FixerResult, RemediationVerdict
+from vvaharness.remediation_agent.plugin_runner.handoff import FixerDispatchGuard
+from vvaharness.remediation_agent.plugin_runner.helpers import (  # noqa: F401
+    _build_user,
+    _coerce_verdict,
+    _tools,
+)
 from vvaharness.remediation_agent.plugin_runner.run import (  # noqa: F401
-    apply_plugin)
+    ENGINE_ID,
+    Amended,
+    EngineRequest,
+    GuardedCall,
+    apply_plugin,
+    call_with_guards,
+    checkpoint_record,
+    engine_model,
+    harness_amend,
+)
+from vvaharness.remediation_agent.plugin_runner.trace import dump as _dump  # noqa: F401
+from vvaharness.remediation_agent.plugin_runner.trace import dump_policy as _dump_policy
+from vvaharness.remediation_agent.prompts import (
+    FIXER_SYSTEM,
+    ORCHESTRATOR_SYSTEM,
+    SYSTEM,
+)
+from vvaharness.remediation_agent.target import RemediationTarget
+from vvaharness.util.json_extract import extract_json
+from vvaharness.util.tokens import TOKENS
 
-__all__ = ["apply_plugin"]
+__all__ = [
+    "ENGINE_ID", "Amended", "EngineRequest", "GuardedCall",
+    "apply_plugin", "call_with_guards", "checkpoint_record", "engine_model",
+    "harness_amend",
+]
 
 _T = TypeVar("_T")
 
-def _run_sync(awaitable: Awaitable[_T]) -> _T:
-    """Run an awaitable from synchronous code, including inside a live loop."""
+def _run_sync(awaitable: Coroutine[Any, Any, _T]) -> _T:
+    """Run a coroutine from synchronous code, including inside a live loop."""
     try:
         asyncio.get_running_loop()
     except RuntimeError:
@@ -166,11 +168,17 @@ def _extract_verdict_from_history(
 ) -> dict | None:
     """Ask the same model to emit its verdict as raw JSON from its own work log."""
     from langchain_core.messages import HumanMessage
+
     from vvaharness.backends.harness.deepagents.options import build_model_cached
     messages = (getattr(terminal, "state", None) or {}).get("messages", [])
     if not messages:
         return None
-    model = build_model_cached(options.model, options.env, options.model_provider)
+    model = build_model_cached(
+        options.model,
+        options.env,
+        options.model_provider,
+        use_responses_api=options.use_responses_api,
+    )
     try:
         response = model.invoke([*messages, HumanMessage(content=_verdict_extraction_prompt())])
         data = extract_json(getattr(response, "content", "") or "")
@@ -210,7 +218,7 @@ def _attempt_extraction(terminal: HarnessResult, options: StreamingOptions) -> A
 async def _consume_deepagents(prompt: str, options: StreamingOptions,
                               *, verbose: bool) -> Any:
     """Consume one DeepAgents stream and return its structured terminal value."""
-    from vvaharness.backends.harness.contract.errors import HarnessProcessError
+    from vvaharness.backends.harness import HarnessProcessError
     terminal: HarnessResult | None = None
     recursion_error: BaseException | None = None
     try:
@@ -248,12 +256,7 @@ async def _consume_deepagents(prompt: str, options: StreamingOptions,
 
 
 def _virtualize_deepagents_prompt(user: str) -> str:
-    """Present the repo using DeepAgents' virtual filesystem namespace.
-
-    The disk backend maps the target workspace to ``/``. Exposing the host
-    absolute path causes native filesystem tools to look for that path *inside*
-    the virtual root, fail, and spend extra model turns rediscovering ``/``.
-    """
+    """Present the repo using DeepAgents' virtual filesystem namespace so tools don't look for the host path inside the virtual root."""
     lines = user.splitlines()
     if lines and lines[0].startswith("REPOSITORY ROOT:"):
         lines[0] = "REPOSITORY ROOT: / (DeepAgents virtual workspace root)"
@@ -262,17 +265,44 @@ def _virtualize_deepagents_prompt(user: str) -> str:
 
 def _invoke_deepagents(user: str, *, model_id: str, repo: Path, mode: str,
                        sr: Any, cfg: Any, verbose: bool,
-                       provider: str | None = None) -> Any:
+                       provider: str | None = None,
+                       use_responses_api: bool | None = None,
+                       primary_file: str = "") -> Any:
     tools = tuple(t for t in _tools(cfg) if t != "Bash")
     fix_mode = mode == "fix"
+    env = {
+        **os.environ,
+        **credential_env_overrides(
+            model_id, provider,
+            sdk_cfg=getattr(cfg, "sdk", None),
+            openai_cfg=getattr(cfg, "openai", None),
+        ),
+    }
+    # In fix mode, split into orchestrator (reads redacted context, plans the fix)
+    # and a fixer subagent (reads unredacted, applies the minimal edit). "Edit" in
+    # the fixer's tool list signals get_subagent_specs to skip RedactToolResults on
+    # it, while the orchestrator parent gets middleware via bool(subagent_specs).
+    agents: dict[str, SubagentDefinition] = {}
+    if fix_mode:
+        fixer_tools = tuple(dict.fromkeys((*tools, "Edit")))
+        agents = {
+            "fixer": SubagentDefinition(
+                name="fixer",
+                description="Applies the security fix to the target file(s).",
+                prompt=FIXER_SYSTEM,
+                tools=fixer_tools,
+                response_model=FixerResult,
+            ),
+        }
     options = StreamingOptions(
         model=model_id,
         model_provider=provider,
+        use_responses_api=use_responses_api,
         cwd=repo,
-        env=dict(os.environ),
+        env=env,
         max_turns=getattr(sr, "max_turns", 40),
         max_budget_usd=getattr(sr, "max_budget_usd", 10.0),
-        system_prompt=SYSTEM,
+        system_prompt=ORCHESTRATOR_SYSTEM if fix_mode else SYSTEM,
         tool_policy=ToolPolicy(
             allowed_tools=tools,
             disallowed_tools=("Bash",),
@@ -281,36 +311,32 @@ def _invoke_deepagents(user: str, *, model_id: str, repo: Path, mode: str,
         allow_writes=fix_mode,
         writable_paths=(str(repo.resolve()),) if fix_mode else (),
         graph_name="remediation",
+        agents=agents,
+        parent_middleware=(FixerDispatchGuard(
+            finding_context=user, primary_file=primary_file),) if fix_mode else (),
+        cache_markers=markers_on(getattr(cfg, "sdk", None)),
     )
     return _run_sync(_consume_deepagents(user, options, verbose=verbose))
 
 
-def _invoke(finding: Finding, cfg, repo: Path, mode: str,
+def _invoke(target: RemediationTarget, cfg, repo: Path, mode: str,
             verbose: bool = False, *, pre=None, ctx=None) -> Any:
-    """Single model call through the configured backend. Isolated so tests can
-    monkeypatch one seam.
-
-    When *pre* (a policy PreResult) and *ctx* (a PolicyContext) are supplied, the
-    resolved playbook strategy + do-not-edit globs are injected into the prompt
-    (the ALLOW path).
-
-    When *verbose*, echoes the user prompt up front and streams the LIVE agent
-    interaction — each tool call (name + args), intermediate assistant text,
-    and tool results — via ``stream_trace`` (CLI backend only; ignored by
-    sdk/openai). The final raw response is also dumped for completeness."""
+    """Single model call through the configured backend, isolated so tests can monkeypatch one seam."""
     sr = getattr(cfg, "step_remediate", None)
-    user = _build_user(finding, repo, mode, pre=pre, ctx=ctx)
+    user = _build_user(target, repo, mode, pre=pre, ctx=ctx)
     model_id, via, _ = resolve_model(cfg.models.remediate)
     provider = getattr(cfg.models.remediate, "provider", None)
     if via == "deepagents":
         user = _virtualize_deepagents_prompt(user)
     if verbose:
-        _dump(f"PROMPT → finding {finding.index} ({mode})", user)
+        _dump(f"PROMPT → finding {target.index} ({mode})", user)
     with TOKENS.phase("remediation-agent-remediate"):
         if via == "deepagents":
             raw = _invoke_deepagents(
                 user, model_id=model_id, repo=repo, mode=mode,
-                sr=sr, cfg=cfg, verbose=verbose, provider=provider)
+                sr=sr, cfg=cfg, verbose=verbose, provider=provider,
+                use_responses_api=use_responses_api_of(cfg.models.remediate),
+                primary_file=target.file)
         else:
             raw = agentic(
                 user,
@@ -320,10 +346,10 @@ def _invoke(finding: Finding, cfg, repo: Path, mode: str,
                 cwd=str(repo),
                 max_budget_usd=getattr(sr, "max_budget_usd", 10.0),
                 max_turns=getattr(sr, "max_turns", 40),
-                tag=f"Remediation Agent remediate #{finding.index}",
+                tag=f"Remediation Agent remediate #{target.index}",
                 stream_cb=(stream_trace if verbose else None),
             )
     if verbose:
         body = raw.model_dump_json() if isinstance(raw, RemediationVerdict) else str(raw)
-        _dump(f"FINAL VERDICT ← finding {finding.index}", body)
+        _dump(f"FINAL VERDICT ← finding {target.index}", body)
     return raw

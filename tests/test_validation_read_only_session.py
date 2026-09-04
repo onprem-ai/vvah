@@ -31,27 +31,50 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 
-from vvaharness.backends.harness.contract.options import StreamingOptions
-from vvaharness.backends.harness.contract.subagents import SubagentDefinition
-from vvaharness.backends.harness.deepagents.options import get_subagent_specs
-from vvaharness.backends.harness.deepagents.redaction import (
-    WRITE_TOOLS,
-    ExcludeTools,
-    RedactToolResults,
-    read_only_middleware,
+import pytest
+
+from vvaharness.backends.harness import (
+    NATIVE_WRITE_TOOLS,
+    StreamingOptions,
+    SubagentDefinition,
 )
+from vvaharness.backends.harness.deepagents.exclude_tools import ExcludeTools
+from vvaharness.backends.harness.deepagents.models import DELETE_TOOL_NAME
+from vvaharness.backends.harness.deepagents.options import subagents as _da_subagents
+from vvaharness.backends.harness.deepagents.options.subagents import get_subagent_specs
+from vvaharness.backends.harness.deepagents.redaction import read_only_middleware
 
 
-def _options(*, allow_writes: bool) -> StreamingOptions:
+@pytest.fixture(autouse=True)
+def _stub_model_factory(monkeypatch):
+    """Keep this module honest about its "no network, no LLM" docstring.
+
+    ``get_subagent_specs`` resolves each subagent's chat model eagerly, so
+    without a stub it constructs a real ``ChatOpenAI`` -- which raises unless
+    the machine happens to export ``OPENAI_API_KEY``. Patch the name
+    ``subagents`` actually holds (it imports the symbol directly, so patching
+    the package attribute would not take effect). The spec only stores the
+    object, so any sentinel works.
+    """
+    monkeypatch.setattr(
+        _da_subagents, "build_model_cached", lambda *a, **kw: object()
+    )
+
+
+def _options(
+    *, allow_writes: bool, agents: dict[str, SubagentDefinition] | None = None
+) -> StreamingOptions:
+    if agents is None:
+        agents = {
+            "security-architect": SubagentDefinition(
+                name="security-architect", description="d", prompt="p"
+            )
+        }
     return StreamingOptions(
         model="test",
         cwd=Path("/tmp"),
         allow_writes=allow_writes,
-        agents={
-            "security-architect": SubagentDefinition(
-                name="security-architect", description="d", prompt="p"
-            )
-        },
+        agents=agents,
     )
 
 
@@ -59,6 +82,13 @@ def test_read_only_middleware_redacts_and_withholds_write_tools() -> None:
     kinds = [type(m).__name__ for m in read_only_middleware()]
     assert "RedactToolResults" in kinds
     assert "ExcludeTools" in kinds
+
+
+def test_read_only_middleware_excludes_delete() -> None:
+    """NATIVE_WRITE_TOOLS does not carry ``delete``; the read-only gate must."""
+    exclude = next(m for m in read_only_middleware() if isinstance(m, ExcludeTools))
+    assert DELETE_TOOL_NAME in exclude._excluded
+    assert NATIVE_WRITE_TOOLS <= exclude._excluded
 
 
 def test_write_tools_are_removed_from_the_model_request() -> None:
@@ -70,7 +100,7 @@ def test_write_tools_are_removed_from_the_model_request() -> None:
         tools=tools,
         override=lambda **kw: SimpleNamespace(tools=kw["tools"], override=None),
     )
-    ExcludeTools(WRITE_TOOLS).wrap_model_call(
+    ExcludeTools(NATIVE_WRITE_TOOLS).wrap_model_call(
         request, lambda req: captured.setdefault("tools", req.tools)
     )
     names = {getattr(t, "name", None) for t in captured["tools"]}
@@ -87,8 +117,61 @@ def test_subagents_get_their_own_read_only_middleware() -> None:
         assert "ExcludeTools" in kinds, spec["name"]
 
 
-def test_write_sessions_keep_their_edit_tools() -> None:
-    """Remediation edits files: masking reads would break edit_file's old_string."""
-    for spec in get_subagent_specs(_options(allow_writes=True)):
-        assert "middleware" not in spec
-    assert isinstance(RedactToolResults(), object)
+def test_write_sessions_keep_their_edit_tools_but_withhold_delete() -> None:
+    """Writer subagents edit files (masking reads would break edit_file's old_string)
+    but never delete; read-only personas stay fully gated even in a write session."""
+    agents = {
+        "fixer": SubagentDefinition(
+            name="fixer", description="d", prompt="p",
+            tools=("Read", "Grep", "Glob", "Edit"),
+        ),
+        "security-architect": SubagentDefinition(
+            name="security-architect", description="d", prompt="p"
+        ),
+    }
+    specs = {
+        spec["name"]: spec
+        for spec in get_subagent_specs(_options(allow_writes=True, agents=agents))
+    }
+    fixer_kinds = [type(m).__name__ for m in specs["fixer"]["middleware"]]
+    # No RedactToolResults for a writer; caching middleware is gate-neutral.
+    assert fixer_kinds == ["ExcludeTools", "BlockMarkerPromptCaching"]
+    excluded = next(iter(specs["fixer"]["middleware"]))._excluded
+    assert excluded == frozenset({DELETE_TOOL_NAME})
+    reader_kinds = [type(m).__name__ for m in specs["security-architect"]["middleware"]]
+    assert "RedactToolResults" in reader_kinds
+    assert "ExcludeTools" in reader_kinds
+
+
+def test_every_dispatchable_spec_carries_gate_middleware() -> None:
+    """The builtin general-purpose subagent had neither RedactToolResults nor a
+    delete exclusion; the shadow spec must flow through the same gates."""
+    for allow_writes in (False, True):
+        specs = get_subagent_specs(_options(allow_writes=allow_writes))
+        assert {s["name"] for s in specs} == {"security-architect", "general-purpose"}
+        for spec in specs:
+            kinds = [type(m).__name__ for m in spec["middleware"]]
+            assert "ExcludeTools" in kinds, (spec["name"], allow_writes)
+
+
+def test_general_purpose_shadow_is_read_only_even_in_write_sessions() -> None:
+    specs = {
+        spec["name"]: spec
+        for spec in get_subagent_specs(_options(allow_writes=True))
+    }
+    kinds = [type(m).__name__ for m in specs["general-purpose"]["middleware"]]
+    assert "RedactToolResults" in kinds
+    assert "ExcludeTools" in kinds
+
+
+# NOTE: this file used to also carry a one-shot advertised-tool-set test
+# (`test_oneshot_graph_advertises_no_tools_not_even_task`, with a private
+# `_recording_model` helper). The canonical, strictly stronger pin now lives
+# in tests/test_deepagents_tool_exposure.py (the `oneshot-detection(a)` row
+# of its _SHAPES table plus test_oneshot_graph_never_offers_task_to_the_model),
+# driven through the real production entry point
+# (backends/llm/deepagents.py::prompt). Its old docstring's claim that a
+# forged `task` call "would still execute" is false on this branch:
+# execution-side refusal is pinned by tests/test_oneshot_task_executor_gate.py
+# ::test_forged_task_call_is_refused_before_any_subagent_dispatch (PermitTools
+# at wrap_tool_call).

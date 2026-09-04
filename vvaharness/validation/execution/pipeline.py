@@ -12,36 +12,56 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Plan execution pipeline: launch a fix-validation session and collect results."""
+"""Plan execution pipeline: launch a fix-validation session and collect its verdicts."""
 
 from __future__ import annotations
 
 import logging
+from typing import NamedTuple
 
+from vvaharness.models import Decision, Provenance, Verdict
 from vvaharness.validation.config import Config
 from vvaharness.validation.constants.artifacts import MANIFEST_FILENAME
-from vvaharness.validation.io.result_collector import collect_and_enrich
-from vvaharness.validation.models import (
-    RunMetadata,
-    ValidationResult,
-    make_unverifiable,
-)
+from vvaharness.validation.io.result_collector import CollectedFinding, collect_and_enrich
+from vvaharness.validation.models import RunMetadata, unverifiable_row
 from vvaharness.validation.models.plans import FixValidationPlan
 from vvaharness.validation.session.errors import ValidationSessionError
 from vvaharness.validation.session.launcher import launch_session
 
 log = logging.getLogger(__name__)
 
+__all__ = ["PlanOutcome", "execute_plan"]
 
-def _unverifiable(plan: FixValidationPlan, reason: str) -> list[ValidationResult]:
-    """Build a single-element unverifiable result for ``plan``."""
-    finding_ids = plan.manifest.finding_ids
-    tracking_id = finding_ids[0] if finding_ids else plan.jira_key
-    return [make_unverifiable(
-        tracking_id=tracking_id,
-        title=plan.jira_key,
-        reason=reason,
-    )]
+
+class PlanOutcome(NamedTuple):
+    """What one plan produced; session_failed distinguishes a crash from an honest INCONCLUSIVE."""
+
+    findings: list[CollectedFinding]
+    session_failed: bool = False
+
+
+def _unverifiable(
+    plan: FixValidationPlan, reason: str, provenance: Provenance
+) -> PlanOutcome:
+    """Build a single fail-closed result for *plan*, with no score rather than a zero."""
+    verdict = Verdict(
+        decision=Decision.INCONCLUSIVE,
+        rationale=reason,
+        score=None,
+        recommendations=(f"Manual review required: {reason}",),
+        produced_by=provenance,
+    )
+    return PlanOutcome(
+        findings=[
+            CollectedFinding(
+                verdict=verdict,
+                row=unverifiable_row(
+                    tracking_id=plan.case_id, title=plan.case_id, reason=reason
+                ),
+            )
+        ],
+        session_failed=True,
+    )
 
 
 async def execute_plan(
@@ -50,21 +70,21 @@ async def execute_plan(
     *,
     post_results: bool,
     meta: RunMetadata,
-) -> list[ValidationResult]:
-    """Execute a fix-validation plan and return validation results."""
+) -> PlanOutcome:
+    """Execute a fix-validation plan and return one verdict + row per finding."""
+    stamp = plan.provenance
     workspace_dir = plan.workspace_dir
     workspace_dir.mkdir(parents=True, exist_ok=True)
-    if post_results:
-        plan.manifest.post_results = True
-    plan.manifest.write(workspace_dir / MANIFEST_FILENAME)
-    log.info("Launching validation session %s for %s", plan.session_id, plan.jira_key)
+    manifest = plan.manifest.model_copy(update={"post_results": post_results})
+    manifest.write(workspace_dir / MANIFEST_FILENAME)
+    log.info("Launching validation session %s for %s", plan.session_id, plan.case_id)
     try:
-        await launch_session(config, plan.manifest, workspace_dir, plan.output_dir)
-    except ValidationSessionError as e:
-        log.exception("Validation session failed for %s", plan.jira_key)
-        meta.errors.append(f"Validation session failed: {plan.jira_key}")
-        return _unverifiable(plan, e.reason_string())
-    results = collect_and_enrich(workspace_dir, finding_number_start=0)
-    if not results:
-        return _unverifiable(plan, "Validation session produced no results")
-    return results
+        await launch_session(config, manifest, workspace_dir, plan.output_dir)
+    except ValidationSessionError as exc:
+        log.exception("Validation session failed for %s", plan.case_id)
+        meta.errors.append(f"Validation session failed: {plan.case_id}")
+        return _unverifiable(plan, exc.reason_string(), stamp)
+    collected = collect_and_enrich(workspace_dir, provenance=stamp, policy=plan.policy)
+    if not collected:
+        return _unverifiable(plan, "Validation session produced no results", stamp)
+    return PlanOutcome(findings=collected)

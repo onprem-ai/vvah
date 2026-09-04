@@ -21,9 +21,10 @@ closure and that _add_catchall_chunks() drops the unreachable remainder onto
 manifest.unreachable_files (never into a chunk).
 """
 from __future__ import annotations
+
 from types import SimpleNamespace
 
-from vvaharness.models import (ContextPackage, EntryPoint, Sink, TaskManifest)
+from vvaharness.models import ContextPackage, EntryPoint, Sink, TaskManifest
 from vvaharness.pipeline.stages import s3_decompose as s3
 from vvaharness.pipeline.stages.s1_preprocess import q_join
 
@@ -196,9 +197,7 @@ def test_reachable_only_fails_open_when_too_sparse():
     assert not ok
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # Gap-#2: Sink.cwe (from s0 seed) → Chunk.sink_cwe (via _add_taint_chunks)
-# ─────────────────────────────────────────────────────────────────────────────
 
 def _cfg_taint():
     step3 = SimpleNamespace(

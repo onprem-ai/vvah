@@ -22,8 +22,14 @@ are masked too, and that line structure is preserved.
 
 All values below are synthetic test data — the canonical public test SSN
 078-05-1120 and well-known test PAN 4111-1111-1111-1111. Offline/deterministic.
+
+_redact_source is also the shared choke point where every s4 loader turns
+file bytes into prompt text, so the binary/data-URI guard
+(backends.llm.tools.sanitize_packed_text) runs there too — a gateway was
+observed rejecting whole s4 requests over an embedded data:image URI. The
+packing tests below go through _load_files_full, the real packing path.
 """
-from vvaharness.pipeline.stages.s4_deepdive import _redact_source
+from vvaharness.pipeline.stages.s4_deepdive import _load_files_full, _redact_source
 
 
 def test_masks_ssn():
@@ -117,3 +123,54 @@ def test_short_digit_run_left_untouched():
     # (e.g. ports, versions, small ids, 12-digit values).
     src = "port = 8080\nid = 123456789012\n"   # 4-digit and 12-digit runs
     assert _redact_source(src, "x.py") == src
+
+
+# ── Binary / data-URI guard at the packing choke point ──────────────────────
+
+def test_packed_data_uri_payload_elided_markup_retained(tmp_path):
+    # The live failure: a lab template's <img src='data:image/jpeg;base64,…'>
+    # made a gateway 400 the whole request. The gateway sniffs the MARKER text,
+    # not the payload, so the marker must not survive either — eliding only the
+    # payload left the request still rejectable. The media type stays legible
+    # and the surrounding markup survives so the model still sees the template.
+    blob = "QUJD" * 1000
+    (tmp_path / "report.html").write_text(
+        f"<html>\n<img src='data:image/jpeg;base64,{blob}'>\n</html>\n",
+        encoding="utf-8")
+    out = _load_files_full(["report.html"], tmp_path)
+    assert blob not in out
+    assert "data:image/jpeg;base64," not in out
+    assert f"[data-uri image/jpeg elided: {len(blob)} chars]" in out
+    assert "<img src=" in out and "</html>" in out
+
+
+def test_packed_null_byte_binary_elided(tmp_path):
+    # An extensionless/unlisted binary decoded with errors="replace" must not
+    # be packed as mojibake — it becomes a visible marker, never dropped.
+    (tmp_path / "blob").write_bytes(b"PK\x03\x04\x00\x00binary junk")
+    out = _load_files_full(["blob"], tmp_path)
+    assert "\x00" not in out
+    assert "[binary content elided" in out
+    assert "=== blob ===" in out          # the file itself is still visible
+
+
+def test_normal_source_packed_byte_identically(tmp_path):
+    # The important one: the guard must be a no-op on ordinary source — any
+    # perturbation here would corrupt every scan.
+    src = "def add(a, b):\n    return a + b\n\nprint(add(1, 2))\n"
+    (tmp_path / "app.py").write_text(src, encoding="utf-8")
+    expected = "=== app.py ===\n" + "\n".join(
+        f"{i+1:5d}| {ln}" for i, ln in enumerate(src.splitlines())) + "\n"
+    assert _load_files_full(["app.py"], tmp_path) == expected
+
+
+def test_data_uri_elision_preserves_line_numbers(tmp_path):
+    # Elision happens IN PLACE on the data-URI line; lines after it must keep
+    # their numbers or every downstream finding reference shifts.
+    blob = "QUJD" * 100
+    (tmp_path / "t.html").write_text(
+        f"line one\n<img src='data:image/png;base64,{blob}'>\nline three\n",
+        encoding="utf-8")
+    out = _load_files_full(["t.html"], tmp_path)
+    assert "    1| line one" in out
+    assert "    3| line three" in out

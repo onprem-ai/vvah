@@ -22,11 +22,17 @@ from dataclasses import dataclass
 
 import pytest
 
-from vvaharness.remediation_agent.report_parser import (
-    cvss_score_only, parse_finding_fields, parse_findings)
+from vvaharness.remediation_agent.discovery import cvss_score_of
+from vvaharness.remediation_agent.report_parser import parse_findings
 from vvaharness.remediation_agent.select import (
-    ALL_FINDINGS, band_score, cfg_top_n_findings, parse_top_arg, resolve_top,
-    select_top_by_cvss, select_top_logged)
+    ALL_FINDINGS,
+    band_score,
+    cfg_top_n_findings,
+    parse_top_arg,
+    resolve_top,
+    select_top_by_cvss,
+    select_top_logged,
+)
 
 
 class _Cfg:
@@ -34,8 +40,6 @@ class _Cfg:
     ``step_remediate`` object exposing ``top_n_findings``."""
     def __init__(self, top_n_findings):
         self.step_remediate = type("SR", (), {"top_n_findings": top_n_findings})()
-
-
 
 
 @dataclass
@@ -54,8 +58,6 @@ def _items() -> list[_Item]:
         _Item("e", 7.2, "HIGH"),
     ]
 
-
-# ─────────────────────────── parse_top_arg ──────────────────────────────────
 
 def test_parse_top_arg_absent_returns_none():
     assert parse_top_arg([]) is None
@@ -80,8 +82,6 @@ def test_parse_top_arg_invalid_raises(args):
         parse_top_arg(args)
 
 
-# ─────────────────────────── band_score ─────────────────────────────────────
-
 def test_band_score_known_and_unknown():
     assert band_score("CRITICAL") == 9.0
     assert band_score("high") == 7.0
@@ -91,8 +91,6 @@ def test_band_score_known_and_unknown():
     assert band_score("bogus") == 0.0
     assert band_score(None) == 0.0
 
-
-# ─────────────────────────── select_top_by_cvss ─────────────────────────────
 
 def test_select_orders_highest_first_with_band_fallback():
     out = select_top_by_cvss(_items(), 3, score_of=lambda it: it.score)
@@ -148,8 +146,6 @@ def test_select_non_positive_n_is_noop(n):
     assert [it.id for it in out] == [it.id for it in items]
 
 
-# ─────────────────────────── select_top_logged ──────────────────────────────
-
 def test_select_top_logged_narrows_and_logs(capsys):
     out = select_top_logged(_items(), 2, score_of=lambda it: it.score,
                             log_prefix="[s10]")
@@ -177,8 +173,6 @@ def test_select_top_logged_ge_len_is_quiet(capsys):
     assert "selecting top" not in capsys.readouterr().err
 
 
-# ─────────────────── cvss_score_only (the --top fast path) ───────────────────
-
 _SCORED_BODY = """### 1. [MEDIUM] x
 **Class:** CWE-89
 **File:** `c.py:3-3`
@@ -193,21 +187,18 @@ _VECTOR_ONLY_BODY = """### 1. [LOW] z
 """
 
 
-def test_cvss_score_only_matches_full_parse():
-    # The cheap fast path must agree with the heavy full parse on the score.
-    f = parse_findings(_SCORED_BODY)[0]
-    assert cvss_score_only(f) == 9.8
-    assert parse_finding_fields(f)["cvss_score"] == 9.8
+def test_cvss_score_of_reads_the_typed_score():
+    # There used to be a cheap line-scanning extractor here alongside the full parse, and a
+    # test that the two agreed. The score is now typed on the finding, so there is one
+    # answer and nothing to keep in agreement.
+    assert cvss_score_of(parse_findings(_SCORED_BODY)[0]) == 9.8
 
 
-def test_cvss_score_only_none_when_vector_only_or_absent():
-    vec_only = parse_findings(_VECTOR_ONLY_BODY)[0]
-    assert cvss_score_only(vec_only) is None
+def test_cvss_score_of_none_when_vector_only_or_absent():
+    assert cvss_score_of(parse_findings(_VECTOR_ONLY_BODY)[0]) is None
     no_cvss = parse_findings("### 1. [LOW] z\n**File:** `a.py:1-1`\n")[0]
-    assert cvss_score_only(no_cvss) is None
+    assert cvss_score_of(no_cvss) is None
 
-
-# ───────── parse_top_arg: 'all' / '*' wildcard ──────────────────────────────
 
 @pytest.mark.parametrize("args", [
     ["--top", "all"],
@@ -220,8 +211,6 @@ def test_parse_top_arg_wildcard_returns_all_findings(args):
 
     assert parse_top_arg(args) == ALL_FINDINGS
 
-
-# ───────── cfg_top_n_findings / resolve_top (profile-driven cap) ─────────────
 
 def test_cfg_top_n_findings_reads_positive_int():
     assert cfg_top_n_findings(_Cfg(20)) == 20
@@ -272,6 +261,5 @@ def test_resolve_top_profile_wildcard_means_no_cap():
 def test_resolve_top_none_both_means_no_cap():
     # Profile block present but key null → wildcard → None ("every finding").
     assert resolve_top(None, _Cfg(None)) is None
-
 
 

@@ -56,6 +56,13 @@ def _data_rows(summary: str) -> list[str]:
     return rows
 
 
+def test_md_cell_is_the_shared_escaper() -> None:
+    # The batch summary must use the single audited escaper from models.py —
+    # a hardening fix applied there must never leave this path behind.
+    from vvaharness import models
+    assert _md_cell is models._md_cell
+
+
 def test_md_cell_neutralises_pipe_and_newline() -> None:
     assert _md_cell("a|b") == "a\\|b"
     assert _md_cell("a\nb") == "a b"
@@ -121,6 +128,50 @@ def test_newline_in_error_cannot_inject_markdown() -> None:
     )
     for ln in summary.splitlines():
         assert not ln.lstrip().startswith("## Injected")
+
+
+def test_unicode_line_separator_cannot_forge_rows() -> None:
+    # U+2028 is not "\n" but str.splitlines() (and some renderers) break on it;
+    # it must be folded like a newline or a value forges a row on re-split.
+    evil = "repo\u2028| 99 | evil-injected | OK | 0 | 0 | | "
+    summary = _render_batch_summary([_result(module=evil)], Path("list.csv"), 2.0)
+    assert len(_data_rows(summary)) == 1
+    assert "\u2028" not in summary
+
+
+def test_bidi_and_zero_width_chars_stripped_from_summary() -> None:
+    # A bidi override could visually reorder a status; a zero-width char could
+    # smuggle an invisible marker. Neither may reach the rendered summary.
+    summary = _render_batch_summary(
+        [_result(app_id="AP\u202eP1", module="re\u200bpo", status="FAILED",
+                 error="bo\u202aom")],
+        Path("list.csv"), 2.0,
+    )
+    for ch in ("\u202e", "\u200b", "\u202a"):
+        assert ch not in summary
+    assert "| APP1 | repo | FAILED |" in _data_rows(summary)[0]
+
+
+def test_backtick_cannot_close_report_or_source_code_span() -> None:
+    # Report path / source ref are rendered inside `...` code spans. A backslash
+    # escape is inert inside a code span, so an embedded backtick must be folded
+    # away entirely or it terminates the span and re-enables inline Markdown.
+    evil_ref = "https://example.com/x`[click](http://evil)`.git"
+    summary = _render_batch_summary(
+        [_result(ref=evil_ref, report="/tmp/x`y_report.md", status="FAILED",
+                 error="boom")],
+        Path("list.csv"), 2.0,
+    )
+    row = _data_rows(summary)[0]
+    # Report cell: only the two wrapping backticks of its code span survive —
+    # the embedded backtick was folded, so the span cannot be closed early.
+    cells = [c.strip() for c in row.split("|")]
+    rep_cell = cells[-3]
+    assert rep_cell.startswith("`") and rep_cell.endswith("`")
+    assert rep_cell.count("`") == 2
+    # And the Failures section's Source span likewise cannot be closed early.
+    src_lines = [ln for ln in summary.splitlines() if ln.startswith("- Source:")]
+    assert src_lines and all(ln.count("`") == 2 for ln in src_lines)
 
 
 def test_legitimate_values_render_unchanged() -> None:

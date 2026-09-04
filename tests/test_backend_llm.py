@@ -12,17 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for vvaharness.backends.llm dispatcher (resolve/prompt/agentic)."""
+"""Unit tests for vvaharness.backends.llm dispatcher (resolve/prompt/agentic)
+and for the shared detection-stage tool guard (validate_detection_tools)."""
 import types
 
 import pytest
 
-from vvaharness.backends import llm
+from vvaharness.backends.llm import registry as llm
+from vvaharness.backends.llm.models import (
+    DEFAULT_READ_TOOLS,
+    validate_detection_tools,
+)
 
 
-# --------------------------------------------------------------------------
 # Helpers
-# --------------------------------------------------------------------------
 class _Cfg:
     """Minimal stand-in for a model config node with attribute access."""
 
@@ -51,33 +54,24 @@ def _make_recording_backend():
 
 @pytest.fixture
 def patched_backends(monkeypatch):
-    """Patch cli/sdk/oai references in the dispatcher with recording fakes.
+    """Substitute recording fakes for the three backends.
 
-    The dispatcher captured the backend modules at import-time into the
-    private _BACKENDS dict, so we must patch that mapping (and the module
-    attrs for completeness) to keep the suite isolated.
+    Patches ``get_backend``, the dispatcher's single resolution point. The dispatcher no longer
+    captures backend modules at import time -- ``_BACKENDS`` holds import paths that are
+    resolved on selection -- so there is nothing to patch in that mapping.
     """
-    cli_b, cli_calls = _make_recording_backend()
-    sdk_b, sdk_calls = _make_recording_backend()
-    oai_b, oai_calls = _make_recording_backend()
+    fakes = {via: _make_recording_backend() for via in ("cli", "sdk", "openai")}
 
-    monkeypatch.setattr(llm, "cli", cli_b)
-    monkeypatch.setattr(llm, "sdk", sdk_b)
-    monkeypatch.setattr(llm, "oai", oai_b)
-    monkeypatch.setitem(llm._BACKENDS, "cli", cli_b)
-    monkeypatch.setitem(llm._BACKENDS, "sdk", sdk_b)
-    monkeypatch.setitem(llm._BACKENDS, "openai", oai_b)
+    def _get_backend(via, model_id):
+        if via not in fakes:
+            raise ValueError(f"Unknown backend `via: {via}` for model {model_id}")
+        return fakes[via][0]
 
-    return {
-        "cli": (cli_b, cli_calls),
-        "sdk": (sdk_b, sdk_calls),
-        "openai": (oai_b, oai_calls),
-    }
+    monkeypatch.setattr(llm, "get_backend", _get_backend)
+    return fakes
 
 
-# --------------------------------------------------------------------------
 # resolve()
-# --------------------------------------------------------------------------
 def test_resolve_bare_string_routes_to_cli():
     model_id, via, extras = llm.resolve("claude-opus-example")
     assert model_id == "claude-opus-example"
@@ -135,9 +129,7 @@ def test_resolve_missing_id_raises():
         llm.resolve(cfg)
 
 
-# --------------------------------------------------------------------------
 # prompt() dispatch
-# --------------------------------------------------------------------------
 def test_prompt_bare_string_dispatches_to_cli(patched_backends):
     out = llm.prompt("hello", model="claude-opus-example")
     assert out == "PROMPT_RESULT"
@@ -209,6 +201,56 @@ def test_prompt_caller_kwarg_overrides_extras(patched_backends):
     assert kw["temperature"] == 0.99
 
 
+# deepagents is NOT a registry backend
+#
+# The harness route (backends/llm/deepagents.py) is reached only through explicit
+# in-stage branches on the resolved via, never through this dispatcher. These tests
+# deliberately do NOT patch above the dispatcher: they exercise the real _BACKENDS
+# mapping and the real get_backend(), so re-registering a "deepagents" entry (or
+# re-adding provider forwarding to prompt()) must fail here.
+
+def test_registry_backends_are_exactly_cli_openai_sdk():
+    # No `deepagents` entry: the registry knows only the three legacy backends.
+    assert llm.available() == ["cli", "openai", "sdk"]
+    assert set(llm.targets()) == {"cli", "sdk", "openai"}
+
+
+def test_get_backend_deepagents_raises_unknown_backend():
+    # Safety property: a stray registry.prompt()/agentic() call with a
+    # via:deepagents model must fail LOUDLY here rather than silently dispatch
+    # to some backend. The harness route depends on process-wide configure()
+    # state and stage-supplied context that the registry cannot provide, so an
+    # unrouted call reaching it would misbehave quietly; every deepagents role
+    # goes through its stage's explicit `via` branch instead.
+    with pytest.raises(ValueError, match="Unknown backend"):
+        llm.get_backend("deepagents", "claude-sonnet-4-6")
+
+
+def test_prompt_deepagents_via_raises_unknown_backend():
+    # Same property one level up: the dispatcher itself refuses via:deepagents.
+    cfg = _Cfg(id="claude-sonnet-4-6", via="deepagents")
+    with pytest.raises(ValueError, match="Unknown backend"):
+        llm.prompt("x", model=cfg)
+
+
+def test_agentic_deepagents_via_raises_unknown_backend():
+    cfg = _Cfg(id="claude-sonnet-4-6", via="deepagents")
+    with pytest.raises(ValueError, match="Unknown backend"):
+        llm.agentic("x", model=cfg)
+
+
+@pytest.mark.parametrize("via", ["sdk", "openai", "cli"])
+def test_prompt_never_forwards_provider(patched_backends, via):
+    # `provider` is a routing hint for preflight and the in-stage harness
+    # branches; no registry backend's prompt() accepts it. The dispatcher must
+    # never forward it, even when the model config carries one.
+    cfg = _Cfg(id="m", via=via, provider="openai")
+    llm.prompt("x", model=cfg)
+    _, calls = patched_backends[via]
+    assert len(calls) == 1
+    assert "provider" not in calls[0][3]
+
+
 def test_prompt_unknown_via_raises(patched_backends):
     cfg = _Cfg(id="m", via="bogus")
     with pytest.raises(ValueError) as ei:
@@ -219,9 +261,7 @@ def test_prompt_unknown_via_raises(patched_backends):
         assert calls == []
 
 
-# --------------------------------------------------------------------------
 # agentic() dispatch
-# --------------------------------------------------------------------------
 def test_agentic_bare_string_dispatches_to_cli(patched_backends):
     out = llm.agentic("go", model="bare-model")
     assert out == "AGENTIC_RESULT"
@@ -260,3 +300,117 @@ def test_agentic_unknown_via_raises(patched_backends):
     assert "nope" in str(ei.value)
     for _, calls in patched_backends.values():
         assert calls == []
+
+
+# validate_detection_tools() — the shared detection-stage allowlist guard
+#
+# s1/s2/s6 all call this single function (backends/llm/models.py, defined
+# beside DEFAULT_READ_TOOLS) inline before any model dispatch. Its truth
+# table is pinned HERE, once, over every stage config key and every via;
+# each stage test file keeps exactly one integration pin proving the guard
+# fires through its run() before any model call and that the stage threads
+# the resolved via.
+#
+# Security property: on `via: sdk` an unsupported or mutating tool (Bash,
+# Edit, Write, ...) silently delegates the whole agentic call to the Agent
+# SDK backend, which can modify the scanned repository; `via: openai` (and
+# any other non-cli via, including deepagents and an unresolved None) gets
+# the same strict read-only rule. `via: cli` is legitimately exempt:
+# cli.py agentic() forwards the allowlist verbatim via --allowedTools and
+# never delegates to another backend — Bash on a via:cli role is a shipped,
+# documented capability (see AGENTS.md).
+
+_STAGE_KEYS = [
+    "step1.allowed_tools",
+    "step2.allowed_tools",
+    "step6_verify.allowed_tools",
+]
+_STRICT_VIAS = [None, "sdk", "openai", "deepagents"]
+_ALL_VIAS = [*_STRICT_VIAS, "cli"]
+
+
+@pytest.mark.parametrize("config_key", _STAGE_KEYS)
+@pytest.mark.parametrize("via", _STRICT_VIAS)
+@pytest.mark.parametrize("bad_tool", ["Bash", "Edit", "Write", "WebFetch"])
+def test_detection_guard_rejects_non_read_tools_on_strict_vias(
+        config_key, via, bad_tool):
+    # A mutating or unknown tool must fail closed before any model call on
+    # every via that cannot honour the allowlist itself. The error names the
+    # offending tool.
+    with pytest.raises(ValueError, match=bad_tool):
+        validate_detection_tools(["Read", bad_tool],
+                                 config_key=config_key, via=via)
+
+
+@pytest.mark.parametrize("config_key", _STAGE_KEYS)
+@pytest.mark.parametrize("via", _STRICT_VIAS)
+def test_detection_guard_error_names_key_permitted_set_and_via(config_key, via):
+    with pytest.raises(ValueError) as exc:
+        validate_detection_tools(["Bash"], config_key=config_key, via=via)
+    msg = str(exc.value)
+    assert config_key in msg                      # names the stage config key
+    assert "Bash" in msg                          # names the offender
+    assert "Glob" in msg and "Grep" in msg and "Read" in msg  # permitted trio
+    assert f"via: {via or 'sdk/openai'}" in msg   # names the via it gated
+
+
+@pytest.mark.parametrize("config_key", _STAGE_KEYS)
+@pytest.mark.parametrize("tools", [["Read", "Glob", "Grep", "Bash"], ["Bash"]])
+def test_detection_guard_cli_exemption_returns_the_allowlist_verbatim(
+        config_key, tools):
+    # cli.py agentic() honours --allowedTools itself and never delegates to
+    # another backend, so the guard must not remove the shipped Bash-on-cli
+    # capability. Verbatim: same names, same order.
+    assert validate_detection_tools(
+        tools, config_key=config_key, via="cli") == tools
+
+
+@pytest.mark.parametrize("config_key", _STAGE_KEYS)
+@pytest.mark.parametrize("via", _ALL_VIAS)
+def test_detection_guard_defaults_to_the_read_only_triple(config_key, via):
+    # Key absent (None) → the shared DEFAULT_READ_TOOLS trio on EVERY via —
+    # not any older per-stage fallback that silently included Bash.
+    out = validate_detection_tools(None, config_key=config_key, via=via)
+    assert out == ["Read", "Glob", "Grep"]
+    assert out == list(DEFAULT_READ_TOOLS)
+
+
+@pytest.mark.parametrize("config_key", _STAGE_KEYS)
+@pytest.mark.parametrize("via", _ALL_VIAS)
+def test_detection_guard_accepts_a_read_only_subset_verbatim(config_key, via):
+    assert validate_detection_tools(
+        ["Read", "Grep"], config_key=config_key, via=via) == ["Read", "Grep"]
+
+
+@pytest.mark.parametrize("config_key", _STAGE_KEYS)
+@pytest.mark.parametrize("via", _ALL_VIAS)
+def test_detection_guard_rejects_yaml_scalar_on_every_via(config_key, via):
+    # `allowed_tools: Read` (a YAML scalar, not a list) used to explode into
+    # a per-character tool list; it must raise a clear error naming the key,
+    # on every via including cli.
+    with pytest.raises(ValueError) as exc:
+        validate_detection_tools("Read", config_key=config_key, via=via)
+    msg = str(exc.value)
+    assert config_key in msg
+    assert "list" in msg
+
+
+@pytest.mark.parametrize("config_key", _STAGE_KEYS)
+@pytest.mark.parametrize("via", _ALL_VIAS)
+def test_detection_guard_rejects_explicit_empty_list_on_every_via(config_key, via):
+    # An explicit [] must NOT silently re-grant the default trio (and,
+    # forwarded to via:cli, would omit --allowedTools entirely, granting the
+    # CLI's own broader default toolset). Fail closed on every via.
+    with pytest.raises(ValueError, match="empty") as exc:
+        validate_detection_tools([], config_key=config_key, via=via)
+    assert config_key in str(exc.value)
+
+
+@pytest.mark.parametrize("via", _ALL_VIAS)
+def test_detection_guard_rejects_non_string_elements_on_every_via(via):
+    # A YAML list with a non-string element (e.g. an unquoted number) is a
+    # config error, not a tool grant.
+    with pytest.raises(ValueError) as exc:
+        validate_detection_tools(["Read", 3],
+                                 config_key="step1.allowed_tools", via=via)
+    assert "step1.allowed_tools" in str(exc.value)

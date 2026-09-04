@@ -14,10 +14,8 @@
 
 """Validation's DeepAgents tool-builder: generic readers + deterministic fact tools.
 
-Injected into the shared backend via ``StreamingOptions.tool_builder``. It builds
-the generic Read/Grep/Glob readers, then appends the five read-only fact tools
-(``DiffTouched``/``ChangedLines``/``DiffImpactMap``/``PatternScan``/
-``TestInventory``) that operate on ``diff.patch`` and the staged workspace.
+Injected via ``StreamingOptions.tool_builder``; builds the generic readers, then appends
+the five read-only fact tools that operate on ``diff.patch`` and the staged workspace.
 """
 
 from __future__ import annotations
@@ -26,7 +24,7 @@ from typing import TYPE_CHECKING
 
 from langchain_core.tools import BaseTool, tool
 
-from vvaharness.backends.harness.contract.options import StreamingOptions
+from vvaharness.backends.harness import StreamingOptions
 from vvaharness.backends.harness.deepagents.tools import build_tools as build_reader_tools
 from vvaharness.validation.tools.diff_facts import (
     build_diff_impact_map,
@@ -76,9 +74,10 @@ def _fact_tools(options: StreamingOptions, allowed: set[str]) -> list[BaseTool]:
     if "PatternScan" in allowed:
         @tool
         def PatternScan(pattern_set: str) -> list[dict]:
-            """Run a deterministic regex pattern set over the workspace.
+            """Return bounded, secret-free match metadata and a scan summary.
 
-            Builtin sets: "secret_exposure", "insecure_value".
+            Builtin sets: "secret_exposure", "insecure_value". The final item
+            reports counts, limits, and whether results were truncated.
             """
             return pattern_scan(workspace, pattern_set)
 

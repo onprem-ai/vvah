@@ -12,11 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""remediation_agent.report_parser.field_sections — regexes + section splitting.
-
-The inline-metadata regexes and the ``#### Heading`` section splitter used by
-:mod:`vvaharness.remediation_agent.report_parser.fields`. Kept separate so the
-heavier field-extraction logic stays focused on assembling the finding dict."""
+"""remediation_agent.report_parser.field_sections — regexes + section splitting."""
 from __future__ import annotations
 
 import re
@@ -28,6 +24,9 @@ _CONF_RE = re.compile(r"^\*\*Confidence:\*\*\s*([0-9.]+)\s*\((\d+)\s+runs?\s+agr
 _CVSS_SCORE_RE = re.compile(
     r"^\*\*CVSS 3\.1:\*\*\s*\*\*([0-9.]+)\*\*\s*\(([^)]+)\)\s*—\s*`([^`]+)`")
 _CVSS_VECONLY_RE = re.compile(r"^\*\*CVSS 3\.1:\*\*\s*`([^`]+)`")
+# Taint evidence refs — the bundled renderer doesn't emit these, but a report that does carry them must not drop them (the s4 evidence gate).
+_SOURCE_RE = re.compile(r"^\*\*Source:\*\*\s*`?([^`]+?)`?\s*$")
+_SINK_RE = re.compile(r"^\*\*Sink:\*\*\s*`?([^`]+?)`?\s*$")
 # `**Verdict:** TRUE_POSITIVE (confidence: 9/10) — reason`
 _VERDICT_RE = re.compile(
     r"^\*\*Verdict:\*\*\s*(\w+)\s*\(confidence:\s*(\d+)/10\)\s*—?\s*(.*)$")
@@ -36,8 +35,7 @@ _FILELOC_RE = re.compile(r"^(.*?):(\d+)(?:-(\d+))?$")
 
 
 def _file_loc(ref: str) -> tuple[str, int, int]:
-    """Split a ``path:start-end`` reference into (file, line_start, line_end).
-    Falls back to (ref, 0, 0) when the location suffix is absent/malformed."""
+    """Split a ``path:start-end`` reference into (file, line_start, line_end); falls back to (ref, 0, 0) when malformed."""
     m = _FILELOC_RE.match(ref.strip())
     if not m:
         return ref.strip(), 0, 0
@@ -47,9 +45,7 @@ def _file_loc(ref: str) -> tuple[str, int, int]:
 
 
 def _sections(body: str) -> dict[str, str]:
-    """Split a finding's markdown block into its ``#### Heading`` sections,
-    keyed by lower-cased heading text. The pre-heading preamble (the inline
-    ``**Field:**`` lines) is stored under the empty-string key."""
+    """Split a finding's markdown block into its ``#### Heading`` sections, keyed by lower-cased heading text."""
     out: dict[str, str] = {}
     key = ""
     buf: list[str] = []

@@ -19,20 +19,23 @@ Tree-sitter-backed source→sink seeding that emits ``EntryPoint`` / ``Sink``
 lists plus pre-computed source→sink taint paths in the same shapes s1 already
 populates on ``ContextPackage``.
 
-The default and taint-first profiles enable this stage. The taint profile also
+The default, full, and taint-first profiles enable this stage. The taint profile also
 sets s1 to ``mode: gap_fill``: a sufficiently strong seed skips agentic S1,
 while sparse coverage on a large application escalates back to full discovery.
 Together with ``step3.catchall_mode: reachable_only``, that can reduce later
 analysis volume without treating a weak seed as complete coverage.
 
 This stage is profile-controlled and runs when ``cfg.step0.enabled`` is truthy;
-``default.yaml`` and ``taint.yaml`` enable it, while ``sdk.yaml`` and
-``full.yaml`` omit it. In the default ``rules`` mode, missing, invalid, or
-inapplicable source/sink rule inputs produce an empty seed. ``llm`` mode can
-supplement sparse model-produced specs with deterministic observed-call
-heuristics. S0 never aborts the scan.
+``default.yaml``, ``full.yaml`` and ``taint.yaml`` enable it, while ``sdk.yaml``
+omits ``step0`` and inherits the disabled built-in default. In the default
+``rules`` mode, missing, invalid, or inapplicable source/sink rule inputs
+produce an empty seed. ``llm`` mode can supplement sparse model-produced specs
+with deterministic observed-call heuristics. S0 degrades to an empty seed on
+ordinary errors, but halt errors — authentication (VVAH-E001) or proxy/TLS
+(VVAH-E002) — deliberately propagate and end the scan; see ``run()`` below.
 """
 from __future__ import annotations
+
 import logging
 import re
 import sys
@@ -45,8 +48,7 @@ log = logging.getLogger(__name__)
 from vvaharness.lang.hints import detect_languages
 from vvaharness.pipeline.stages.s1_preprocess import _walk_repo
 from vvaharness.rules import RULES_DIR
-from vvaharness.rules.families import canonical_lang, VVAH_LANGUAGES
-
+from vvaharness.rules.families import VVAH_LANGUAGES, canonical_lang
 
 # ruleId / message tokens → EntryPoint.kind. Anything unmatched → "other";
 # the model validator (_EP_KIND_ALIAS) further normalises.
@@ -116,6 +118,8 @@ class SeedPackage:
     call_graph: dict[str, list[str]] = field(default_factory=dict)
     call_graph_files: dict[str, list[str]] = field(default_factory=dict)
     def_spans: dict[str, list[int]] = field(default_factory=dict)
+    function_signatures: dict[str, dict[str, object]] = field(default_factory=dict)
+    uncertainty_edges: list[dict] = field(default_factory=list)
     call_graph_confidence: dict[tuple[str, str], float] = field(default_factory=dict)
     sarif_path: Path | None = None
     engine: str = "callgraph"
@@ -153,13 +157,33 @@ class SeedPackage:
             or self.call_graph
             or self.call_graph_files
             or self.def_spans
+            or self.function_signatures
+            or self.uncertainty_edges
             or self.framework_entry_points
         )
 
 
 def run(repo_root: str, cfg, ckpt_dir: Path | None = None) -> SeedPackage:
-    """Execute the static seed. Never raises — returns an empty SeedPackage on
-    any failure so later pipeline stages can continue."""
+    """Execute the static seed.
+
+    Degrades rather than fails on ordinary errors: returns an empty SeedPackage
+    so later stages continue. The ONE exception is a halt error —
+    authentication (VVAH-E001) or proxy/TLS (VVAH-E002) — which the callgraph
+    engine deliberately re-raises and this function deliberately does not
+    catch. Those will hit every later stage identically, so degrading here
+    would burn S1-S9 against a dead credential and report the scan as merely
+    "seedless".
+
+    Consequence worth knowing: the s0 checkpoint is saved AFTER the work, so a
+    halt error escaping here leaves no s0 checkpoint. The credential
+    remediation text suggests `--resume`; on this path that re-runs s0 from
+    scratch rather than resuming past it. That is cheap (s0 is the first stage)
+    but it is not a no-op.
+
+    Do not "fix" this by wrapping the body in a blanket ``except Exception`` —
+    that re-swallows the halt error one frame above the guard and restores the
+    silent-degradation bug the guard exists to prevent.
+    """
     if not getattr(getattr(cfg, "step0", None), "enabled", False):
         log.debug("s0/seed: disabled via config")
         return SeedPackage()

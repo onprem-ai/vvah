@@ -14,16 +14,12 @@
 
 """Domain exception hierarchy for harness-backed validation sessions."""
 
-from vvaharness.backends.harness.contract.errors import HarnessError, HarnessProcessError
+from vvaharness.backends.harness import HarnessError, HarnessProcessError
 from vvaharness.validation.constants.artifacts import STDERR_TAIL_LINES
 
 
 class ValidationSessionError(Exception):
-    """Per-session failure that marks a ticket unverifiable.
-
-    Wraps harness exceptions but keeps the cause accessible for reason-string
-    construction in make_unverifiable.
-    """
+    """Per-session failure driving the case INCONCLUSIVE; wraps the harness error, cause exposed."""
 
     def __init__(
         self,

@@ -24,8 +24,7 @@ JS_TEST_SUFFIXES: tuple[str, ...] = (
     ".spec.js", ".spec.jsx", ".spec.ts", ".spec.tsx",
 )
 
-# Matched case-insensitively on word boundaries, so short tokens like "mock" do
-# not match inside "MagicMock".
+# Matched case-insensitively on word boundaries, so "mock" does not match inside "MagicMock".
 NEGATIVE_TEST_MARKERS: tuple[str, ...] = (
     "pytest.raises", "assertRaises", "with raises", "expect_exception",
     "toThrow", "rejects", "should fail", "assert.throws",

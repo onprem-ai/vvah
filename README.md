@@ -14,25 +14,27 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
-# Visa Vulnerability Agentic Harness — Agentic SAST Pipeline
+# Visa Vulnerability Agentic Harness — Agentic Vulnerability Discovery, Remediation, and Validation
 
 ![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)
 ![Python](https://img.shields.io/badge/python-%E2%89%A5%203.11-blue.svg)
-![Version](https://img.shields.io/badge/version-1.2.0-informational.svg)
+![Version](https://img.shields.io/badge/version-1.3.0-informational.svg)
 ![Output](https://img.shields.io/badge/output-Markdown%20%2B%20SARIF%202.1.0-green.svg)
 
 VVAH is Visa's open-source harness for autonomous vulnerability discovery,
-remediation, and validation using frontier AI models, built on learnings from
+remediation, and validation using large language models, built on learnings from
 [Project Glasswing](https://www.anthropic.com/glasswing) (Anthropic's
 initiative for AI-assisted vulnerability research).
 
-VVAH runs as a four-phase, eleven-stage pipeline from code ingest to validated
-fix (with an optional Stage 0 static seed used by the taint-first profile):
+VVAH runs as a four-phase pipeline: an S0 static seed plus eleven stages,
+S1–S11, from code ingest to validated fix. The shipped `default.yaml` and
+`full.yaml` profiles derive that seed from the model; `taint.yaml` uses rules
+mode, which needs operator-supplied source/sink YAML. The four phases:
 
 - **Phase 1 — Discovery & Modeling (S1–S3)**: map the attack surface and build a
   threat-aware plan.
 - **Phase 2 — Deep Dive & Verification (S4–S6)**: run multi-lens analysis and
-  adversarial verification to confirm exploitability.
+  adversarial verification to assess likely exploitability.
 - **Phase 3 — Synthesis & Reporting (S7–S9)**: deduplicate, chain, and emit
   structured findings (Markdown + SARIF).
 - **Phase 4 — Remediation & Validation (S10–S11)**: propose candidate fixes and
@@ -47,26 +49,31 @@ around that constraint. The primary effectiveness metric is **Mean Time to
 Adapt (MTTA)**: elapsed time from AI-discovered exploitability to a validated
 fix in production.
 
-Multi-model by design, VVAH supports Anthropic Claude and OpenAI-compatible
-models across the detection pipeline (S1–S9), and extends remediation (S10)
-and validation (S11) to OpenAI-compatible and open-weight models served via
-Chat Completions-compatible endpoints. These stages can be wired to different
-providers via a vendor-neutral abstraction layer. No single provider is a hard
-dependency. See [docs/models.md](docs/models.md) for the full model/backend
+**Multi-model by design.** Every model-driven role — S0 through S11 — can be
+pointed at its own model and provider:
+
+- **Anthropic Claude** — native route
+- **OpenAI-compatible** — OpenAI models and any OpenAI-compatible gateway
+- **Open-weight** — served over Chat Completions-compatible endpoints
+
+No single provider is a hard dependency. Detection and remediation/validation
+draw on the same set; see [docs/models.md](docs/models.md) for the per-role
 matrix.
 
-For setup, see [`docs/SETUP_GUIDE.md`](docs/SETUP_GUIDE.md). This repository is
-not currently accepting external code contributions; see
+For setup, see [`docs/SETUP_GUIDE.md`](docs/SETUP_GUIDE.md). GitHub Issues are
+open for bug, documentation, and setup reports — see
+[Reporting issues](#reporting-issues). This repository is not currently
+accepting external code contributions; see
 [`CONTRIBUTING.md`](CONTRIBUTING.md) for details.
 
 > **Authorized use only.** Run scans only against code you own or have explicit
 > permission to test. Findings and fixes are LLM-generated triage candidates
 > that require human review — see [Limitations](#limitations-read-before-you-trust-output).
 >
-> **Data egress warning.** Any role routed to `via: sdk`, `via: openai`, or
-> `via: deepagents` sends prompt data to that model provider endpoint
-> (Anthropic/OpenAI or your configured gateway). Use only approved endpoints
-> and scan targets you are authorized to process.
+> **Data egress warning.** Any role routed to `via: cli`, `via: sdk`,
+> `via: openai`, or `via: deepagents` sends prompt data to that model provider
+> endpoint (Anthropic/OpenAI or your configured gateway). Use only approved
+> endpoints and scan targets you are authorized to process.
 
 **Docs:** [SETUP_GUIDE.md](docs/SETUP_GUIDE.md) — install & configuration ·
 [USER_GUIDE.md](docs/USER_GUIDE.md) — commands & options ·
@@ -76,71 +83,144 @@ not currently accepting external code contributions; see
 
 ---
 
+## What's new in 1.3
+
+- **Improved token economics and caching**
+- **DeepAgents orchestration across S0–S11**
+- **Specialist security lenses expanded from 6 to 11**
+- **Stronger threat modelling and verification**
+
+---
+
 ## Features
 
-- **S0–S11 pipeline** — optional static AST/callgraph seed, then threat-modeled
-  discovery, multi-lens deep-dive, adversarial verification, dedup, exploit-chain
-  synthesis, remediation, and adversarial fix validation.
-- **AST/call-graph seeding (S0/S1)** — tree-sitter-backed static analysis builds
-  a source→sink callgraph seed (S0) and an AST-exact call graph (S1), focusing
-  later-stage analysis on reachable code paths rather than the whole repo.
-- **4 backends** (`via: cli` / `sdk` / `openai` / `deepagents`) — mix per role,
-  swap without code changes.
-- **DeepAgents runtime** — the shared, model-agnostic backend for S10
-  remediation and S11 validation; the same harness routes to either the
-  Anthropic or OpenAI provider per role.
-- **Majority-vote FP filtering** — N runs at T>0 on the `sdk`/`openai` backends;
-  a finding must survive ≥ threshold runs to be kept.
-- **Taint analysis** — interprocedural, field/container, and reflection-aware
-  data-flow tracking for Python, Java, and C#.
-- **6 cross-cutting specialist lenses** (crypto, logic-bug, access-control,
-  batch/ETL, IaC, deserialization) — auto-gated to matching attack surface.
-- **Structured output** — Markdown report + SARIF 2.1.0, CVSS 3.1 + CMDB-aware
-  scoring, and CWE taxonomy mapping.
-- **Automated remediation + validation** — `remediate` proposes (and in fix
-  mode applies) a fix per finding; `validate` runs an agentic adversarial panel
-  to grade those fixes.
-- **Batch scanning** — clone and scan many repos from a CSV, one report per
-  AppId; resumable via a SQLite checkpoint DB.
-- **Harness observability** — `scan_progress` is an optional real-time
-  file/chunk-level `[progress]` view streamed to stderr across S0–S9 (compact,
-  verbose, or summary-only); it has no impact on scan results or data
-  handling. See [docs/USER_GUIDE.md → Observability](docs/USER_GUIDE.md#observability).
+- **From detection to a graded fix** — the S0–S11 pipeline combines threat-
+  modeled discovery, deep-dive analysis, adversarial verification, reporting,
+  remediation, and fix validation.
+- **Threat-aware analysis** — threat modeling and multi-lens research focus review
+  on the attack surface that matters.
+- **Reachable-code analysis** — AST/call-graph seeding focuses model review on
+  relevant code paths rather than the whole repo.
+- **Real data-flow evidence** — interprocedural taint analysis complements
+  model-based review across supported application languages.
+- **Coverage backstop** — unrecognised files can be added to catch-all review
+  chunks instead of being silently excluded. The backstop is best-effort, not a
+  guarantee; see [docs/security.md](docs/security.md) for coverage guidance.
+- **Actionable output** — produce Markdown and SARIF 2.1.0 reports with CVSS,
+  CWE, and per-run diagnostics.
+- **Your models and gateway** — use Anthropic or OpenAI-compatible models through
+  `cli`, `sdk`, `openai`, or `deepagents` routes, configured per role.
+- **Portfolio-scale operations** — scan CSV-defined repositories with resumable
+  state and monitor long-running work through stderr output or the optional
+  `--s6-progress-file` artifact.
 
-See [docs/capabilities.md](docs/capabilities.md) (one-page reference) and
-[docs/features.md](docs/features.md) (full detail) for more.
+See [docs/features.md](docs/features.md) for the full capability reference,
+including backend and stage details, specialist lenses, taint analysis, and
+limitations.
 
 ---
 
 ## Quick start
 
+### Prerequisites
+
+- Python 3.11 or newer.
+- Permission to scan the target repository.
+- One Anthropic credential for the packaged default profile:
+  `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, or `ANTHROPIC_SDK_API_KEY`.
+  Claude Code CLI auth (run `claude`, then `/login`; or `claude setup-token`)
+  is optional and needed only for a role you configure with `via: cli`; no
+  shipped profile does.
+
+Credential and profile details are in [docs/SETUP_GUIDE.md](docs/SETUP_GUIDE.md)
+and [docs/models.md](docs/models.md).
+
+### Install and configure
+
 ```bash
-pip install .                                          # venv / pipx options under Install
-vvaharness doctor                                      # check credentials & backends
-vvaharness estimate --repo /path/to/target             # rough scope/cost — spends nothing
-vvaharness scan --repo /path/to/target --stop-after s9 # detection only — no code changes
+git clone https://github.com/visa/visa-vulnerability-agentic-harness VisaVulnerabilityAgenticHarness
+cd VisaVulnerabilityAgenticHarness
 ```
 
-> ⚠️ **A plain `scan` edits your code.** The shipped default profile continues past
-> detection into Phase 4 remediation (S10) in fix mode, which **edits source
-> files in the target repo**. Add `--stop-after s9` for detection only (no code
-> changes).
+**macOS / Linux**
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install .
+```
 
-New here? Follow [Install](#install) → [Configure](#configure) → [Run](#run).
+**Windows PowerShell**
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install .
+```
+
+```bash
+cp .env.example .env
+$EDITOR .env                       # set an Anthropic credential
+claude                              # optional: only for via: cli roles — /login in the REPL (or: claude setup-token)
+```
+
+`pipx install .` is an alternative. For platform-specific setup, TLS/proxy notes, editable installs, and profile selection, use [docs/SETUP_GUIDE.md](docs/SETUP_GUIDE.md).
+
+### Check the installation
+
+```bash
+vvaharness --version
+vvaharness setup                    # readiness check; no model spend
+vvaharness doctor                   # live backend check; spends model tokens
+```
+
+For the full configuration reference, see [docs/configuration.md](docs/configuration.md) and [docs/models.md](docs/models.md).
+
+### Run your first scan
+
+**Step 1** — Detection only, no code edits. Always start here:
+
+```bash
+vvaharness scan --repo /path/to/your/repo --stop-after s9
+```
+
+**Step 2** — Review the Markdown report and SARIF output in
+`/path/to/your/repo/security-scan/`.
+
+**Step 3** — When ready, run the full scan with fixes. This edits source files:
+
+```bash
+vvaharness scan --repo /path/to/your/repo
+```
+
+After a detection-only run, remediate and validate findings independently:
+
+```bash
+vvaharness remediate --repo /path/to/your/repo --mode report-only  # propose only
+vvaharness remediate --repo /path/to/your/repo                     # applies fixes
+vvaharness validate --repo /path/to/your/repo                      # validate fixes
+```
+
+For command flags and troubleshooting, see [USER_GUIDE.md](docs/USER_GUIDE.md).
+
+### Use with an AI agent (Claude / Copilot / Gemini)
+
+```bash
+vvaharness setup --install-agents
+```
+
+This writes `AGENTS.md` (cross-tool) and `.github/copilot-instructions.md`
+(Copilot) unconditionally; when the `claude` CLI is detected it also writes
+`CLAUDE.md` + a Claude skill in `~/.claude/skills/` (Claude Code), and when the
+`gemini` CLI is detected it writes `GEMINI.md` (Gemini CLI). Existing files are
+left untouched. See [docs/SKILLS.md](docs/SKILLS.md) for the analysis capabilities.
+
 
 ---
 
 ## Pipeline
 
-VVAH implements an eleven-stage pipeline across four phases.
-
-### Detection pipeline (`scan`, S0–S9)
-
-S0 is an **optional** static seed stage (`step0`) used by the shipped
-`taint.yaml` profile. The packaged `default.yaml` starts at S1.
-
-Nine detection stages combine deterministic controls with frontier-model
-reasoning to produce structured, exploit-validated findings.
+VVAH implements an S0 static seed plus an eleven-stage workflow. The common
+operator path is detection-only through S9; the shipped default profile also
+runs S10 remediation and S11 validation unless you stop at S9.
 
 | Stage group | Stages | Purpose |
 |---|---|---|
@@ -148,220 +228,20 @@ reasoning to produce structured, exploit-validated findings.
 | Discovery & Modeling | S1–S3 | Attack surface mapping, threat modeling, hunting plan |
 | Deep Dive & Verification | S4–S6 | Multi-lens research, policy gates, adversarial verification |
 | Synthesis, Chaining & Reporting | S7–S9 | Deduplication, chain construction, SARIF emission |
+| Remediation & Validation | S10–S11 | Candidate fixes and adversarial fix validation |
 
-### Remediation & validation (`remediate` and `validate`, S10–S11)
-
-After detection, the shipped `default.yaml` runs two more steps. The three core
-commands map cleanly to the workflow:
-
-- **`scan`** — finds issues (S1–S9 detection pipeline above).
-- **`remediate`** (S10) — proposes, and in fix mode applies, a minimal fix per
-  finding.
-- **`validate`** (S11) — checks those fixes with an agentic adversarial panel
-  before they are treated as validated.
-
-(The CLI also ships `setup`, `doctor`, `estimate`, and `gc` — run
-`vvaharness --help`.)
-
-> ⚠️ Because remediation and validation are on by default, a plain
-> `vvaharness scan` runs all 11 stages and **edits source files in the target
-> repo** (S10 fix mode). For detection only, pass `--stop-after s9`.
-
-Standardized inputs (batch repositories, GitHub Enterprise metadata, CMDB
-records, CVE and control feeds) flow in; structured reports, SARIF artifacts,
-remediation DTOs, and validation reports flow out. See
-[`docs/architecture.md`](docs/architecture.md) for stage-by-stage detail.
+For stage-by-stage internals, see [docs/architecture.md](docs/architecture.md).
+For every command and flag, see [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
 
 ---
 
 ## Skills
 
-Each LLM-driven pipeline stage is implemented as a composable, reusable skill.
-Two stages have no dedicated skill of their own: **S9** (SARIF emission) is
-fully deterministic, and **S5** (pre-filter) runs deterministic gates plus one
-*optional* semantic-dedup call that reuses the S7 `dedup` role — fired only when
-the survivor count reaches `step7_dedup.pre_verify_threshold` (default 25) and
-`step7_dedup.semantic` is on (default true). Skills can be independently tuned,
-versioned, and replaced without rewiring the pipeline.
-
-| Stage | Skill |
-|---|---|
-| S1 — Explore the attack surface | Attack surface mapper (code, CMDB, CVE, controls) |
-| S2 — Model threats in business context | AppSec threat modeler (STRIDE, OWASP, trust boundaries) |
-| S3 — Strategize and prioritize | Vulnerability research strategist (taint, API boundaries, authorization controls) |
-| S4 — Research by specialized lens | Language, Crypto, Logic-bug, Access-control, Batch/ETL, IaC (Deserialization defined but not default-enabled — see `docs/SKILLS.md`) |
-| S6 — Adversarial verification | Adversarial reviewer (exploit chain, trust boundary tracing) |
-| S7 — Deduplicate findings | Finding deduplicator (semantic collapse of overlapping findings, atop a deterministic pass) |
-| S8 — Chain construction and reporting | Exploit strategist (CWE, attack paths, remediation) |
-| S10 — Remediation agent | Remediation playbooks per CWE–language–framework triple, generating candidate patches and remediation DTOs |
-| S11 — Validation panel | Agentic adversarial panel (`security-architect`, `penetration-tester`, optional `cross-repo-analyzer`) scoring fixes against weighted gates |
-
-The standalone `validate` command uses the S11 validation panel (Claude Agent
-SDK) to grade each remediation DTO against fix-quality gates and emit verdicts
-such as `validated`, `validation_failed`, and `needs_review`.
-
-See [`docs/SKILLS.md`](docs/SKILLS.md) for configuration and extension guidance
-and [`docs/remediation.md`](docs/remediation.md) /
-[`docs/validation.md`](docs/validation.md) for S10/S11 behavior.
-
----
-
-## Requirements
-
-- **Python ≥ 3.11**
-- LLM credentials for the profile you run. For `default.yaml`: Claude Code
-  login for S1–S9, and `ANTHROPIC_API_KEY` for S10 and S11.
-  For `sdk.yaml`: `ANTHROPIC_SDK_API_KEY`. For mixed/custom routing, provide
-  credentials for each backend in use; see [Configure](#configure).
-- The `claude` CLI — required for S1–S9 in the default profile (`via: cli`);
-  optional for all-SDK profiles.
-
----
-
-## Install
-
-Recommended — install into a virtual environment (keeps the install isolated).
-
-**macOS / Linux:**
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install .
-```
-
-**Windows (PowerShell):**
-
-```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install .
-```
-
-Or install it as an isolated global command (no venv needed) on any OS:
-
-```bash
-pipx install .
-```
-
-Either way this installs one command: `vvaharness`. All three backend adapters
-(Anthropic SDK, Claude CLI, OpenAI-compatible) ship out of the box. The
-Anthropic SDK and OpenAI backends need only an API key, but the **Claude CLI
-backend used by the default profile also requires the external `claude` CLI to
-be installed separately** (see [Requirements](#requirements)).
-
-The tree-sitter parsers used by taint seeding (`tree-sitter` + `tree-sitter-language-pack`) are included in the default install — no extra flag needed.
-
----
-
-## Configure
-
-**macOS / Linux:**
-
-```bash
-cp .env.example .env          # then edit .env to add your credential (see below)
-```
-
-**Windows (PowerShell):**
-
-```powershell
-Copy-Item .env.example .env   # then edit .env
-```
-
-`vvaharness` loads a `.env` automatically — it is searched for starting in the
-working directory and walking up the parent directories — so no manual `source`
-step is needed. (Variables you export yourself still take precedence.)
-
-Which credential you need depends on the backend each role uses:
-
-- **`via: cli`** (the default profile) — use a Claude Code session instead of an
-  API key: run `claude` then `/login`, or set `CLAUDE_CODE_OAUTH_TOKEN` (from
-  `claude setup-token`).
-- **`via: sdk`** — set `ANTHROPIC_SDK_API_KEY`. Behind a private gateway, also
-  set `ANTHROPIC_SDK_BASE_URL` (plus `ANTHROPIC_SDK_CA_CERT` /
-  `ANTHROPIC_SDK_CLIENT_CERT` for mTLS).
-- **`via: openai`** — set `OPENAI_API_KEY` (and `OPENAI_BASE_URL` for an
-  OpenAI-compatible endpoint).
-
-The default profile (`vvaharness/config/profiles/default.yaml`) is a mixed-backend
-layout:
-
-| Stages | Backend | Credential needed |
-|---|---|---|
-| S1–S9 (detection) | `via: cli` | Claude Code login (`claude` then `/login`, or `CLAUDE_CODE_OAUTH_TOKEN`) |
-| S10 remediate | `via: deepagents`, `provider: anthropic` | `ANTHROPIC_API_KEY` |
-| S11 validate | `via: deepagents`, `provider: anthropic` | `ANTHROPIC_API_KEY` |
-
-No shipped profile runs the full S1–S11 pipeline on a Claude Code login alone.
-`sdk.yaml` covers S1–S11 with a single `ANTHROPIC_SDK_API_KEY` (all roles
-`via: sdk`; also enables S4 majority voting). `taint.yaml` is login-only but
-ships with S10/S11 disabled. To use the multi-backend layout (Claude CLI +
-Anthropic SDK + OpenAI roles), copy `vvaharness/config/profiles/full.yaml` to
-`./config.yaml` and edit it.
-
-For source→sink callgraph scanning, use the shipped `taint.yaml` profile:
-`vvaharness/config/profiles/taint.yaml`.
-
-For a step-by-step walkthrough — picking a profile, config resolution order,
-secrets in `.env`, and copy-then-edit customization — see
-**[docs/configuration.md → Setting up your config](docs/configuration.md#setting-up-your-config)**.
-
----
-
-## Run
-
-```bash
-vvaharness scan --repo /path/to/target --application-id 12345   # full 11-stage run — ⚠ edits source (S10 fix mode)
-vvaharness scan --repo /path/to/target --stop-after s9          # detection only — no code changes
-```
-
-Batch (clone + scan, one report per AppId):
-
-```bash
-vvaharness scan --repo-file repos.csv --workspace ./scans --group-by-app --keep-clones
-```
-
-A `scan` run writes `run_manifest.json` (tool version, model roles, config hash,
-target git SHA, timing) into the working directory. (`doctor` and `estimate` do
-no scan and write no manifest.) Remember the default profile **edits source in
-the target** — see the [Quick start](#quick-start) warning.
-
----
-
-## Validation
-
-`vvaharness validate` checks the fixes that `remediate` produced. It discovers
-the per-finding reports under
-`<repo>/security-remediation/<NN_slug>/remediate_report.json`, then runs an
-agentic adversarial panel (Claude Agent SDK) that scores each fix and records a
-verdict (`validated`, `validation_failed`, or `needs_review`). The panel is
-**read-only** — it reads the repo and writes only its own validation artifacts,
-never applies a patch, and runs no Docker. Re-runs are idempotent.
-
-```bash
-vvaharness validate --repo /path/to/target
-```
-
-Validation runs on a Harness backend (`via: cli`, `via: sdk`, or `via: deepagents`);
-a legacy `via: openai` role is routed to `via: deepagents` with the OpenAI provider,
-so it works without a profile change. For the panel personas, weighted gates, and verdict
-thresholds, see [`docs/validation.md`](docs/validation.md) and
-[`docs/remediation.md`](docs/remediation.md).
-
----
-
-## Use with an AI agent (Claude / Copilot / Gemini)
-
-```bash
-vvaharness setup --install-agents
-```
-
-This detects your installed agent(s) and drops the operating instructions where
-each one reads them — `AGENTS.md` (cross-tool), `.github/copilot-instructions.md`
-(Copilot), `CLAUDE.md` + a Claude skill in `~/.claude/skills/` (Claude Code),
-`GEMINI.md` (Gemini CLI). Existing files are left untouched. See
-[AGENTS.md](AGENTS.md) for the operating rules and [docs/SKILLS.md](docs/SKILLS.md)
-for the analysis capabilities.
+The pipeline combines stage prompts, language-specific lenses, specialist
+security lenses, remediation playbooks, and validation personas. See
+[docs/SKILLS.md](docs/SKILLS.md) for the full capability inventory, and
+[docs/features.md](docs/features.md) for how those capabilities are selected by
+configuration.
 
 ---
 
@@ -369,74 +249,77 @@ for the analysis capabilities.
 
 Per target, under `<target>/security-scan/`:
 
+- `findings.json` — typed `FinalReport` JSON
 - `<module>_<ts>_report.md` — findings + dropped-findings appendix
 - `<module>_<ts>_report.sarif` — SARIF 2.1.0
 - `<module>_<ts>_errors.jsonl` — non-fatal errors
 
 With the default profile, a scan also writes
-`<target>/security-remediation/<NN_slug>/remediate_report.json` and **edits
+`<target>/security-remediation/<NN_slug>/finding_case.json` and **edits
 source files in the target repo** (S10 fix mode — see the
 [Quick start](#quick-start) warning); pass `--stop-after s9` to skip.
-`run_manifest.json` is written to the working directory.
+A timestamped `run_manifest_*.json` is written to the working directory.
 
 Pipeline checkpoints and resume state are kept **outside** the scanned repo, in
 a SQLite state DB at `$VVAHARNESS_STATE_DIR/vvaharness.db` (default
 `~/.vvaharness/state/`); prune old runs with `vvaharness gc`.
+
+For report, SARIF, `findings.json`, remediation, validation, and manifest
+schemas, see [docs/outputs.md](docs/outputs.md).
 
 ---
 
 ## Limitations (read before you trust output)
 
 - **LLM-generated, non-deterministic.** Findings and fixes are triage candidates,
-  not confirmed vulnerabilities or production-ready patches — human review is
-  required. Two runs may differ. Majority-vote FP filtering runs on the `sdk`
-  and `openai` backends; the `cli` backend (no temperature control) always runs
-  single-pass, as do SDK/OpenAI models that reject `temperature`.
-- **Token-hungry.** Caps are per-stage / per-finding, not global. Use
-  `vvaharness estimate` and the `step*.max_budget_usd` knobs.
-- **No published accuracy numbers yet.** Precision/recall figures are not yet
+  not confirmed vulnerabilities or production-ready patches. Human review is
+  required, and runs may differ.
+- **No compilation or execution.** VVAH reads the target and does not build,
+  run, or test it; findings are never confirmed by execution. No shipped profile
+  grants the agent `Bash`.
+- **No published accuracy numbers yet.** Precision and recall have not been
   published.
-- **Elevated privilege.** This tool runs with elevated privilege and must only be
-  used against trusted repositories by authorized operators. Running VVAH
-  against untrusted or malicious input may expose host credentials, API keys,
-  and sensitive files. If you must scan a less-trusted target, see
-  [`docs/security.md` → Hardening for less-trusted or sensitive targets](docs/security.md#hardening-for-less-trusted-or-sensitive-targets).
-- **Validation (S11) needs a Harness backend.** The panel runs on `via: cli`,
-  `via: sdk`, or `via: deepagents`; a legacy `via: openai` validate role is routed
-  to `via: deepagents` with the OpenAI provider rather than refused.
-- **Remediation fix mode is effectively.** Applying a fix needs
-  the agent's file-mutation tools (`Edit`/`Write`), which only the `via: cli`
-  and `via: sdk` backends expose; the OpenAI-compatible backend is sandboxed to
-  Read/Glob/Grep and **cannot edit files**. A `via: openai` `models.remediate`
-  role therefore can only run `--mode report-only`.
-- **Missing post-scan credentials are a warning, not a fatal error.** If
-  `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` is absent but only required by S10
-  (remediate) or S11 (validate), preflight emits a `WARN` and skips that stage —
-  S1–S9 detection still runs. Missing credentials for detection roles remain fatal.
-- **`via: deepagents` is only valid for `models.remediate` and `models.validate`.**
-  Configuring it for any S1–S9 detection role causes an immediate exit before
-  any tokens are spent.
-- **In-scan S11 validation is budget-capped; standalone `validate` is not.**
-  In-scan S11 applies `step_validate.max_findings` (top-N by CVSS score);
-  `vvaharness validate --all` bypasses this cap and re-validates all findings.
-- **Structured taint evidence is Python, Java, and C# only.** For all other
-  languages the callgraph engine falls back to reachability-based seed paths
-  with no typed transfer edges, no sanitizer neutralization, no framework-source
-  detection, and no reflection tracking. LLM stages still run; taint evidence
-  just won't be present in the prompt context.
-- **Review remediation fixes before you rely on them.** The remediation agent
-  proposes — and in fix mode applies — code changes, but VVAH does **not**
-  compile, build, or run tests against the patched tree. Always review the
-  generated fixes and build/test them yourself before merging.
+- **Coverage is bounded, not complete.** Stage caps, failed or timed-out chunks,
+  unsupported languages, and non-path-sensitive taint analysis can leave code
+  unreviewed. See [docs/security.md](docs/security.md) for coverage guidance.
+- **Modifies the target by default.** The `default`, `full`, and `sdk` profiles
+  enable remediation; use `--stop-after s9` or `taint.yaml` for detection-only
+  operation.
+- **Review remediation fixes before you rely on them.** VVAH does not build or
+  test patched code; review and test generated fixes before merging.
+- **Elevated privilege.** Run VVAH only against authorized, trusted repositories;
+  prompt data may expose sensitive files or credentials to configured providers.
+- **Token-hungry.** There is no global spend cap. Run `vvaharness estimate` first
+  and scope large scans; see [docs/configuration.md](docs/configuration.md).
 
-See `docs/` for configuration, models, pipeline, and output details.
+See [docs/features.md](docs/features.md) and [docs/security.md](docs/security.md)
+for the complete limitations and safety model.
+
+---
+## Learn more
+
+- [Visa Perspectives announcement](https://corporate.visa.com/en/sites/visa-perspectives/newsroom/visa-vulnerability-agentic-harness-expanded.html)
+  — the public VVAH announcement.
+- [Project Glasswing white paper](https://corporate.visa.com/content/dam/VCOM/corporate/visa-perspectives/security-and-trust/documents/project-glasswing.pdf)
+  — technical background on the approach behind VVAH.
 
 ---
 
 ## Security
 
-Report vulnerabilities responsibly — see [SECURITY.md](SECURITY.md). Please do
-not open security issues in a public tracker.
+Report vulnerabilities responsibly through the private channels in
+[SECURITY.md](SECURITY.md). The public issue tracker is open for bug,
+documentation, and setup reports — never for security vulnerabilities.
+
+---
+
+## Reporting issues
+
+Bugs, documentation, and setup reports go
+through the issue forms in `.github/ISSUE_TEMPLATE/` (blank issues are
+disabled). See reporter guidance in
+[`docs/contributor-issue-guide.md`](docs/contributor-issue-guide.md). Report
+security vulnerabilities privately — see [`SECURITY.md`](SECURITY.md).
 
 ---
 

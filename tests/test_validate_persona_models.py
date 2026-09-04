@@ -14,15 +14,15 @@
 
 """Tests for per-persona configurable models in the s11 validator.
 
-Covers the full chain: profile models role -> _export_persona_models (env) ->
+Covers the full chain: profile models role -> _apply_model_env (ValidateOverrides) ->
 load_config (AgentConfig) -> _persona_overrides -> load_agents override ->
 SubagentDefinition.model -> SDK AgentDefinition.model. Unset persona -> inherit.
 """
 import os
 from types import SimpleNamespace
 
+from vvaharness.backends.harness import SubagentDefinition
 from vvaharness.backends.harness.claude.options import _to_agent_definition
-from vvaharness.backends.harness.contract.subagents import SubagentDefinition
 from vvaharness.validation.config import load_config
 from vvaharness.validation.constants.artifacts import (
     ENV_CROSS_REPO_ANALYZER_MODEL,
@@ -32,10 +32,7 @@ from vvaharness.validation.constants.artifacts import (
 from vvaharness.validation.session.launcher import _persona_overrides
 from vvaharness.validation.subagents import load_agents
 
-
-# ---------------------------------------------------------------------------
 # load_agents override / inherit
-# ---------------------------------------------------------------------------
 
 
 def test_override_sets_model_inherit_leaves_none() -> None:
@@ -52,24 +49,21 @@ def test_no_overrides_all_inherit() -> None:
     assert all(a.model is None for a in ag.values())
 
 
-# ---------------------------------------------------------------------------
-# env-bridge -> AgentConfig
-# ---------------------------------------------------------------------------
+# env vars must not set persona models -> AgentConfig
 
 
-def test_env_bridge_to_claude_config(monkeypatch) -> None:
+def test_env_vars_no_longer_set_persona_models(monkeypatch) -> None:
+    # Persona-model overrides are override-or-default only now; env vars must be ignored.
     monkeypatch.setenv(ENV_SECURITY_ARCHITECT_MODEL, "claude-opus-4-8")
     monkeypatch.delenv(ENV_PENETRATION_TESTER_MODEL, raising=False)
     monkeypatch.setenv(ENV_CROSS_REPO_ANALYZER_MODEL, "claude-sonnet-4-6")
-    c = load_config()
-    assert c.agent.security_architect_model == "claude-opus-4-8"
-    assert c.agent.penetration_tester_model is None              # unset -> inherit
-    assert c.agent.cross_repo_analyzer_model == "claude-sonnet-4-6"
+    cfg = load_config()
+    assert cfg.agent.security_architect_model is None
+    assert cfg.agent.penetration_tester_model is None
+    assert cfg.agent.cross_repo_analyzer_model is None
 
 
-# ---------------------------------------------------------------------------
 # _persona_overrides (config -> name->model map)
-# ---------------------------------------------------------------------------
 
 
 def test_persona_overrides_omits_unset() -> None:
@@ -84,9 +78,7 @@ def test_persona_overrides_omits_unset() -> None:
     }
 
 
-# ---------------------------------------------------------------------------
 # _apply_model_env -> overrides (persona models go through overrides, not env)
-# ---------------------------------------------------------------------------
 
 
 def test_persona_model_in_overrides(tmp_path) -> None:
@@ -119,9 +111,7 @@ def test_absent_persona_role_not_in_overrides(tmp_path) -> None:
     assert "penetration_tester_model" not in overrides
 
 
-# ---------------------------------------------------------------------------
 # model carried through to the SDK shape
-# ---------------------------------------------------------------------------
 
 
 def test_agent_definition_carries_model() -> None:

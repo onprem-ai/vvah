@@ -31,11 +31,6 @@ from vvaharness.models import CVE, Control
 from vvaharness.util import errlog as _errlog
 
 
-
-
-# ───────────────────────── load_cves ─────────────────────────
-
-
 def test_load_cves_bare_list(tmp_path):
     feed = tmp_path / "cves.json"
     feed.write_text(
@@ -194,9 +189,6 @@ def test_load_cves_degrade_writes_errlog(tmp_path):
     record = json.loads(log_path.read_text(encoding="utf-8").strip())
     assert record["stage"] == "inject.cves"
     assert record["unit"] == str(feed)
-
-
-# ───────────────────────── load_controls ─────────────────────────
 
 
 def test_load_controls_bare_list(tmp_path):

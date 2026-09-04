@@ -18,44 +18,30 @@ from __future__ import annotations
 
 from typing import Final
 
-from vvaharness.validation.enums import EffortLevel
+from vvaharness.models import CaseState
+from vvaharness.validation.enums import EffortLevel, Provider
 
 # Workspace artifacts (written to / read from the staged workspace root).
 MANIFEST_FILENAME: Final = "manifest.json"
-# Shares the literal "diff.patch" with remediation_agent's DIFF_PATCH by design; the two
-# subsystems are deliberately decoupled — do not extract a shared constant.
+# Shares "diff.patch" with remediation_agent's DIFF_PATCH by design; deliberately decoupled.
 DIFF_FILENAME: Final = "diff.patch"
 VALIDATION_REPORT_FILENAME: Final = "validation_report.json"
 SYNTHESIZED_GATES_FILENAME: Final = "synthesized_gates.json"
 
-# Remediation DTO layout inside the target repository.
+# Case-file layout inside the target repository: one directory per case, holding its record.
 APP_DIRNAME: Final = "app"
 REMEDIATION_DIRNAME: Final = "security-remediation"
-REMEDIATION_REPORT_FILENAME: Final = "remediate_report.json"
-REMEDIATION_GLOB: Final = f"{REMEDIATION_DIRNAME}/*/{REMEDIATION_REPORT_FILENAME}"
-STATUS_AWAITING_VALIDATION: Final = "awaiting_validation"
-STATUS_NEEDS_REVIEW: Final = "needs_review"
-# Terminal status written back when the host verdict is FIXED. Not in
-# VALIDATABLE_STATUSES → a confirmed-fixed DTO is skipped on re-run.
-STATUS_VALIDATED: Final = "validated"
-# Terminal status written back for a non-passing host verdict (NOT_FIXED /
-# PARTIALLY_FIXED). It stays re-validatable so a corrected patch re-drives on the
-# next run with no manual DTO edit — hence its inclusion in VALIDATABLE_STATUSES.
-STATUS_VALIDATION_FAILED: Final = "validation_failed"
-# Statuses the s11 validator will attempt to validate: the two entry states plus the
-# re-validatable validation_failed terminal. A report with any other status
-# (validated, proposed, rejected, …) cannot be validated and is reported as such.
-VALIDATABLE_STATUSES: Final[tuple[str, ...]] = (
-    STATUS_AWAITING_VALIDATION,
-    STATUS_NEEDS_REVIEW,
-    STATUS_VALIDATION_FAILED,
-)
+FINDING_CASE_FILENAME: Final = "finding_case.json"
+FINDING_CASE_GLOB: Final = f"{REMEDIATION_DIRNAME}/*/{FINDING_CASE_FILENAME}"
 
-# Severity fallback when neither the agent nor the manifest supplies one.
-DEFAULT_SEVERITY: Final = "Medium"
+# Case states s11 will attempt, derived from CaseState so the lifecycle stays owned by state_of.
+VALIDATABLE_STATES: Final[frozenset[CaseState]] = frozenset({
+    CaseState.OPEN,
+    CaseState.REMEDIATED,
+    CaseState.FAILED,
+})
 
-# Scan output dir: the validator READS the pristine scan report from here; it
-# never writes under it. All validation artifacts go under REMEDIATION_DIRNAME.
+# Scan output dir: validator only READS the report here; artifacts go under REMEDIATION_DIRNAME.
 SCAN_DIRNAME: Final = "security-scan"
 # Ephemeral staged-workspace dir, joined under <repo>/security-remediation/validation.
 WORKSPACE_DIRNAME: Final = "validation"
@@ -64,19 +50,14 @@ SCAN_REPORT_GLOB: Final = "*_report.sarif"
 
 # Injected agent-config layout inside the workspace.
 CLAUDE_DIRNAME: Final = ".claude"
-# Backends that read the injected `.claude/` directory (a Claude-Agent-SDK
-# convention). Others receive the same rules inlined into their prompts.
-CLAUDE_CONFIG_BACKENDS: Final[tuple[str, ...]] = ("cli", "sdk")
-# Backends whose subagents return schema-validated reports, so the host can
-# synthesize gates from them deterministically. Elsewhere the orchestrator
-# synthesizes gates into its own structured response instead: the Claude SDK's
-# AgentDefinition carries no output schema, so its subagent reports are unvalidated.
-HOST_GATE_SYNTHESIS_BACKENDS: Final[tuple[str, ...]] = ("deepagents",)
 LOGGING_DIRNAME: Final = "logging"
 ORCHESTRATOR_LOG_DIRNAME: Final = "orchestrator"
 SUBAGENTS_LOG_DIRNAME: Final = "subagents"
 
-# VVAHARNESS_* environment surface (read by config.settings, exported by the CLI).
+# VVAHARNESS_* environment names. Only ENV_MAX_RETRIES, ENV_CLAUDE_BINARY, ENV_GHE_TOKEN, and
+# ENV_GHE_ARCHIVED_TOKEN are read (by config.settings._EnvScalars); the rest are inert names
+# kept for back-compat, read by no production code. Tunables flow YAML → overrides dict in
+# cli._model — no os.environ involved.
 ENV_MODEL: Final = "VVAHARNESS_MODEL"
 ENV_EFFORT: Final = "VVAHARNESS_EFFORT"
 ENV_MAX_TURNS: Final = "VVAHARNESS_MAX_TURNS"
@@ -90,8 +71,8 @@ ENV_MAX_BUDGET_USD: Final = "VVAHARNESS_MAX_BUDGET_USD"
 ENV_MAX_FINDINGS: Final = "VVAHARNESS_MAX_FINDINGS"
 # Comma-separated reviewer-persona tool allow-list (step_validate.allowed_tools); unset → default.
 ENV_VALIDATE_TOOLS: Final = "VVAHARNESS_VALIDATE_TOOLS"
-# Per-persona model overrides: env var fallbacks (set by _EnvScalars; primary path is
-# the overrides dict).
+# Inert per-persona model env names: read by no production code; the overrides dict is the only
+# path (pinned by test_validate_persona_models.py::test_env_vars_no_longer_set_persona_models).
 ENV_SECURITY_ARCHITECT_MODEL: Final = "VVAHARNESS_SECURITY_ARCHITECT_MODEL"
 ENV_PENETRATION_TESTER_MODEL: Final = "VVAHARNESS_PENETRATION_TESTER_MODEL"
 ENV_CROSS_REPO_ANALYZER_MODEL: Final = "VVAHARNESS_CROSS_REPO_ANALYZER_MODEL"
@@ -102,26 +83,20 @@ SESSION_ENV_TARGET_DIR: Final = "VALIDATION_TARGET_DIR"
 SESSION_ENV_OUTPUT_DIR: Final = "VALIDATION_OUTPUT_DIR"
 SESSION_ENV_MANIFEST: Final = "VALIDATION_MANIFEST"
 SESSION_ENV_LOG_DIR: Final = "VALIDATION_LOG_DIR"
-# Legacy environment name carrying the finding identifier. The validator has no
-# issue-tracker client and does not use it to fetch, comment, or transition tickets.
+# Legacy env name for the finding id; never used to fetch, comment on, or transition tickets.
 SESSION_ENV_JIRA_KEY: Final = "JIRA_KEY"
 SESSION_ENV_SESSION_ID: Final = "SESSION_ID"
 SESSION_ENV_PROJECT_DIR: Final = "CLAUDE_PROJECT_DIR"
 SESSION_ENV_GH_TOKEN: Final = "GH_ENTERPRISE_TOKEN"  # noqa: S105
 SESSION_ENV_GH_ARCHIVED_TOKEN: Final = "GH_ARCHIVED_TOKEN"  # noqa: S105
 
-# Legacy backend routing value accepted for the validate role. Detection (S1-S9) and
-# report-only remediation serve it through the `backends/oai.py` dispatcher, which has
-# no agentic Harness implementation, so the validate role routes it to DeepAgents with
-# the OpenAI provider instead of refusing it. See validation.cli._model.
+# Legacy routing value with no agentic Harness; routes to DeepAgents+OpenAI. See cli._model.
 BACKEND_OPENAI: Final = "openai"
 BACKEND_DEEPAGENTS: Final = "deepagents"
 
-# DeepAgents model-provider selectors. PROVIDER_OPENAI is the one paired with
-# BACKEND_OPENAI by that routing. The split is Anthropic vs everything else: any
-# provider that is not PROVIDER_ANTHROPIC resolves to an OpenAI-compatible endpoint.
-PROVIDER_OPENAI: Final = "openai"
-PROVIDER_ANTHROPIC: Final = "anthropic"
+# Re-exported from the backend that owns the routing, so the vocabulary has one definition.
+PROVIDER_OPENAI: Final = Provider.OPENAI.value
+PROVIDER_ANTHROPIC: Final = Provider.ANTHROPIC.value
 
 # vvaharness CLI command token for the validation subcommand.
 VALIDATE_COMMAND: Final = "validate"
@@ -136,8 +111,7 @@ ANTHROPIC_AUTH_TOKEN: Final = "ANTHROPIC_AUTH_TOKEN"  # noqa: S105
 # Session log filename written to the orchestrator log dir.
 SESSION_LOG_FILENAME: Final = "session.jsonl"
 
-# Filename prefix for the redacted session transcript persisted next to each finding's
-# remediate_report.json: <prefix><safe_finding_id>.jsonl.
+# Redacted session transcript filename prefix: <prefix><safe_finding_id>.jsonl.
 VALIDATION_SESSION_LOG_PREFIX: Final = "validation_session_"
 
 # Bash command preview and stderr tail lengths for diagnostic messages.
@@ -149,7 +123,7 @@ DEFAULT_CLAUDE_BINARY: Final = "claude"
 DEFAULT_MODEL: Final = "claude-opus-4-8[1m]"
 DEFAULT_MAX_TURNS: Final = 50
 DEFAULT_MAX_RETRIES: Final = 2
-DEFAULT_VIA: Final = "deepagents"
+DEFAULT_VALIDATION_VIA: Final = "deepagents"
 DEFAULT_MAX_BUDGET_USD: Final = 15.0
 DEFAULT_MAX_FINDINGS: Final = 20
 DEFAULT_EFFORT: Final = EffortLevel.HIGH

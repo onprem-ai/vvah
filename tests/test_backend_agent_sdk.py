@@ -22,7 +22,7 @@ fix-mode remediation safe and routable:
   * the credential/endpoint env forwarding (`_sdk_env`),
   * the agentic() preflight that raises a clear install hint when the SDK is
     absent,
-  * the delegation seam in backends/sdk.py:agentic() — a role requesting
+  * the delegation seam in backends/llm/sdk.py:agentic() — a role requesting
     Edit/Write/Bash is routed here instead of raising NotImplementedError.
 """
 from __future__ import annotations
@@ -31,14 +31,9 @@ from pathlib import Path
 
 import pytest
 
+from vvaharness.backends.llm import agent_sdk, sdk
 
-from vvaharness.backends import agent_sdk
-from vvaharness.backends import sdk
-
-
-# ─────────────────────────────────────────────────────────────────────────────
 # _within_root — the write jail mirrors localtools._jail semantics.
-# ─────────────────────────────────────────────────────────────────────────────
 
 @pytest.fixture
 def root(tmp_path):
@@ -74,10 +69,8 @@ def test_within_root_accepts_root_itself(root):
     assert agent_sdk._within_root(root, str(root)) is True
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # _sdk_env — forward the SDK-specific key/base-url to the standard vars so the
 # Agent-SDK-spawned CLI authenticates with a single credential.
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_sdk_env_forwards_sdk_key_when_no_standard_key(monkeypatch):
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
@@ -116,10 +109,8 @@ def test_sdk_env_keeps_existing_base_url(monkeypatch):
     assert env["ANTHROPIC_BASE_URL"] == "https://keep.example.test/"
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # agentic() preflight — a clear, actionable error when the optional SDK is
 # missing (rather than a bare ImportError).
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_agentic_raises_helpful_error_when_sdk_missing(monkeypatch):
     import builtins
@@ -167,15 +158,12 @@ def test_agentic_runs_via_monkeypatched_runtime(monkeypatch, tmp_path):
     assert captured["opts"]["built"]["max_turns"] == 7
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Delegation seam: backends/sdk.py:agentic() routes mutating/Bash tool requests
+# Delegation seam: backends/llm/sdk.py:agentic() routes mutating/Bash tool requests
 # to the Claude Agent SDK backend instead of raising NotImplementedError.
-# ─────────────────────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("tools", [
     ["Read", "Glob", "Grep", "Edit", "Write"],
     ["Read", "Edit"],
-    ["Read", "Bash"],
 ])
 def test_sdk_agentic_delegates_for_mutating_tools(monkeypatch, tools):
     calls = {}
@@ -198,10 +186,18 @@ def test_sdk_agentic_delegates_for_mutating_tools(monkeypatch, tools):
     assert calls["kw"]["max_turns"] == 9
 
 
-# ─────────────────────────────────────────────────────────────────────────────
+def test_sdk_agentic_rejects_bash_before_delegation(monkeypatch):
+    monkeypatch.setattr(
+        agent_sdk, "agentic",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("must not delegate")),
+    )
+    with pytest.raises(ValueError, match="Bash.*forbidden.*via: sdk"):
+        sdk.agentic("fix", model="claude-opus-4-8", cwd="/repo",
+                    allowed_tools=["Read", "Bash"], max_turns=9, tag="rem")
+
+
 # Permission gate: deny-by-default. Bash (and any non read/write tool) is
 # refused even if a profile lists it in allowed_tools (N32).
-# ─────────────────────────────────────────────────────────────────────────────
 
 class _Allow:
     def __init__(self, **kw):
@@ -293,9 +289,7 @@ def test_gate_denies_symlinked_write_target(monkeypatch, tmp_path):
 # END GENAI
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # Redaction helper: tool output is masked recursively (N10).
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_redact_tool_output_masks_string():
     secret = "AKIAIOSFODNN7EXAMPLE aws key"
