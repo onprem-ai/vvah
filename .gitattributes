@@ -46,4 +46,5 @@
 # …but the tracked template MUST ship in release tarballs (documented setup
 # step: `cp .env.example .env`). Last matching line wins, so un-set it.
 .env.example     -export-ignore
+.env.exploit.example     -export-ignore
 

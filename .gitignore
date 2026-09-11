@@ -22,6 +22,7 @@
 .env
 .env.*
 !.env.example
+!.env.exploit.example
 # Scoped secret/credential text dumps only — NOT a blanket *.txt (which would
 # swallow LICENSEs, fixtures, and any tracked text file tree-wide).
 *secret*.txt
@@ -39,6 +40,9 @@
 *.xlsx
 # Local config override (machine-specific keys / endpoints; never published)
 config.local.yaml
+
+# Personal per-developer Claude Code instructions — never published
+CLAUDE.local.md
 
 # CMDB export (real app data: externally-facing/PCI/PAN/PII flags, internal
 # app ids; each user supplies their own). Ignore the real file, keep only the
@@ -58,6 +62,7 @@ inputs/known_cves*.json
 # ── Scan outputs & generated reports ──────────────────────────────────────
 scans*/
 security-scan/
+security-remediation/
 batch-workspace/
 out/
 *.sarif
@@ -77,12 +82,18 @@ htmlcov/
 build/
 dist/
 .venv/
+# Also match a bare `.venv` with no slash: worktree agents symlink the main checkout's venv
+# so pyright can resolve langchain/deepagents. Without this, `.venv/` (directories only)
+# leaves the symlink untracked, the agent deletes it, and re-measures 42 phantom
+# reportMissingImports as if they were the baseline.
+.venv
 .venv.*
 venv/
 *.log
 *.jsonl
 *.bak
 run_manifest.json
+run_manifest_*.json
 
 # ── Editor / OS cruft ─────────────────────────────────────────────────────
 .DS_Store
@@ -91,8 +102,22 @@ Thumbs.db
 .idea/
 .vscode/
 node_modules/
+# …except inside the test fixture trees, which deliberately vendor a manifest to
+# prove the scanner skips vendored dependencies. Without this exception the
+# fixture is silently dropped by `git add` and missing from every fresh clone.
+# Git cannot re-include a file whose parent directory is excluded, so the
+# directory itself has to be un-ignored (first line) before its contents
+# (second line). Real dependency trees anywhere else stay ignored.
+!tests/fixtures/**/node_modules/
+!tests/fixtures/**/node_modules/**
 
 
 
 # user-local config override (copied from a profile) — never commit
 config.yaml
+# Serena MCP/LSP local tool config -- machine-local, not project config
+.serena/
+
+# live-test scratch rig (model profiles, target copies, per-run state/work dirs,
+# run logs and scan DBs). Local only — never commit.
+livetest/

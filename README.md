@@ -26,10 +26,11 @@ remediation, and validation using large language models, built on learnings from
 [Project Glasswing](https://www.anthropic.com/glasswing) (Anthropic's
 initiative for AI-assisted vulnerability research).
 
-VVAH runs as a four-phase pipeline: an S0 static seed plus eleven stages,
-S1–S11, from code ingest to validated fix. The shipped `default.yaml` and
-`full.yaml` profiles derive that seed from the model; `taint.yaml` uses rules
-mode, which needs operator-supplied source/sink YAML. The four phases:
+VVAH supports a four-phase pipeline: an S0 static seed followed by detection
+and reporting (S1–S9), with optional remediation and validation (S10–S11).
+The shipped `default.yaml` and `full.yaml` profiles derive that seed from the
+model; `taint.yaml` uses rules mode, which needs operator-supplied source/sink
+YAML. The four phases:
 
 - **Phase 1 — Discovery & Modeling (S1–S3)**: map the attack surface and build a
   threat-aware plan.
@@ -37,8 +38,10 @@ mode, which needs operator-supplied source/sink YAML. The four phases:
   adversarial verification to assess likely exploitability.
 - **Phase 3 — Synthesis & Reporting (S7–S9)**: deduplicate, chain, and emit
   structured findings (Markdown + SARIF).
-- **Phase 4 — Remediation & Validation (S10–S11)**: propose candidate fixes and
-  adversarially validate them before adoption.
+- **Phase 4 — Remediation & Validation (S10–S11, optional)**: propose candidate
+  fixes and adversarially validate them before adoption. Disabled in the shipped
+  default profile, which stops after Phase 3 (S9). See
+  [Run your first scan](#run-your-first-scan) for how to enable these stages.
 
 Three design choices drive finding quality: threat modeling before analysis
 focuses the attack surface; multi-agent deterministic voting reduces false
