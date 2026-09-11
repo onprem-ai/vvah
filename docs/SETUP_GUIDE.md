@@ -27,8 +27,8 @@ reference, see **[USER_GUIDE.md](USER_GUIDE.md)**.
 |---|---|
 | **Python ≥ 3.11** | required by package metadata. Installers reject older interpreters before any backend is selected. |
 | **git** on `PATH` | required for batch clone mode (`--repo-file`). Also preferred, when present, by S10 fix mode — for the per-finding `git diff` artifact and as one layer of the edit-revert path. Without git both fall back to the harness's pre-edit snapshot: the diff is synthesized from it rather than being a real `git diff`, and revert uses the snapshot layer alone. Detection-only scans don't need it. |
-| **External Claude Code CLI** | **not needed by any shipped profile's detection roles** — `default.yaml`, `taint.yaml` and `full.yaml` route every detection role plus S10/S11 `via: deepagents`, and `sdk.yaml` routes all of its `via: sdk`. It is required by the current S11 launcher when validation is spelled `via: cli` or `via: sdk`, and by any role you switch to `via: cli` yourself. SDK detection/S10 can use the Agent SDK's bundled executable. |
-| **An Anthropic API key** | the one credential every shipped profile needs. `default.yaml`, `taint.yaml` and `full.yaml` route every detection role plus S10/S11 `via: deepagents` (Anthropic), which reads `ANTHROPIC_SDK_API_KEY`, `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` — any one covers a whole detection run. `sdk.yaml` prefers `ANTHROPIC_SDK_API_KEY` (the standard-key fallback applies while every role stays on sdk/deepagents). `OPENAI_API_KEY` is needed if you switch a role to `via: openai` yourself. |
+| **External Claude Code CLI** | **not needed by any shipped profile's detection roles** — `default.yaml`, `taint.yaml` and `full.yaml` route every detection role plus S10/S11 `via: deepagents`, and `sdk.yaml` routes all of its `via: sdk`. It is required by the current S11 launcher when validation is spelled `via: cli` or `via: sdk`, and by any role you switch to `via: cli` yourself. All four exploit-verification roles ship `via: deepagents` in `default.yaml`, `full.yaml` and `taint.yaml`, and `via: sdk` in `sdk.yaml`. No shipped profile routes an EV role `via: cli`. SDK detection/S10 can use the Agent SDK's bundled executable. |
+| **An Anthropic API key** | the one credential every shipped profile needs. `default.yaml`, `taint.yaml` and `full.yaml` route every detection role plus S10/S11 `via: deepagents` (Anthropic), which reads `ANTHROPIC_SDK_API_KEY`, `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` — any one covers a whole detection run. `sdk.yaml` prefers `ANTHROPIC_SDK_API_KEY` (the standard-key fallback applies while every role stays on sdk/deepagents). `OPENAI_API_KEY` is needed if you switch a role to `via: openai` yourself, and on `full.yaml` whenever you arm exploit verification — that profile ships its EV `judge` role on `provider: openai` (`via: deepagents`), so `full.yaml` additionally needs `OPENAI_API_KEY`, for its `judge` alone. |
 
 ---
 
@@ -148,6 +148,15 @@ Start with the guided, no-spend readiness check:
 vvaharness setup
 ```
 
+Two optional flags extend it. `vvaharness setup --write-env` scaffolds a starter
+`.env` from `.env.example` (which carries no `EV_*` variables, so an EV operator
+still copies those from `.env.exploit.example` by hand). `vvaharness setup
+--install-agents` writes the AI-agent instruction files (`AGENTS.md`,
+`.github/copilot-instructions.md`, and `CLAUDE.md` plus a Claude skill when the
+`claude` CLI is detected), never overwriting an existing file. Plain `setup` is
+otherwise read-only, with one exception: run interactively (stdin is a TTY) with
+remediation defaults missing, it prompts to persist an inputs directory.
+
 After setup is green, optionally verify live connectivity. `doctor` sends a
 small request to configured model backends and therefore spends model tokens:
 
@@ -165,6 +174,57 @@ Install the Claude Code CLI, then authenticate one of two ways:
 - **Interactive:** run `claude`, then type `/login` inside the REPL.
 - **Unattended / CI:** generate a token with `claude setup-token` and set
   `CLAUDE_CODE_OAUTH_TOKEN`.
+
+### Exploit verification (optional; Beta — API only)
+
+**Beta — API only.** Exploit verification needs a Postman/OpenAPI/Swagger
+collection and can only verify findings that map to an HTTP endpoint;
+everything else stays SAST-only. It is localhost-only, sends live attack
+traffic, and is off unless `EV_API_COLLECTION` is set.
+
+Two variables in `.env` switch it on — there is no CLI flag for either:
+
+```bash
+EV_API_COLLECTION=/abs/path/to/collection.json   # setting this is what enables EV
+EV_TARGET_URL=http://127.0.0.1:5000              # scheme is mandatory; omitting the port defaults to 80/443
+```
+
+Postman v2 and OpenAPI 3.0 / Swagger 2.0 collections are auto-detected. **The
+target must be on the local machine** — `127.0.0.0/8`, `::1`, or the name
+`localhost` — enforced in code with no allowlist and no override; any other host
+is refused. Exploit verification reads its own auth credentials from the
+`EV_AUTH_*` environment variables only — never from a profile or a CLI flag — and
+a collection may name the auth *scheme* but never a value. Other secrets can
+still reach the target on the wire, so inventory all four channels: those
+`EV_AUTH_*` variables, the client-key passphrase
+`EV_TARGET_CLIENT_KEY_PASSPHRASE`, any token saved inside the collection's own
+requests, and any hardcoded credential the attacker agent finds in the repository
+and replays.
+`.env.exploit.example` lists every `EV_AUTH_*` variable — copy the variables you need into `.env`
+(only `.env`, resolved in the current directory or your home directory, is
+loaded).
+
+`.env.example`, `.env.exploit.example` and `docs/` are deliberately **not
+packaged** with vvaharness — the install ships the `vvaharness` package only. An
+operator who installed without a working copy of this source tree therefore has
+neither the EV arming reference above nor the `docs/exploit-verification.md` it
+points to; keep the source checkout (or copy those files from it) to reach them.
+
+Check the setup cheaply before paying for a scan. `--stop-after ev` parses the
+collection and probes the target's reachability, then stops **before S0** — no
+call graph and no model spend:
+
+```bash
+vvaharness scan --repo /path/to/target --stop-after ev
+```
+
+A malformed collection fails at the gate and a dead target at the probe, both
+exit `2`. Because `setup` and `doctor` run no exploit-verification checks —
+they neither parse the collection nor probe the target — a green
+`setup`/`doctor` says nothing about EV readiness, so this
+`vvaharness scan --repo <path> --stop-after ev` run, with its offline
+collection gate and reachability probe, is the EV readiness check. Full
+reference: [exploit-verification.md](exploit-verification.md).
 
 ### Endpoints & TLS — base URLs and certificates
 
@@ -199,12 +259,15 @@ Install the Claude Code CLI, then authenticate one of two ways:
 > way, this is purely cost. The advisory is only actionable on `full.yaml` /
 > `taint.yaml` — the profiles that leave `cache_route` unset.
 >
-> `vvaharness setup` prints the `ANTHROPIC_BASE_URL` / `SSL_CERT_FILE` lines
-> when the active profile reaches an Anthropic endpoint through the `sdk:` block —
-> `sdk.yaml`, whose roles are all `via: sdk`, and also `default.yaml` /
-> `full.yaml` / `taint.yaml`, whose Anthropic-routed `via: deepagents` roles read
-> the same block. So set these variables explicitly when your gateway token
-> requires them.
+> **Note.** `vvaharness setup` prints the
+> `ANTHROPIC_BASE_URL` / `SSL_CERT_FILE` fix lines only for `sdk.yaml`, whose
+> roles are all `via: sdk`, and only when its Anthropic-endpoint check fails and
+> `setup` has detected a CA bundle. On `default.yaml`, `full.yaml` and
+> `taint.yaml`, whose Anthropic-routed roles are `via: deepagents`, `setup` does
+> not print them. Behind a gateway on those profiles, set the variables
+> yourself — `export ANTHROPIC_BASE_URL=https://<gateway>/`, plus
+> `export SSL_CERT_FILE=$Path/certs.pem` (or `ANTHROPIC_SDK_CA_CERT`) if the
+> gateway uses a private CA.
 > One scope caveat on those CA lines: `SSL_CERT_FILE` is what the Python
 > Anthropic clients (`via: sdk` detection, Anthropic-routed `via: deepagents`)
 > read — or give them the profile's `ca_cert` (`ANTHROPIC_SDK_CA_CERT`).
@@ -394,7 +457,7 @@ Notes:
 S0 is profile-controlled via `step0.enabled`; `default.yaml`, `full.yaml`, and
 `taint.yaml` enable it, while `sdk.yaml` disables it by omission.
 
-### Optional external source/sink rule files (S0)
+### Generated source/sink rule files (taint profile)
 
 S0 rules mode requires at least one usable generated source/sink rule file to
 produce static matches. No generated source/sink corpus or implicit heuristic
@@ -472,9 +535,11 @@ Key sections (full reference in [configuration.md](configuration.md)):
 - `step0` — deterministic seed enablement, mode, and external rule paths.
 - `step1` … `step8` — per-stage budgets, exclusions, and tuning knobs.
 - `step_remediate` / `step_validate` — the remediation (stage 10) and
-  validation (stage 11) stages: `enabled`, budgets, and tool allowlists. They are
-  enabled in `default.yaml`, `sdk.yaml`, and `full.yaml`, and disabled in
-  `taint.yaml`.
+  validation (stage 11) stages: `enabled`, budgets, and tool allowlists. In-scan
+  S10/S11 are disabled in `default.yaml` and `taint.yaml`, and enabled in
+  `sdk.yaml` and `full.yaml`. `--remediate` enables S10 only; S11 requires
+  `step_validate.enabled: true` in the effective config (no scan `--validate`
+  flag). Standalone `remediate` and `validate` remain available when disabled.
 - `inject` — paths to optional context inputs (see §6).
 - `batch` — clone token / base URL / skip patterns for `--repo-file` mode.
 - `output.preserve_on_cleanup` — folders kept when a clone is purged.
@@ -505,7 +570,7 @@ Key sections (full reference in [configuration.md](configuration.md)):
 
 | `via:` | Transport | Auth | Notes |
 |---|---|---|---|
-| `cli` | `claude` CLI subprocess | run `claude` then `/login`, or `CLAUDE_CODE_OAUTH_TOKEN` | no shipped profile routes detection here by default — switch any role to `via: cli` yourself, and it is used by S11 validation; only backend capable of **Bash**, which still must be allowlisted |
+| `cli` | `claude` CLI subprocess | run `claude` then `/login`, or `CLAUDE_CODE_OAUTH_TOKEN` | no shipped profile routes detection here by default — switch any role to `via: cli` yourself, and it is used by S11 validation. No shipped profile routes an EV role `via: cli`. Only backend capable of **Bash**, which still must be allowlisted |
 | `sdk` | Anthropic Python SDK for detection; Claude Agent SDK for S10 fix/S11 | SDK key for detection/S10; S11 pins external `claude` and uses Claude login/OAuth or standard Anthropic auth (SDK key alone is insufficient) | detection honours `temperature`, `max_turns`; sandboxed Read/Glob/Grep; direct detection transport exposes **mTLS** (as does `via: deepagents` — see §3) |
 | `openai` | OpenAI-compatible API | `OPENAI_API_KEY` | any compatible endpoint via `OPENAI_BASE_URL`; sandboxed Read/Glob/Grep |
 | `deepagents` | DeepAgents/LangGraph harness: agent graph on S10/S11; a one-shot completion on the single-shot detection roles; a read-only agentic loop on `preprocess` and `verify` | `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` or `OPENAI_API_KEY` | S10 fix mode has repo-confined writes, S11 is read-only; the single-shot detection roles (`autoexclude`, `graph_annotate`, `threatmodel`, `decompose`, `deepdive`, `dedup`, `chain`) offer the model no tools at all; `preprocess` and `verify` get read-only Read/Glob/Grep; Bash denied |

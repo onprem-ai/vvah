@@ -53,7 +53,9 @@ def _stub_scan_stages(monkeypatch, repo: Path, calls: list[str]) -> None:
     monkeypatch.setattr(scan, "load_cves", lambda *args, **kwargs: [])
     monkeypatch.setattr(scan, "load_controls", lambda *args, **kwargs: [])
     monkeypatch.setattr(scan, "_load_app_profile", lambda *args: (None, None))
+    monkeypatch.setattr(scan, "_ev_prep", lambda *args, **kwargs: None)
     monkeypatch.setattr(scan, "_enrich_findings", lambda *args, **kwargs: None)
+    monkeypatch.setattr(scan, "_prune_ev_replays", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         scan.s0_seed, "run",
         lambda *args, **kwargs: calls.append("s0") or SeedPackage())

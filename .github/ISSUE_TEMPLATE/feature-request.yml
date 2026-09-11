@@ -25,7 +25,7 @@ body:
     attributes:
       label: Target VVAH stage
       description: Which pipeline step would this feature affect? Choose Cross-cutting if it spans CLI/config/backend, or Not sure.
-      options: ["S0 - Static AST/callgraph seed (optional)", "S1 - Attack-surface mapping", "S2 - Threat modeling", "S3 - Strategy/prioritization", "S4 - Research lenses", "S5 - Pre-filter gates", "S6 - Adversarial verification", "S7 - Deduplication", "S8 - Chaining/reporting", "S9 - SARIF emission", "S10 - Remediation", "S11 - Validation", "Cross-cutting", "Not sure"]
+      options: ["S0 - Static AST/callgraph seed (optional)", "S1 - Attack-surface mapping", "S2 - Threat modeling", "S3 - Strategy/prioritization", "S4 - Research lenses", "S5 - Pre-filter gates", "S6 - Adversarial verification", "S6-EV — Exploit verification (Beta)", "S7 - Deduplication", "S8 - Chaining/reporting", "S9 - SARIF emission", "S10 - Remediation", "S11 - Validation", "Cross-cutting", "Not sure"]
     validations:
       required: true
   - type: dropdown
@@ -33,7 +33,7 @@ body:
     attributes:
       label: Feature category
       description: "Which delivery phase (and its steps) does this target, or which cross-cutting area?"
-      options: ["Discovery & Modeling — S0 seed / S1 attack-surface / S2 threat model / S3 prioritization", "Deep Dive & Verification — S4 research lenses / S5 pre-filter / S6 adversarial verification", "Synthesis & Reporting — S7 dedup / S8 chaining / S9 SARIF & report output", "Remediation & Validation — S10 remediation / S11 validation", "Model backends / provider routing", "Input formats / integrations (repos.csv, CMDB, CVE feed)", "CLI & user experience", "Configuration / profiles", "Performance / cost controls", "Batch / multi-repo scanning", "Documentation", "Other"]
+      options: ["Discovery & Modeling — S0 seed / S1 attack-surface / S2 threat model / S3 prioritization", "Deep Dive & Verification — S4 research lenses / S5 pre-filter / S6 adversarial verification", "S6-EV — Exploit verification (Beta)", "Synthesis & Reporting — S7 dedup / S8 chaining / S9 SARIF & report output", "Remediation & Validation — S10 remediation / S11 validation", "Model backends / provider routing", "Input formats / integrations (repos.csv, CMDB, CVE feed)", "CLI & user experience", "Configuration / profiles", "Performance / cost controls", "Batch / multi-repo scanning", "Documentation", "Other"]
     validations:
       required: true
   - type: textarea

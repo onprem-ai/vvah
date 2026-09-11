@@ -35,6 +35,7 @@ Reference docs:
 | [DeepAgents route](deepagents.md) | The `via: deepagents` route — provider, tool, TLS, and limit guidance |
 | [Operational Security](security.md) | Isolation, redaction, data egress |
 | [Skills](SKILLS.md) | Security-analysis lenses built into the pipeline |
+| [Exploit verification](exploit-verification.md) | **Beta (API only), off by default (localhost only).** Confirming findings live against a running target (step 6) — and the `ev-replay` command |
 | [Remediation](remediation.md) | The `remediate` command (step 10) — fix generation |
 | [Validation](validation.md) | The `validate` / `s11` command (step 11) — agentic fix grading |
 | [Reporting issues](contributor-issue-guide.md) | How to file bug, documentation, and setup reports via GitHub issue forms |

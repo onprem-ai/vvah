@@ -86,6 +86,67 @@ CONFIDENCE_LINE = re.compile(
 # during s7 dedup. Carried into SARIF as `relatedLocations`.
 ALSO_AT_LINE = re.compile(r"^\*{0,2}Also at:\*{0,2}\s*(.+)$")
 ALSO_AT_REF_RX = re.compile(r"`([^`]+):(\d+)(?:-(\d+))?`")
+# `**Exploit Verification:** <VERDICT>` (+ `— <evidence>` inline for CONFIRMED, and
+# `**Method:**`/`**CVSS:**`/`**Repro:**`) — emitted by models.FinalReport.to_markdown for
+# every EV live-tested finding. Parsed here for two reasons only: to keep the block out of
+# `description`, and to map the rendered labels back to the wire statuses. NO verdict —
+# CONFIRMED included — reaches SARIF: results carry no verification output of any kind
+# (see the note where `props` is built).
+#
+# The rendered labels are NOT the wire values: `models._scan._EV_VERDICT_LABEL` words the
+# two non-verdicts so a reader does not take them for a judgement on the finding. Mapped
+# back below so `ev_status` and the CONFIRMED gate keep the internal vocabulary, and the
+# retired spellings stay accepted so an older report still parses.
+EV_LABEL_TO_STATUS = {
+    "CONFIRMED": "CONFIRMED",
+    "NOT CONFIRMED": "NOT_CONFIRMED",
+    "REQUIRES REVIEW": "INCONCLUSIVE",
+    "INCONCLUSIVE": "INCONCLUSIVE",          # pre-rename reports
+    "SAST-ONLY": "NOT_TESTED",
+    "NOT TESTED": "NOT_TESTED",              # pre-rename reports
+}
+EV_LINE = re.compile(
+    r"^\*{0,2}Exploit Verification:\*{0,2}\s*"
+    r"(CONFIRMED|NOT CONFIRMED|INCONCLUSIVE|NOT TESTED|REQUIRES REVIEW|SAST-ONLY)\b"
+    r"(?:\s*\([^)]*\))?"                     # the label's own beta/details parenthetical
+    r"(?:\s*[-—]\s*(.*))?\s*$", re.I)
+# `**Why:** [judge] <reason>` — the reason for a non-confirmed verdict, on its own line.
+# The bracketed tag names what authored it: a deterministic rule, the classifier's triage
+# pass, or the independent judge. Only consulted once an EV verdict line has been seen.
+EV_WHY_LINE = re.compile(
+    r"^\*{0,2}Why:\*{0,2}\s*(?:\[(rule|triage|judge)\]\s*)?(.*)$", re.I)
+# The standing "not a false positive" note under a non-confirmed verdict. Recognised only
+# so it stays out of `description` — it carries no per-finding data.
+EV_NOTE_LINE = re.compile(r"^_Not a false positive: .*_\s*$")
+# `**EV Confidence:** 9/10` — EV's 0-10 certainty in its live result, on every EV outcome
+# (not just CONFIRMED). The "EV " prefix keeps it off the generic CONFIDENCE_LINE parser
+# above (which matches a bare `**Confidence:**`, the finding's own static confidence) — the
+# same guard EV Method / EV CVSS use. Parsed here so it stays out of `description`.
+EV_CONFIDENCE_LINE = re.compile(r"^\*{0,2}EV Confidence:\*{0,2}\s*(\d{1,2})\s*/\s*10\b", re.I)
+# Sub-lines of a CONFIRMED block, read only while `cur.ev_status == "CONFIRMED"` (below).
+# The "EV " prefix keeps them off the generic CVSS_LINE parser above, which matches a bare
+# `**CVSS:**` and would otherwise swallow EV's advisory score as the finding's ranking one.
+EV_METHOD_LINE = re.compile(
+    r"^\*{0,2}EV Method:\*{0,2}\s*([\w-]+)\s*\(([^)]*)\)\s*$", re.I)
+# `**EV CVSS:** 9.8 (Critical) `CVSS:3.1/…`` — EV's advisory score (static's CVSS remains
+# authoritative). Rating + vector are optional.
+EV_CVSS_LINE = re.compile(
+    r"^\*{0,2}EV CVSS:\*{0,2}\s*([0-9]+(?:\.[0-9]+)?)"
+    r"(?:\s*\(([^)]*)\))?(?:\s*`([^`]+)`)?\s*$", re.I)
+EV_REPRO_LINE = re.compile(r"^\*{0,2}Repro:\*{0,2}\s*`?([^`]+?)`?\s*$")
+# `**Curl:** \`curl -i -X GET '...'\`` — the replayable form of the repro, emitted on
+# its own line ahead of the collapsed `<details>` block. Matched here so the line is
+# recognised and skipped rather than folded into `description`. Greedy so a payload
+# containing a backtick still captures through to the closing one.
+EV_CURL_LINE = re.compile(r"^\*{0,2}Curl:\*{0,2}\s*`(.+)`\s*$")
+# The exact opening line of the EV repro block, matched WHOLE rather than as a substring.
+# A substring test also fires on a rendered `code_snippet` that merely quotes a `<details>`
+# element -- likely precisely on an XSS finding -- which opened a skip the producer's closer
+# never ended and dropped every later finding from the SARIF. Kept as a literal, like the
+# EV_* patterns above, so this module stays independent of exploit_verification; the pairing
+# with the producer is pinned by a test instead of an import.
+EV_REPRO_OPEN = "<details><summary>Replay this request</summary>"
+EV_REPRO_CLOSE = "</details>"
 DROPPED_BOUNDARY = re.compile(
     r"^#{0,3}\s*(?:Dropped Findings|Exploit Chains|Appendix)\b", re.IGNORECASE
 )
@@ -467,6 +528,18 @@ class Finding:
     offensive_reason: Optional[str] = None
     confidence: float = -1.0
     votes: int = 0
+    # Exploit-verification stamp (parsed from the "**Exploit Verification:**" MD line).
+    ev_status: Optional[str] = None
+    ev_reason_source: str = ""      # "rule" | "triage" | "judge", from the `Why:` tag
+    ev_confidence_score: Optional[int] = None   # EV's 0-10, from the `**EV Confidence:**` line
+    ev_evidence: str = ""
+    ev_repro: str = ""
+    ev_curl: str = ""
+    ev_method: str = ""
+    ev_confidence: str = ""
+    ev_cvss_score: Optional[float] = None
+    ev_cvss_rating: str = ""
+    ev_cvss_vector: str = ""
     # Additional call sites collapsed into this canonical by s7_dedup.
     # Emitted as SARIF `relatedLocations` and rendered in markdown as an "Also at:" list.
 
@@ -677,6 +750,7 @@ def parse_findings(md_path: str, app: Optional[AppInfo]) -> list[Finding]:
     findings: list[Finding] = []
     cur: Optional[Finding] = None
     desc: list[str] = []
+    in_details = False
 
     def flush():
         nonlocal cur
@@ -686,6 +760,26 @@ def parse_findings(md_path: str, app: Optional[AppInfo]) -> list[Finding]:
         cur = None
 
     for line in lines:
+        # `<details>` holds the EV repro (curl + captured response), whose body is
+        # verbatim target output. Skip the whole block FIRST -- ahead of the boundary
+        # and header checks below -- so a response-body line that happens to look like
+        # a `Dropped Findings`/`Appendix` boundary or a `[INFO] ...` finding header
+        # cannot truncate the report or inject a finding. The fallthrough at the bottom
+        # of this loop would otherwise also fold the code fences and body into
+        # `description`, and from there into every EV finding's SARIF description. The
+        # machine-readable parts are lifted from the `**Curl:**`/`**Repro:**` lines
+        # emitted above it. BOTH tags are matched as WHOLE lines, so a `code_snippet`
+        # quoting a `<details>` element cannot open a block and an inline tag cannot close
+        # one. A body line that IS the closing tag is stopped at the producer, which masks
+        # the tags in target-authored text (`verify.repro._DETAILS_TAG_RX`) — both halves
+        # are load-bearing.
+        if in_details:
+            if line.strip() == EV_REPRO_CLOSE:
+                in_details = False
+            continue
+        if line.strip() == EV_REPRO_OPEN:
+            in_details = True
+            continue
         if DROPPED_BOUNDARY.search(line):
             flush()
             break
@@ -764,6 +858,61 @@ def parse_findings(md_path: str, app: Optional[AppInfo]) -> list[Finding]:
                 hi = int(m.group(3)) if m.group(3) else lo
                 cur.also_at.append((m.group(1).strip(), lo, hi))
             continue
+        ev = EV_LINE.search(line)
+        if ev:
+            # Normalise the rendered label back to the finding vocabulary so the CONFIRMED
+            # gate below and any downstream comparison match. Only CONFIRMED goes on to
+            # collect method/CVSS/repro; none of the verdicts reaches SARIF (see the note
+            # where `props` is built). Every verdict is recognised here so the line is kept
+            # out of `description`.
+            label = ev.group(1).upper()
+            cur.ev_status = EV_LABEL_TO_STATUS.get(label, label.replace(" ", "_"))
+            cur.ev_evidence = (ev.group(2) or "").strip()
+            continue
+        if cur.ev_status:
+            # The confidence line rides on every EV outcome, so it is matched here — ahead
+            # of the CONFIRMED-only and non-confirmed-only branches below — and kept out of
+            # `description` either way.
+            ec = EV_CONFIDENCE_LINE.search(line)
+            if ec:
+                cur.ev_confidence_score = int(ec.group(1))
+                continue
+        if cur.ev_status and cur.ev_status != "CONFIRMED":
+            # A non-confirming block is verdict + `Why:` + the standing note. Both extra
+            # lines are recognised here or they land in `description`, which is how the
+            # EV block polluted SARIF descriptions before it was parsed at all.
+            why = EV_WHY_LINE.search(line)
+            if why:
+                cur.ev_reason_source = (why.group(1) or "").lower()
+                cur.ev_evidence = (why.group(2) or "").strip()
+                continue
+            if EV_NOTE_LINE.search(line):
+                continue
+        if cur.ev_status == "CONFIRMED":
+            evm = EV_METHOD_LINE.search(line)
+            if evm:
+                cur.ev_method = evm.group(1).strip().lower()
+                cur.ev_confidence = evm.group(2).strip().lower()
+                continue
+            evc = EV_CVSS_LINE.search(line)
+            if evc:
+                try:
+                    cur.ev_cvss_score = float(evc.group(1))
+                except (TypeError, ValueError):
+                    cur.ev_cvss_score = None
+                cur.ev_cvss_rating = (evc.group(2) or "").strip()
+                cur.ev_cvss_vector = (evc.group(3) or "").strip()
+                continue
+            if not cur.ev_curl:
+                cl = EV_CURL_LINE.search(line)
+                if cl:
+                    cur.ev_curl = cl.group(1).strip()
+                    continue
+            if not cur.ev_repro:
+                rp = EV_REPRO_LINE.search(line)
+                if rp:
+                    cur.ev_repro = rp.group(1).strip()
+                    continue
         if line.startswith("---") or line.startswith("# "):
             flush()
             desc = []
@@ -885,8 +1034,11 @@ def generate_sarif(md_path: str, findings: list[Finding],
             props["offensivePriority"] = f.offensive_priority
             props["offensivePriorityLabel"] = OFFENSIVE_LABELS.get(f.offensive_priority, "")
             props["offensivePriorityReason"] = f.offensive_reason
-        # SARIF results carry no verification output: the verifier's verdict has
-        # no key or property here. It lives in the Markdown report instead.
+        # No exploit-verification entry here on purpose. SARIF results carry no
+        # verification output of any kind: the static verifier's verdict has no key or
+        # property either, so a dedicated EV block would make live confirmation look
+        # like the more authoritative of the two — the reverse of how they rank. Both
+        # verdicts live in the Markdown report, which is where a reader compares them.
         if f.confidence >= 0:
             props["confidence"] = round(f.confidence, 2)
             if f.votes:

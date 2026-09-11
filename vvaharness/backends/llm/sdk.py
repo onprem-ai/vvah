@@ -856,9 +856,23 @@ def agentic(
     permission_mode: str = "auto",         # accepted for parity; unused
     max_turns: int | None = None,
     tag: str | None = None,
+    # Caller-supplied tools, in addition to the read-only localtools named by
+    # `allowed_tools`. `extra_tools` are Anthropic tool schemas; `extra_dispatch(name,
+    # input)` runs one and returns its string result, or None to defer (a localtools
+    # name, or genuinely unknown). This is how a caller with its own tool — e.g. exploit
+    # verification's `http_request` — drives this loop instead of maintaining a parallel
+    # one. A caller tool is the caller's to log and (if needed) size-cap in its own
+    # dispatch; this loop only logs the localtools IT runs. Everything defaults to today's
+    # behavior, so the shipped callers that pass none are byte-identical.
+    extra_tools: list[dict] | None = None,
+    extra_dispatch=None,
 ) -> str:
     turns_cap = int(max_turns) if max_turns else _AGENTIC_MAX_TURNS
-    allowed = list(allowed_tools or DEFAULT_READ_TOOLS)
+    # `None` means unspecified (take the read-only default); an EMPTY list means the caller
+    # wants no localtools at all. Folding the two together with `or` made that request
+    # impossible to express, and silently added read tools a caller supplying its own would
+    # then advertise twice — which the API rejects outright.
+    allowed = list(DEFAULT_READ_TOOLS) if allowed_tools is None else list(allowed_tools)
     if "Bash" in allowed:
         raise ValueError(
             "sdk.agentic: `Bash` is forbidden on `via: sdk`; remove it from "
@@ -872,6 +886,14 @@ def agentic(
         # same runtime the `vvaharness validate` agent uses). This keeps
         # `via: sdk` a drop-in for fix-mode remediation instead of forcing
         # via:cli.
+        if extra_tools:
+            # The Agent SDK path can't carry a caller-supplied tool, so a request that
+            # mixes both has no coherent routing. No shipped caller does this.
+            raise ValueError(
+                "sdk.agentic: extra_tools cannot be combined with mutating/Bash tools "
+                f"that route to the Claude Agent SDK ({missing})")
+
+        # Mutation/Bash tools route to the Agent SDK's sandbox, keeping `via: sdk` fix-mode-capable.
         from vvaharness.backends.llm import (  # noqa: PLC0415 — lazy: agent SDK is optional
             agent_sdk as _agent_sdk,
         )
@@ -883,7 +905,8 @@ def agentic(
             permission_mode=permission_mode, max_turns=max_turns, tag=tag,
         )
     client = _get_client()
-    tools = list(_localtools.anthropic_schemas_for(ok))
+    tools = [*_localtools.anthropic_schemas_for(ok), *(extra_tools or [])]
+    advertised = ok + [t.get("name") for t in (extra_tools or [])]
 
     base_kw: dict = {"model": model, "max_tokens": _AGENTIC_MAX_TOK,
                      "tools": tools}
@@ -896,7 +919,7 @@ def agentic(
     messages: list[dict] = [{"role": "user", "content": user_prompt}]
 
     tag_sfx = f" [{tag}]" if tag else ""
-    print(f"    [sdk] agentic -> {model}{tag_sfx} (tools={ok}, "
+    print(f"    [sdk] agentic -> {model}{tag_sfx} (tools={advertised}, "
           f"max_turns={turns_cap}, cwd={cwd})", file=sys.stderr)
 
     tool_calls_total = 0
@@ -958,10 +981,17 @@ def agentic(
                 continue
             tool_calls_total += 1
             args = dict(b.input or {})
-            out = _localtools.execute(b.name, args, cwd=cwd)
-            if not is_stage_only():
-                print(f"      [sdk] tool {b.name}({_localtools.summarize_args(b.input)}) -> "
-                    f"{len(out)} chars", file=sys.stderr)
+            # A caller-supplied tool goes to extra_dispatch (the caller logs and caps it);
+            # a localtools name returns None from it and is executed and logged here, so
+            # the log follows whichever layer actually ran the tool. Same precedence as
+            # openai.agentic — without it the extra_tools advertised above are offered to
+            # the model and then never run.
+            out = extra_dispatch(b.name, args) if extra_dispatch is not None else None
+            if out is None:
+                out = _localtools.execute(b.name, args, cwd=cwd)
+                if not is_stage_only():
+                    print(f"      [sdk] tool {b.name}({_localtools.summarize_args(b.input)}) -> "
+                          f"{len(out)} chars", file=sys.stderr)
             results.append({"type": "tool_result",
                             "tool_use_id": b.id,
                             "content": out})

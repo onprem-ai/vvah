@@ -174,13 +174,13 @@ def test_load_each_shipped_profile_succeeds():
         # that does: with `sdk.base_url` unset, `auto` already resolves to the
         # Anthropic regime, so the declaration only bites against a gateway `auto`
         # cannot classify, where it forces the regime rather than forfeiting
-        # caching. `full.yaml` ships via:sdk Claude roles on the same
+        # caching. `full.yaml` ships via:deepagents Claude roles on the same
         # operator-supplied endpoint yet leaves the key unset, so this is a
         # deliberate per-profile choice and NOT derivable from which models a
         # profile runs — which is why it is pinned here as a literal. Changing any
         # entry means updating that profile's comment block and
         # docs/configuration.md alongside.
-        expected_route = "anthropic" if profile in {"default", "sdk"} else "auto"
+        expected_route = "anthropic"   # all four shipped profiles pre-declare it
         assert cfg.cache_route == expected_route, (
             f"{profile}.yaml resolves cache_route to {cfg.cache_route!r}, "
             f"expected {expected_route!r}"

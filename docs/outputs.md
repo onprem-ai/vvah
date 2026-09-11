@@ -25,6 +25,9 @@ Per target, under `<target>/security-scan/`:
 - `<module>_<ts>_report.md`
 - `<module>_<ts>_report.sarif`
 - `<module>_<ts>_errors.jsonl` (only written if a non-fatal error was logged; absent on a clean run)
+- `*_ev-replay.md` plus a `.json` sidecar — written by the `ev-replay`
+  command, not by `scan`; a timestamped re-check of previously
+  exploit-verified findings against a redeployed target
 
 Every scan also writes `run_manifest_YYYYMMDDTHHMMSSZ.json` in the **current working directory**
 (not under `security-scan/`; if a same-second name exists, `_NN` is appended)
@@ -77,6 +80,29 @@ mode's staged-tree binding anchors) included, and intermediate levels as well as
 leaves. The auto-derived `step1.yaml` (`--auto-step1`)
 is still a plain file under `$VVAHARNESS_STATE_DIR/checkpoints/<run_id>/`.
 
+The same database also holds two exploit-verification tables, present since
+schema version 3; an older file is migrated from 2 to 3 the first time **any**
+command opens it, not only during a scan. `ev_replays` keeps the single
+confirming exchange per live-verified finding so a later `ev-replay` can
+re-send it: the stored request — method, path, query, body, and payload
+headers — is kept as sent, **unredacted by design**, because replay must
+reproduce the exact request. Your `EV_AUTH_*` credentials are not among them:
+they are applied at send time, never recorded, and re-supplied at replay time.
+Conventionally named credential headers are stripped from a collection's request
+before it is sent, so they never reach the store; a secret under an unconventional
+header name, or in a query parameter or body field, is stored as sent. (The stored
+response is redacted and capped.) These rows
+deliberately survive a rescan's checkpoint reset so replay still works after
+a remediate-and-rescan cycle; a later scan whose exploit verification runs
+again rewrites the set with its own confirmations, and the rows are otherwise
+removed only when the run itself is
+deleted or pruned (`vvaharness gc`). `ev_probes` — written only when the
+profile sets `step6_exploit_verification.store_probes` — logs every payload
+exploit verification sent during the run, with credential material redacted
+before insert. The database is therefore not only checkpoints with
+scanned-source snippets: treat it as sensitive both for the source it embeds
+and for the attack requests it retains.
+
 > Only resume from checkpoints you produced yourself; do not `--resume` a
 > scan of an untrusted repository.
 
@@ -94,15 +120,23 @@ records the code in the manifest's `exit_code` field.
 | Code | Meaning |
 |---|---|
 | `0` | The run completed and nothing failed. |
-| `1` | The pipeline broke — a stage errored or stopped before finishing its work. |
+| `1` | The pipeline broke — a stage errored or stopped before finishing its work. For `ev-replay` only, a **completed** replay also exits `1` when at least one finding is still vulnerable. |
 | `2` | Refused before spending on the work the refusal guards: bad arguments, a missing input file, a config conflict, an empty scan scope (no file survived the exclusions), or a gate that aborted before stage 2. |
 | `3` | The run itself completed, but nothing it remediated validated as fixed and at least one case failed validation. A run of only inconclusive cases exits `0`; see [validation.md](validation.md#exit-codes). |
 | `130` | Aborted by the user (SIGINT / Ctrl-C). |
 
-The distinction worth reading twice is `1` vs `3`: `1` means the harness
-failed, `3` means the harness worked and delivered a verdict — the fixes did
-not pass. Treating every non-zero code as one thing loses that difference,
-which is the reason `3` exists.
+The distinction worth reading twice is `1` vs `3`: for the commands this
+table governs, `1` means the harness failed, `3` means the harness worked and
+delivered a verdict — the fixes did not pass. Treating every non-zero code as
+one thing loses that difference, which is the reason `3` exists. `ev-replay`
+reuses code `1` the way `3` is used here: a replay that ran to completion
+exits `1` when at least one finding is still vulnerable.
+
+Because a failed `ev-replay` command — a configuration or `EV_AUTH_*` mistake
+that ends in a traceback — also exits `1`, tell the two apart by the
+`*_ev-replay.md` report under `<repo>/security-scan/`: a report means the
+replay completed and `1` is its verdict; a traceback with no report means the
+command failed.
 
 Two honest caveats about `2`. It is a refusal rather than a failure, but it is
 *not* a promise that the run spent nothing overall: the validation step has its
@@ -119,7 +153,12 @@ is empty analysed nothing, so it is refused with `2` rather than reported, and
 never presented as a clean run.
 
 Scope: this table is the contract for `scan`, `remediate`, `validate` and
-`batch`.
+`batch`. One caveat on `batch`: refusals that exit `2` on a single-repo run —
+including an empty scan scope — are recorded as an ordinary per-repo failure
+and surface as batch exit `1`, and a scan whose `--resume` is refused for
+safety exits `0` and is counted "OK" in the batch summary, so check that each
+repo's report exists under `<repo>/security-scan/` rather than relying on the
+batch exit code alone.
 
 ## Run manifest (`run_manifest_*.json`)
 
@@ -137,17 +176,19 @@ Top-level fields (`vvaharness/manifest.py`):
 | `started`, `ended`, `duration_sec` | UTC ISO timestamps and wall-clock duration. |
 | `argv` | The command line, secret-scrubbed (values after credential-shaped flags become `***`; secret-shaped tokens are redacted regardless of flag). |
 | `config_profile`, `config_sha256`, `config_local_sha256` | The resolved config path and its hash, plus the hash of any `config.local.yaml` overlay (`null` when absent — the manifest's convention for not-determinable). |
-| `models` | One entry per configured role: `id`, `via`, `provider` (`null` when the profile pins none), and `resolved_route` — the vendor the calls actually reach (`anthropic`/`openai`), which on the fixed `cli`/`sdk`/`openai` transports is a property of the transport, not of the model's name. |
+| `ev_api_collection`, `ev_api_collection_sha256` | The exploit-verification API collection the run was configured with (from `EV_API_COLLECTION`) and the hash of its contents; both `null` when none was set. Present on every manifest — they record what was configured, not whether exploit verification ran. |
+| `models` | One entry per configured role: `id`, `via`, `provider` (`null` when the profile pins none), `resolved_route` — the vendor the calls actually reach (`anthropic`/`openai`), which on the fixed `cli`/`sdk`/`openai` transports is a property of the transport, not of the model's name — plus `resolved_transport` (the configured OpenAI-branch transport on `via: deepagents`; `null` on every other via and on Anthropic-routed roles — see [deepagents.md](deepagents.md)) and `use_responses_api` (the explicit pin when the model node sets one, else `null`). Exploit-verification roles are nested in config, so they are recorded under dotted names — `exploit_verification.classify`, `.mapper`, `.attacker`, `.judge` — with the same fields, and only for the roles the profile defines. |
 | `effective_scan_controls` | The non-secret config values that materially change scan output (per-step caps, specialists, validation panel, SHA-256 fingerprints of injected input files). `validation_panel` entries record `id`, `via`, `provider`, and `resolved_route`, with the route fields inherited from the orchestrator — a persona-level `via`/`provider` is ignored and warned about at validate start. |
 | `target_git_sha` | `HEAD` of the `--repo` target, `null` when not a git checkout. |
-| `exit_code`, `errors_by_stage` | The process exit code — see [Exit codes](#exit-codes) above for what each value means — and per-stage non-fatal error counts from the errlog. |
+| `exit_code`, `errors_by_stage` | The process exit code — see [Exit codes](#exit-codes) above for what each value means — and per-stage non-fatal error counts from the error log. `errors_by_stage` counts every logged record, **including errors the pipeline recovered from**, so a non-zero count beside a clean console does not mean coverage was lost; in batch mode it reflects only the **last repo** of the batch. See [errors.md](errors.md). |
 | `stages`, `totals` | The per-stage duration/token/cost table (below). |
 | `pricing`, `pricing_status` | Provenance of the pricing table the cost columns used (`file`, `sha256`, `source`; `null` when none was configured), and a `{status, reason}` object saying whether costs are `available`, `incomplete` (a token-bearing model is missing from the table), or `unavailable` (no pricing table configured). |
 | `remediation` | Validation rollup over the run's remediation cases (below). **Omitted entirely when stage 11 did not run** — absent means *unknown*, not clean. |
 | `counters` | Every internal diagnostic counter, verbatim — the unfiltered engineer view. |
 
 Each `stages.<id>` entry carries `label`, `outcome` (`completed`,
-`completed_with_errors`, `failed`, `not_run`, or a cached/skipped marker —
+`completed_with_errors`, `error`, `not_run`, `cached`, `skipped`, or
+`disabled` — there is no `failed` value; a stage that broke records `error`.
 `completed_with_errors` means the stage finished but lost coverage — the console
 line marks it `⚠` rather than `✓`, and nothing else branches on it),
 `duration_sec`, `model`, `cost_usd`, `cost_estimated` (`true` only on s11,
@@ -258,11 +299,33 @@ SARIF parser reads each by regex):
 #### Impact
 #### Exploit scenario
 #### Preconditions
-``` code snippet ```
+`code snippet`
 #### How to fix
 **Exploitability:** notes
 #### Adversarial verification
+#### Exploit Verification   (only when exploit verification ran)
 ```
+
+The last block appears only when exploit verification — Beta, API-only,
+localhost-only, and off unless `EV_API_COLLECTION` is set — ran in the scan. It
+opens with `**Exploit Verification:** <VERDICT> (beta)`; a finding exploit
+verification could not live-test renders the verdict
+`SAST-ONLY (beta; not live-testable)`. Every other data line in the block is
+conditional — each appears only when its datum was recorded. An
+`**EV Confidence:** N/10` line appears when a confidence score exists. A
+confirmed verdict can add `**EV Method:**`,
+`**EV CVSS:**` (advisory — the static `**CVSS 3.1:**` above still owns ranking),
+a one-line `**Repro:**`, a `**Curl:**` line, and a collapsed `<details>` replay
+block with the observed response — each only when captured. The non-confirming
+verdicts instead carry a
+`**Why:** [rule|triage|judge] …` line when a reason was recorded, and always a
+note that a finding exploit
+verification did not confirm is **not** a false positive — static verification
+owns that verdict. When at least one reported finding was live-tested,
+`## Verification` also gains an
+`- Exploit verification: N confirmed live, N not confirmed, N requiring review
+(N live-tested)` roll-up line, followed by an indented note that the signal is
+positive-only. See [exploit-verification.md](exploit-verification.md).
 
 ## SARIF 2.1.0 mapping
 
@@ -283,7 +346,44 @@ emits SARIF. Per finding:
 | `**Also at:**` line | `relatedLocations[]`, `properties.dedupRelatedLocationCount` |
 | Description → Verification | `properties.description` (markdown body, ≤4000 chars) |
 
-Run-level `properties` always carries `applicationId`; `applicationName` and
+Each result also carries `partialFingerprints["vvaFindingId/v1"]` — the
+finding's case id, the only identity that is stable across the SARIF file,
+`findings.json`, and the remediation DTOs (the Markdown report renders no case
+id). Use it, not the title or location, to join a SARIF result to the other
+artifacts. The stamp is location-verified: a result the stamping pass could
+not match to its finding's file and line is left without one, with a warning
+on stderr.
+
+**Verification verdicts are not in SARIF.** A result carries no exploit-verification
+property at all — no verdict, no EV confidence, no EV CVSS, no repro. The
+adversarial verifier's verdict has no dedicated property either, though its
+`**Verdict:** …` line is not parsed and so lands verbatim inside
+`properties.description`. The report's `#### Exploit Verification` lines are
+parsed out of `properties.description`, but the emptied
+`#### Exploit Verification` heading itself remains in it. A SARIF consumer
+therefore never sees a live confirmation as a property: read it from the
+Markdown report, or from the typed `ev_*` fields in `findings.json`
+(`ev_status`, `ev_evidence`, `ev_reason_source`, `ev_repro`,
+`ev_repro_detail`, `ev_method`, `ev_confidence` — a string proof tier,
+distinct from the numeric `ev_confidence_score` — `ev_confidence_score`,
+`ev_cvss_vector`, `ev_cvss_score`, `ev_cvss_rating`), which is the
+machine-readable carrier. `ev_status` carries the wire values `CONFIRMED`,
+`NOT_CONFIRMED`, `INCONCLUSIVE`, and `NOT_TESTED` (`null` when exploit
+verification did not run at all) — deliberately different words from the
+report's rendered verdict labels (`REQUIRES REVIEW`, `SAST-ONLY`). See
+[exploit-verification.md](exploit-verification.md).
+
+> **Limitation.** `findings.json` carries no Beta signal at all. The `(beta)`
+> suffix exists only in the Markdown rendering and is deliberately stripped on
+> the round trip, so a consumer sees a raw `ev_status: "CONFIRMED"` with no
+> `schema_version`, `notes`, or `_beta` key beside it. A raw
+> `ev_status == "CONFIRMED"` is the same Beta-quality signal the Markdown
+> report's `(beta)` label marks — give it the same human review that label
+> asks for.
+
+Run-level `properties` always carries `applicationId`, and on a pipeline run
+also `scanDegraded` and `unrankedFallback` — both booleans, always present,
+`false` on a healthy run rather than omitted; `applicationName` and
 `cmdbSource` are added only when a CMDB AppInfo was resolved for that
 application (i.e. CMDB enrichment ran). The SARIF `tool.driver.name` is
 `"Agentic SAST"`. `tool.driver.rules[]` catalogs every emitted `ruleId`, and

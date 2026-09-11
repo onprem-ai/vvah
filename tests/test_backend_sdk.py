@@ -1106,7 +1106,9 @@ def test_mtls_pair_pre_check_names_the_member_that_is_actually_missing(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# agentic() tool execution and the forced-final at the turn budget.
+# agentic() caller-supplied tools (extra_tools / extra_dispatch), the tool-result
+# cap, and the forced-final. These back the exploit-verification attacker loop,
+# which drives agentic() with its own http_request tool instead of a parallel loop.
 # ─────────────────────────────────────────────────────────────────────────────
 
 class _ToolUseBlock:
@@ -1154,14 +1156,34 @@ def _seq_client(monkeypatch, messages):
     return recorder
 
 
+def _probe_schema():
+    return {"name": "probe", "description": "x",
+            "input_schema": {"type": "object", "properties": {}}}
+
+
 def _tool_results(stream_kwargs):
     return [b for m in stream_kwargs["messages"] if isinstance(m.get("content"), list)
             for b in m["content"] if isinstance(b, dict) and b.get("type") == "tool_result"]
 
 
-def test_agentic_executes_a_localtool_with_cwd_and_feeds_the_result_back(monkeypatch):
-    # A tool_use for a localtools name is executed with the caller's cwd, and its output
-    # is fed back as a tool_result on the next turn.
+def test_agentic_dispatches_extra_tool_then_returns_final(monkeypatch):
+    rec = _seq_client(monkeypatch, [
+        _FakeMessage([_ToolUseBlock("t1", "probe", {"q": "x"})], stop_reason="tool_use"),
+        _FakeMessage([_FakeBlock("text", "VERDICT")], stop_reason="end_turn"),
+    ])
+    seen = []
+    out = sdk.agentic("go", model="m", system_prompt="sys", allowed_tools=[], cwd=".",
+                      extra_tools=[_probe_schema()],
+                      extra_dispatch=lambda n, a: (seen.append((n, a)) or "TOOLOUT"))
+    assert out == "VERDICT"
+    assert seen == [("probe", {"q": "x"})]                       # caller tool ran
+    tr = _tool_results(rec[1])                                   # fed back on turn 2
+    assert tr and tr[0]["content"] == "TOOLOUT"
+    assert any(t["name"] == "probe" for t in rec[0]["tools"])    # advertised to the model
+
+
+def test_agentic_extra_dispatch_defers_to_localtools(monkeypatch):
+    # extra_dispatch returns None → the name is a localtools tool, executed with cwd.
     calls = []
     monkeypatch.setattr(sdk._localtools, "execute",
                         lambda name, args, *, cwd: calls.append((name, cwd)) or "FILE")
@@ -1169,7 +1191,8 @@ def test_agentic_executes_a_localtool_with_cwd_and_feeds_the_result_back(monkeyp
         _FakeMessage([_ToolUseBlock("t1", "Read", {"path": "app.py"})], stop_reason="tool_use"),
         _FakeMessage([_FakeBlock("text", "ok")], stop_reason="end_turn"),
     ])
-    out = sdk.agentic("go", model="m", system_prompt="s", allowed_tools=["Read"], cwd="/repo")
+    out = sdk.agentic("go", model="m", system_prompt="s", allowed_tools=["Read"], cwd="/repo",
+                      extra_tools=[_probe_schema()], extra_dispatch=lambda n, a: None)
     assert out == "ok"
     assert calls == [("Read", "/repo")]                          # localtools ran, right cwd
     assert _tool_results(rec[1])[0]["content"] == "FILE"
@@ -1178,16 +1201,13 @@ def test_agentic_executes_a_localtool_with_cwd_and_feeds_the_result_back(monkeyp
 def test_agentic_forces_final_at_turn_budget(monkeypatch):
     # The model never converges (always a tool_use); after max_turns the loop forces a
     # final answer with tools disabled and returns its text.
-    monkeypatch.setattr(sdk._localtools, "execute",
-                        lambda name, args, *, cwd: "R")
-
     def tool_turn():
-        return _FakeMessage([_ToolUseBlock("t", "Read", {"path": "a.py"})],
-                            stop_reason="tool_use")
+        return _FakeMessage([_ToolUseBlock("t", "probe", {})], stop_reason="tool_use")
     rec = _seq_client(monkeypatch,
                       [tool_turn(), tool_turn(),
                        _FakeMessage([_FakeBlock("text", "FORCED")], stop_reason="end_turn")])
-    out = sdk.agentic("go", model="m", system_prompt="s", allowed_tools=["Read"], cwd=".",
+    out = sdk.agentic("go", model="m", system_prompt="s", allowed_tools=[], cwd=".",
+                      extra_tools=[_probe_schema()], extra_dispatch=lambda n, a: "R",
                       max_turns=2)
     assert out == "FORCED"
     assert rec[2].get("tool_choice") == {"type": "none"}         # 3rd call = forced-final

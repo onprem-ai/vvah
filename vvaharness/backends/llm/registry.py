@@ -50,6 +50,8 @@ DEEPAGENTS_ROLES = frozenset({
     "verify",                         # S6 — dispatch_agentic seam
     "dedup", "chain",                 # S7/S8 (and S5-b via dedup) — in-stage branch
     "graph_annotate",                 # S0 — in-stage branch
+    "exploit_verification.classify", "exploit_verification.mapper",
+    "exploit_verification.judge", "exploit_verification.attacker",
 })
 
 # Roles that run after detection (S10/S11): a preflight probe failure here WARNs rather

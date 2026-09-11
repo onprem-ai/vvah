@@ -101,6 +101,40 @@ def test_version_prints_package_version_without_loading_dotenv(monkeypatch, caps
     assert captured.err == ""
 
 
+def test_help_describes_default_off_post_scan_stages(capsys):
+    cli._print_help()
+    out = capsys.readouterr().out
+    assert "packaged default skips S10/S11" in out
+    assert "--remediate enables S10 only" in out
+    assert "in-scan S11 needs step_validate.enabled: true" in out
+    assert "--stop-after s9 skips both" in out
+    assert "sdk/full profiles enable S10/S11; default/taint disable them" in out
+    assert "local overlay can override" in out
+    assert "Standalone remediate and validate remain available" in out
+    assert "default profile EDITS" not in out
+    assert "edits source by default" not in out
+
+
+@pytest.mark.parametrize("variant", ["base", "claude", "gemini"])
+def test_agent_instructions_describe_default_off_post_scan_stages(variant):
+    from vvaharness import agentdoc
+
+    text = {
+        "base": agentdoc.AGENT_DOC,
+        "claude": agentdoc.CLAUDE_SKILL,
+        "gemini": agentdoc.gemini_doc(),
+    }[variant]
+    text = " ".join(text.split())
+    assert "step_remediate.enabled: false" in text
+    assert "step_validate.enabled: false" in text
+    assert "--remediate` enables S10 only" in text
+    assert "there is no scan `--validate` flag" in text
+    assert "Standalone `remediate` and `validate` remain available" in text
+    assert "Other profiles or a local overlay can enable them" in text
+    assert "explicitly skip both stages with any profile" in text
+    assert "plain default-profile `scan` continues into S10" not in text
+
+
 @pytest.mark.parametrize(("argv", "target"), [
     (["setup"], "_setup"),
     (["doctor"], "_doctor"),
@@ -465,6 +499,21 @@ def _stub_setup_ok(monkeypatch, gateway):
     monkeypatch.setattr(env, "detect_gateway", lambda: (gateway, "environment"))
     monkeypatch.setattr(env, "detect_ca_cert", lambda: None)
     monkeypatch.setattr(cli, "_prompt_for_remediation_inputs", lambda: None)
+
+
+def test_setup_describes_default_off_post_scan_stages(monkeypatch, tmp_path, capsys):
+    _stub_setup_ok(monkeypatch, None)
+    monkeypatch.chdir(tmp_path)
+
+    assert cli._setup([]) == 0
+    out = capsys.readouterr().out
+    assert "packaged default profile skips S10 remediation and S11 validation" in out
+    assert "--remediate enables S10 only and can edit target source" in out
+    assert "in-scan S11 needs step_validate.enabled: true" in out
+    assert "Other profiles or a local overlay can enable S10/S11" in out
+    assert "--stop-after s9 skips both with any profile" in out
+    assert "shipped default profile runs remediation in fix mode" not in out
+    assert not (tmp_path / ".env").exists()
 
 
 def test_setup_names_cache_route_for_an_unrecognised_gateway(monkeypatch, tmp_path,

@@ -27,23 +27,31 @@ applies whichever lens(es) a code chunk matches. Depth varies by lens.
 
 | Skill category | Count | Prompt lines (approx) |
 |---|---|---|
-| Scan-pipeline stages (s1–s9) | 9 (7 LLM + s9 deterministic; s5 gates deterministic, plus a default-on LLM pre-dedup reusing the s7 prompt) | ~461 |
+| Scan-pipeline stages (s1–s9) | 9 (7 LLM + s9 deterministic; s5 gates deterministic, plus a default-on LLM pre-dedup reusing the s7 prompt) | ~558 |
 | Specialist security lenses | 11 | ~619 |
 | Language security lenses | 42 | ~650 |
 | Threat-model baselines | 5 repo-kinds + STRIDE | 30 items |
 | Shared prompt fragments | 4 | ~101 |
-| Remediation Agent (s10, `remediate` cmd) | 1 LLM skill | 46 ln (4,779 ch) |
+| Remediation Agent (s10, `remediate` cmd) | 1 LLM skill | 49 ln (5,016 ch) |
 | Validation panel subagents (s11, `validate` cmd) | 2 always-on + 1 conditional | `security-architect` + `penetration-tester` (+ `cross-repo-analyzer`, only on 2+ repo fixes) |
-| **Total distinct scan-side skills** | **~66** | **~1,831 prompt lines** |
+| **Total distinct scan-side skills** | **~66** | **~1,928 prompt lines** |
 
 (The **66** is the scan-side total: 9 scan-pipeline stages + 11 specialists +
-42 languages + 4 fragments. The prompt-line total (1,831) sums the LLM-stage
-system prompts (461), specialist lenses (619), language lenses (650), and shared
-fragments (101); baseline items are counted separately. Stage numbers run to s11:
+42 languages + 4 fragments. The prompt-line total (1,928) sums the LLM-stage
+system prompts (558), specialist lenses (619), language lenses (650), and shared
+fragments (101); baseline items are counted separately. The stage figures are the
+composed system prompt each stage sends, so a fragment interpolated into s4 or
+s6 is counted in both its own row and that stage's. Stage numbers run to s11:
 **s10 — Remediate** (the `remediate` command, an LLM skill on `models.remediate`)
 and **s11 — Validate** (the `validate` command's agentic panel) are post-scan
-command stages — listed separately above, not folded into the 66. With the
-default profile both also run automatically at the end of `scan`.)
+command stages — listed separately above, not folded into the 66. Both run
+automatically at the end of `scan` in sdk/full, but are disabled in
+default/taint. Standalone commands remain available. Exploit
+verification — Beta, API-only, localhost-only, and off unless
+`EV_API_COLLECTION` is set — carries its own model roles (`classify`, `mapper`,
+`attacker`, `judge`) and is not counted here: it adds six prompts, ~221 raw /
+~236 composed lines (roughly 11-12% on top of the counted 1,928). See
+[exploit-verification.md](exploit-verification.md).)
 
 ---
 
@@ -52,23 +60,27 @@ default profile both also run automatically at the end of `scan`.)
 
 | # | Skill | File | Code LOC | System prompt | Purpose |
 |---|---|---|---|---|---|
-| s1 | Pre-process / recon | `s1_preprocess.py` | 1,998 | 27 ln (1,374 ch) | File inventory, call-graph (LLM seed + regex supplement), entry points & sinks |
-| s2 | Threat modeling | `s2_threatmodel.py` | 1,546 | 52 ln (2,766 ch) | STRIDE threats, assets, trust boundaries, baseline checklists |
-| s3 | Decompose | `s3_decompose.py` | 2,707 | 37 ln (1,617 ch) | Taint chunks, catch-all sweep, specialist scoping |
-| s4 | Deep-dive (discovery) | `s4_deepdive.py` | 2,093 | 151 ln (8,065 ch) | Per-chunk vulnerability discovery + research lens |
+| s1 | Pre-process / recon | `s1_preprocess.py` | 1,998 | 81 ln (4,659 ch) | File inventory, call-graph (LLM seed + regex supplement), entry points & sinks |
+| s2 | Threat modeling | `s2_threatmodel.py` | 1,546 | 66 ln (3,614 ch) | STRIDE threats, assets, trust boundaries, baseline checklists |
+| s3 | Decompose | `s3_decompose.py` | 2,707 | 44 ln (2,032 ch) | Taint chunks, catch-all sweep, specialist scoping |
+| s4 | Deep-dive (discovery) | `s4_deepdive.py` | 2,093 | 163 ln (8,850 ch) | Per-chunk vulnerability discovery + research lens |
 | s5 | Pre-filter | `s5_prefilter.py` | 335 | — (deterministic gates; the default profile's pre-verify pass reuses the s7 dedup prompt) | Confidence + evidence gates |
-| s6 | Adversarial verify | `s6_verify.py` | 710 | 92 ln (4,767 ch) | Second-opinion reviewer; false-positive suppression |
-| s7 | Dedup | `s7_dedup.py` | 468 | 33 ln (1,630 ch) | Semantic + deterministic dedup |
-| s8 | Exploit-chain | `s8_chain.py` | 565 | 69 ln (2,968 ch) | Multi-hop chains, severity ranking |
+| s6 | Adversarial verify | `s6_verify.py` | 710 | 113 ln (6,077 ch) | Second-opinion reviewer; false-positive suppression |
+| s7 | Dedup | `s7_dedup.py` | 468 | 40 ln (1,965 ch) | Semantic + deterministic dedup |
+| s8 | Exploit-chain | `s8_chain.py` | 565 | 51 ln (2,289 ch) | Multi-hop chains, severity ranking |
 | s9 | SARIF / CVSS / CWE | `report/enrich.py` | — | — (deterministic) | CVSS 3.1, CWE mapping, SARIF 2.1.0 emit |
 
 Two further stages run **after** the scan, each owned by a standalone command —
-and, with the default profile (`step_remediate.enabled` / `step_validate.enabled`),
-also run automatically at the end of `scan` (an 11-step run):
+and also run at the end of `scan` when their respective
+`step_remediate.enabled` / `step_validate.enabled` settings are true (sdk/full).
+Both settings are false in default/taint. `--remediate` enables in-scan S10
+only; S11 requires its own config opt-in, or standalone `validate`:
 
 - **s10 — Remediate** (`remediate` command · `vvaharness/remediation_agent/`).
-  An LLM skill on the `models.remediate` role — system prompt **46 ln (4,779 ch)**
-  (`remediation_agent/prompts.py`). It walks the verified findings and proposes a
+  An LLM skill on the `models.remediate` role — system prompt **49 ln (5,016 ch)**
+  (`remediation_agent/prompts.py`); fix mode substitutes a 56-line orchestrator
+  prompt and adds a 21-line fixer sub-agent prompt from the same module. It
+  walks the verified findings and proposes a
   minimal fix per finding, writing per-finding DTOs under
   `<repo>/security-remediation/`. In fix mode (the in-scan path forces it) it
   applies the edits to the repo; an opt-in deny-list/playbook policy gate can
@@ -155,7 +167,7 @@ web-templates, Zig.
 | Fragment | LOC | Used by |
 |---|---|---|
 | `EXCLUSION_RULES` | 53 | s4, s6 (what NOT to flag) |
-| `SEVERITY_GUIDANCE` | 24 | s4, s8 |
+| `SEVERITY_GUIDANCE` | 24 | s4 |
 | `SELF_VERIFICATION` | 17 | s4 |
 | `EXHAUSTIVENESS` | 7 | s4 |
 

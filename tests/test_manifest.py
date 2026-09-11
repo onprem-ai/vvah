@@ -1136,3 +1136,87 @@ def test_s10_llm_registry_vias_keep_the_llm_prefix():
         ("claude-opus-5", "llm:sdk")
     assert engine_model(_remediate_cfg("claude-opus-5", "cli")) == \
         ("claude-opus-5", "llm:cli")
+
+
+
+# ── the EV collection and EV's model roles ───────────────────────────────────
+#
+# The collection comes from EV_API_COLLECTION rather than argv, so the captured argv no
+# longer records which one a run verified against — the manifest has to name it itself.
+
+def test_the_ev_collection_is_pinned_by_path_and_hash(tmp_path, monkeypatch):
+    """Path plus digest, for the same reason the profile gets both: the path alone does not
+    pin the contents a report's EV stamps were produced against."""
+    import hashlib
+
+    col = tmp_path / "collection.json"
+    col.write_bytes(b'{"openapi": "3.0.0", "paths": {}}')
+    monkeypatch.setenv("EV_API_COLLECTION", str(col))
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("models: {}\n")
+
+    with manifest.capture(cfg, ["scan"], out=tmp_path / "m.json") as m:
+        assert m["ev_api_collection"] == str(col)
+        assert m["ev_api_collection_sha256"] == hashlib.sha256(col.read_bytes()).hexdigest()
+
+
+def test_no_ev_collection_records_null_rather_than_omitting_the_field(tmp_path):
+    """A SAST-only run still carries the keys, so a reader can tell "not configured" from
+    "this manifest predates the field"."""
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("models: {}\n")
+    with manifest.capture(cfg, ["scan"], out=tmp_path / "m.json") as m:
+        assert m["ev_api_collection"] is None
+        assert m["ev_api_collection_sha256"] is None
+
+
+def test_a_configured_but_missing_collection_still_records_its_path(tmp_path, monkeypatch):
+    """The path is what was asked for, so it is recorded either way; the absent digest is
+    what says the file could not be read."""
+    monkeypatch.setenv("EV_API_COLLECTION", str(tmp_path / "gone.json"))
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("models: {}\n")
+    with manifest.capture(cfg, ["scan"], out=tmp_path / "m.json") as m:
+        assert m["ev_api_collection"] == str(tmp_path / "gone.json")
+        assert m["ev_api_collection_sha256"] is None
+
+
+def test_ev_model_roles_are_recorded_under_their_dotted_names(tmp_path):
+    """EV's roles are nested under models.exploit_verification, so the top-level loop
+    misses them — and the judge is the confirmation authority, so which model held it
+    belongs in the record."""
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(
+        "models:\n"
+        "  verify: {id: model-a, via: sdk}\n"
+        "  exploit_verification:\n"
+        "    judge:    {id: model-j, via: cli}\n"
+        "    attacker: {id: model-t, via: sdk}\n")
+    roles = manifest._models(cfg)
+    judge, attacker = roles["exploit_verification.judge"], roles["exploit_verification.attacker"]
+    assert (judge["id"], judge["via"]) == ("model-j", "cli")
+    assert (attacker["id"], attacker["via"]) == ("model-t", "sdk")
+    # Same RECORD SHAPE as a top-level role, asserted by comparing key sets rather than
+    # by restating the fields: the EV block builds its entries separately from the loop
+    # over _MODEL_ROLES, so a field added to one and not the other is exactly the drift
+    # worth catching, and it would otherwise leave EV roles quietly less auditable.
+    assert set(judge) == set(roles["verify"]) and set(attacker) == set(roles["verify"])
+    # ...and derived the same way: both these roles are via: sdk/cli, which resolve to
+    # the same vendor route, so a divergence here means the EV block computed it itself.
+    assert attacker["resolved_route"] == roles["verify"]["resolved_route"]
+    # Absent EV sub-roles are omitted, not recorded as null: they are optional by design.
+    assert "exploit_verification.classify" not in roles
+
+
+def test_manifest_covers_every_top_level_model_role():
+    """The manifest and the preflight keep their own role tuples, so a role added to one
+    and not the other leaves the manifest silently under-reporting which models a run
+    used. The one legitimate difference is exploit_verification: the preflight expands it
+    generically via _SUB_ROLES, while the manifest records its nested roles in a separate
+    block under dotted names (asserted by the test above)."""
+    from vvaharness.orchestrator import config_paths
+    assert (set(config_paths._MODEL_ROLES) - set(manifest._MODEL_ROLES)
+            == {"exploit_verification"})
+    # Symmetric: a role the manifest records that the preflight never probes would mean a
+    # model the manifest claims for the run and no credential check covers.
+    assert not set(manifest._MODEL_ROLES) - set(config_paths._MODEL_ROLES)

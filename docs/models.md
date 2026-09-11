@@ -30,7 +30,9 @@ knowing which one you are looking for:
 
 Each model role in `config.yaml` chooses its own `{id, via, provider}` subject
 to the role matrix below (`provider` applies to `via: deepagents` only).
-S0/S5/S9 also contain deterministic work with no model role.
+S0/S9 also contain deterministic work with no model role; S5 is deterministic
+apart from an optional pre-verify semantic dedup (S5-b) that reuses the
+`dedup` role's model (`models.dedup`), armed by `default.yaml`.
 Detection roles use `cli`, `sdk`, `openai`, or `deepagents`: every shipped
 role is in the registry's `DEEPAGENTS_ROLES` gate, including
 `deepdive` (S4, single-shot on that route) and `verify` (S6, read-only
@@ -50,29 +52,55 @@ S0 locally and routes every model role — the S1–S9 detection roles on
 `claude-opus-4-7` (S1 `preprocess` on `claude-sonnet-4-6`), plus S10
 remediation and S11 validation — through DeepAgents
 with Anthropic. One credential therefore covers the whole run: any of
-`ANTHROPIC_SDK_API_KEY` (highest precedence, and the only one that also carries
-the `sdk:` block's gateway/mTLS settings to the detection roles),
-`ANTHROPIC_API_KEY`, or `ANTHROPIC_AUTH_TOKEN`.
+`ANTHROPIC_SDK_API_KEY` (highest precedence),
+`ANTHROPIC_API_KEY`, or `ANTHROPIC_AUTH_TOKEN`. The `sdk:` block's gateway and
+mTLS settings reach the detection roles regardless of which of the three
+supplies the key.
 It does **not** require the `claude` CLI for detection; no shipped profile
-routes detection roles `via: cli` unless you edit a profile copy to do so.
+routes an S1–S9 detection role `via: cli` unless you edit a profile copy to do
+so. All four exploit-verification roles ship `via: deepagents` in `default.yaml`,
+`full.yaml` and `taint.yaml`, and `via: sdk` in `sdk.yaml`. No shipped profile
+routes an EV role `via: cli`. One Anthropic credential covers an EV-armed
+`default` or `taint` run; `full.yaml` additionally needs `OPENAI_API_KEY`, for
+its `judge` alone.
 
 | Step | Role | Default (`default.yaml`) | Switchable to |
 |---|---|---|---|
 | s0 rules seed | — | local AST engine | — |
-| s0 LLM annotation | `graph_annotate` (legacy fallback `callgraph_creation`) | `deepagents` (Anthropic) — `default.yaml` and `full.yaml` set `callgraph_detection: llm`, so this role **does** run (`taint.yaml` uses `rules` and leaves it idle) | cli ⇄ sdk ⇄ openai ⇄ deepagents (single-shot) |
+| s0 LLM annotation | `graph_annotate` (legacy fallback chain — see the note under this table) | `deepagents` (Anthropic) — `default.yaml` and `full.yaml` set `callgraph_detection: llm`, so this role **does** run (`taint.yaml` uses `rules` and leaves it idle) | cli ⇄ sdk ⇄ openai ⇄ deepagents (single-shot) |
 | auto-step1 | `autoexclude` | `deepagents` (Anthropic) | cli ⇄ sdk ⇄ openai ⇄ deepagents (single-shot) |
 | s1 preprocess | `preprocess` | `deepagents` (Anthropic) | cli ⇄ sdk ⇄ openai ⇄ deepagents (agentic; Bash on `cli` only) |
 | s2 threatmodel | `threatmodel` | `deepagents` (Anthropic) | cli ⇄ sdk ⇄ openai ⇄ deepagents (single-shot; agentic when `step2.agentic: true`) |
 | s3 decompose | `decompose` | `deepagents` (Anthropic) | cli ⇄ sdk ⇄ openai ⇄ deepagents (single-shot) |
 | s4 deepdive | `deepdive` | `deepagents` (Anthropic) | cli ⇄ sdk ⇄ openai ⇄ deepagents (single-shot) |
-| s5 prefilter | — | local | — |
+| s5 prefilter | — (S5-b pre-verify dedup reuses `dedup`) | local; optional S5-b semantic dedup on `models.dedup` | — |
 | s6 verify | `verify` | `deepagents` (Anthropic) | cli ⇄ sdk ⇄ openai ⇄ deepagents (agentic; Bash on `cli` only) |
+| s6 exploit verification (opt-in) | `exploit_verification.classify` / `.mapper` / `.judge` | `deepagents` (Anthropic) | cli ⇄ sdk ⇄ openai ⇄ deepagents |
+| s6 exploit verification (opt-in) | `exploit_verification.attacker` | `deepagents` (Anthropic) | sdk ⇄ openai ⇄ deepagents — the role supplies its own `http_request` tool, which `via: cli` cannot carry |
 | s7 dedup | `dedup` | `deepagents` (Anthropic) | cli ⇄ sdk ⇄ openai ⇄ deepagents (single-shot) |
 | s8 chain | `chain` | `deepagents` (Anthropic) | cli ⇄ sdk ⇄ openai ⇄ deepagents (single-shot) |
 | s9 SARIF | — | local | — |
 | s10 remediate (`remediate` cmd) | `remediate` | `deepagents` (Anthropic) | cli ⇄ sdk ⇄ deepagents (agent graph; `openai` is report-only) |
 | s11 DTO discovery (`validate` cmd) | — | local | — |
 | s11 agentic validation | `validate` (+ per-persona overrides) | `deepagents` (Anthropic) | cli ⇄ sdk ⇄ deepagents (agent graph; `openai` → `deepagents`) |
+
+> **s0 LLM annotation fallback chain.** The step resolves its role in order
+> `graph_annotate` → `preprocess` → `callgraph_creation` → `deepdive`, taking the
+> first one the profile configures. Only roles carried in the DeepAgents gate may be
+> routed `via: deepagents`; the legacy `callgraph_creation` entry is not in the gate,
+> so preflight refuses it there.
+
+> **The exploit-verification roles are nested under `models.exploit_verification`**
+> (`classify`, `mapper`, `judge`, `attacker`) and belong to the S6 exploit-verification
+> pass, which is **Beta**, API-only, localhost-only, and inert unless `EV_API_COLLECTION`
+> is set — so their credentials are needed only on a run that arms it. Shipped routing
+> differs per profile: `default.yaml`, `full.yaml` and `taint.yaml` run all four roles
+> `via: deepagents`, and `sdk.yaml` runs all four `via: sdk`. Three of those are
+> single-vendor (Anthropic); `full.yaml` is the cross-vendor example, keeping `attacker`,
+> `classify` and `mapper` on Anthropic while its `judge` resolves through the DeepAgents
+> runtime with `provider: openai`, so arming EV there also needs an OpenAI credential.
+> `attacker` is optional — omit it to run the pass without the adaptive loop. See
+> [exploit-verification.md](exploit-verification.md).
 
 > **`deepagents` is one harness, two graph shapes.** Every `via: deepagents`
 > role runs on the DeepAgents/LangGraph harness. The single-shot detection
@@ -167,8 +195,10 @@ Other profiles ship under `vvaharness/config/profiles/`:
   diversity you get; it is not a precondition for voting.
 - **`full.yaml`** — the **multi-backend template** you copy to `./config.yaml`
   and edit, and the only shipped profile with s4 voting on (`runs: 3` /
-  `vote_threshold: 2`). As shipped every role is `via: deepagents` (Anthropic),
-  so one Anthropic credential runs it as-is; commented `cli` / `sdk` / `openai`
+  `vote_threshold: 2`). As shipped every role is `via: deepagents`, on
+  Anthropic apart from the exploit-verification `judge` (`provider: openai`),
+  so one Anthropic credential runs it as-is — the judge's `OPENAI_API_KEY` is
+  needed only on an EV-armed run; commented `cli` / `sdk` / `openai`
   alternatives sit beside the roles that accept them, and uncommenting one adds
   that backend's credential requirement (Claude CLI auth, or `OPENAI_API_KEY`).
 - **`taint.yaml`** — S0-enabled, taint-first detection. All of S1–S9 runs
@@ -261,7 +291,7 @@ Any model satisfying the criteria above is expected to work.
 
 | Model family | Examples | Notes |
 |---|---|---|
-| **Claude (Anthropic)** | Claude Opus 4, Claude Sonnet 4.x | Opus for remediation and validation; the shipped default also runs Opus on most scan roles (Sonnet on `preprocess`) — swap scan roles to Sonnet to cut cost. |
+| **Claude (Anthropic)** | Claude Opus 5, Claude Opus 4, Claude Sonnet 4.x | Opus for remediation and validation — the shipped default pins `claude-opus-5` as its S11 validation orchestrator; it also runs Opus on most scan roles (Sonnet on `preprocess`) — swap scan roles to Sonnet to cut cost. |
 | **GPT-5 series (OpenAI)** | gpt-5, gpt-5.6-terra | Strong structured-output reliability across all roles. |
 | **Kimi** | Kimi K2.7-code | Code-focused reasoning; reachable on detection and remediation/validation roles via an OpenAI-compatible endpoint. |
 | **GLM (Zhipu AI)** | GLM-5.2 | OpenAI-compatible endpoint. |
@@ -392,8 +422,10 @@ classic mistake is pointing `client_cert` at a CA bundle) warns
 continues with server-authenticated TLS only, so check stderr for that
 warning before blaming the gateway.
 
-**No pricing table is bundled.** Every stage's `cost_usd` is `null` unless
-`VVAHARNESS_PRICING_FILE` points at an operator-supplied pricing table, and a
+**No pricing table is bundled.** Every stage's `cost_usd` is `null` unless a
+pricing table is supplied — either the `pricing.file` config key or the
+`VVAHARNESS_PRICING_FILE` environment variable, which overrides it — points at
+an operator-supplied pricing table, and a
 single unpriced model also nulls the run's `totals.cost_usd` — a blank cost
 field on a third-party model is expected, not a bug.
 
@@ -407,7 +439,8 @@ leading block on Anthropic-routed requests (folded into the turn on
 OpenAI-compatible ones, where the gateway's implicit cache applies). **The
 kill switch for this route is the `sdk:` transport block's `cache_markers`
 key**: it gates all four markers. The documented top-level `cache_markers`
-scalar still governs only the `cli`/`sdk`/`openai` routes, so a strict
+scalar still governs the `sdk`/`openai` routes (`via: cli` places no markers at
+all, so it has nothing to gate there), so a strict
 gateway needs both keys set to `off`.
 `doctor --cache-probe` covers deepagents roles with a dedicated arm (two
 calls per model through the real dispatch seam).
@@ -441,7 +474,11 @@ its token is a gateway JWT, not an interchangeable API key.
 > repository exercises a
 > non-OpenAI `base_url`, and no vendor's own endpoint is certified against
 > this tool — validate on your own endpoint before relying on it, and treat
-> any model id not listed here as unverified.
+> any model id not listed here as unverified. This caution is about
+> third-party model ids and endpoints; it does **not** apply to the tool's own
+> shipped Anthropic defaults, which include `claude-opus-5` as the
+> `default.yaml` S11 validation orchestrator alongside the `claude-opus-4-8`
+> and `claude-opus-4-7` scan and remediation roles.
 
 ---
 

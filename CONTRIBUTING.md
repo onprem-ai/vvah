@@ -16,7 +16,7 @@ limitations under the License.
 
 # Contributing
 
-Thank you for your interest in `vvaharness`. We welcome issue submissions including bug reports, documentation, feature requests, and [insert any other issue template types] subject to the Contribution Submission Terms below.
+Thank you for your interest in `vvaharness`. We welcome issue submissions including bug reports, documentation, feature requests, and installation/setup problems subject to the Contribution Submission Terms below.
 
 ## Current status
 
@@ -31,7 +31,7 @@ We are excited about where VVAH is heading and look forward to building it with 
 Here are the ways to get involved today:
 
 - **Report bugs.** If something isn't working as expected, let us know. Clear reproduction steps and environment details go a long way.
-- **Share feedback.** If you have ideas for improving the tool ‚Äî new features, workflow improvements, configuration options ‚Äî we'd love to hear them.
+- **Share feedback.** If you have ideas for improving the tool — new features, workflow improvements, configuration options — we'd love to hear them.
 - **Improve documentation.** If something in the docs is unclear or missing, flag it. Good documentation helps everyone.
 
 ## Getting in touch

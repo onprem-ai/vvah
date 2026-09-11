@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import sys
 import stat
 from collections import defaultdict
 from collections.abc import Collection
@@ -26,7 +27,12 @@ from pathlib import Path
 
 from vvaharness.util.warn_once import warn_once
 
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 3
+
+# A stored replay bundle is small (baseline + one payload, response bodies capped at
+# 512 bytes); anything approaching this is corruption or abuse. Enforced here AND by a
+# CHECK constraint, so a hostile direct INSERT is rejected too.
+_REPLAY_MAX_BYTES = 1024 * 1024
 
 # ── State-DB confidentiality ──────────────────────────────────────────────────
 # Hazard: checkpoint payloads embed ContextPackage data and findings — i.e.
@@ -97,6 +103,58 @@ CREATE TABLE IF NOT EXISTS checkpoints (
   created_at TEXT    NOT NULL DEFAULT (datetime('now')),
   PRIMARY KEY (run_id, step)
 );
+
+-- Exploit-verification replay bundles: the confirming exchange for each live-verified
+-- finding, kept so a later `ev-replay` (a SEPARATE invocation, after the fix is
+-- deployed) can re-send it and re-decide. Deliberately NOT a `checkpoints` row: unlike
+-- resume state, these must SURVIVE a fresh rescan's reset_run() so replay works after a
+-- remediate+rescan cycle. They are still reaped by delete_run()/prune (FK cascade).
+CREATE TABLE IF NOT EXISTS ev_replays (
+  run_id      TEXT    NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+  finding_key TEXT    NOT NULL,
+  payload     BLOB    NOT NULL,
+  size        INTEGER NOT NULL CHECK (size <= 1048576),
+  created_at  TEXT    NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (run_id, finding_key)
+);
+
+-- Exploit-verification probe log: EVERY payload EV sent this run (confirmed or not),
+-- one row per request, tagged with the finding it came from and the endpoint it hit.
+-- Distinct from ev_replays (which keeps only the single CONFIRMING exchange per verified
+-- finding): this is the broad corpus for replay/analysis, written only when the profile
+-- opts in (step6_exploit_verification.store_probes). The caller redacts credential
+-- material (JWTs and credential-named values) from the request/response fields before
+-- insert; auth_applied holds channel NAMES only, never a token.
+CREATE TABLE IF NOT EXISTS ev_probes (
+  id              INTEGER PRIMARY KEY,
+  run_id          TEXT    NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+  finding_key     TEXT    NOT NULL,
+  finding_title   TEXT,
+  file            TEXT,
+  line_start      INTEGER,
+  line_end        INTEGER,
+  cwe             TEXT,
+  vuln_class      TEXT,
+  ev_class        TEXT,
+  ev_subtype      TEXT,
+  ev_verdict      TEXT,
+  endpoint_method TEXT,
+  endpoint_path   TEXT,
+  payload_label   TEXT,
+  injection_point TEXT,
+  req_method      TEXT,
+  req_url         TEXT,
+  req_query       TEXT,
+  req_body        TEXT,
+  authed          INTEGER,
+  auth_applied    TEXT,
+  resp_status     INTEGER,
+  resp_ms         INTEGER,
+  resp_snippet    TEXT,
+  created_at      TEXT    NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS ix_ev_probes_run ON ev_probes(run_id);
+CREATE INDEX IF NOT EXISTS ix_ev_probes_finding ON ev_probes(run_id, finding_key);
 
 CREATE TABLE IF NOT EXISTS callgraph_snapshots (
     run_id            TEXT    NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
@@ -218,6 +276,52 @@ CREATE INDEX IF NOT EXISTS ix_callgraph_edges_callee
     ON callgraph_edges(run_id, callee_qnode);
 """
 
+# v2→v3 migration: add the exploit-verification tables (ev_replays + ev_probes) to an
+# existing database. Idempotent, so a v0 (fresh) DB gets them from _DDL above and never
+# runs this. One migration rather than two because neither table has shipped: no database
+# outside development sits between them, so there is no intermediate state to step through.
+_DDL_V3 = """
+CREATE TABLE IF NOT EXISTS ev_replays (
+  run_id      TEXT    NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+  finding_key TEXT    NOT NULL,
+  payload     BLOB    NOT NULL,
+  size        INTEGER NOT NULL CHECK (size <= 1048576),
+  created_at  TEXT    NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (run_id, finding_key)
+);
+    
+CREATE TABLE IF NOT EXISTS ev_probes (
+  id              INTEGER PRIMARY KEY,
+  run_id          TEXT    NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+  finding_key     TEXT    NOT NULL,
+  finding_title   TEXT,
+  file            TEXT,
+  line_start      INTEGER,
+  line_end        INTEGER,
+  cwe             TEXT,
+  vuln_class      TEXT,
+  ev_class        TEXT,
+  ev_subtype      TEXT,
+  ev_verdict      TEXT,
+  endpoint_method TEXT,
+  endpoint_path   TEXT,
+  payload_label   TEXT,
+  injection_point TEXT,
+  req_method      TEXT,
+  req_url         TEXT,
+  req_query       TEXT,
+  req_body        TEXT,
+  authed          INTEGER,
+  auth_applied    TEXT,
+  resp_status     INTEGER,
+  resp_ms         INTEGER,
+  resp_snippet    TEXT,
+  created_at      TEXT    NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS ix_ev_probes_run ON ev_probes(run_id);
+CREATE INDEX IF NOT EXISTS ix_ev_probes_finding ON ev_probes(run_id, finding_key);
+"""
+
 
 
 def state_root() -> Path:
@@ -321,10 +425,15 @@ def connect() -> sqlite3.Connection:
 
 
 def _migrate(con: sqlite3.Connection, have: int) -> None:
+    # A v0 (fresh) DB gets the whole schema from _DDL. An existing DB runs each
+    # migration it is behind, in order — cumulatively, so a v1 DB gets both V2 and V3.
     if have == 0:
         con.executescript(_DDL)
-    elif have < 2:
-        con.executescript(_DDL_V2)
+    else:
+        if have < 2:
+            con.executescript(_DDL_V2)
+        if have < 3:
+            con.executescript(_DDL_V3)
     con.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
     con.commit()
 
@@ -592,6 +701,12 @@ def load_callgraph(run_id: str, step: str) -> dict | None:
 def reset_run(run_id: str) -> int:
     """Delete every checkpoint row for one run (fixed s1..s9 steps and dynamic remediate_/validate_ steps), called
     by a FRESH (non ``--resume``) scan. Returns rows deleted.
+
+    ``ev_replays`` is DELIBERATELY NOT cleared here: those bundles must outlive a
+    fresh rescan so ``ev-replay`` still works after a remediate+rescan cycle. The
+    exploit-verification pass overwrites its own run's bundles when it re-runs (see
+    ``store.save_replays``); ``delete_run``/``prune_checkpoints`` still reap them via
+    the runs FK cascade.
     """
     con = connect()
     try:
@@ -602,6 +717,155 @@ def reset_run(run_id: str) -> int:
             cur = con.execute("DELETE FROM callgraph_snapshots WHERE run_id = ?", (run_id,))
             cleared += cur.rowcount or 0
             return cleared
+    finally:
+        con.close()
+
+
+def save_replays(run_id: str, items: list[tuple[str, bytes]]) -> int:
+    """Replace this run's exploit-verification replay bundles with ``items``.
+
+    ``items`` is ``[(finding_key, payload_bytes), …]`` — the confirming exchange for
+    each finding the EV pass verified live this run. The whole set is replaced
+    atomically (delete-then-insert), so re-running EV re-establishes ground truth:
+    stale bundles for findings no longer confirmed are dropped, and an empty ``items``
+    clears the run's bundles entirely. Callers MUST invoke this only when the EV pass
+    actually ran — a SAST-only rescan must leave a prior run's bundles untouched.
+
+    Payloads are ``ReplayBundle`` JSON (never pickle), re-validated on load. An
+    oversized bundle is skipped with a warning rather than persisted. Returns the
+    number of bundles written."""
+    con = connect()
+    written = 0
+    try:
+        with con:
+            con.execute("INSERT OR IGNORE INTO runs(run_id, repo_root) VALUES (?, '')",
+                        (run_id,))
+            con.execute("UPDATE runs SET updated_at = datetime('now') WHERE run_id = ?",
+                        (run_id,))
+            con.execute("DELETE FROM ev_replays WHERE run_id = ?", (run_id,))
+            for key, blob in items:
+                if len(blob) > _REPLAY_MAX_BYTES:
+                    print(f"  [ev-replay] WARN: bundle {key[:12]}… is {len(blob)} bytes "
+                          f"(> {_REPLAY_MAX_BYTES}); not persisted", file=sys.stderr)
+                    continue
+                con.execute(
+                    "INSERT OR REPLACE INTO ev_replays(run_id, finding_key, payload, size) "
+                    "VALUES (?, ?, ?, ?)", (run_id, key, blob, len(blob)))
+                written += 1
+    finally:
+        con.close()
+    return written
+
+
+def prune_replays(run_id: str, keep_keys) -> int:
+    """Drop this run's replay bundles whose ``finding_key`` is not in ``keep_keys``.
+
+    ``save_replays`` runs at the end of S6, before S7 collapses duplicates — so without
+    this the table can hold a bundle for a finding that never reaches the report, and
+    ``ev-replay`` would then report on a finding the operator cannot find. Returns the
+    number of bundles removed.
+
+    Called only after a dedup pass that actually ran; an empty ``keep_keys`` therefore
+    means "nothing survived dedup" and correctly clears the run's bundles.
+    """
+    keep = set(keep_keys or ())
+    stale: list[str] = []
+    con = connect()
+    try:
+        with con:
+            rows = con.execute("SELECT finding_key FROM ev_replays WHERE run_id = ?",
+                               (run_id,)).fetchall()
+            stale = [r[0] for r in rows if r[0] not in keep]
+            for key in stale:
+                con.execute("DELETE FROM ev_replays WHERE run_id = ? AND finding_key = ?",
+                            (run_id, key))
+    finally:
+        con.close()
+    return len(stale)
+
+
+def load_replays(run_id: str) -> list[tuple[str, bytes]]:
+    """Return this run's replay bundles as ``[(finding_key, payload_bytes), …]``,
+    oldest first (stable order for the report). Bytes are validated by the caller
+    (``ev-replay``) via the pydantic model — a bad row is skipped, never trusted."""
+    con = connect()
+    try:
+        rows = con.execute(
+            "SELECT finding_key, payload, size FROM ev_replays WHERE run_id = ? "
+            "ORDER BY created_at, finding_key", (run_id,)).fetchall()
+    finally:
+        con.close()
+    out: list[tuple[str, bytes]] = []
+    for key, payload, size in rows:
+        if size > _REPLAY_MAX_BYTES:               # belt-and-braces; CHECK enforces it
+            print(f"  [ev-replay] WARN: bundle {key[:12]}… exceeds {_REPLAY_MAX_BYTES} "
+                  f"bytes; ignoring", file=sys.stderr)
+            continue
+        out.append((key, payload))
+    return out
+
+
+def delete_replays(run_id: str) -> int:
+    """Drop this run's replay bundles. Returns rows deleted."""
+    con = connect()
+    try:
+        with con:
+            cur = con.execute("DELETE FROM ev_replays WHERE run_id = ?", (run_id,))
+            return cur.rowcount or 0
+    finally:
+        con.close()
+
+
+#: Columns of ``ev_probes`` accepted from a row dict, in insert order. Anything a caller
+#: omits is stored NULL; anything extra is ignored — the writer never trusts the caller
+#: to match the schema exactly.
+_EV_PROBE_COLS = (
+    "finding_key", "finding_title", "file", "line_start", "line_end", "cwe", "vuln_class",
+    "ev_class", "ev_subtype", "ev_verdict", "endpoint_method", "endpoint_path",
+    "payload_label", "injection_point", "req_method", "req_url", "req_query", "req_body",
+    "authed", "auth_applied", "resp_status", "resp_ms", "resp_snippet")
+
+
+def save_ev_probes(run_id: str, rows: list[dict]) -> int:
+    """Replace this run's exploit-verification probe log with ``rows``.
+
+    Each row is one probe EV sent this run (see ``_EV_PROBE_COLS``). The whole set is
+    replaced atomically (delete-then-insert), so re-running EV re-establishes ground
+    truth. Callers MUST invoke this only when the EV pass actually ran and the profile
+    opted in — a SAST-only rescan must leave a prior run's probes untouched. Returns the
+    number of rows written. The caller (``router._probe_rows``) redacts credential
+    material before insert — JWTs and credential-named query/body/response values are
+    masked, and ``auth_applied`` holds channel names only, never a token."""
+    cols = ", ".join(_EV_PROBE_COLS)
+    ph = ", ".join("?" for _ in _EV_PROBE_COLS)
+    con = connect()
+    written = 0
+    try:
+        with con:
+            con.execute("INSERT OR IGNORE INTO runs(run_id, repo_root) VALUES (?, '')",
+                        (run_id,))
+            con.execute("UPDATE runs SET updated_at = datetime('now') WHERE run_id = ?",
+                        (run_id,))
+            con.execute("DELETE FROM ev_probes WHERE run_id = ?", (run_id,))
+            for r in rows:
+                con.execute(
+                    f"INSERT INTO ev_probes(run_id, {cols}) VALUES (?, {ph})",
+                    (run_id, *(r.get(c) for c in _EV_PROBE_COLS)))
+                written += 1
+    finally:
+        con.close()
+    return written
+
+
+def load_ev_probes(run_id: str) -> list[dict]:
+    """Every stored probe for ``run_id`` as column dicts, in insertion order."""
+    con = connect()
+    try:
+        con.row_factory = sqlite3.Row
+        cur = con.execute(
+            f"SELECT id, run_id, {', '.join(_EV_PROBE_COLS)}, created_at "
+            f"FROM ev_probes WHERE run_id = ? ORDER BY id", (run_id,))
+        return [dict(row) for row in cur.fetchall()]
     finally:
         con.close()
 
@@ -634,7 +898,7 @@ def delete_steps(run_id: str, prefix: str, keep: Collection[str]) -> list[str]:
 
 
 def delete_run(run_id: str) -> bool:
-    """Fully evict a single run: delete its ``runs`` row (dropping ``checkpoints`` via ON DELETE CASCADE) and reclaim
+    """Fully evict a single run: delete its ``runs`` row (dropping ``checkpoints`` and ``ev_replays`` via ON DELETE CASCADE) and reclaim
     freed pages. Returns True if a run row was deleted."""
     con = connect()
     try:

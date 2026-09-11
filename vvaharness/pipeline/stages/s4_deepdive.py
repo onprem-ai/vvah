@@ -28,8 +28,8 @@ sample at the provider's own default, so they diverge and voting works, but
 the divergence is not tunable — `_effective_runs` NOTEs both facts and never
 collapses the configured runs.
 
-Voting is OFF in default.yaml and taint.yaml (`step4.runs: 1`) and ON in
-sdk.yaml and full.yaml (`runs: 3` / `vote_threshold: 2`) — a profile choice,
+Voting is OFF in default.yaml, taint.yaml and sdk.yaml (`step4.runs: 1`) and ON
+in full.yaml alone (`runs: 3` / `vote_threshold: 2`) — a profile choice,
 not a model constraint. A model that rejects an explicit
 `temperature` (Opus 4.7+, Opus 5, Sonnet 5; see
 backends/sdk._supports_temperature) still samples at the provider's own

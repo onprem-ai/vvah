@@ -16,6 +16,38 @@ limitations under the License.
 
 # Changelog
 
+## [1.4.0] — 2026-09-11
+
+This release ships one headline addition: **exploit verification**.
+**Beta — API only.** An optional live pass that sends real attack traffic at a
+running API target you supply and stamps confirmation evidence on the findings
+it reproduces. It needs a Postman/OpenAPI/Swagger collection, verifies only
+findings that map to an HTTP endpoint, is localhost-only, and is off unless
+`EV_API_COLLECTION` is set.
+
+### Added
+- **Exploit verification (Beta — API only).** A Postman, OpenAPI 3.0 or Swagger 2.0 collection named by `EV_API_COLLECTION` maps findings to endpoints; bounded requests go to `EV_TARGET_URL`. Additive and positive-only: it never drops a finding, and the static S6 verifier keeps the verdict and the ranking CVSS. See [`docs/exploit-verification.md`](docs/exploit-verification.md).
+- Beta-marked verdicts on live-tested findings, and typed `ev_*` fields in `findings.json`; SARIF output is unchanged.
+- **`step6_exploit_verification:`** block in all four shipped profiles, and a **`models.exploit_verification`** role set (`classify`, `mapper`, `judge`, and an optional `attacker`).
+- **`vvaharness ev-replay --repo <path>`** re-sends a stored confirming exchange against a redeployed target and reports `REMEDIATED`, `STILL VULNERABLE` or `NOT PROVEN FIXED`.
+- **`vvaharness scan --stop-after ev`** parses the collection and probes reachability, then stops before S0 — no call graph and no model spend.
+
+### Changed
+- **Remediation and validation are opt-in in the packaged default profile.**
+  `default.yaml` now sets `step_remediate.enabled: false` and
+  `step_validate.enabled: false`, so a scan using it no longer runs S10/S11
+  automatically. `sdk.yaml` and `full.yaml` still enable both; `taint.yaml`
+  keeps both disabled. `--remediate` enables S10 only and can edit target source;
+  in-scan S11 requires `step_validate.enabled: true` in the effective config.
+  Standalone `remediate` and `validate` remain available. Other configs or a
+  local overlay can override these defaults; `--stop-after s9` explicitly
+  skips both stages with any profile, even with `--remediate`.
+
+### Security
+- Exploit verification is confined to the local machine in code: `EV_TARGET_URL`, any token endpoint and the out-of-band callback base must be loopback. Everything it writes out or sends to a model provider is redacted, masked before size-capping. Mechanism: [`docs/security.md`](docs/security.md).
+- Exploit verification is **not read-only**. `POST` is always permitted and all four shipped profiles set `allow_state_changing_methods: true` (the registered default is `false`), so an armed run can create records, trigger jobs and modify existing resources on the target. `DELETE` additionally requires `safe_mode: false`, which no shipped profile sets. Arming it is itself live traffic. Point it only at a disposable local instance you are authorised to attack.
+- Its own auth credentials come only from `EV_AUTH_*`; separately, a token saved in the collection, `EV_TARGET_CLIENT_KEY_PASSPHRASE`, and any hardcoded secret the attacker agent replays can also reach the target.
+
 ## [1.3.0] — 2026-09-04
 
 This release ships three headline improvements across the pipeline.

@@ -18,7 +18,7 @@ limitations under the License.
 
 > The operational security reference for VVAH operators: what the agent can
 > and cannot do, how cloned repos are isolated, what gets redacted, and what
-> you should never scan with this tool.
+> not to scan with this tool.
 
 > **Reporting a vulnerability in the harness itself?** See
 > [`SECURITY.md`](../SECURITY.md) at the repo root.
@@ -38,8 +38,8 @@ different tool surface:
 | `sdk` | None | Read/Glob/Grep, results redacted | Scanned file inventory (jail, below) |
 | `openai` | None | Read/Glob/Grep, results redacted | Scanned file inventory (jail, below) |
 | `deepagents` — single-shot detection | None | **Zero tools** — every filesystem tool and the `task` sub-agent dispatch tool withheld from every model request | n/a — the packed prompt is the only egress |
-| `deepagents` — agentic detection (S1, S6, S2 with `step2.agentic: true`) | None | Read-only `read`/`grep`/`glob`/`ls`, results redacted | Scanned file inventory (jail, below) |
-| `deepagents` — S10 fix mode | None | Read plus repo-confined writes (`write_file`/`edit_file`); reads **not** redacted — see below | Whole repo |
+| `deepagents` — agentic detection (S1, the static S6 verifier, S2 with `step2.agentic: true`) | None | Read-only `read_file`/`grep`/`glob`, results redacted | Scanned file inventory (jail, below) |
+| `deepagents` — S10 fix mode | None | Read plus repo-confined writes (`write_file`/`edit_file`); orchestrator reads redacted, the `fixer` sub-agent's reads **not** — see below | Whole repo |
 | `deepagents` — S11 validation | None | Read-only Read/Grep/Glob plus deterministic read-only helpers, results redacted | Whole repo (staged), never modified |
 
 On the DeepAgents route the tool surface is enforced at the tool-execution
@@ -59,8 +59,68 @@ retrieval. If you are scanning untrusted code and want to avoid any shell
 execution against it, use a profile whose agentic roles are `via: sdk` /
 `via: openai` / `via: deepagents`, or keep `Bash` out of `allowed_tools`.
 
+A second execution-adjacent path is **exploit verification (S6)**. **Beta — API only.** Exploit
+verification needs a Postman/OpenAPI/Swagger collection and can only verify findings that map to an
+HTTP endpoint; everything else stays the same. It is localhost-only, sends live attack traffic,
+and is off unless `EV_API_COLLECTION` is set. When armed it does not compile or run the target's
+*source*, but it is **not read-only**:
+it sends **live HTTP requests, including real attack payloads**, to a running target you point it
+at. `POST` is always permitted, so EV can create records and trigger jobs. `PUT`/`PATCH` need
+`allow_state_changing_methods`, and while that is off in the built-in default, **every shipped
+profile turns it on** — so on any supported configuration EV may also modify existing resources.
+`DELETE` needs `safe_mode: false` on top of that, and no shipped profile sets it, so irreversible
+deletes stay closed unless you open them yourself.
+
+**Arming EV is itself live traffic, before any finding is chosen.** A reachability pass runs at
+preflight — before S0 and before any model spend — and sends one request per distinct path in your
+collection, using the collection's own example body and the real method. The method policy above
+applies to this pass too: a method the run has not opted into is downgraded to `OPTIONS`, so a
+`DELETE` route is never actually exercised here. On the shipped profiles, which all enable
+`allow_state_changing_methods`, that means a collection with `POST` and `PATCH` endpoints has those
+exercised even if no finding maps to any of them. Endpoints whose example body could not be parsed
+are dropped before anything is sent. Budget for that when deciding what to point EV at:
+the relevant question is not "which findings will it test" but "am I willing for every endpoint in
+this collection to be called".
+
+> **Note.** `vvaharness setup` and `vvaharness doctor` perform no
+> exploit-verification checks at all, so a clean `doctor` says nothing about EV readiness. The
+> readiness check is a scan stopped at the EV preflight: `--stop-after ev` parses the collection
+> and probes the target's reachability, then stops **before S0** — no call graph and no model
+> spend.
+
+Destinations are pinned in code to a loopback host — enforced in code rather than left to
+convention — which establishes **where EV sends, not what is listening there**, so confirming that
+the port `EV_TARGET_URL` names is the service you mean to test, and that you are authorized to test
+it, is the operator's responsibility. Two client-level controls back the URL check up, enforced by
+the one hardened HTTP client factory the EV package sends its requests through: **redirects are
+never followed** (a `30x` to a non-local host would otherwise carry a request past a check that
+already passed) and **the process's proxy
+environment is ignored** (`HTTP_PROXY`/`HTTPS_PROXY` and friends, which would otherwise take live
+payloads off the machine while the URL still read as loopback). EV reads its own auth credentials
+from the `EV_AUTH_*` environment variables only — never from a profile or a CLI flag — and a
+collection may name the auth *scheme* but never a value. Other secrets can still reach the target on
+the wire, so inventory all four channels: those `EV_AUTH_*` variables, the client-key passphrase
+`EV_TARGET_CLIENT_KEY_PASSPHRASE`, any token saved inside the collection's own requests, and any
+hardcoded credential the attacker agent finds in the repository and replays. EV's
+out-of-band listener (used to confirm blind findings)
+binds loopback by default; `EV_OOB_BIND` can widen that **inbound** listener to other interfaces,
+but it does not change the addresses EV sends to. Point EV only at a disposable local instance you
+are authorized to attack. See
+[`exploit-verification.md` → Safety during verification](exploit-verification.md#safety-during-verification).
+
+One EV storage property is a deliberate design decision with a data-handling consequence. The
+stored replay bundle behind the `ev-replay` command keeps the request side of each confirming
+exchange — the payload-side headers, query parameters, and body — **unredacted by design**: a
+replay must be able to re-send the request byte-for-byte, and a rescan of the same run
+deliberately preserves these bundles. Your own `EV_AUTH_*` credentials are not in that store,
+because they are applied at send time and never recorded. The consequence is that whatever the
+attack request itself carried — including a hardcoded secret found in the repo and replayed, or a
+secret the collection supplied under a header name not recognised as a credential — persists in
+the state database until the run is deleted. Treat the state directory with the same care as the
+repository itself.
+
 The detection roles that can run agentically at all are `preprocess` (S1),
-`verify` (S6), and — **off by default** — `threatmodel` (S2) when
+`verify` (the static S6 verifier), and — **off by default** — `threatmodel` (S2) when
 `step2.agentic: true` (read-only `step2.allowed_tools`, default
 `[Read, Glob, Grep]`, bounded by `step2.max_turns`, default 12).
 
@@ -69,12 +129,13 @@ aspirational — but it is not uniform, so read it per row. `via: sdk` /
 `via: openai` run Read/Grep results through `redact_counts()`
 (`backends/llm/tools.py`) before they return to the model, and the **read-only**
 DeepAgents postures — agentic detection and S11 validation — apply the harness's
-read-redaction middleware. Two rows are exempt, deliberately: `via: cli`'s
-native tools return raw content because they are outside the harness, and
-**S10 fix mode does not redact reads at all** — an agent permitted to write
-cannot mask what it reads, because `edit_file` needs byte-exact text from that
-same read to apply a patch. Treat S10 fix-mode prompts as carrying unmasked
-repository content.
+read-redaction middleware. One row is exempt and one is split, deliberately:
+`via: cli`'s native tools return raw content because they are outside the
+harness, and **S10 fix mode always runs as an orchestrator plus a `fixer`
+sub-agent** — the orchestrator's reads **are** redacted, but the `fixer`'s are
+**not**, because an agent permitted to write cannot mask what it reads:
+`edit_file` needs byte-exact text from that same read to apply a patch. Treat
+S10 fix-mode prompts as carrying unmasked repository content.
 
 > **Warning:** S2's packed doc/manifest evidence is **not** redacted. The S2
 > evidence change redacts representative *config-file* contents only (capped
@@ -134,7 +195,7 @@ cannot read `.git/config`, the pipeline's own `security-scan/` output, or
 directories an operator excluded from the scan; the VCS/scan-output directory
 names are refused unconditionally even before the inventory is registered
 (e.g. on a resume that skipped s1). This matters because
-the s6 verifier reads attacker-influenced finding text; a prompt-injected path
+the static s6 verifier reads attacker-influenced finding text; a prompt-injected path
 must not be able to exfiltrate files outside the repo. The tools also cap output
 (≈200 KB per read, 200 grep matches, 500 glob hits) so a single call can't dump
 an unbounded amount of data, and Read/Grep results elide binary content and
@@ -147,7 +208,7 @@ stage packs. Its agentic detection roles read through the harness's
 filesystem layer, rooted at the repo and redacted on the way back to the
 model — and that layer applies the same file-inventory restriction as the
 `sdk`/`openai` loop above: once s1 registers its inventory, the built-in
-`read`/`grep`/`glob`/`ls` tools (the only tools these roles are granted)
+`read_file`/`grep`/`glob` tools (the only tools these roles are granted)
 refuse anything outside it, and the VCS/scan-output directory names are
 refused unconditionally even before registration. The frozen post-scan stages
 (S10 fix mode and S11 validation) deliberately keep their filesystem rooted
@@ -304,14 +365,31 @@ rendered file paths (SARIF conversion and the remediation/validation
 report-augmentation stages) truncated a path at an embedded backtick, so
 remediation could target the wrong file and SARIF could emit a wrong location.
 
+> **Limitation.** The SARIF output is produced by re-parsing the rendered
+> Markdown report, so content quoted into that report can steer what the
+> re-parse sees. An exploit-verification finding embeds the target's verbatim
+> response body in the report's collapsed replay block — credential-redacted,
+> but not structurally escaped. Both block delimiters are matched as whole
+> standalone lines, so a code snippet that merely quotes a `<details>` element
+> cannot open a skip; but a response body containing a line that is exactly
+> `</details>` can still close the block early and expose what follows it to the
+> boundary and header parsing the skip exists to bypass. Treat SARIF from an
+> EV-armed run against a target you do not trust as attacker-influenced, prefer
+> `findings.json` as the machine-readable carrier — it is written from the typed
+> report directly, not recovered from the Markdown — and reconcile the SARIF
+> result count against it if the two disagree.
+
 ## Data sent to the LLM provider
 
 To analyze a repo, the pipeline necessarily sends the **source code under scan**
 to whichever provider each role is routed to: the Anthropic API (`via: sdk`),
 an OpenAI-compatible endpoint (`via: openai`), or the Anthropic backend the
 `claude` CLI is logged into (`via: cli`). A `via: deepagents` role — S10/S11,
-and any detection role that names it — sends that role's context to the
-provider selected on the role (`anthropic` or `openai`). Use a backend/endpoint your
+any detection role that names it, and (on every shipped profile except
+`sdk.yaml`, which keeps them on `via: sdk`) the four exploit-verification
+roles — sends that role's context to the provider selected on the role
+(`anthropic` or `openai`); among the shipped profiles, only `full.yaml`
+selects `openai`, on its exploit-verification judge. Use a backend/endpoint your
 organization permits for the code in question — e.g. a private Anthropic gateway
 (`ANTHROPIC_SDK_BASE_URL` / `ANTHROPIC_BASE_URL`) rather than the public API —
 and for sensitive code prefer one with a no-/zero-retention data policy.
@@ -323,6 +401,26 @@ additionally sanitised before it is sent: binary content is replaced by a
 one-line elision marker and base64 `data:` URIs are neutralised in place
 (line structure preserved), so raw binary blobs are neither egressed nor
 billed as prompt tokens.
+
+When **exploit verification (S6)** is enabled it adds one more class of data to what reaches the
+provider: **the target's own responses** — real bytes off the running service you point EV at. These
+reach a model on more than one path, and every one of those paths is filtered before egress — though
+not to the standard the on-disk report gets. The request/response
+transcript the judge model adjudicates is redacted field by field before it leaves the process — but
+at **value level only** (known-secret shapes and known values), deliberately *not* the key-name layer
+the storage sinks apply. The shape layer still masks values under the common credential key names, so
+the residual gap is narrow: an opaque secret under a credential-ish key that the shape layer does not
+recognise can be masked in the on-disk report and still reach the judge model (see
+[`exploit-verification.md` → What is redacted](exploit-verification.md#what-is-redacted)). The
+separate `ev-replay` command redacts on the same value-level basis before its judge sees a response.
+The adaptive attacker model is filtered on the same value-level basis, on both of its sub-paths: the
+short excerpts of already-sent probe responses its opening prompt embeds, and each response it reads
+back afterwards as a tool result, are masked **before** they are size-capped — that order is the
+point, since capping first would leave a credential straddling the cut as a fragment no layer can
+then recognise. Redaction reduces exposure and does not eliminate it: every one of these paths masks
+known secret shapes and known values, so the same residual gap applies to all of them. Treat any
+live target EV touches as a source whose response bodies are egressed, and point EV only at data you
+are willing to send to your model provider.
 
 Prompts carry no credential, no `base_url`, and no absolute host path. The last
 is deliberate: an absolute path names your filesystem layout and account without

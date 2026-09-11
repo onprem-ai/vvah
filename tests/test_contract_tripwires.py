@@ -79,7 +79,9 @@ def _imports_run_at_import_time(node):
 
     The guarantee this tripwire protects is that ``import vvaharness.models`` pulls in no
     agent stack. A function-local import cannot affect that: it runs only if that function
-    is called, which an embedder reading contracts never does.
+    is called, which an embedder reading contracts never does. ``models/_scan.py`` uses one
+    deliberately (and documents it) to render an exploit-verification repro block through
+    the renderer that owns it, degrading to no block if the subsystem is absent.
     """
     for child in ast.iter_child_nodes(node):
         if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -242,6 +244,7 @@ _REDACTION_CALLERS = (
     "backends/llm/sdk.py",
     "backends/llm/openai.py",
     "backends/llm/tools.py",
+    "exploit_verification/safety.py",
     "injectors/cve_feed.py",
     "injectors/design_controls.py",
     "manifest.py",

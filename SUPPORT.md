@@ -18,6 +18,7 @@ limitations under the License.
 
 ## Use GitHub Issues for
 - Reproducible defects (bugs) in this repository
+- Feature requests and enhancements
 - Documentation corrections
 - Installation and setup problems
 

@@ -32,14 +32,14 @@ body:
     attributes:
       label: Affected pipeline stage
       description: Which stage is impacted? Choose cross-cutting if this spans CLI/config/backend behavior.
-      options: ["S0 - Static AST/callgraph seed (optional)", "S1 - Attack-surface mapping", "S2 - Threat modeling", "S3 - Strategy/prioritization", "S4 - Research lenses", "S5 - Pre-filter gates", "S6 - Adversarial verification", "S7 - Deduplication", "S8 - Chaining/reporting", "S9 - SARIF emission", "S10 - Remediation", "S11 - Validation", "Cross-cutting", "Not sure"]
+      options: ["S0 - Static AST/callgraph seed (optional)", "S1 - Attack-surface mapping", "S2 - Threat modeling", "S3 - Strategy/prioritization", "S4 - Research lenses", "S5 - Pre-filter gates", "S6 - Adversarial verification", "S6-EV — Exploit verification (Beta)", "S7 - Deduplication", "S8 - Chaining/reporting", "S9 - SARIF emission", "S10 - Remediation", "S11 - Validation", "Cross-cutting", "Not sure"]
     validations:
       required: true
   - type: dropdown
     id: command
     attributes:
       label: Command
-      options: ["scan", "remediate", "validate", "estimate", "doctor", "setup", "gc", "help", "other / unknown"]
+      options: ["scan", "remediate", "validate", "ev-replay", "estimate", "doctor", "setup", "gc", "help", "other / unknown"]
     validations:
       required: true
   - type: dropdown
@@ -66,7 +66,7 @@ body:
     id: version
     attributes:
       label: VVAH version / commit
-      placeholder: "e.g. 1.3.0 or a git SHA"
+      placeholder: "e.g. 1.4.0 or a git SHA"
     validations:
       required: true
   - type: input

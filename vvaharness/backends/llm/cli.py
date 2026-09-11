@@ -874,8 +874,22 @@ def agentic(
     max_turns: int | None = None,  # only if CLI advertises it; else timeout bounds the loop.
     tag: str | None = None,
     stream_cb=None,                # optional: raw stream-json callback, live (--verbose trace).
+    extra_tools=None,              # accepted for signature parity with the sdk /
+    extra_dispatch=None,           # openai loops; the CLI cannot carry them (see
+    # the guard below) and rejects them loudly.
 ) -> str:
     """Agentic mode — Claude gets tools to explore the repo (reads files, greps, etc.)."""
+
+    # The CLI runs its loop inside a subprocess that only exposes its own
+    # built-in tools, so it cannot carry a caller-supplied tool (e.g. exploit
+    # verification's http_request). Fail before spawning anything and name the
+    # backends that can. extra_dispatch is meaningless without extra_tools, so
+    # keying the guard on extra_tools covers the pair.
+    if extra_tools:
+        raise NotImplementedError(
+            "claude_cli.agentic cannot carry a caller-supplied tool; the CLI "
+            "subprocess only exposes its own built-in tools. Route to via: sdk "
+            "or via: openai for a loop that accepts extra_tools/extra_dispatch.")
 
     if _ABORT.is_set():
         raise RuntimeError("aborted by user (Ctrl-C)")

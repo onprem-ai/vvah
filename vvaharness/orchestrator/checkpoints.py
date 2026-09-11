@@ -100,12 +100,40 @@ def _validate_schema() -> TypeAdapter:
     return _VALIDATE_STEP_SCHEMA
 
 
+#: Step key holding the normalized exploit-verification collection. Checkpointed so
+#: a ``--resume`` run can re-enable EV without the operator re-supplying
+#: ``EV_API_COLLECTION``; the variable, when set, overwrites it. Named (not an
+#: ``s<n>`` step) because it is an *input* to S6 rather than one stage's output.
+EV_COLLECTION_STEP = "ev_collection"
+
+_EV_COLLECTION_SCHEMA: TypeAdapter | None = None
+
+
+def _ev_collection_schema() -> TypeAdapter:
+    """Lazily build and cache the TypeAdapter for the ``ev_collection`` step.
+
+    Lazy for the same reason as :func:`_validate_schema`: exploit verification is an
+    additive feature, and a module-level import would put its package in the import
+    graph of every checkpoint save/load, including SAST-only runs.
+    """
+    global _EV_COLLECTION_SCHEMA  # cached adapter — intentional module-level state
+    if _EV_COLLECTION_SCHEMA is None:
+        from vvaharness.exploit_verification.collection.model import \
+            NormalizedCollection
+        _EV_COLLECTION_SCHEMA = TypeAdapter(NormalizedCollection)
+    return _EV_COLLECTION_SCHEMA
+
+
 def _schema_for(step: str) -> TypeAdapter:
     """Resolve the TypeAdapter for a checkpoint step. Fixed pipeline steps come
-    from ``_STEP_SCHEMA``; the Remediation Agent's dynamic ``remediate_<N>`` steps
-    and the validator's ``validate_<id>`` steps use their own adapters."""
+    from ``_STEP_SCHEMA``; the exploit-verification collection, the Remediation
+    Agent's dynamic ``remediate_<N>`` steps and the validator's ``validate_<id>``
+    steps use their own adapters."""
+    """Resolve the TypeAdapter for a checkpoint step, fixed or dynamic."""
     if step in _STEP_SCHEMA:
         return _STEP_SCHEMA[step]
+    if step == EV_COLLECTION_STEP:
+        return _ev_collection_schema()
     if step.startswith(REMEDIATE_PREFIX):
         return _REMEDIATE_STEP_SCHEMA
     if step.startswith(VALIDATE_PREFIX):

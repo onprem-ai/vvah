@@ -21,6 +21,16 @@ pipeline see [architecture.md](architecture.md); for the model role see
 [models.md](models.md); for config knobs see
 [configuration.md](configuration.md#step_remediate--remediation-agent-s10).
 
+> **Re-checking a remediated EV-confirmed finding.** The agent reads no `ev_*`
+> finding fields, so a fix for a finding that [exploit
+> verification](exploit-verification.md) (Beta, API only) confirmed live is
+> proposed from the static finding alone — the EV run contributes no extra
+> evidence to the fix. After you apply the fix and **redeploy**, the live
+> re-check is the separate
+> [`ev-replay`](exploit-verification.md#re-checking-a-fix-ev-replay) command,
+> which re-sends the stored exploit against the running target — not the
+> [`validate`](validation.md) panel, which grades from the repo and DTO only.
+
 ## What it does
 
 `vvaharness remediate` reads a prior scan's findings from
@@ -42,21 +52,22 @@ the remediation policy and post-gate only. A persisted patch containing
 redaction markers is validation evidence, not an application artifact, and may
 not be accepted by `git apply`.
 
-> ⚠️ **Default-on in the main profile and runs in fix mode.** With the shipped `default.yaml`
-> (`step_remediate.enabled: true`), a plain `vvaharness scan` runs the
-> Remediation Agent as **Step 10** at the end of the scan, and the in-scan path
-> forces **fix mode**. When verified findings, credentials, and a successful
-> remediation session are present, it may edit source files in the target repo.
-> To scan
-> without modifying the target: `--stop-after s9`, or use a profile with
-> `step_remediate.enabled: false`. The flag `--remediate` and config
-> `step_remediate.enabled` OR together (the flag only turns it on).
+> ⚠️ **Opt-in in the default profile; when enabled, in-scan remediation runs in
+> fix mode.** The shipped `default.yaml` sets `step_remediate.enabled: false`
+> and `step_validate.enabled: false`, so a plain scan using that profile skips
+> S10/S11. Pass `--remediate` or set `step_remediate.enabled: true` in the
+> effective config to enable **Step 10**. The flag and config OR together;
+> neither enables S11. The `sdk` and `full` profiles still enable both stages.
+> When findings, credentials, and a successful remediation session are present,
+> S10 may edit target source. `--stop-after s9` explicitly skips S10/S11 with
+> any profile, even with `--remediate`. Standalone `vvaharness remediate` remains
+> available when `enabled: false`.
 
 ## Modes
 
 | Mode | Effect |
 |---|---|
-| `fix` *(default)* | Applies the minimal diff to the working tree via `Edit`/`Write` (cwd-confined). The in-scan Step-10 path always uses this. |
+| `fix` *(default)* | Applies the minimal diff to the working tree via `Edit`/`Write` (cwd-confined); on the DeepAgents route the edit is applied by the `fixer` sub-agent (below). The in-scan Step-10 path always uses this. |
 | `report-only` | Proposes the fix and writes the DTO; the agent is instructed not to edit files. DeepAgents additionally withholds filesystem writes at the tool-permission layer; legacy routes retain their existing prompt-enforced behavior. |
 
 > ⚠️ **Fix mode needs a write-capable backend (`via: cli`, `via: sdk`, or
@@ -74,10 +85,20 @@ not be accepted by `git apply`.
 The tool set is `Read / Glob / Grep / Edit / Write` — **Bash is intentionally
 omitted** (a prompt-injected agent with a host shell would be RCE on the
 scanner). How that exclusion is enforced depends on the route: on `via: deepagents`
-the permission gate is enforced at the tool layer; on `via: sdk` the Agent SDK
-permission gate denies Bash even if it is re-added to `allowed_tools`; the
+the permission gate is enforced at the tool layer; on `via: sdk` a re-added Bash
+is refused outright — the route errors before the session starts, and the Claude
+Agent SDK sandbox it delegates fix mode to denies Bash in any case; the
 `via: cli` route has no such gate — Bash is contained only by its absence from
 `allowed_tools`, so re-adding it *would* grant a host shell. Don't.
+
+On the DeepAgents route, fix mode always runs as an **orchestrator plus a
+`fixer` sub-agent** — there is no single-agent fix configuration on that route.
+The orchestrator has only read tools, and their results **are** redacted (best
+effort); it plans the fix and dispatches the edit to the `fixer`, whose reads
+are **not** redacted, because an agent permitted to write cannot mask what it
+reads — `edit_file` needs the byte-exact text from that same read to apply the
+patch. Treat fix-mode prompts as carrying unmasked repository content; see
+[security.md](security.md#execution-boundary).
 
 The default profile routes remediation and validation through DeepAgents per
 model: set `via: deepagents` plus `provider: anthropic` or `provider: openai`
@@ -122,7 +143,7 @@ vvaharness remediate --repo /path/to/target --top 10 -i --mode report-only
 
 | Key | Default | Effect |
 |---|---|---|
-| `enabled` | `true` in default/sdk/full; `false` in taint | Run the Remediation Agent (also as Step 10 of a scan). `--remediate` forces on. |
+| `enabled` | `false` in default/taint; `true` in sdk/full | Run the Remediation Agent as in-scan Step 10. `--remediate` forces on; neither enables S11. Does not gate standalone `remediate`. |
 | `top_n_findings` | `5` in default/sdk/taint; `20` in full | Cap by CVSS; `--top` overrides; `all`/`*`/`null` = every finding. |
 | `max_budget_usd` | `10.0` | Per-finding cap passed to the backend. Compatible Claude CLI and Claude Agent SDK routes enforce it; raw SDK/OpenAI and DeepAgents routes ignore it. Token accounting does not enforce this value. |
 | `max_turns` | `40` | Per-finding loop cap: forwarded to compatible Claude CLI builds and Claude Agent SDK, enforced by raw SDK/OpenAI loops, and mapped to a DeepAgents recursion limit. |
@@ -137,7 +158,10 @@ When `enforce_policy` is on, every fix decision passes through the policy gate
 forbidden-path globs, and a diff post-gate that reverts edits to forbidden
 paths. The bundled policy blocks autonomous edits to version-control metadata,
 repository hooks, and CI/build automation; findings in those paths are routed
-to human review.
+to human review. The gate fails closed: a policy file that is missing or fails
+to load/parse denies every patch, and each finding gets guidance only. (A
+configured `policy_file` path that does not exist falls back to the bundled
+file instead — see the table above.)
 
 An emergency **kill-switch** is checked on *every* gate decision and forces
 GUIDANCE_ONLY (no edits):

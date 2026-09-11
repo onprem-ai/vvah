@@ -1371,12 +1371,14 @@ def test_resolve_cert_chain_keeps_an_empty_member_in_position(tmp_path):
 
 
 
-# ── nested model roles: `validate` ────────────────────────────────────────────
+# ── nested model roles: `validate` and `exploit_verification` ─────────────────
 #
-# `validate` is a MAP of sub-roles rather than a single node, so `_iter_model_roles`
-# descends one level. It runs its whole panel on the orchestrator's backend, so only that
+# Both are MAPS of sub-roles rather than a single node, so `_iter_model_roles` descends
+# one level. `validate` runs its whole panel on the orchestrator's backend, so only that
 # is checked and it must keep reporting under the name "validate" — callers classify by
 # it (`llm.POST_SCAN_ROLES` / `_post_scan_only` downgrade a post-scan gap to a WARN).
+# Exploit verification genuinely mixes backends per purpose, so each sub-role is yielded
+# and credential-checked on its own.
 
 def _cfg_models(**roles):
     return SimpleNamespace(models=SimpleNamespace(**roles))
@@ -1391,26 +1393,70 @@ def test_validate_still_reports_under_its_own_role_name():
     assert pf._post_scan_only([r for r, _ in rows]) is True  # so the WARN path still applies
 
 
-def test_a_flat_role_yields_nothing_extra():
+def test_every_configured_ev_purpose_is_enumerated_separately():
+    nodes = {p: SimpleNamespace(id=p, via="sdk")
+             for p in ("attacker", "judge", "classify", "mapper")}
+    cfg = _cfg_models(exploit_verification=SimpleNamespace(**nodes))
+    rows = dict(_iter_model_roles(cfg))
+    assert set(rows) == {f"exploit_verification.{p}" for p in nodes}
+    assert rows["exploit_verification.judge"] is nodes["judge"]
+
+
+def test_an_absent_ev_purpose_demands_no_credential():
+    """An undeclared sub-role must not be reported. EV's optional purposes (`attacker`,
+    `mapper`) are meant to be droppable — a profile that omits one is choosing to run
+    without that capability, not asking for a credential to be demanded on its behalf."""
+    cfg = _cfg_models(exploit_verification=SimpleNamespace(
+        judge=SimpleNamespace(id="j", via="cli")))          # no attacker
+    rows = dict(_iter_model_roles(cfg))
+    assert set(rows) == {"exploit_verification.judge"}
+    assert not any("attacker" in r for r in rows)
+
+
+def test_no_ev_block_yields_nothing_extra():
     assert list(_iter_model_roles(_cfg_models(deepdive="m"))) == [("deepdive", "m")]
 
 
-def test_check_backends_reports_every_active_backend(monkeypatch, capsys):
-    """Two roles on two backends means both are in scope and both are reported."""
+def _two_backend_roles(monkeypatch):
+    """A cli detection role plus an EV role on a second backend."""
     monkeypatch.setattr(orchestrator.preflight, "_iter_model_roles",
                         lambda cfg: [("deepdive", "cli-node"),
-                                     ("chain", "openai-node")])
+                                     ("exploit_verification.judge", "openai-node")])
     monkeypatch.setattr(orchestrator.preflight, "resolve_model",
                         lambda m: ResolvedModel("test-model",
                                                 "cli" if m == "cli-node" else "openai", {}))
     monkeypatch.setattr(orchestrator.shutil, "which", lambda name: "/usr/bin/claude")
     monkeypatch.setattr(orchestrator.preflight, "probe_backends",
                         lambda *_a, **_kw: True)
-    monkeypatch.setenv("OPENAI_API_KEY", "k")
+    monkeypatch.setenv("OPENAI_API_KEY", "k")     # satisfied, so only the scope differs
+
+
+def test_check_backends_drops_the_backend_of_a_skipped_role(monkeypatch, capsys):
+    """`skip_roles` takes a role out of scope entirely, so its backend is not required.
+
+    Without it, an EV role on a backend the rest of the pipeline does not use would
+    demand that credential from every scan — EV roles are detection-era, so a gap on one
+    is fatal rather than a skip-this-stage WARN (unlike remediate/validate).
+    """
+    _two_backend_roles(monkeypatch)
 
     pf.check_backends(cfg=SimpleNamespace())
     assert "active backends: cli, openai" in capsys.readouterr().err
 
+    pf.check_backends(cfg=SimpleNamespace(), skip_roles=["exploit_verification.judge"])
+    err = capsys.readouterr().err
+    assert "active backends: cli" in err and "openai" not in err
+
+
+def test_ev_model_roles_matches_what_iter_reports():
+    """The skip list is derived from the same map `_iter_model_roles` descends, so the
+    two cannot drift apart and silently stop skipping."""
+    from vvaharness.orchestrator.config_paths import EV_MODEL_ROLES
+    nodes = {p: SimpleNamespace(id=p, via="sdk")
+             for p in ("attacker", "judge", "classify", "mapper")}
+    cfg = SimpleNamespace(models=SimpleNamespace(
+        exploit_verification=SimpleNamespace(**nodes)))
+    assert {r for r, _ in _iter_model_roles(cfg)} == set(EV_MODEL_ROLES)
 
 def test_api_backend_auth_diagnostics_are_presence_only(monkeypatch, capsys):
     monkeypatch.setattr(orchestrator.preflight, "_iter_model_roles",

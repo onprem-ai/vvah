@@ -27,8 +27,8 @@ stage plus S1–S11: 9 detection stages, S10 remediation, S11 validation ·
 decomposes it, deep-dives, verifies, dedups, chains exploits, and emits enriched
 **Markdown + SARIF 2.1.0**. A `remediate` command applies fixes by default
 (`report-only` mode proposes instead) and an agentic `validate` command grades
-them — both also run **in-scan by default** in the default/sdk/full profiles
-(`taint.yaml` ships them disabled).
+them — both also run **in-scan by default** in the sdk/full profiles;
+default/taint ship both stages disabled. Standalone commands remain available.
 
 > Shipped profiles live in **`vvaharness/config/profiles/`**
 > (`default.yaml`, `sdk.yaml`, `full.yaml`, `taint.yaml`). Every config key is
@@ -64,10 +64,10 @@ A run is defined by combining choices on two axes:
    one-shot, the agentic `preprocess` and `verify` roles as a read-only loop,
    and S10/S11 as the agent graph; legacy `via: openai` validation is
    normalized to DeepAgents/OpenAI.
-2. **Per-stage tuning** (`step1:`…`step4:`, `step5_prefilter:`,
-   `step6_verify:`, `step7_dedup:`, `step8:`, `step_remediate:`,
-   `step_validate:`, `inject:`, `batch:`, `output:`) — cost / depth / precision knobs, plus CLI flags at
-   runtime.
+2. **Per-stage tuning** (`step0:`, `step1:`…`step4:`, `step5_prefilter:`,
+   `step6_verify:`, `step6_exploit_verification:`, `step7_dedup:`, `step8:`,
+   `step_remediate:`, `step_validate:`, `inject:`, `batch:`, `output:`) — cost /
+   depth / precision knobs, plus CLI flags at runtime.
 
 ---
 
@@ -76,7 +76,7 @@ A run is defined by combining choices on two axes:
 | Step | Role | Backend? | Output |
 |---|---|---|---|
 | s0 static seed | — in rules mode; `graph_annotate` in LLM mode | local AST; `default.yaml` and `full.yaml` run LLM mode (model-annotated seed, spends tokens), `taint.yaml` runs rules mode (external rule YAML) | source/sink callgraph seed; in taint's rules mode the shipped blank rule paths yield an empty seed |
-| auto-step1 | `autoexclude` | yes | AI-derived Step-1 exclusion overlay (`--auto-step1`) |
+| auto-step1 | `autoexclude` | yes | AI-derived Step-1 exclusion overlay — enabled by `step1.auto_exclude` (`true` in all four shipped profiles, so it runs on every default scan) or forced with `--auto-step1` |
 | s1 preprocess | `preprocess` | yes (agentic) | repo survey + call graph → `ContextPackage` |
 | s2 threatmodel | `threatmodel` | yes | assets, trust boundaries, ranked threats |
 | s3 decompose | `decompose` | yes | risk / taint / catch-all / specialist / threat-fallback chunks → `TaskManifest` |
@@ -112,19 +112,20 @@ report-only remediation accept also works for validation.
 
 These same two stages also run automatically at the **end of a `scan`** —
 Step 10 (remediate) then Step 11 (validate) — when `step_remediate.enabled` /
-`step_validate.enabled` are set. All shipped profiles default both to `true`
-except `taint.yaml`, which ships them disabled (`step_remediate.enabled: false`,
-`step_validate.enabled: false`). Run the standalone command to re-validate (or
-validate findings remediated out of band) on its own.
+`step_validate.enabled` are true. The `sdk` and `full` profiles enable both;
+`default` and `taint` ship both disabled (`step_remediate.enabled: false`,
+`step_validate.enabled: false`). `--remediate` can enable S10, but not S11;
+scan has no `--validate` flag. Run standalone `validate` to grade existing
+remediation DTOs without enabling in-scan S11.
 
-> ⚠️ **The shipped `default` profile runs past s9, and Step 10 can edit your
-> target's source.** Because `step_remediate.enabled` and
-> `step_validate.enabled` are both true, a plain `vvaharness scan` continues into
-> **s10 remediate** — which, in fix mode with findings and credentials present,
-> **writes to files in the scanned repository** and creates
-> `<repo>/security-remediation/` — and then **s11 validate**. That is an S0
-> pre-stage plus S1–S11. Pass **`--stop-after s9`** for detection only, or set
-> those two flags false in your own profile.
+> ⚠️ **The shipped `default` profile skips S10/S11; enabled remediation can
+> still edit your target's source.** A plain scan using the unchanged default
+> profile runs detection through S9 without automatic fixes or fix validation.
+> If S10 is enabled by `--remediate` or the effective config (as in `sdk`/`full`),
+> it runs in fix mode and can write source changes and
+> `<repo>/security-remediation/` artifacts when findings, credentials, and a
+> successful session are present. S11 runs only when separately enabled in
+> config. Pass **`--stop-after s9`** to explicitly skip both with any profile.
 
 ---
 
@@ -153,7 +154,7 @@ defaults to `via: cli`.
 
 | Rule | Why |
 |---|---|
-| **Bash** is available only in agentic stages (`preprocess`, `verify`, and opt-in agentic S2) when that role is `via: cli`. | Only the CLI backend exposes Bash; re-add `- Bash` to `allowed_tools` when you switch. The opt-in agentic S2 (`step2.agentic`, off by default) validates its allowlist against `{Read, Glob, Grep}` and rejects `Bash`/`Edit` on `via: sdk` / `via: openai` / `via: deepagents`; on `via: cli` the allowlist is honoured verbatim, so Bash can be granted to agentic S2 the same way as to `preprocess` / `verify`. The rejection matters because on `via: sdk` an unsupported or mutating tool would otherwise delegate to the Agent SDK backend, which could modify the scanned repository. |
+| **Bash** is available only in agentic stages (`preprocess`, `verify`, and opt-in agentic S2) when that role is `via: cli`. | Only the CLI backend exposes Bash; re-add `- Bash` to `allowed_tools` when you switch. The opt-in agentic S2 (`step2.agentic`, off by default) validates its allowlist against `{Read, Glob, Grep}` and refuses `Bash`/`Edit` on `via: sdk` / `via: openai` / `via: deepagents` before any model call; on `via: cli` the allowlist is honoured verbatim, so Bash can be granted to agentic S2 the same way as to `preprocess` / `verify`. That guard matters because on `via: sdk` an unsupported or mutating tool would otherwise delegate to the Agent SDK backend, which could modify the scanned repository. |
 | **s4 repeated-run voting** (`step4.runs > 1`) is supported on `via: sdk`, `via: openai`, and `via: deepagents` — the backend the shipped `full.yaml` votes on (`runs: 3`, `vote_threshold: 2`). | Runs auto-collapse to one on `via: cli` only. A `via: sdk` model that rejects `temperature`, an OpenAI endpoint that drops it, or `via: deepagents` (which never sends it) still executes every configured run: the provider samples at its own non-zero default, so the runs diverge and the vote means something — you just cannot tune how much. The s5 prefilter is the main FP defence when voting is off. |
 | **mTLS** (`client_cert`) is exposed by the direct Anthropic SDK detection transport and by every `via: deepagents` role — including the default S10/S11. | A `via: deepagents` **detection** role reads `verify_ssl`, `ca_cert`, and `client_cert` from the `sdk:` (Anthropic) or `openai:` (OpenAI-compatible) block matching its resolved vendor — never the `cli:` block — while S10/S11 read `SSL_CERT_FILE` / `VVAHARNESS_TLS_CLIENT_CERT` from the process environment instead. Direct CLI/OpenAI and the Claude Agent SDK S10/S11 paths still do not consume a client cert (`via: cli` cannot: Node exposes no env path for one). |
 | **`cli` ignores** `temperature`; budget, effort, and turn flags are capability-gated. | `--max-budget-usd`, `--effort`, and `--max-turns` are each forwarded only when the installed binary advertises that flag. The subprocess timeout remains the fallback bound. |
@@ -222,7 +223,11 @@ models:
 
 As shipped, `full.yaml` routes every model role `via: deepagents` with the
 Anthropic provider, enables S0 LLM annotation, and is the only shipped profile
-with S4 voting on (`runs: 3`, `vote_threshold: 2`). It also carries commented
+with S4 voting on (`runs: 3`, `vote_threshold: 2`). All four exploit-verification
+roles ship `via: deepagents` in `default.yaml`, `full.yaml` and `taint.yaml`, and
+`via: sdk` in `sdk.yaml`. No shipped profile routes an EV role `via: cli`. One
+Anthropic credential covers an EV-armed `default` or `taint` run; `full.yaml`
+additionally needs `OPENAI_API_KEY`, for its `judge` alone. It also carries commented
 `via: cli`, `via: sdk`, and `via: openai` alternatives beside the roles that
 accept them. Uncommenting those alternatives changes the credential set: CLI
 roles need Claude CLI auth, SDK roles need Anthropic SDK/standard Anthropic
@@ -292,12 +297,13 @@ makes the config refuse to load, whether the variable is set or not. See
 | Command | Purpose |
 |---|---|
 | `vvaharness setup` | Guided readiness check (Python/git, AI agents, keys, gateway, config); read-only unless `--write-env`, optional `--install-agents`. (Alias: `init`.) |
-| `vvaharness scan …` | Run the full pipeline against one repo or a batch. |
-| `vvaharness remediate --repo <path>` | Walk a prior scan's findings and, in the default `fix` mode, apply a minimal fix per finding; `--mode report-only` proposes without editing (Remediation Agent, s10). On by default in default/sdk/full. |
-| `vvaharness validate --repo <path>` | Run S11: deterministically discover validatable remediation DTOs, then run the read-only agentic panel on the configured Harness backend. On by default in default/sdk/full. (Alias: `s11`.) |
-| `vvaharness doctor [--config <file>]` | Report readiness and live-probe detection transports; it does not exercise the actual S10/S11 Agent-SDK Harness launcher. |
+| `vvaharness scan …` | Run the configured pipeline against one repo or a batch; the packaged default skips S10/S11. `scan` is the implicit default — arguments with no leading subcommand are run as a scan. |
+| `vvaharness remediate --repo <path>` | Walk a prior scan's findings and, in the default `fix` mode, apply a minimal fix per finding; `--mode report-only` proposes without editing (Remediation Agent, s10). `-i`/`--interactive` picks findings from a menu; `-v`/`--verbose` prints the prompt + raw response per finding. Standalone use is independent of the in-scan toggle (off in default/taint; on in sdk/full). |
+| `vvaharness validate --repo <path>` | Run S11: deterministically discover validatable remediation DTOs, then run the read-only agentic panel on the configured Harness backend. Standalone use is independent of the in-scan toggle (off in default/taint; on in sdk/full). (Alias: `s11`.) |
+| `vvaharness ev-replay --repo <path>` | Re-send a prior exploit-verified scan's confirming payloads against a redeployed target and report each finding as `REMEDIATED` / `STILL VULNERABLE` / `NOT PROVEN FIXED`. Accepts `--config`; needs `EV_TARGET_URL` + the same `EV_*` env a scan uses. See [exploit-verification.md](exploit-verification.md). |
+| `vvaharness doctor [--config <file>]` | Report readiness and live-probe detection transports; it does not exercise the actual S10/S11 Agent-SDK Harness launcher. `--cache-probe` adds an opt-in prompt-cache diagnostic. |
 | `vvaharness estimate --repo <path>` | Print a rough scope/cost preview. Spends nothing. |
-| `vvaharness gc […]` | Prune old checkpoint runs (`--keep-runs` / `--max-age-days` / `--dry-run`). |
+| `vvaharness gc […]` | Prune old checkpoint runs (`--keep-runs` / `--max-age-days` / `--dry-run`), or fully evict one run with `--run <path>`. |
 
 | Flag | Effect |
 |---|---|
@@ -307,8 +313,9 @@ makes the config refuse to load, whether the variable is set or not. See
 | `--application-id <id>` | Drives CMDB AppProfile lookup, VulContextSeverity scoring, SARIF `applicationId`. |
 | `--group-by-app` | Batch: clone every repo sharing an AppId under one dir → one report per application. |
 | `--resume` | Reuse on-disk checkpoints instead of re-running completed stages. |
-| `--stop-after <step>` | `scan`: stop after `clone`/`s0`/`s1`…`s11`; `s0` stops after the static seed/callgraph stage. |
-| `--auto-step1` / `--no-auto-step1` | Force AI auto-exclude on (survey each target to derive its Step-1 overlay) / hard-disable it for this run, overriding the profile's `step1.auto_exclude`. Mutually exclusive. |
+| `--stop-after <step>` | `scan`: stop after `clone`/`ev`/`s0`/`s1`…`s11`; `s0` stops after the static seed/callgraph stage; `ev` parses the collection named by `EV_API_COLLECTION` and probes target reachability, then stops **before S0** — no call graph and no model spend. |
+| `--s6-progress-file` | Write `<state dir>/s6_progress/<run_id>/s6_progress.json` as the static S6 verifier works through the findings (same as `step6_verify.progress_file`). With exploit verification armed the file lands at `s6_progress/current/` instead of the `<run_id>` path, `total`/`remaining` cover only the statically verified findings rather than S6's whole set, and concurrent scans of different repositories collide on that shared `current/` path. |
+| `--auto-step1` / `--no-auto-step1` | Force AI auto-exclude on (survey each target to derive its Step-1 overlay) / hard-disable it for this run, overriding the profile's `step1.auto_exclude` (which ships `true` in all four profiles, so auto-exclude already runs on every default scan). Mutually exclusive. |
 | `--workspace <dir>` | Batch: directory to clone remote repos into (default `./batch-workspace`). |
 | `--remediate` / `--top <N\|all\|*>` | Run the Remediation Agent (s10) after the scan; `--top` caps it to the N highest-CVSS findings. |
 | `--step1-config <file>` | Apply an explicit Step-1 overlay (exclude dirs/exts/globs, `max_file_kb`, `config_dedup`). |
@@ -410,6 +417,7 @@ These are cross-cutting capabilities; backend-specific constraints are noted:
 - **Taint analysis** — entry→sink data-flow chunks walked across the call graph, ranked above plain risk chunks. Detail below.
 - **Coverage backstop (best-effort)** — files that are neither source nor IaC nor of a recognised language are added back into a catch-all chunk rather than being pruned. The backstop deliberately skips file classes judged unable to carry an exploitable finding — docs/examples/samples/fixtures/mocks and snapshot directories, readme/license/changelog/notice-class files, lockfiles, and extensions such as markdown, images, fonts, CSS, spreadsheets and CSV, logs, test snapshots, generated `.d.ts` declarations, translation catalogs, minified bundles and source maps (the full skip list is defined in the S3 decompose stage and is not configurable) — and `catchall_mode: reachable_only` prunes further, so files in those classes can reach zero reviewers. When it does add files back, the report's *Pipeline Diagnostics* line `Files added back by the coverage backstop` carries the count; audit overall coverage with the excluded-paths report section and `output.emit_unreachable_appendix` (see [security.md → Verify scan coverage](security.md#hardening-for-less-trusted-or-sensitive-targets)).
 - **Prompt caching** — scan-invariant context is hoisted into a shared prefix and marked cacheable on routes known to accept markers, with `vvaharness doctor --cache-probe` to check what a route does with them. Marker gating, per-model minimums, `cache_route`, and the probe's limits are in [configuration.md](configuration.md#prompt-caching-cache_markers--cache_route--cache_min_block_tokens).
+- **Exploit verification (S6, Beta — API only)** — opt-in live confirmation of API findings against a target the operator is already running, addressed in code to a loopback host. Off unless `EV_API_COLLECTION` names a Postman v2 / OpenAPI 3.0 / Swagger 2.0 collection; when armed, S6 routes live-verifiable findings to the verification agent and everything else to the static verifier, so it is purely additive and positive-only. Tuned under `step6_exploit_verification:`; see [exploit-verification.md](exploit-verification.md) and the limitation in §11.
 - **Majority-vote FP filter** — run a chunk N× at T>0; a finding must appear in ≥ threshold runs to survive (`sdk`/`openai` + `temperature`).
 - **Adversarial verification** — one verifier per finding renders TRUE / FALSE_POSITIVE with its own evidence and a CVSS 3.1 score.
 - **CVSS + CMDB scoring** — CVSS 3.1 base on every finding, plus optional VulContextSeverity + OffensivePriority from a CMDB export.
@@ -466,7 +474,9 @@ lists, with the detail behind each one.
   vvaharness does not compile, build, or run the repository under scan, so no
   finding is confirmed by executing code. The only agent tool that could run
   commands is `Bash`, which no shipped profile grants — adding `- Bash` to a
-  `via: cli` role's `allowed_tools` is an explicit operator choice.
+  `via: cli` role's `allowed_tools` is an explicit operator choice. Exploit
+  verification generates traffic, but against a target the operator is already
+  running, and it never builds the repository.
 - **No published accuracy numbers yet.** Precision/recall figures are not yet
   published, so calibrate against your own codebase.
 - **Coverage is bounded, not complete.** A completed run does not mean the whole
@@ -496,11 +506,11 @@ lists, with the detail behind each one.
 
 ### How it touches your code
 
-- **Modifies the target by default.** The `default`, `full` and `sdk` profiles
-  enable Step 10 remediation and Step 11 validation, so a plain `scan` can write
-  fixes into the scanned repository (see the s10 note in
-  [§2](#2-pipeline-stages)). `taint.yaml` ships with both disabled;
-  `--stop-after s9` also stops before them.
+- **Enabled remediation modifies the target.** The `default` and `taint`
+  profiles disable S10/S11; `full` and `sdk` still enable them. S10 enabled by
+  config or `--remediate` can write fixes into the scanned repository (see the
+  s10 note in [§2](#2-pipeline-stages)). `--stop-after s9` explicitly skips both
+  stages with any profile.
 - **Review remediation fixes before you rely on them.** The remediation agent
   proposes — and in fix mode applies — code changes, but vvaharness does **not**
   compile, build, or run tests against the patched tree: Step 11 grades fixes
@@ -512,14 +522,31 @@ lists, with the detail behind each one.
   expose host credentials, files, or other risk. If you must scan a less-trusted
   or sensitive target, apply the compensating controls in
   [`security.md` → Hardening for less-trusted or sensitive targets](security.md#hardening-for-less-trusted-or-sensitive-targets).
+- **Exploit verification (S6) is Beta, and API only.** When armed it sends real
+  HTTP requests to a running target, addressed in code to a loopback host, which
+  fixes where it sends but not what is listening there, so confirming the target
+  is yours to do. Exploit verification is **not read-only**. `POST` is always
+  permitted and all four shipped profiles set `allow_state_changing_methods: true`
+  (the registered default is `false`), so an armed run can create records, trigger
+  jobs and modify existing resources on the target. `DELETE` additionally requires
+  `safe_mode: false`, which no shipped profile sets. Arming EV is itself live
+  traffic: the reachability pass calls every distinct path in the collection
+  before any finding is selected. Point it only at a disposable local instance you
+  are authorised to attack. "API only" means it works from a Postman v2 /
+  OpenAPI 3.0 / Swagger 2.0 collection you supply and skips any finding with no
+  endpoint in that collection, so active coverage is bounded by the collection. It
+  is positive-only: a non-confirmation is *not proven*, not *safe*. See
+  [exploit-verification.md](exploit-verification.md) for the full scope, the
+  classes it never live-tests, and what is left to manual review.
 
 ### Route and stage behaviour
 
 - **`via: deepagents` is valid on every model role** — `models.remediate`,
-  `models.validate`, the agentic detection roles (`preprocess`, `verify`), and
-  the single-shot detection roles (`autoexclude`, `graph_annotate`,
-  `threatmodel`, `decompose`, `deepdive`, `dedup`, `chain`). See
-  [models.md](models.md) for the full role/backend matrix.
+  `models.validate`, the agentic detection roles (`preprocess`, `verify`), the
+  single-shot detection roles (`autoexclude`, `graph_annotate`, `threatmodel`,
+  `decompose`, `deepdive`, `dedup`, `chain`), and the exploit-verification roles
+  (`classify`, `mapper`, `attacker`, `judge`). See [models.md](models.md) for the
+  full role/backend matrix.
 - **Validation accepts `via: openai`; remediation fix mode does not.** Validation
   routes a legacy `via: openai` role onto
   `via: deepagents` with the OpenAI provider, so it runs rather than aborting.

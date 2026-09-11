@@ -22,15 +22,18 @@ Module map and data flow for the `vvaharness` package.
 
 ```
 vvaharness/
-  cli.py              — console entry point: setup / doctor / estimate / gc /
-                        scan / remediate / validate;
+  cli.py              — console entry point: setup / init / doctor / estimate /
+                        gc / scan / remediate / validate / ev-replay;
                         loads .env, checks the Python floor, resolves --config
   orchestrator/       — pipeline driver package:
                         entry.py (argparse + main), scan.py (single-repo driver),
                         batch.py (clone + group-by-app), preflight.py (backend
                         configure/probe), checkpoints.py, store.py (SQLite
                         state store), cleanup.py, cmdb.py,
-                        enrich_findings.py, config_paths.py
+                        enrich_findings.py, config_paths.py,
+                        findings_json.py (findings.json emitter), and the
+                        case-ID subsystem (artifacts.py, case_ids.py,
+                        case_rollup.py, sarif_ids.py)
   agentdoc.py         — AGENTS.md / CLAUDE.md / .github/copilot-instructions.md /
                         GEMINI.md / Claude skill text for `setup --install-agents`
   manifest.py         — run-level run_manifest_*.json (version, per-role model
@@ -43,7 +46,7 @@ vvaharness/
                         detection on claude-opus-4-7, preprocess on claude-sonnet-4-6,
                         remediate on claude-opus-4-8, validate on claude-opus-5
                         with claude-opus-4-8 personas),
-                        sdk.yaml (all roles spelled via:sdk, s4 voting off), full.yaml (multi-backend example template — ships all roles via:deepagents/anthropic like default.yaml; s4 voting on), taint.yaml (taint-first)
+                        sdk.yaml (all roles spelled via:sdk, s4 voting off), full.yaml (multi-backend example template — ships all roles via:deepagents, on Anthropic except its exploit-verification judge on provider:openai, the cross-vendor example; s4 voting on), taint.yaml (taint-first)
   pipeline/stages/    — the scan analysis stages:
                         s0_seed (static callgraph seed), s1_preprocess, s1_autoexclude, s2_threatmodel, s3_decompose,
                         s4_deepdive, s5_prefilter, s6_verify, s7_dedup, s8_chain,
@@ -75,6 +78,25 @@ vvaharness/
                         spans 2+ repos — scoring each DTO against weighted
                         fix-quality gates. Agents are read-only; host code
                         persists temporary artifacts and the DTO result
+  exploit_verification/ — Step 6 exploit verification (EV, Beta; API-only, and
+                        idle unless EV_API_COLLECTION names a collection). An
+                        additive live-verify pass wired in through thin hooks
+                        like S10/S11: gate.py (offline collection preflight),
+                        probe.py (online reachability probe that runs before S0 — ahead of auto-exclude and any model spend), and
+                        verify/router.py at the S6 call site, which routes
+                        live-verifiable findings to the EV agent and the rest to
+                        s6_verify. settings.py/options.py (the
+                        step6_exploit_verification: block + EV_* env), auth,
+                        safety.py (loopback-only target guard and the disclosure
+                        redactor, both in code with no override),
+                        collection/ (Postman / OpenAPI-Swagger parsers),
+                        classify/ (finding → verify-category), mapping/
+                        (finding → endpoint), payloads/ (per-subtype templates +
+                        builder), executor/ (safety-gated HTTP send and the
+                        http_request tool, plus oob.py, concurrency.py,
+                        ratelimit.py), verify/ (agent, oracle, judge),
+                        replay/ (the `ev-replay` command: re-send confirmed
+                        exchanges at a redeployed target)
   (operator input)    — ./inputs/validator_hints.yaml (per-CWE bypass cheatsheets
                         injected into the validation session launch prompt)
   backends/           — model transports, one directory per family:
@@ -101,6 +123,7 @@ vvaharness/
                                         deny-by-default (no-Bash) permission sandbox
                         tools.py      — sandboxed Read/Glob/Grep tool-loop for sdk/openai
                         tls.py        — string→bool coercion for `verify_ssl`
+                        cache.py      — prompt-cache marker/route helpers
                         models.py     — the family's contract and shared tunables
     harness/           — the agentic S10/S11 family: a Harness ABC with async
                         typed-message streams. Claude Agent SDK for `via: cli`/
@@ -113,11 +136,22 @@ vvaharness/
                         tools — and the read-only streaming graph for the
                         agentic ones
   report/             — enrich.py (CVSS env scoring, CMDB, Markdown→SARIF),
-                        cvss.py, cwe.py, redact.py (secret/PII redaction at write time)
+                        cvss.py, cwe.py, redact.py (secret/PII redaction at write
+                        time), rows.py (per-FindingCase render helpers)
+  rules/              — S4 CWE knowledge base: bundles `generic.kb.yaml` (the
+                        knowledge-base overlay S4 merges), families.py,
+                        build_kb.py, generic_pack.py. Distinct from S0 source/sink
+                        specs — the "no pack is bundled" note under Stages applies
+                        only to those S0 specs, not to this KB
   injectors/          — cve_feed.py, design_controls.py (optional context loaders)
   util/               — environment (setup/doctor checks), tokens, metrics, errlog,
-                        prompts, json_extract, status (progress spinner)
-  lang/               — language hints (EXT_TO_LANG, LANG_HINTS, SPECIALIST_HINTS)
+                        prompts, json_extract, status (progress spinner),
+                        pricing (price-table loader), stage_telemetry,
+                        response_quality, counters, logs, scan_progress, warn_once
+  lang/               — language hints (hints.py: EXT_TO_LANG, LANG_HINTS,
+                        SPECIALIST_HINTS) plus ts_graph.py (TypeScript/JavaScript
+                        call-graph helper)
+  api.py              — programmatic entry point (in-process scan API)
 
 inputs/               — context inputs: *.example.* samples plus operator-editable
                        validator_hints.yaml / remediation_policy.yaml / remediation_playbook.yaml
@@ -167,14 +201,39 @@ scripts/              — developer helper scripts (not part of the installed pa
    s2 threatmodel ── assets, trust boundaries, threats ─► ThreatModel
    s3 decompose   ── risk/taint/catch-all/specialist/threat-fallback chunks ► TaskManifest
    s4 deepdive    ── per-chunk findings (×N + vote) ───► Finding[]
-   s5 prefilter   ── deterministic confidence/evidence gates
+   s5 prefilter   ── deterministic confidence/evidence gates; optional S5-b
+                     semantic pre-dedup (reuses the `dedup` model) before S6
    s6 verify      ── adversarial TRUE/FALSE_POSITIVE + CVSS per finding
+                     • when exploit verification is armed (EV_API_COLLECTION
+                       set and the collection probed before S0), S6 routes
+                       live-verifiable findings through
+                       exploit_verification/verify/router.py first and the rest
+                       to the static verifier — additive and positive-only
    s7 dedup       ── deterministic + semantic dedup ───► canonical Finding[]
    s8 chain       ── exploit-chain analysis + re-rank ─► FinalReport
    s9 SARIF       ── parse the Markdown report ────────► *_report.sarif
                               │
             <target>/security-scan/<module>_<ts>_report.{md,sarif}
+              + <target>/security-scan/findings.json (the typed FinalReport)
               + <module>_<ts>_errors.jsonl only when an error was logged
+                              │
+   ingest upload  ── optional outbound network push, AFTER S9 ─► remote ingest hub
+                     Gated on `output.ingest_url` **and** `output.ingest_token`
+                     (env `VVAHARNESS_INGEST_URL` / `VVAHARNESS_INGEST_TOKEN`);
+                     with either unset the upload is skipped. When configured,
+                     `scan.py:_upload_to_ingest` POSTs the S9 Markdown report
+                     and SARIF to the endpoint with the bearer token,
+                     TLS-verified per `output.ingest_verify` — which `default.yaml`
+                     ships as `false` while the other three profiles ship `true`,
+                     so on the default profile the token travels to an unverified
+                     endpoint unless you set it. A successful
+                     upload is checkpointed so `--resume` does not re-send it.
+                     Beyond the configured model endpoints, this is the only path
+                     that sends scan output off the machine. It is not the only
+                     outbound network activity: batch mode clones each repo from
+                     `batch.git_base_url` using a token-bearing URL, and exploit
+                     verification sends live requests to a loopback target.
+                     See [security.md](security.md).
 ```
 
 The standalone `vvaharness validate` command runs separately, over the
@@ -223,7 +282,9 @@ through the dispatch seam in `backends/llm/deepagents.py`:
 The `deepagents` row is valid on the roles in `DEEPAGENTS_ROLES` in the
 registry: `remediate`, `validate`,
 `preprocess`, `autoexclude`, `threatmodel`, `decompose`, `deepdive`,
-`verify`, `dedup`, `chain`, and `graph_annotate`. The gate
+`verify`, `dedup`, `chain`, `graph_annotate`,
+`exploit_verification.classify`, `exploit_verification.mapper`,
+`exploit_verification.judge`, and `exploit_verification.attacker`. The gate
 rejects any role not on this list at preflight (see
 [models.md](models.md) for the role/backend matrix).
 
@@ -279,9 +340,11 @@ guarantee is "unreachable" (un-advertised *and* refused at the executor), not
 "absent". Agentic detection roles run the streaming
 graph read-only, with the read-redaction middleware on. See
 [deepagents.md](deepagents.md) for the full account. On every shape,
-deepagents attaches an Anthropic prompt-caching middleware unconditionally,
-so the system prompt and tool definitions are cached across repeated
-same-stage calls (writes bill at 1.25×, reads at 0.1×).
+deepagents attaches a block-marker prompt-caching middleware
+(`BlockMarkerPromptCaching(enabled=cache_markers)`), so the system prompt and
+tool definitions are cached across repeated same-stage calls (writes bill at
+1.25×, reads at 0.1×) — unless the `sdk:` block's `cache_markers` kill switch
+is set to `off`, which disables the markers on this route.
 
 See [models.md](models.md) for the complete role/backend matrix.
 

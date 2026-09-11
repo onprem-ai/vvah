@@ -18,7 +18,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vvaharness"
-version = "1.3.0"
+version = "1.4.0"
 description = "Visa's open-source harness for autonomous vulnerability discovery and validation, using large language models"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -68,6 +68,7 @@ include = ["vvaharness*"]
 vvaharness = [
     "py.typed",
     "config/profiles/*.yaml",
+    "exploit_verification/payloads/templates/*.yaml",
     # Explicit allowlist — do NOT use a broad rules/*.yaml glob. Org-specific
     # overlays (e.g. *.kb.yaml harvested from internal reviews) must live
     # OUTSIDE the package and be referenced by path, never packaged. See

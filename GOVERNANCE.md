@@ -18,7 +18,7 @@ limitations under the License.
 
 ## Roles
 - Repository sponsor: accountable for public repository scope and resourcing.
-- Lead Maintainer / Core Contributer: accountable for repository health and technical governance.
+- Lead Maintainer / Core Contributor: accountable for repository health and technical governance.
 - Maintainers: accountable for reviewing and triaging public issues.
 - Stage owner: accountable for their S0–S11 pipeline stage's code and delivery decisions.
 - Security/privacy responders: accountable for sensitive-content and vulnerability escalation.

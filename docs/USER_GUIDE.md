@@ -61,8 +61,9 @@ already installed and covers *using* the tool.
 | `vvaharness scan …` | Run the full pipeline against one repo or a batch. |
 | `vvaharness remediate --repo <path>` | Walk a prior scan's findings and, in the default `fix` mode, apply a minimal fix per finding; `--mode report-only` only proposes. Writes DTOs under `<repo>/security-remediation/`. See [§2b](#2b-remediate--apply-or-propose-fixes). |
 | `vvaharness validate --repo <path>` | Run S11: deterministically discover validatable remediation DTOs, then verify them with an agentic adversarial panel through the configured Harness backend. CLI/SDK routes use Claude Agent SDK; the default uses DeepAgents/Anthropic. (Alias: `s11`.) |
+| `vvaharness ev-replay --repo <path>` | Re-send the confirming payloads a prior exploit-verified scan stored for this repo and report each finding as `REMEDIATED`, `STILL VULNERABLE`, or `NOT PROVEN FIXED` against a **redeployed** target. Needs `EV_TARGET_URL` (and the same `EV_*` env a scan uses); reads no scan artefacts and edits no source. Writes a timestamped `*_ev-replay.md` plus a `.json` sidecar under `<repo>/security-scan/`. Accepts `--config <file>`; there is no `--help`. Exit codes: `0` nothing still vulnerable, `2` setup failure, and `1` both for a completed run that found a finding still vulnerable and for a run that aborted on a configuration or `EV_AUTH_*` error — an abort prints a traceback, which is how the two exit-`1` outcomes are told apart. See [exploit-verification.md](exploit-verification.md). |
 | `vvaharness setup [--install-agents] [--write-env]` | Readiness wizard; `--install-agents` writes AGENTS.md and .github/copilot-instructions.md unconditionally, plus CLAUDE.md + a Claude skill when the `claude` CLI is detected and GEMINI.md when `gemini` is detected, never overwriting an existing file; `--write-env` scaffolds `.env`. (Alias: `init`.) |
-| `vvaharness doctor [--config <file>]` | Report credential/backend readiness and live-probe detection transports. The probe spends model tokens; for S10/S11 Agent-SDK routes it does not exercise the actual Harness launcher. |
+| `vvaharness doctor [--config <file>]` | Report credential/backend readiness and live-probe detection transports. The probe spends model tokens; for S10/S11 Agent-SDK routes it does not exercise the actual Harness launcher. Neither `doctor` nor `setup` runs an exploit-verification readiness check — use `vvaharness scan --stop-after ev` to verify the EV collection and target reachability before an armed run. |
 | `vvaharness doctor --cache-probe` | Report, per model route, what happens to prompt caching as far as that route's usage accounting can show. Prints a cost estimate first, then a verdict per route. Opt-in and never run during a scan. `vvaharness setup` points you here when it detects a gateway whose host it cannot classify — see [configuration.md](configuration.md#prompt-caching-cache_markers--cache_route--cache_min_block_tokens) for the verdicts and what each one can and cannot establish. |
 | `vvaharness estimate --repo <path>` | Print a rough scope/cost preview (file count, bytes, ~input tokens). Spends nothing. |
 | `vvaharness gc [--keep-runs N] [--max-age-days N] [--run <path>] [--dry-run]` | Prune old checkpoint runs from the SQLite state DB (defaults: keep 100 runs / 5 days). `--run <path>` instead fully evicts the single run for that repo path (its `run_id` is path-derived). |
@@ -73,6 +74,11 @@ Variables you export yourself take precedence, so no manual `source` step is
 required. On POSIX, the file and its parent must be user-owned and not
 group/world-writable. The file actually loaded is printed as a `[env] loaded …`
 line.
+
+Two flags are **global** and may precede any subcommand: `--log-level <level>`
+attaches a redacting log handler (`debug`/`info`/`warning`/`error`/`critical`)
+and `--log-file <path>` sends that log to a file instead of stderr. Both are
+also settable through `VVAHARNESS_LOG_LEVEL` / `VVAHARNESS_LOG_FILE`.
 
 ---
 
@@ -89,22 +95,23 @@ line.
 | `--group-by-app` | Batch mode: clone every repo sharing an AppId under `<workspace>/<AppId>/` and run **one** scan over that directory (one report per application instead of one per repo). |
 | `--keep-clones` | Don't delete cloned repos after scanning (batch mode). |
 | `--resume` | Reuse on-disk checkpoints (SQLite state DB at `$VVAHARNESS_STATE_DIR/vvaharness.db`, default `~/.vvaharness/state/…`) instead of re-running completed stages. **Assumes the source is unchanged since the checkpointed run** — vvaharness does not detect code edits here. If the target changed, omit `--resume` (a fresh scan is clean) or run `vvaharness gc --run <path>` first to evict stale state. Checkpoints are per stage, not per chunk — a scan interrupted mid-S4 re-runs S4 in full on resume (see [§3](#3-pipeline-stages)). |
-| `--stop-after <step>` | Stop after `clone`/`s0`/`s1`/…/`s11` (debugging). `clone` stops right after acquiring repos in batch mode and implies `--keep-clones`. `s0` stops after the static seed / callgraph stage. |
-| `--remediate` | Run the Remediation Agent (s10) in fix mode after detection; successful sessions can edit target source and write DTOs under `<repo>/security-remediation/`. ORs with `step_remediate.enabled` (on by default). See [§2b](#2b-remediate--apply-or-propose-fixes). |
+| `--stop-after <step>` | Stop after `clone`/`ev`/`s0`/`s1`/…/`s11` (debugging). `clone` stops right after acquiring repos in batch mode and implies `--keep-clones`. `ev` checks exploit verification's setup only — it parses the collection named by `EV_API_COLLECTION` and probes the target's reachability, then stops **before S0** — no call graph and no model spend. `s0` stops after the static seed / callgraph stage. |
+| `--remediate` | Run the Remediation Agent (s10) in fix mode after detection; successful sessions can edit target source and write DTOs under `<repo>/security-remediation/`. ORs with `step_remediate.enabled` (`false` in default/taint; `true` in sdk/full). Enables S10 only, not S11; `--stop-after s9` skips both. See [§2b](#2b-remediate--apply-or-propose-fixes). |
 | `--top <N\|all\|*>` | With remediation: select only the N highest-CVSS findings (overrides `step_remediate.top_n_findings`; `all`/`*` selects every finding). |
 | `--force` | Override safety refusals (currently the s10 git-SHA staleness check that guards remediating against a moved checkout). |
 | `--skip-preflight` | Skip the startup credential/backend readiness probe. Does **not** bypass model/API authentication. |
 | `--step1-config <file>` | Apply an explicit Step-1 overlay YAML (exclude_dirs/exts/globs, max_file_kb, config_dedup). Lists **append** to the config's `step1`. Overrides `--auto-step1` when both are given: the auto-derivation is skipped with a notice (no error). |
 | `--auto-step1` | After clone, AI-survey each target to derive its Step-1 overlay; writes `$VVAHARNESS_STATE_DIR/checkpoints/<run_id>/step1.yaml` and applies it before s1. Ignored when `--step1-config` is given. Reused on `--resume`. **Also enabled via `step1.auto_exclude` in config** (flag and config OR together, like `--remediate`/`step_remediate.enabled`). All four shipped profiles set it to `true`, so it runs by default; pass `--no-auto-step1` to opt out. |
 | `--no-auto-step1` | Hard-disable AI auto-exclude for this run, **irrespective of `step1.auto_exclude` in whichever profile is active**. Wins over `--auto-step1` and any config default (mutually exclusive with `--auto-step1`). Use this to say "no" from the command line without editing a profile. |
-| `--s6-progress-file` | Write `$VVAHARNESS_STATE_DIR/s6_progress/<run_id>/s6_progress.json` after each S6 verification. The file contains total, completed, remaining, status, outcome counts, and an update timestamp. |
+| `--s6-progress-file` | Write `$VVAHARNESS_STATE_DIR/s6_progress/<run_id>/s6_progress.json` after each S6 verification. The file contains total, completed, remaining, status, outcome counts, and an update timestamp. When exploit verification is armed, the counter is written to `s6_progress/current/s6_progress.json` instead of the `<run_id>` path, its `total` and `remaining` count only the findings handled by the static verifier (not S6's whole finding set), and concurrent scans of different repositories overwrite each other on that shared `current/` path — run one scan at a time when you rely on this file, and read `run_manifest_*.json` for the whole-scan finding count. |
 
 ### Examples
 
-> **Source-edit warning:** the shipped default continues past detection into
-> S10 fix mode. If findings, credentials, and the remediation session are
-> available, a plain `scan` can edit target source. Use `--stop-after s9` for
-> detection only.
+> **The packaged default skips S10/S11.** Both stages have `enabled: false`.
+> Other configs or a local overlay can enable them; `sdk` and `full` still do.
+> **Source-edit warning:** enabled S10 runs in fix mode and can edit target
+> source when findings, credentials, and a successful remediation session are
+> available. Use `--stop-after s9` to explicitly skip S10/S11 with any profile.
 
 ```bash
 # Preview scope/cost (spends nothing)
@@ -122,8 +129,11 @@ vvaharness scan --repo-file repos.csv --workspace ./scans --group-by-app --keep-
 ## 2a. `validate` — verify remediations
 
 `vvaharness validate` scores remediations produced by the `remediate` command.
-With the shipped `default` profile it runs **automatically as Step 11 of `scan`**;
-it is also a standalone command you can run on its own. Its deterministic S11
+With the shipped `default` profile, **in-scan Step 11 is disabled**
+(`step_validate.enabled: false`); the standalone command remains available.
+Set `step_validate.enabled: true` in the effective config to enable in-scan S11.
+There is no scan `--validate` flag, and `--remediate` does not enable S11.
+Its deterministic S11
 discovery phase locates each finding's DTO under
 `<repo>/security-remediation/<NN_slug>/finding_case.json` (no model spend),
 then the S11 agentic adversarial panel fills the
@@ -167,8 +177,10 @@ trust model.
 `<repo>/security-scan/` and walks them with the Remediation Agent (step 10),
 running the configured `models.remediate` role per finding. For each finding it
 writes a DTO under `<repo>/security-remediation/<NN_slug>/finding_case.json`
-(consumed later by `validate`). It is **on by default** for a scan
-(`step_remediate.enabled: true`) and also runnable standalone.
+(consumed later by `validate`). In-scan remediation is **off in the default
+profile** (`step_remediate.enabled: false`). Pass `--remediate` or set
+`step_remediate.enabled: true` to enable S10; neither enables S11.
+The standalone command remains available with `enabled: false`.
 
 ```bash
 # Standalone: remediate the findings of a completed scan
@@ -210,13 +222,13 @@ entirely and inherits the disabled built-in default.
 | s2 threatmodel | `threatmodel` | assets, trust boundaries, ranked threats |
 | s3 decompose | `decompose` | analysis chunks → `TaskManifest` |
 | s4 deepdive | `deepdive` | per-chunk findings (×N runs + majority vote when enabled) |
-| s5 prefilter | — (deterministic gates; optional semantic pre-dedup via `dedup`) | drops low-confidence / unproven findings; the shipped `default.yaml` runs one semantic pre-dedup model call before s6 when ≥2 non-duplicate findings survive its gates |
-| s6 verify | `verify` | adversarial TRUE/FALSE_POSITIVE verdict + CVSS per finding |
+| s5 prefilter | — (deterministic gates; optional semantic pre-dedup via `dedup`) | drops low-confidence / unproven findings; the shipped `default.yaml` runs one semantic pre-dedup model call before s6 whenever the survivor count reaches `step5_prefilter.pre_verify_threshold` — which ships at `0`, so the call always runs (a run left with fewer than two findings simply has nothing to merge) |
+| s6 verify | `verify` | adversarial TRUE/FALSE_POSITIVE verdict + CVSS per finding; optional live exploit verification runs alongside it (**Beta — API only**, off unless `EV_API_COLLECTION` is set). In the default configuration it only adds an `Exploit Verification` stamp and the static verifier keeps the verdict and the ranking CVSS; the legacy `ev_overrides_static` path lets a live confirmation replace the static verdict and skip the static verifier, but no shipped profile sets it |
 | s7 dedup | `dedup` | deterministic + semantic dedup → canonical findings |
 | s8 chain | `chain` | exploit-chain analysis + re-ranking → `FinalReport` |
 | s9 SARIF | — (deterministic) | parses the Markdown report → SARIF 2.1.0 |
-| s10 remediate *(enabled in default/sdk/full)* | `remediate` | candidate fix, source edits in fix mode, remediation DTO |
-| s11 validate *(enabled in default/sdk/full)* | `validate.orchestrator` + personas | read-only adversarial verdict written into the DTO |
+| s10 remediate *(off in default/taint; on in sdk/full)* | `remediate` | candidate fix, source edits in fix mode, remediation DTO |
+| s11 validate *(off in default/taint; on in sdk/full)* | `validate.orchestrator` + personas | read-only adversarial verdict written into the DTO |
 
 ### Taint evidence
 
@@ -306,14 +318,14 @@ in the working dir wins, else the packaged `default.yaml`.
 |---|---|---|---|
 | `default.yaml` | local S0 (LLM mode); S1–S11 all `via: deepagents` (Anthropic; detection on `claude-opus-4-7`, `preprocess` on `claude-sonnet-4-6`, S10 remediate on `claude-opus-4-8`, S11 validate on `claude-opus-5` with `claude-opus-4-8` personas) | you have any one of `ANTHROPIC_SDK_API_KEY`, `ANTHROPIC_API_KEY`, or `ANTHROPIC_AUTH_TOKEN` — one credential covers every stage. The built-in default. | *(no flag)* |
 | `sdk.yaml` | every role spelled `via: sdk`: Anthropic Python SDK for detection; Claude Agent SDK paths for S10 fix/S11; no Bash. Ships `step4.runs: 1`, so majority voting is **off** (use `full.yaml` for voting) | you want every role on one SDK credential with no Bash. `ANTHROPIC_SDK_API_KEY` covers S1–S10; S11 pins external `claude` and uses Claude login/OAuth or standard Anthropic auth. One standard credential can cover all stages via the sole-SDK fallback. | `--config vvaharness/config/profiles/sdk.yaml` |
-| `full.yaml` | as shipped, all roles `via: deepagents` (Anthropic), with commented `cli`/`sdk`/`openai` alternatives to copy and edit. The only shipped profile with s4 voting on (`runs: 3`/`vote_threshold: 2`) | you want majority voting, or a multi-backend template. As shipped one Anthropic credential covers the run; uncommenting a `via: cli` role adds a Claude-auth requirement, a `via: openai` role adds `OPENAI_API_KEY` | `--config vvaharness/config/profiles/full.yaml` |
+| `full.yaml` | as shipped, all roles `via: deepagents` (Anthropic), with commented `cli`/`sdk`/`openai` alternatives to copy and edit. The only shipped profile with s4 voting on (`runs: 3`/`vote_threshold: 2`) | you want majority voting, or a multi-backend template. As shipped one Anthropic credential covers a detection-only run. One Anthropic credential covers an EV-armed `default` or `taint` run; `full.yaml` additionally needs `OPENAI_API_KEY`, for its `judge` alone. Uncommenting a `via: cli` role adds a Claude-auth requirement, a `via: openai` role adds `OPENAI_API_KEY` | `--config vvaharness/config/profiles/full.yaml` |
 | `taint.yaml` | S0 (rules mode) + S1–S9 all `via: deepagents` (Anthropic); S10/S11 disabled | you want taint-first source→sink scanning. One Anthropic credential covers it — no `claude` binary needed. Shipped rules mode needs operator-supplied generated rule files for an S0 seed. | `--config vvaharness/config/profiles/taint.yaml` |
 
 > **S0 rules note:** rules mode has no implicit source/sink baseline. It needs
 > usable external source/sink rule files, such as files generated by
 > `build_kb.py`, to produce a seed. No such generated files are shipped; without
 > them S0 returns an empty seed and S1 continues. See
-> [SETUP_GUIDE.md → Optional external source/sink rule files](SETUP_GUIDE.md#optional-external-sourcesink-rule-files-s0)
+> [SETUP_GUIDE.md → Generated source/sink rule files](SETUP_GUIDE.md#generated-sourcesink-rule-files-taint-profile)
 > for copy-paste build commands and
 > [vvaharness/rules/README.md](../vvaharness/rules/README.md)
 > for corpus/artifact workflow details.
@@ -421,6 +433,14 @@ Backend **credentials and endpoints** (`ANTHROPIC_SDK_API_KEY`,
 `ANTHROPIC_BASE_URL`, and the route-scoped CA variables `SSL_CERT_FILE` /
 `NODE_EXTRA_CA_CERTS`, …) go in `.env` — see
 [`configuration.md`](configuration.md) and [`SETUP_GUIDE.md`](SETUP_GUIDE.md).
+Exploit verification (Beta — API only, localhost-only, off by default) is
+switched on by `EV_API_COLLECTION` and additionally requires `EV_TARGET_URL`;
+both, plus every `EV_AUTH_*` credential, come from `.env` only — there is no CLI
+flag. **Exploit verification is single-repo only** — it runs under `--repo` and
+nowhere else. Under `--repo-file` (batch mode) it is disabled, the only notice
+is a `WARN` on stderr, and no finding is live-verified even with
+`EV_API_COLLECTION` set.
+See [exploit-verification.md](exploit-verification.md).
 The harness-specific `VVAHARNESS_*` knobs are:
 
 | Variable | Default | Effect |
@@ -436,6 +456,14 @@ The harness-specific `VVAHARNESS_*` knobs are:
 | `VVAHARNESS_INGEST_URL` | unset (upload skipped) | Step 9 ingest-hub upload destination for `report.md` + `report.sarif`. All four shipped profiles expand it into `output.ingest_url`. |
 | `VVAHARNESS_INGEST_TOKEN` | unset (upload skipped) | Bearer token for the ingest upload (`output.ingest_token`). With no URL or token, the upload is skipped. |
 | `VVAHARNESS_INGEST_VERIFY` | `false` in `default.yaml`; `true` in the other shipped profiles | TLS verification for the ingest upload (`output.ingest_verify`): a boolean or a CA-bundle path. Note the profile asymmetry — set it explicitly if you rely on ingest TLS verification under the default profile. |
+| `VVAHARNESS_PRICING_FILE` | unset (`cost_usd` reported as `null`) | Path to an operator-supplied model price table (US$ per million tokens) used to cost the run manifest's per-stage token counts. Overrides the `pricing.file` config key; with neither set every `cost_usd` is `null`. |
+| `VVAHARNESS_LOG_LEVEL` | unset (no log handler) | Attach a redacting log handler at this level (`debug`/`info`/`warning`/`error`/`critical`). Also settable with the global `--log-level` flag. |
+| `VVAHARNESS_LOG_FILE` | unset (stderr) | Destination file for the handler enabled by `VVAHARNESS_LOG_LEVEL`; unset logs to stderr. Also settable with the global `--log-file` flag. |
+| `VVAHARNESS_DEBUG_LOG` | unset (no-op) | Append remediation plugin-runner debug lines to this path; unset disables the trace. |
+| `VVAHARNESS_SETTINGS_FILE` | `$XDG_CONFIG_HOME/vvaharness/settings.json` | Override the path to the remediation `settings.json` (whose `inputs_dir` can point at custom policy/playbook rule files). |
+| `VVAHARNESS_SCAN_PROGRESS_LLM_MAX_CHARS` | `12000` | Character cap applied to each prompt/response body printed by the `scan_progress` `llm_debug` style. |
+| `VVAHARNESS_DEBUG_MEM` | unset | Set to `1` to print call-graph rules-engine memory diagnostics. |
+| `VVAHARNESS_TLS_CLIENT_KEY` | unset | Private-key path for when the mTLS client certificate named by `VVAHARNESS_TLS_CLIENT_CERT` is a split key/cert pair rather than a combined PEM. |
 
 > The `validate`/`s11` subsystem reads only a small credential/host-local
 > environment surface: `VVAHARNESS_CLAUDE_BINARY` (see the table above),

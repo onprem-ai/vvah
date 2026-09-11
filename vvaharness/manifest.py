@@ -143,6 +143,13 @@ def _git_sha(args: list[str]) -> str | None:
 _MODEL_ROLES = ("graph_annotate", "callgraph_creation", "autoexclude",
                 "preprocess", "threatmodel", "decompose", "deepdive", "verify",
                 "dedup", "chain", "remediate", "validate")
+# exploit_verification is NOT here on purpose (unlike config_paths._MODEL_ROLES):
+# validate above unwraps ONE sub-role (orchestrator) into this same flat shape, but EV
+# has N sub-roles (judge/attacker/...) that each need their own entry, recorded
+# separately below as "exploit_verification.<sub_role>" — flattening it here would mean
+# picking one sub-role and silently dropping the rest. See
+# test_manifest_covers_every_top_level_model_role for the guard that keeps this the only
+# difference from config_paths._MODEL_ROLES.
 
 
 # Vendor each fixed transport reaches, regardless of what the model is named:
@@ -250,6 +257,34 @@ def _models(cfg_path: Path) -> dict:
                     "resolved_route": _resolved_route(via, model_id, provider),
                     "resolved_transport": _resolved_transport(
                         via, model_id, provider, r),
+                    "use_responses_api": (
+                        use_responses_api
+                        if isinstance(use_responses_api, bool) else None),
+                }
+        # EV's roles are nested (models.exploit_verification.*), so the loop above cannot
+        # reach them. Recorded under their dotted names — the spelling EV_MODEL_ROLES and
+        # the preflight already use — because a manifest that omits them cannot answer
+        # which model held the confirmation authority for a report's EV stamps.
+        ev = getattr(cfg.models, "exploit_verification", None)
+        if ev is not None:
+            from vvaharness.exploit_verification.settings import EV_MODULES
+            for sub_name in EV_MODULES:
+                node = getattr(ev, sub_name, None)
+                if node is None:          # optional by design (no attacker = no loop)
+                    continue
+                # Same shape and the same `or "cli"` coercion as the loop above, so an
+                # EV role is auditable on the terms every other role already is.
+                model_id = getattr(node, "id", str(node))
+                provider = getattr(node, "provider", None)
+                via = getattr(node, "via", None) or "cli"
+                use_responses_api = getattr(node, "use_responses_api", None)
+                roles[f"exploit_verification.{sub_name}"] = {
+                    "id": model_id,
+                    "via": via,
+                    "provider": provider,
+                    "resolved_route": _resolved_route(via, model_id, provider),
+                    "resolved_transport": _resolved_transport(
+                        via, model_id, provider, node),
                     "use_responses_api": (
                         use_responses_api
                         if isinstance(use_responses_api, bool) else None),
@@ -452,12 +487,27 @@ def _config_sha256(cfg_path: Path) -> str | None:
         print(f"  [manifest] could not hash config {cfg_path}: {e}",
               file=sys.stderr)
         return None
+def _ev_collection() -> Path | None:
+    """The configured EV collection path, or ``None``.
+
+    Read through EV's own resolver so the manifest and the run cannot disagree about what
+    "configured" means. Wrapped, like the rest of this module: a manifest must never fail
+    over a field it could not fill.
+    """
+    try:
+        from vvaharness.exploit_verification.options import collection_path
+        path = collection_path()
+        return Path(path) if path else None
+    except Exception as e:                      # noqa: BLE001 — reporting, never fatal
+        print(f"  [manifest] could not read EV_API_COLLECTION: {e}", file=sys.stderr)
+        return None
 
 
 @contextlib.contextmanager
 def capture(cfg_path: Path, args: list[str], out: Path | None = None):
     cfg_path = Path(cfg_path)
     from vvaharness import __version__
+    ev_collection = _ev_collection()
     m: dict = {
         "tool": "vvaharness",
         "version": __version__,
@@ -469,6 +519,14 @@ def capture(cfg_path: Path, args: list[str], out: Path | None = None):
         # hash it too so the manifest records the *effective* configuration
         # (None when no overlay is present).
         "config_local_sha256": _config_sha256(cfg_path.with_name("config.local.yaml")),
+        # The API collection EV verified against. It comes from EV_API_COLLECTION rather
+        # than argv, so the captured argv no longer records it — and a reader cannot tell
+        # which collection produced a report's EV stamps without it. Hashed for the same
+        # reason the profile is: the path alone does not pin the contents. Records what
+        # was CONFIGURED; whether EV then ran is what the stage telemetry below shows.
+        "ev_api_collection": (str(ev_collection) if ev_collection else None),
+        "ev_api_collection_sha256": (_config_sha256(ev_collection)
+                                     if ev_collection else None),
         "models": _models(cfg_path),
         "effective_scan_controls": _effective_scan_controls(cfg_path),
         "target_git_sha": _git_sha(args),

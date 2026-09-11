@@ -171,3 +171,19 @@ def test_docs_never_reclaim_the_universal_cache_kill_switch():
         assert "every marker on every route" not in _read(path), (
             f"{path} re-asserts the universal cache kill-switch claim"
         )
+
+
+def test_ev_safety_markers_present_in_front_door_docs():
+    """EV front-door safety content regressed once (a6b90ea deleted it in 72h) with
+    no test failing. Pin the markers — not exact prose — so the retracted content
+    cannot silently vanish again. Presence only — enforcement behaviour is covered by
+    the exploit-verification safety tests, not here."""
+    readme = _read(_REPO / "README.md")
+    assert "## Exploit verification" in readme          # section heading + Beta label
+    assert "Beta" in readme and "localhost" in readme   # label + destination framing
+
+    security = _read(_REPO / "SECURITY.md").lower()
+    assert "exploit verification" in security and "loopback" in security
+
+    sec_doc = _read(_REPO / "docs" / "security.md").lower()
+    assert "exploit verification" in sec_doc and "loopback" in sec_doc

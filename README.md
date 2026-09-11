@@ -18,7 +18,7 @@ limitations under the License.
 
 ![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)
 ![Python](https://img.shields.io/badge/python-%E2%89%A5%203.11-blue.svg)
-![Version](https://img.shields.io/badge/version-1.3.0-informational.svg)
+![Version](https://img.shields.io/badge/version-1.4.0-informational.svg)
 ![Output](https://img.shields.io/badge/output-Markdown%20%2B%20SARIF%202.1.0-green.svg)
 
 VVAH is Visa's open-source harness for autonomous vulnerability discovery,
@@ -61,7 +61,7 @@ draw on the same set; see [docs/models.md](docs/models.md) for the per-role
 matrix.
 
 For setup, see [`docs/SETUP_GUIDE.md`](docs/SETUP_GUIDE.md). GitHub Issues are
-open for bug, documentation, and setup reports — see
+open for bug, documentation, setup, and feature-request reports — see
 [Reporting issues](#reporting-issues). This repository is not currently
 accepting external code contributions; see
 [`CONTRIBUTING.md`](CONTRIBUTING.md) for details.
@@ -75,7 +75,8 @@ accepting external code contributions; see
 > endpoint (Anthropic/OpenAI or your configured gateway). Use only approved
 > endpoints and scan targets you are authorized to process.
 
-**Docs:** [SETUP_GUIDE.md](docs/SETUP_GUIDE.md) — install & configuration ·
+**Docs:** [docs/](docs/README.md) — full documentation index ·
+[SETUP_GUIDE.md](docs/SETUP_GUIDE.md) — install & configuration ·
 [USER_GUIDE.md](docs/USER_GUIDE.md) — commands & options ·
 [models.md](docs/models.md) — model/backend selection ·
 [remediation.md](docs/remediation.md) · [validation.md](docs/validation.md) ·
@@ -83,12 +84,30 @@ accepting external code contributions; see
 
 ---
 
-## What's new in 1.3
+## What's new in 1.4
 
-- **Improved token economics and caching**
-- **DeepAgents orchestration across S0–S11**
-- **Specialist security lenses expanded from 6 to 11**
-- **Stronger threat modelling and verification**
+- **Exploit verification (S6)** — VVAH can now prove a finding is exploitable by
+  attacking it with real HTTP traffic, so a confirmed finding arrives with
+  evidence attached instead of waiting on a human to reproduce it. That is a
+  direct move on MTTA: confirming exploitability is usually the slowest manual
+  step between an AI-discovered weakness and a validated fix. Additive and
+  positive-only — it never drops a finding, and the static verifier keeps the
+  verdict. Beta, API-only, localhost-only, and off unless
+  `EV_API_COLLECTION` is set — see
+  [Exploit verification](#exploit-verification-s6--beta-api-only) below for
+  the full safety constraints.
+- **`vvaharness ev-replay`** — regression-test your fix with the exploit that
+  found the bug. After you patch and redeploy, replay re-runs the confirmed
+  attack against the target and tells you whether it still lands — a regression
+  test derived from the attack itself, not from a guess about it. We are not
+  aware of another open-source harness that closes that loop.
+- **`--stop-after ev`** — validate a collection and target with no model spend
+- **Exploit-verification credentials** — EV's own auth credentials are read only
+  from `EV_AUTH_*` environment variables, never from a profile or a CLI flag, and
+  a collection may name the auth *scheme* but never a value. Other secrets can
+  still reach the target on the wire: a token saved inside the collection's own
+  requests, the client-key passphrase `EV_TARGET_CLIENT_KEY_PASSPHRASE`, and any
+  hardcoded credential the attacker agent finds in the repo and replays.
 
 ---
 
@@ -106,6 +125,11 @@ accepting external code contributions; see
 - **Coverage backstop** — unrecognised files can be added to catch-all review
   chunks instead of being silently excluded. The backstop is best-effort, not a
   guarantee; see [docs/security.md](docs/security.md) for coverage guidance.
+- **Proof, not just suspicion** *(Beta — API only)* — optional exploit
+  verification attacks a candidate finding over live HTTP and reports back
+  whether it is really exploitable, and `ev-replay` re-runs that same exploit
+  after you ship the fix. Off unless you arm it; see
+  [Exploit verification](#exploit-verification-s6--beta-api-only).
 - **Actionable output** — produce Markdown and SARIF 2.1.0 reports with CVSS,
   CWE, and per-run diagnostics.
 - **Your models and gateway** — use Anthropic or OpenAI-compatible models through
@@ -185,13 +209,21 @@ vvaharness scan --repo /path/to/your/repo --stop-after s9
 **Step 2** — Review the Markdown report and SARIF output in
 `/path/to/your/repo/security-scan/`.
 
-**Step 3** — When ready, run the full scan with fixes. This edits source files:
+**Step 3 (optional)** — When ready, explicitly enable remediation in a scan.
+This can edit source files:
 
 ```bash
-vvaharness scan --repo /path/to/your/repo
+vvaharness scan --repo /path/to/your/repo --remediate
 ```
 
-After a detection-only run, remediate and validate findings independently:
+The packaged default sets `step_remediate.enabled: false` and
+`step_validate.enabled: false`. `--remediate` enables S10 only, not S11; run
+standalone `validate` afterward to grade the fixes. In-scan S11 requires
+`step_validate.enabled: true` in the effective config (no scan `--validate`
+flag). Other configs or a local overlay can change these defaults; keep
+`--stop-after s9` to explicitly skip S10/S11 with any profile.
+
+Alternatively, after a detection-only run, remediate and validate independently:
 
 ```bash
 vvaharness remediate --repo /path/to/your/repo --mode report-only  # propose only
@@ -219,8 +251,10 @@ left untouched. See [docs/SKILLS.md](docs/SKILLS.md) for the analysis capabiliti
 ## Pipeline
 
 VVAH implements an S0 static seed plus an eleven-stage workflow. The common
-operator path is detection-only through S9; the shipped default profile also
-runs S10 remediation and S11 validation unless you stop at S9.
+operator path is detection through S9. The shipped default profile disables
+S10 remediation and S11 validation; `sdk` and `full` still enable both, while
+`taint` also leaves them off. These stages remain available by explicit opt-in
+or standalone commands.
 
 | Stage group | Stages | Purpose |
 |---|---|---|
@@ -245,6 +279,41 @@ configuration.
 
 ---
 
+## Exploit verification (S6) — Beta (API only)
+
+**What you get.** Exploit verification proves a finding is really exploitable by
+attacking it with live HTTP traffic, so the finding reaches you with evidence
+attached rather than waiting in a queue for someone to reproduce it by hand.
+That is aimed squarely at **MTTA**, VVAH's primary metric: for findings that map
+to an endpoint, it removes the slowest manual step between an AI-discovered
+weakness and a validated fix. It is **positive-only** and **additive** — a
+confirmation is a fact you can act on, a non-confirmation means *not proven*
+(never *safe*), and nothing is ever dropped because EV could not reach it.
+
+**And `ev-replay` closes the loop.** Once you have patched and redeployed,
+`vvaharness ev-replay` re-runs the exploit that found the bug against the same
+target — a regression test derived from the attack itself, not from a guess about
+it. We are not aware of another open-source harness that does this.
+
+**Now the constraints.** EV is an optional S6 add-on, in Beta. **"API only"**
+means it needs a Postman/OpenAPI/Swagger collection and can verify only findings
+that map to an HTTP endpoint; off-wire classes stay SAST-only. It is off by
+default — it arms when `EV_API_COLLECTION` is set (including a stale value left
+in `.env`), with no CLI flag. It is **not a sandbox**: it sends real HTTP
+requests (`POST` always, and `PUT`/`PATCH` on every shipped profile) to a live
+target, and a reachability pass calls **every distinct path in your collection**
+with its example body — downgrading any method the run has not opted into to
+`OPTIONS`, so a `DELETE` route is never actually exercised there — before any
+finding is selected, so arming it is live traffic even when nothing maps to an
+endpoint. Its destination is pinned in code to a localhost/loopback host —
+enforced in code rather than left to convention — which establishes where EV
+sends, not what is listening there, so pointing it only at a disposable local
+instance you are authorized to attack is the operator's job. See
+[docs/exploit-verification.md](docs/exploit-verification.md) for supported collections, safety
+rules, and setup, and the [Limitations](#limitations-read-before-you-trust-output) note below.
+
+---
+
 ## Output
 
 Per target, under `<target>/security-scan/`:
@@ -252,12 +321,13 @@ Per target, under `<target>/security-scan/`:
 - `findings.json` — typed `FinalReport` JSON
 - `<module>_<ts>_report.md` — findings + dropped-findings appendix
 - `<module>_<ts>_report.sarif` — SARIF 2.1.0
-- `<module>_<ts>_errors.jsonl` — non-fatal errors
+- `<module>_<ts>_errors.jsonl` — non-fatal errors, written only when one is logged
 
-With the default profile, a scan also writes
-`<target>/security-remediation/<NN_slug>/finding_case.json` and **edits
-source files in the target repo** (S10 fix mode — see the
-[Quick start](#quick-start) warning); pass `--stop-after s9` to skip.
+With S10 enabled by config or `--remediate`, a successful remediation session
+can also write `<target>/security-remediation/<NN_slug>/finding_case.json` and
+**edit source files in the target repo** (fix mode — see
+[Run your first scan](#run-your-first-scan)). The packaged default skips S10/S11;
+`--stop-after s9` explicitly skips them with any profile.
 A timestamped `run_manifest_*.json` is written to the working directory.
 
 Pipeline checkpoints and resume state are kept **outside** the scanned repo, in
@@ -276,19 +346,34 @@ schemas, see [docs/outputs.md](docs/outputs.md).
   required, and runs may differ.
 - **No compilation or execution.** VVAH reads the target and does not build,
   run, or test it; findings are never confirmed by execution. No shipped profile
-  grants the agent `Bash`.
+  grants the agent `Bash`. Exploit verification is the one component that
+  generates traffic, and only against a target you are already running.
 - **No published accuracy numbers yet.** Precision and recall have not been
   published.
 - **Coverage is bounded, not complete.** Stage caps, failed or timed-out chunks,
   unsupported languages, and non-path-sensitive taint analysis can leave code
   unreviewed. See [docs/security.md](docs/security.md) for coverage guidance.
-- **Modifies the target by default.** The `default`, `full`, and `sdk` profiles
-  enable remediation; use `--stop-after s9` or `taint.yaml` for detection-only
-  operation.
+- **Enabled remediation modifies the target.** The `default` and `taint`
+  profiles disable S10/S11; `full` and `sdk` still enable them. `--remediate`
+  enables S10 only. Use `--stop-after s9` to explicitly skip both stages with
+  any profile.
 - **Review remediation fixes before you rely on them.** VVAH does not build or
   test patched code; review and test generated fixes before merging.
 - **Elevated privilege.** Run VVAH only against authorized, trusted repositories;
   prompt data may expose sensitive files or credentials to configured providers.
+- **Exploit verification (S6) is Beta, API only, and localhost-only.** It exists to remove the
+  slowest manual step in triage — proving a finding is really exploitable — and
+  the price of that evidence is live attack traffic, so it is a trade to make
+  deliberately rather than by accident. When armed it sends real
+  HTTP requests — `POST` always, plus state-changing methods on every shipped
+  profile — to a running target; its destination is pinned in code to a localhost
+  address, which fixes where it sends but not what is listening there, so
+  confirming the target is yours to do. "API only" means it works from a
+  Postman/OpenAPI/Swagger collection you supply and skips any finding with no
+  endpoint in that collection. It is positive-only — a non-confirmation is *not
+  proven*, not *safe* — and some classes need manual review. See
+  [`docs/security.md` → Execution boundary](docs/security.md#execution-boundary)
+  and [`docs/exploit-verification.md` → What needs manual validation](docs/exploit-verification.md#what-needs-manual-validation-and-what-you-get).
 - **Token-hungry.** There is no global spend cap. Run `vvaharness estimate` first
   and scope large scans; see [docs/configuration.md](docs/configuration.md).
 
@@ -309,13 +394,13 @@ for the complete limitations and safety model.
 
 Report vulnerabilities responsibly through the private channels in
 [SECURITY.md](SECURITY.md). The public issue tracker is open for bug,
-documentation, and setup reports — never for security vulnerabilities.
+documentation, setup, and feature-request reports — never for security vulnerabilities.
 
 ---
 
 ## Reporting issues
 
-Bugs, documentation, and setup reports go
+Bugs, documentation, setup, and feature requests go
 through the issue forms in `.github/ISSUE_TEMPLATE/` (blank issues are
 disabled). See reporter guidance in
 [`docs/contributor-issue-guide.md`](docs/contributor-issue-guide.md). Report

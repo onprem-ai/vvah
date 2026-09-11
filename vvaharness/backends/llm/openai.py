@@ -808,6 +808,18 @@ def _cap_tool_result(result: str) -> str:
               f"specific line range with Read offset/limit if you need more]")
 
 
+def _anthropic_tool_to_openai(t: dict) -> dict:
+    """Convert one Anthropic Messages tool schema ({name, description, input_schema})
+    to the OpenAI function-tool envelope. Callers supply tools in the Anthropic shape
+    (the project's common form, e.g. exploit verification's http_request); this backend
+    speaks OpenAI's, so it converts at the boundary rather than pushing the difference
+    onto every caller."""
+    return {"type": "function",
+            "function": {"name": t["name"],
+                         "description": t.get("description", ""),
+                         "parameters": t.get("input_schema") or {"type": "object"}}}
+
+
 _EVICTED_MARK = "[evicted to fit context]"
 
 
@@ -834,10 +846,22 @@ def agentic(
     permission_mode: str = "auto",  # accepted for parity; unused
     max_turns: int | None = None,
     tag: str | None = None,
+    # Caller-supplied tools (Anthropic-shape schemas), in addition to the localtools
+    # named by `allowed_tools`; `extra_dispatch(name, input)` runs one and returns its
+    # string result, or None to defer to localtools. Mirrors backends.sdk.agentic, so a
+    # caller with its own tool (e.g. exploit verification's http_request) can drive this
+    # loop too. A caller tool is the caller's to log and size-cap in its own dispatch;
+    # this loop only caps + logs the localtools IT runs. Defaults leave existing callers
+    # unchanged.
+    extra_tools: list[dict] | None = None,
+    extra_dispatch=None,
 ) -> str:
     client = _get_client()
     turns_cap = int(max_turns) if max_turns else _MAX_TURNS
-    allowed = list(allowed_tools or DEFAULT_READ_TOOLS)
+    # `None` = unspecified (read-only default); `[]` = the caller wants no localtools. See
+    # the same note in backends.llm.sdk.agentic — folding them together makes "none"
+    # inexpressible and duplicates the tools of a caller that supplies its own.
+    allowed = list(DEFAULT_READ_TOOLS) if allowed_tools is None else list(allowed_tools)
     ok_tools, missing = _localtools.supported(allowed)
     if missing:
         raise NotImplementedError(
@@ -845,7 +869,9 @@ def agentic(
             f"Supported: {sorted(ok_tools)}. Keep this role on `via: cli` "
             f"or drop the unsupported tool from allowed_tools."
         )
-    tools = list(_localtools.schemas_for(ok_tools))
+    tools = [*_localtools.schemas_for(ok_tools),
+             *(_anthropic_tool_to_openai(t) for t in (extra_tools or []))]
+    advertised = ok_tools + [t.get("name") for t in (extra_tools or [])]
 
     messages: list[dict] = []
     if system_prompt:
@@ -853,7 +879,7 @@ def agentic(
     messages.append({"role": "user", "content": user_prompt})
 
     print(f"    [openai] agentic -> {model}{f' [{tag}]' if tag else ''} "
-          f"(tools={ok_tools}, cwd={cwd})", file=sys.stderr)
+          f"(tools={advertised}, cwd={cwd})", file=sys.stderr)
 
     base_kw: dict = {"model": model, "tools": tools}
     if model in _USE_LEGACY_MAXTOK:
@@ -949,10 +975,15 @@ def agentic(
                 args = json.loads(tc.function.arguments or "{}")
             except json.JSONDecodeError:
                 args = {}
-            result = _cap_tool_result(_localtools.execute(name, args, cwd=cwd))
-            if not is_stage_only():
-                print(f"      [openai] tool {name}({_localtools.summarize_args(args)}) -> "
-                    f"{len(result)} chars", file=sys.stderr)
+            # A caller-supplied tool goes to extra_dispatch (the caller logs + caps it); a
+            # localtools name returns None and is executed, capped, and logged here —
+            # logging/capping follow whichever layer actually ran the tool.
+            result = extra_dispatch(name, args) if extra_dispatch is not None else None
+            if result is None:
+                result = _cap_tool_result(_localtools.execute(name, args, cwd=cwd))
+                if not is_stage_only():
+                    print(f"      [openai] tool {name}({_localtools.summarize_args(args)}) -> "
+                          f"{len(result)} chars", file=sys.stderr)
             messages.append({
                 "role": "tool",
                 "tool_call_id": tc.id,

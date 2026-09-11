@@ -26,7 +26,7 @@ profile setup, see [SETUP_GUIDE.md](SETUP_GUIDE.md) and
 
 ## Execution shapes
 
-The route supports two execution shapes:
+Detection and post-scan roles take two shapes on this route:
 
 - **Single-shot roles** send one prompt and return structured or text output.
   Shipped examples include threat modeling, decomposition, deep-dive analysis,
@@ -34,6 +34,17 @@ The route supports two execution shapes:
 - **Agentic roles** can inspect the target with the tools allowed by the profile.
   Shipped examples include preprocessing, adversarial verification, remediation,
   and validation.
+
+In three of the four shipped profiles this route also carries all four
+exploit-verification roles (`exploit_verification.classify`, `.mapper`,
+`.judge`, and `.attacker`); `sdk.yaml` routes them `via: sdk` instead. The
+first three fit the two shapes above, but the **`attacker` is a distinct third
+shape** (Beta — API only): it runs the streaming graph yet injects its own
+live-HTTP `http_request` tool through a `tool_builder`, so it is **not
+read-only** — it sends live attack traffic to the target. That tool appears in
+no profile allowlist and is built directly rather than passing through the
+allowlist stripping, so the read-only guarantee in *Tools and safety* below
+does not cover it. See [exploit-verification.md](exploit-verification.md).
 
 The host controls the working directory, tool permissions, output handling, and
 persistence of scan artifacts.
@@ -62,7 +73,11 @@ normalized to DeepAgents with the OpenAI provider; see [validation.md](validatio
 Agentic roles receive only the tools named in the relevant profile allowlist.
 Detection and verification roles are read-only by default (`Read`, `Glob`, and
 `Grep`). Remediation may use `Edit` and `Write` in a repository-confined
-filesystem. Validation is read-only. Shipped profiles do not grant `Bash`.
+filesystem. Validation is read-only. Shipped profiles do not grant `Bash`. The
+one exception to read-only is the exploit-verification `attacker` (see
+[Execution shapes](#execution-shapes)): it injects a live-HTTP `http_request`
+tool that is built outside the profile allowlist, so it sends live attack
+traffic and is not read-only.
 
 Tool exposure is layered. A tool outside the allowlist is never advertised to
 the model, and a fail-closed `PermitTools` gate at the tool-execution seam

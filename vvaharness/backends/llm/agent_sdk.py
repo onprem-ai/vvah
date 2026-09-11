@@ -247,7 +247,9 @@ def agentic(
             "Reinstall vvaharness to pull it in (pip install .), or "
             "set this role to `via: cli`."
         ) from e
-    allowed = list(allowed_tools or DEFAULT_READ_TOOLS)
+    # `None` = unspecified (read-only default); `[]` = no localtools wanted. Same note as
+    # backends.llm.sdk.agentic — the two must stay distinguishable.
+    allowed = list(DEFAULT_READ_TOOLS) if allowed_tools is None else list(allowed_tools)
     tag_sfx = f" [{tag}]" if tag else ""
     print(f"    [agent-sdk] agentic -> {model}{tag_sfx} (tools={allowed}, "
           f"max_turns={max_turns}, cwd={cwd})", file=sys.stderr)

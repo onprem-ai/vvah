@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Profile defaults (on-by-default) + persisted-log redaction guards (F34, F29)."""
+"""Profile-specific S10/S11 defaults + persisted-log redaction guards (F34, F29)."""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 import vvaharness.config as harness_config
 from vvaharness.validation.cli._run import _persist_session_log
@@ -29,11 +30,21 @@ _PROFILES = Path(__file__).resolve().parents[1] / "vvaharness" / "config" / "pro
 _FAKE_AWS_KEY = "AKIAIOSFODNN7EXAMPLE"
 
 
-@pytest.mark.parametrize("profile", ["default.yaml", "sdk.yaml", "full.yaml"])
-def test_profiles_enable_remediate_and_validate_by_default(profile: str) -> None:
-    cfg = harness_config.load(_PROFILES / profile)
-    assert cfg.step_remediate.enabled is True, f"{profile}: step_remediate should be on by default"
-    assert cfg.step_validate.enabled is True, f"{profile}: step_validate should be on by default"
+@pytest.mark.parametrize("profile,enabled", [
+    ("default.yaml", False),
+    ("sdk.yaml", True),
+    ("full.yaml", True),
+    ("taint.yaml", False),
+])
+def test_profiles_declare_and_resolve_remediate_and_validate_defaults(
+        profile: str, enabled: bool, monkeypatch) -> None:
+    monkeypatch.setenv("VVAHARNESS_NO_LOCAL_CONFIG", "1")
+    path = _PROFILES / profile
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    cfg = harness_config.load(path)
+    for step in ("step_remediate", "step_validate"):
+        assert raw[step]["enabled"] is enabled, f"{profile}: explicit {step} default"
+        assert getattr(cfg, step).enabled is enabled, f"{profile}: resolved {step} default"
 
 
 def test_default_profile_header_states_sdk_key_required() -> None:

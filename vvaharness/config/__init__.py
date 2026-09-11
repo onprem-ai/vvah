@@ -208,8 +208,8 @@ _STEP_DEFAULTS: dict = {
     },
     "step3": {
         "max_tokens": 64000, "timeout": 3600, "taint_chunks": True,
-        # taint_max_chunks: 60 here is what sdk.yaml, full.yaml and any
-        # key-omitting profile run; default.yaml and taint.yaml raise it to
+        # taint_max_chunks: 60 here is what sdk.yaml and any key-omitting
+        # profile run; default.yaml, full.yaml and taint.yaml raise it to
         # 120. The s3_decompose call-site fallback of 40 is unreachable
         # through load() (see the resolution-order note above). Two campaign
         # arms saturated at exactly 60/60 on a 227-file target, so the `[s3]
@@ -227,8 +227,8 @@ _STEP_DEFAULTS: dict = {
         "catchall_deduct_lens_coverage": False,
         "specialist_chunk_loc": 10000, "taint_chunk_slice": "file",
         # S3 prompt-frontier caps. These registered values are what every
-        # key-omitting profile runs — sdk.yaml, full.yaml and taint.yaml all
-        # omit them — while default.yaml raises entry points/sinks/edges to
+        # key-omitting profile runs — sdk.yaml and taint.yaml omit them —
+        # while default.yaml and full.yaml raise entry points/sinks/edges to
         # 200/200/200 and notes to 5000. The divergence is live behaviour: a
         # 227-file campaign target trimmed at the 80-edge cap under a
         # key-omitting profile (`call edges 109->80 dropped_by_cap=17`), so
@@ -271,14 +271,15 @@ _STEP_DEFAULTS: dict = {
         "threat_surface_fallbacks": True, "threat_fallback_max_files": 12,
     },
     "step4": {
-        # Single-pass scalar default. sdk.yaml and full.yaml opt into majority
-        # voting by setting runs>1 on an sdk/openai deepdive. Only via:cli is
+        # Single-pass scalar default. Only full.yaml opts into majority voting
+        # (runs: 3 / vote_threshold: 2); sdk.yaml ships a temperature-capable
+        # deepdive but keeps runs: 1. Only via:cli is
         # collapsed to 1/1 by _effective_runs() (see s4_deepdive); an sdk model
         # that rejects `temperature` runs all N at provider-default sampling.
         "parallel": 5, "timeout": 1800, "runs": 1, "vote_threshold": 1,
-        # max_findings_per_run: 10 here is what sdk.yaml, full.yaml,
-        # taint.yaml and any key-omitting profile run; default.yaml raises it
-        # to 25. The s4_deepdive call-site fallback of None (= cap off) is
+        # max_findings_per_run: 10 here is what a key-omitting profile runs; all
+        # four shipped profiles raise it to 25, so this floor applies only to a
+        # hand-written config. The s4_deepdive call-site fallback of None (= cap off) is
         # unreachable through load() (resolution-order note above). Over-cap
         # findings are counted as s4_findings_truncated and surfaced in the
         # report's Pipeline Diagnostics.
@@ -289,9 +290,9 @@ _STEP_DEFAULTS: dict = {
         # (discover prompt, no per-kind run/model override) for any profile
         # that omits the keys. default.yaml does NOT inherit these any more —
         # it sets taint_prompt_mode: confirm_refute and taint_runs: 1
-        # explicitly, as does taint.yaml. (An older comment here claimed they
-        # were "all no-ops under default.yaml"; stale since the flagship moved
-        # to the confirm/refute taint path.)
+        # explicitly, as do full.yaml and taint.yaml. (An older comment here
+        # claimed they were "all no-ops under default.yaml"; stale since the
+        # flagship moved to the confirm/refute taint path.)
         "taint_prompt_mode": "discover", "taint_runs": None, "taint_model": None,
         # Optional override of step3.taint_chunk_slice. Left None so the
         # effective mode is read from step3; set to "file"/"function" here to
@@ -310,6 +311,56 @@ _STEP_DEFAULTS: dict = {
     "step6_verify": {
         "parallel": 5, "min_confidence": 7, "max_budget_usd": 10.0,
         "max_turns": 30,
+    },
+    # Exploit verification (S6-EV). Flat for everything that means ONE thing, with a
+    # sub-block only where a name would otherwise collide: `parallel` is
+    # findings-at-once here but chunk-sessions-in-flight under classify/mapper,
+    # `max_turns` is the attacker's loop budget but a mapping session's elsewhere, and
+    # the only `max_tokens` is the judge's output cap. Which classify verdicts are
+    # tested live is NOT a knob here or in a profile — it is `classify.LIVE_CLASSES`, a code
+    # constant, because the set has no meaningful alternative value.
+    "step6_exploit_verification": {
+        # the pass as a whole
+        "enabled": "auto", "on_unreachable": "drop", "ev_overrides_static": False,
+        "parallel": 4, "store_probes": False,
+        # every sender: transport, safety, budgets
+        "timeout_s": 15, "safe_mode": True, "allow_state_changing_methods": False,
+        "rate_limit_rps": 0,
+        # Capped, not unlimited: every shipped profile chose 8/4, so 0 was a default no
+        # profile used — and the one profile that inherited it ran uncapped against the
+        # target. 0 still means "no cap" if an operator asks for it explicitly.
+        "max_concurrency_target": 8, "max_concurrency_endpoint": 4,
+        # ONE budget, shared by the deterministic first set AND the adaptive loop
+        "max_requests_per_finding": 20,
+        # sizes the DETERMINISTIC set (payloads.builder), which runs before the attacker
+        "max_payloads_per_finding": 15,
+        "oob": "auto",
+        # auth
+        "on_auth_failure": "degrade", "auth_expiry_skew_s": 60, "max_reauth": 3,
+        # `vvaharness ev-replay`; flat because the name does not collide. Whether the
+        # remediation judge runs is NOT a knob: it is the only thing that can turn "the tell
+        # stopped firing" into a REMEDIATED verdict, so disabling it left the command able
+        # to report still-vulnerable and nothing else. A run with no
+        # `models.exploit_verification.judge` node already degrades to inconclusive, with a
+        # reason that names the missing model.
+        "ev_replay_variants": True,
+        # per module
+        "classify": {"batch": 10, "parallel": 4},
+        "mapper": {
+            # both mapping stages share these; only the chunk size differs, because a
+            # finding_map chunk may read code while an endpoint_index chunk lists routes
+            "max_turns": 20, "parallel": 4,
+            "endpoint_index": {"chunk": 20},
+            "finding_map": {"chunk": 6, "max_endpoints": 5},
+        },
+        "attacker": {"enabled": True, "max_turns": 15,
+                     "max_tool_result_chars": 12000},
+        # 4000, not 1500: a reply cut off mid-JSON does not parse, so too low a cap
+        # costs the whole ruling rather than shortening it — and nothing detects the
+        # truncation, so it reads as "the judge gave no verdict". Real rulings measure
+        # 500-750 output tokens; max_tokens is a ceiling, not a reservation, so the
+        # headroom is free.
+        "judge": {"max_tokens": 4000, "max_records": 24},
     },
     "step7_dedup": {"line_tolerance": 3, "semantic": True, "max_tokens": 64000},
     "step8": {"max_tokens": 64000, "timeout": 3600},

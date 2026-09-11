@@ -52,21 +52,26 @@ models:
   #                                           ANTHROPIC_BASE_URL — not
   #                                           ANTHROPIC_SDK_BASE_URL, which
   #                                           only the via:sdk route reads)
-  # S10 remediate            via: deepagents  ANTHROPIC_API_KEY
-  # S11 validate             via: deepagents  ANTHROPIC_API_KEY
+  # S10 remediate (opt-in)   via: deepagents  ANTHROPIC_API_KEY
+  # S11 validate (opt-in)    via: deepagents  ANTHROPIC_API_KEY
+  # S6 exploit verification  via: deepagents  ANTHROPIC_API_KEY — needed ONLY on a
+  #                                           run with EV_API_COLLECTION set
   #
   # Single-credential option: ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN also
   # satisfy ANTHROPIC_SDK_API_KEY as a fallback whenever the run's backends are
   # only sdk/deepagents — i.e. no via:cli role shares the run (the CLI token is
-  # a gateway JWT). This all-Anthropic profile therefore runs S1-S11 on one
-  # ANTHROPIC_API_KEY.
+  # a gateway JWT). This all-Anthropic profile can run S1-S11 on one
+  # ANTHROPIC_API_KEY; S10/S11 are disabled in scan unless explicitly enabled.
   #
   # No shipped profile runs the full S1-S11 pipeline on a Claude Code login
   # alone. sdk.yaml spells every role via:sdk, but ANTHROPIC_SDK_API_KEY reaches
   # S1-S10 only. Its Agent-SDK S11 launcher pins external `claude` and uses
   # ambient Claude login / CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY /
   # ANTHROPIC_AUTH_TOKEN; SDK-key alone is insufficient. taint.yaml routes
-  # detection via:deepagents like this profile; it ships S10/S11 disabled.
+  # detection via:deepagents like this profile, and its exploit-verification
+  # roles are via:deepagents too, so one Anthropic credential also covers an
+  # EV-armed taint run (see the EV routing note above); it ships S10/S11
+  # disabled.
   # For a multi-backend layout copy config/profiles/full.yaml to ./config.yaml
   # and edit it. No shipped profile grants Bash — to give a via:cli role a
   # shell, add `- Bash` to its allowed_tools.
@@ -114,12 +119,14 @@ models:
   #chain:       {id: claude-opus-4-7,       via: sdk}
   chain:       {id: claude-opus-4-7,     via: deepagents, provider: anthropic}
 
-  # Step 10: enabled both in `scan` and through the standalone `remediate`
-  # command. It selects up to step_remediate.top_n_findings, can edit target
+  # Step 10: opt-in during `scan` (`--remediate` or step_remediate.enabled),
+  # or invoked through the standalone `remediate` command. It selects up to
+  # step_remediate.top_n_findings, can edit target
   # source in fix mode, and writes artefacts under <repo>/security-remediation/.
   remediate:   {id: claude-opus-4-8, via: deepagents, provider: anthropic}
 
-  # models.validate: used by enabled in-scan S11 and standalone `validate`.
+  # models.validate: used by explicitly enabled in-scan S11 and standalone `validate`.
+  # `--remediate` does not enable S11; scan has no `--validate` flag.
   # orchestrator is the main model; persona overrides inherit it when unset.
   # provider selects the deepagents endpoint: openai (Chat Completions) | anthropic (Messages).
   #
@@ -135,11 +142,28 @@ models:
     penetration_tester: {id: claude-opus-4-8}
     cross_repo_analyzer: {id: claude-opus-4-8}
 
+  # S6 exploit verification — only runs when EV_API_COLLECTION is set. Four jobs, four
+  # roles: batch triage, code reading, payload crafting, adjudication. Give `judge` a
+  # DIFFERENT and ideally stronger model than `attacker`: it is the confirmation authority,
+  # so its independence should hold at the model level and not merely structurally.
+  #
+  # `attacker` (the adaptive loop) is optional and the only role restricted by backend: it
+  # supplies its own `http_request` tool, so it needs `via: sdk`, `openai` or `deepagents`
+  # — `via: cli` cannot carry a caller's tool (its subprocess exposes built-ins only). Its
+  # credential is therefore wanted only on a run that enables EV. Omit the line to run EV
+  # without the adaptive loop; the deterministic payload set and the judge still run.
+  # **Beta — API only.** Exploit verification needs a Postman/OpenAPI/Swagger collection and
+  # can only verify findings that map to an HTTP endpoint; everything else stays the same.
+  exploit_verification:
+    attacker: {id: claude-opus-4-7,   via: deepagents, provider: anthropic}
+    judge:    {id: claude-opus-4-8,   via: deepagents, provider: anthropic}
+    classify: {id: claude-sonnet-4-6, via: deepagents, provider: anthropic}
+    mapper:   {id: claude-sonnet-4-6, via: deepagents, provider: anthropic}
+
 sdk:
-  # Anthropic endpoint and TLS settings. No role in this profile is `via: sdk`, so
-  # these are read on its behalf by the deepagents roles resolved to Anthropic,
-  # which take api_key/base_url/verify_ssl/ca_cert/client_cert from here. They also
-  # apply if you switch a role to `via: sdk` yourself. Keep credentials in .env.
+  # Direct via:sdk settings. No role in this profile is via:sdk, but a
+  # deepagents role resolved to Anthropic reads api_key/base_url/verify_ssl/
+  # ca_cert/client_cert from here. Keep credentials in .env.
   api_key: ${ANTHROPIC_SDK_API_KEY}
   base_url:   ${ANTHROPIC_SDK_BASE_URL}
   verify_ssl: true
@@ -175,9 +199,9 @@ cli:
 cache_markers: "on"
 cache_min_block_tokens: null
 # `cache_route` IS pre-declared here — one of the two shipped profiles that do
-# (`sdk.yaml` is the other). Only the `via: sdk` transport reads this key, and every
-# role in this profile is `via: deepagents`, which never consults it. So the line is
-# inert as shipped: it takes effect only if you switch a role to `via: sdk`.
+# (`sdk.yaml` is the other). Only the `via: sdk` transport reads this key: the
+# `via: deepagents` roles that make up most of this profile never consult it, and
+# `via: cli` places no markers this tool controls.
 #
 # What declaring it actually changes, which is narrower than it looks: `auto`
 # classifies the endpoint by hostname and withholds markers when it cannot
@@ -322,9 +346,10 @@ step2:                              # threat-model (assets, trust boundaries, ra
   max_tokens: 64000
   max_threats: 50                   # cap on emitted ranked threats
   baseline: auto                    # auto | owasp | none — inject kind-specific minimum-threat checklist (OWASP/CWE/MASVS/IaC)
-  # Raised from 20000/24000: these two caps bound S2's evidence quality, at a
-  # proportional prompt-cost increase. The cheaper profiles (sdk/taint) keep
-  # the lower built-in values.
+  # max_doc_chars is 32000 in all four shipped profiles (the registered
+  # default is 20000). max_manifest_total_chars is raised to 32000 only here;
+  # sdk.yaml, full.yaml and taint.yaml omit the key and inherit the
+  # registered 24000.
   max_doc_chars: 32000              # README/SECURITY/ARCHITECTURE budget
   max_manifest_chars: 4000          # per-manifest cap (pom.xml, package.json, …)
   max_manifest_total_chars: 32000   # total budget across all packed manifests
@@ -343,7 +368,7 @@ step2:                              # threat-model (assets, trust boundaries, ra
   max_api_artefacts: 100             # openapi/swagger/proto/graphql/wsdl/META-INF
   # AST call-graph frontier caps for the threat-model evidence view.
   # Visible in the `[s2] frontier` log line as `N/total edges`.
-  max_graph_files: 250              # max files in the s2 AST evidence view
+  max_graph_files: 220              # max files in the s2 AST evidence view
   max_graph_sinks: 100               # max sinks forwarded to the s2 prompt
   max_graph_edges: 100              # max call-graph edges forwarded to the s2 prompt
 
@@ -352,11 +377,11 @@ step3:
   timeout: 3600                     # seconds; cli.prompt subprocess deadline (decompose can exceed 10m on large repos)
   taint_chunks: true                # emit entry→sink data-flow chunks (taint-NN) ranked above LLM risk chunks
   taint_max_hops: 10                # max call-graph depth when walking entry→sink
-  taint_max_chunks: 120             # cap on emitted taint chunks — a default.yaml/taint.yaml raise
-                                    # over the registered default of 60, which sdk.yaml/full.yaml and
-                                    # any key-omitting profile still run. Saturation symptom: the
-                                    # `[s3] taint:` summary reporting exactly the cap value means it
-                                    # bound with candidates remaining.
+  taint_max_chunks: 120             # cap on emitted taint chunks — a raise over the registered
+                                    # default of 60 that full.yaml and taint.yaml also ship; only
+                                    # sdk.yaml and any key-omitting profile still run 60. Saturation
+                                    # symptom: the `[s3] taint:` summary reporting exactly the cap
+                                    # value means it bound with candidates remaining.
   taint_files_per_hop: 6            # max files per hop fn (ranked by package-affinity to entry/sink); 0 = uncapped
   pack_by: loc                      # loc | tokens — shard-boundary metric for risk/catchall/specialist packing.
                                     #   loc    → legacy: respects risk_chunk_loc / catchall_chunk_loc / specialist_chunk_loc below (back-compat default)
@@ -386,8 +411,8 @@ step3:
   catchall_reachable_min_ratio: 0.5   # revert to `all` if <50% of eligible files are reachable
   catchall_reachable_min_files: 0  
   catchall_chunk_loc: 4000          # max LOC per auto-generated coverage chunk
-  catchall_max_files: 100           # file cap for catch-all packing (separate from specialists)
-  max_files_per_chunk: 60         # hard cap for risk/specialist chunks
+  catchall_max_files: 40           # file cap for catch-all packing (separate from specialists)
+  max_files_per_chunk: 40         # hard cap for risk/specialist chunks
   taint_chunk_slice: function 
   specialists:                      # repo-wide specialist passes appended after risk chunks
     - crypto
@@ -410,9 +435,10 @@ step3:
   # AST prompt frontier caps — control how much of the S1 context is forwarded
   # to the S3 strategist. Visible in the `[s3] ast frontier` log line as
   # `before->after` per dimension. Raise a cap when it is actively trimming.
-  # NOTE: the entry-point/sink/edge caps below (200/200/200, notes 5000) are a
-  # default.yaml-only raise over the registered defaults in _STEP_DEFAULTS
-  # (60/80/80, notes 2500). sdk.yaml, full.yaml and taint.yaml omit these keys
+  # NOTE: the entry-point/sink/edge caps below (200/200/200, notes 5000) raise
+  # the registered defaults in _STEP_DEFAULTS (60/80/80, notes 2500).
+  # full.yaml sets all six keys explicitly to the same raised frontier;
+  # sdk.yaml and taint.yaml omit these keys
   # and therefore run the registered values, which DO trim on modest repos —
   # tuning read from the numbers here does not transfer to a profile that
   # omits the keys.
@@ -432,29 +458,23 @@ step4:
   taint_prompt_mode: confirm_refute       # discover | confirm_refute
   vote_threshold: 1                 # 1/1 = no voting, matching runs: 1 above
   specialist_runs: 1                # specialist chunks run once (s6 verifies them)
-  line_bucket: 10                   # canonical key buckets lines to +/- this many
-  # Raised after large files like views.py were hitting the cap and dropping
-  # later instances. The value it was raised FROM is not recorded anywhere
-  # in-repo (history begins at the import commit, where this comment already
-  # contradicted itself by saying "raised from 25"), so no prior value is
-  # claimed here. This 25 is a default.yaml tune: the registered default in
-  # _STEP_DEFAULTS and the sdk/full/taint profiles all ship 10, so any profile
-  # that omits the key caps at 10 — numbers tuned here do not transfer. When
-  # the cap binds, the `[s4] <chunk>: capping N → 25` stderr line and the
-  # s4_findings_truncated counter (report Pipeline Diagnostics) record the drop.
-  max_findings_per_run: 25          # keep top-N by confidence per run
+  line_bucket: 5                   # canonical key buckets lines to +/- this many
+  max_findings_per_run: 50          # keep top-N by confidence per run — all four
+                                    # shipped profiles ship 50; the registered
+                                    # default for a key-omitting profile is 10.
+                                    # When the cap binds, the `[s4] <chunk>:
+                                    # capping N → 50` stderr line and the
+                                    # s4_findings_truncated counter (report
+                                    # Pipeline Diagnostics) record the drop.
   max_tokens: 64000                 # output token cap per deep-dive run
   neighbor_context_lines: 20        # ±lines of out-of-chunk callers/callees appended to each prompt (0 = off)
   neighbor_context_max: 40          # cap on neighbor excerpts per chunk
 
 step5_prefilter:                    # deterministic gates applied BEFORE s6 verify
-  # Voting is off here because step4.runs is 1 — a deliberate single-pass
-  # choice, not a backend limitation: this profile's deepdive runs via:sdk,
-  # which honours temperature. (An older comment blamed "via:cli has no
-  # temperature control", written when this profile still routed detection
-  # through the CLI backend.) These gates are the cheapest line of FP defence
-  # — they drop hallucinated / unproven findings before paying the per-finding
-  # s6 verifier budget.
+  # Voting is off here because step4.runs is 1, matching every currently
+  # shipped profile (all four ship runs: 1 / vote_threshold: 1). These gates
+  # are the primary line of FP defence — they drop hallucinated / unproven
+  # findings before paying the per-finding s6 verifier budget.
   min_pre_confidence: 0.5           # drop s4 findings with self-rated confidence below this
   require_evidence: true            # drop findings missing source_ref or sink_ref (data flow unproven)
   # Legacy: these two knobs used to live under `step6_verify`. s5 still reads
@@ -464,10 +484,8 @@ step5_prefilter:                    # deterministic gates applied BEFORE s6 veri
   # Fires a single LLM dedup call BEFORE S6, collapsing cross-chunk duplicates
   # so the verifier never pays per-finding cost on the same root cause twice.
   line_tolerance: 5                  # trivial-dup line distance for S5 deterministic dedup (pre-verify);
-                                    # EQUAL to step7_dedup.line_tolerance (5) in this profile — an older
-                                    # comment claimed S5 was "tighter than S7 (8)", which stopped being
-                                    # true when S7 moved to 5. Two findings within 5 lines pre-verify
-                                    # are the same raw output.
+                                    # EQUAL to step7_dedup.line_tolerance (5) in this profile. Two
+                                    # findings within 5 lines pre-verify are the same raw output.
   pre_verify_semantic: true         # false → skip the pre-S6 LLM dedup pass entirely
   pre_verify_threshold: 0          # minimum survivors after S5-a gates to trigger the pass;
                                     # lower = more aggressive (0 = always run); raise for
@@ -484,13 +502,75 @@ step6_verify:                       # adversarial verification (one verifier per
     - Glob
     - Grep
 
+# **Beta — API only.** Exploit verification needs a Postman/OpenAPI/Swagger collection and
+# can only verify findings that map to an HTTP endpoint; everything else stays SAST-only.
+step6_exploit_verification:         # live "exploit verification" (EV) — OFF unless EV_API_COLLECTION is set
+  enabled: auto                     # auto = run when EV_API_COLLECTION is set (a local path to the API collection, from .env);
+                                    # true = REQUIRED (no collection → exit 2, so a scan never quietly returns an unverified report);
+                                    # false = forbidden (collection set → exit 2)
+  on_unreachable: drop              # drop | warn | abort  (abort only disables EV, never the SAST scan)
+  timeout_s: 15                     # per-request timeout (seconds) — the reachability probe AND every payload sent
+  safe_mode: true                   # gate destructive payloads (dropped by the attack-builder) and DELETE requests (see below)
+  allow_state_changing_methods: true   # let the agent send PUT/PATCH when a finding needs it
+                                    # (the method is often the hypothesis: "this endpoint
+                                    # also accepts PATCH"). Exploit verification is
+                                    # **not read-only**. `POST` is always permitted and
+                                    # all four shipped profiles set
+                                    # `allow_state_changing_methods: true` (the registered
+                                    # default is `false`), so an armed run can create
+                                    # records, trigger jobs and modify existing resources
+                                    # on the target. `DELETE` additionally requires
+                                    # `safe_mode: false`, which no shipped profile sets.
+  ev_overrides_static: false        # false (default): EV is additive — static verifies EVERY finding and owns the verdict + ranking CVSS; EV stamps its confirmation + advisory CVSS alongside. true = legacy: a hard deterministic proof overrides static and skips it
+  max_requests_per_finding: 200     # HTTP request cap per finding — ONE budget shared by the first set and the adaptive loop
+  max_payloads_per_finding: 25      # cap on deterministic payloads built per finding
+  rate_limit_rps: 0                 # request throttle (0 = off)
+  max_concurrency_target: 8         # in-flight requests to the target host, across every finding in the worker pool (0 = unlimited)
+  max_concurrency_endpoint: 4       # in-flight requests to any single endpoint — doubles as the burst budget a race/TOCTOU finding may use (0 = unlimited)
+  store_probes: false               # persist EVERY payload sent (not just confirmed) to the ev_probes table for replay/analysis; off by default — adds no model calls, only disk
+  parallel: 5                       # findings verified at once (worker pool; 1 = serial)
+  oob: auto                         # out-of-band listener: auto | on | off  (host via EV_OOB_URL)
+
+  # `vvaharness ev-replay` re-checks confirmed findings against a REDEPLOYED target:
+  ev_replay_variants: true          # when the stored tell is gone, try fresh same-subtype payloads before believing it fixed
+
+  # Credential freshness — EV re-mints a token that expires mid-run (see docs):
+  on_auth_failure: degrade          # degrade | abort | warn  when no credential can be established
+  auth_expiry_skew_s: 60            # refresh a token this many seconds before it expires
+  max_reauth: 3                     # run-wide budget for mid-run re-authentication
+
+  # ── per-module knobs ─────────────────────────────────────────────────────
+  # Same four names as models.exploit_verification, so "which model runs this" and
+  # "how it is tuned" line up. Only names that would COLLIDE at the top level live
+  # here: `parallel` above is findings-at-once, `max_turns` below is the attacker's
+  # loop rather than a mapping session's, and the only `max_tokens` is the judge's
+  # output cap. Everything with one meaning stays flat above.
+  classify:                         # HTTP-observability triage — one short call per batch
+    batch: 10                       # findings per call
+    parallel: 5                     # batches in flight
+  mapper:                           # endpoint→code, then finding→endpoint
+    max_turns: 20                   # tool round-trips per chunk (both stages)
+    parallel: 4                     # chunk sessions in flight (both stages)
+    endpoint_index:
+      chunk: 10                     # routes per session
+    finding_map:
+      chunk: 6                      # findings per session — smaller, each may read code
+      max_endpoints: 5              # ranked endpoint candidates kept per finding
+  attacker:                         # the adaptive payload loop
+    enabled: true                   # needs models.exploit_verification.attacker on a via:sdk, via:openai, or via:deepagents node
+    max_turns: 15                   # loop turn budget per finding
+    max_tool_result_chars: 12000    # per-tool-result cap — bounds context growth across turns
+  judge:                            # the independent confirmation authority
+    max_tokens: 4000                    # output cap for one ruling; a truncated reply loses the verdict
+    max_records: 24                 # transcript records handed over (baseline + most recent)
+  # Target + auth come from EV_* env, never here (see docs/exploit-verification.md):
+  #   EV_TARGET_URL, EV_AUTH_STRATEGY, EV_AUTH_TOKEN, EV_OOB_URL, ...
+
 step7_dedup:                        # deduplication (deterministic + semantic)
   line_tolerance: 5                 # trivial-dup line distance — wide enough to catch the same finding
                                     # reported at L200 vs L203 by two independent chunks (risk vs
-                                    # specialist), still narrower than the 10 that collapsed distinct
-                                    # sinks. The value this was raised FROM is not recorded in-repo
-                                    # (an older comment said "raised from 5", contradicting the value
-                                    # itself); the registered default and sdk/full ship 3.
+                                    # specialist). full.yaml and taint.yaml also ship 5; only sdk.yaml
+                                    # ships the registered default (3).
   semantic: true                    # set false to skip the post-verify LLM dedup pass in S7
   max_tokens: 64000
 
@@ -498,8 +578,8 @@ step8:
   max_tokens: 64000
   timeout: 3600                     # seconds; chain pass on large finding sets can exceed the 600s CLI default
 
-step_remediate:                     # Remediation Agent — ON by default. Set `enabled: false` to opt out (`--remediate` forces on).
-  enabled: true
+step_remediate:                     # Remediation Agent — OFF by default. Set `enabled: true` or pass `--remediate` to enable S10.
+  enabled: false
   enforce_policy: true              # default-on deny-list/playbook gate + diff post-gate (revert forbidden-path edits)
   # Optional rule overrides. Paths resolve against this config's directory;
   # null uses the policy and playbook bundled with the installation.
@@ -524,12 +604,12 @@ step_remediate:                     # Remediation Agent — ON by default. Set `
     - Write
 
 
-step_validate:                      # s11 validator — ON by default (mirrors step_remediate). Set `enabled: false` to opt out.
-  enabled: true
+step_validate:                      # S11 validator — OFF by default. Set `enabled: true` for in-scan validation; standalone `validate` still works.
+  enabled: false
   effort: high
   max_turns: 50                     # DeepAgents maps this to a recursion limit
   max_budget_usd: 15.0              # retained for backend parity; DeepAgents does not enforce it
-  max_findings: 20                  # top-N validatable (awaiting_validation / needs_review / validation_failed) by CVSS; --all bypasses, --finding ignores
+  max_findings: 20                  # top-N validatable (open / remediated / failed, plus conditionally declined) by CVSS; --all bypasses, --finding ignores
   allowed_tools:                    # reviewer-persona tools for inspecting remediated code (read-only).
                                     # The parent may use Agent to launch personas; persona
                                     # tools are only the readers below. Write/Edit/Bash are denied.

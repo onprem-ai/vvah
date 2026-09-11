@@ -296,12 +296,13 @@ def test_system_prompt_embeds_schema():
     assert "verdict" in prompts.SYSTEM  # schema field name present
 
 
-def test_deepagents_profile_enables_remediation_with_safe_tools():
+def test_default_profile_keeps_safe_tools_for_opt_in_remediation(monkeypatch):
+    monkeypatch.setenv("VVAHARNESS_NO_LOCAL_CONFIG", "1")
     profiles_dir = Path(config_mod.__file__).resolve().parent / "profiles"
     profile = config_mod.load(str(profiles_dir / "default.yaml"))
     assert profile.models.remediate.via == "deepagents"
     assert profile.models.remediate.provider == "anthropic"
-    assert profile.step_remediate.enabled is True
+    assert profile.step_remediate.enabled is False
     assert profile.step_remediate.enforce_policy is True
     assert profile.step_remediate.allowed_tools == [
         "Read", "Glob", "Grep", "Edit", "Write",

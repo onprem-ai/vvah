@@ -25,6 +25,9 @@ full suite is order-independent no matter which files run together:
   - util.response_quality._consecutive — the per-tag consecutive-short-response
     counter behind the degenerate-response guard, reset for the same reason.
 
+  - os.environ EV_* — the developer's real .env must never reach a test (see
+    _no_ambient_ev_config below).
+
 Per-backend singletons (sdk/oai/claude_cli `._cfg`, `_client`, drift sets) are
 intentionally NOT reset here — each lives in exactly one test module and is
 reset locally, so hoisting them would needlessly couple unrelated backends and
@@ -33,9 +36,9 @@ force every test module to import all three SDKs.
 Also provides, for tests that need a real pipeline stage to run without a
 network connection or a live model:
   - `_deny_network`   — AUTOUSE. Every test in this suite is expected to be
-    offline and deterministic; this makes a stray socket connection — loopback
-    included — fail loudly instead of hanging or silently succeeding against a
-    live endpoint.
+    offline and deterministic; this makes a stray non-local socket connection
+    fail loudly instead of hanging or silently succeeding against a live
+    endpoint.
   - `stub_prompt`      — OPT-IN. Deterministic, offline replacement for
     `vvaharness.backends.llm.registry.prompt`, scoped to the stages that call it
     directly. See tests/fixtures/prompt_stub.py for the full contract.
@@ -50,6 +53,8 @@ network connection or a live model:
     in-memory `ContextPackage` builders. See tests/fixtures/ctx_builders.py.
 """
 from pathlib import Path
+import ipaddress
+import os
 
 import pytest
 
@@ -95,6 +100,29 @@ def _isolate_errlog_path(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_ambient_ev_config(monkeypatch):
+    """Hide every ``EV_*`` variable from the test process.
+
+    Exploit verification reads its target and credentials from the environment
+    (``options.load_options(..., os.environ)``), so ambient config silently turns
+    "hermetic" tests into live ones. That was not hypothetical: ``cli.main()``
+    loads the developer's real ``.env`` (``cli.py:415``), and once ``test_cli.py``
+    had run, ``EV_TARGET_URL`` was set for every later test — which flipped
+    ``resolve_oob`` to *enabled* and made the s6 router tests bind a real
+    listener on port 9090. They passed only because the port happened to be free,
+    and failed the moment a real scan held it. For a target outside loopback that
+    listener binds ``0.0.0.0`` (``executor/oob.py:243``).
+
+    ``test_cli.py`` also stubs ``dotenv`` so the load cannot happen at all; this
+    is the belt to that braces, and covers any future path that leaks EV config.
+    A test that wants EV config sets it with ``monkeypatch.setenv`` in its body,
+    which runs after this fixture.
+    """
+    for key in [k for k in os.environ if k.startswith("EV_")]:
+        monkeypatch.delenv(key, raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _reset_token_counter():
     from vvaharness.util.tokens import TOKENS, DEFAULT_PHASE
     TOKENS.reset()
@@ -137,6 +165,37 @@ def _reset_case_rollup():
     case_rollup.reset()
     yield
     case_rollup.reset()
+
+
+@pytest.fixture(autouse=True)
+def _reset_ev_known_secrets():
+    """Clear exploit verification's known-credential set around every test.
+
+    Same class of process-global as the counters above: ``auth.build_headers`` registers
+    whatever credential it injects so the redactor can mask it wherever it comes back, and
+    that set outlives the test that filled it. Nothing is visibly broken today, but a test
+    that asserts on a literal another test happened to register as a credential would be
+    masked into a mismatch — passing alone and failing after its neighbour.
+    """
+    from vvaharness.exploit_verification import safety
+    safety._KNOWN_SECRETS.clear()
+    yield
+    safety._KNOWN_SECRETS.clear()
+
+
+@pytest.fixture(autouse=True)
+def _reset_ev_host_resolution_cache():
+    """Clear the localhost-only check's resolution cache around every test.
+
+    ``safety.check_allowed`` resolves a hostname and caches the answer for the process, so
+    a test that stubs ``socket.getaddrinfo`` to simulate a remapped ``localhost`` would
+    otherwise leave that answer visible to every later test — and a test that stubs
+    nothing would inherit it. Same class of process-global as the set above.
+    """
+    from vvaharness.exploit_verification import safety
+    safety._resolve_addrs.cache_clear()
+    yield
+    safety._resolve_addrs.cache_clear()
 
 
 @pytest.fixture(autouse=True)
@@ -194,21 +253,47 @@ def _blocked(*_a, **_kw):
     )
 
 
+def _is_local(host) -> bool:
+    h = str(host or "").strip("[]").split("%", 1)[0]     # strip [] and zone id
+    if h in ("", "localhost", "0.0.0.0", "::"):
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False                                     # a name we would resolve
+
+
+def _local_dest(address) -> bool:
+    return isinstance(address, (str, bytes)) or (        # AF_UNIX path
+        isinstance(address, (tuple, list)) and bool(address) and _is_local(address[0]))
+
+
 @pytest.fixture(autouse=True)
 def _deny_network(monkeypatch):
     import socket
 
-    # Every socket destination is refused, loopback included. No test in this
-    # suite opens one: the only test that constructs a socket at all
-    # (test_fixtures_selfcheck.test_a_real_socket_connection_is_blocked) dials a
-    # non-local host precisely to assert it is refused.
-    monkeypatch.setattr(socket.socket, "connect", _blocked)
-    monkeypatch.setattr(socket.socket, "connect_ex", _blocked)
-    # Name resolution egresses before any connect() does, so block it too —
+    # Loopback is permitted: the guard exists to stop egress, and a test that
+    # starts its own server on 127.0.0.1 is not egress. `idx`/`key` are where the
+    # destination sits in each signature, positionally or by keyword.
+    def guard(real, idx, key, ok):
+        def wrapper(*a, **kw):
+            dest = a[idx] if len(a) > idx else kw.get(key)
+            if not ok(dest):
+                _blocked(dest)
+            return real(*a, **kw)
+        return wrapper
+
+    monkeypatch.setattr(socket.socket, "connect",
+                        guard(socket.socket.connect, 1, "address", _local_dest))
+    monkeypatch.setattr(socket.socket, "connect_ex",
+                        guard(socket.socket.connect_ex, 1, "address", _local_dest))
+    # Name resolution egresses before any connect() does, so guard it too —
     # otherwise a test can still perform real DNS lookups against the outside
     # world and merely fail one step later.
-    monkeypatch.setattr(socket, "getaddrinfo", _blocked)
-    monkeypatch.setattr(socket, "create_connection", _blocked)
+    monkeypatch.setattr(socket, "getaddrinfo",
+                        guard(socket.getaddrinfo, 0, "host", _is_local))
+    monkeypatch.setattr(socket, "create_connection",
+                        guard(socket.create_connection, 0, "address", _local_dest))
     # KNOWN, DELIBERATE GAP — a child process is not covered by any of the
     # above, because these patches apply to this interpreter only. One backend
     # drives the `claude` binary as a subprocess, so a test that reaches it on a

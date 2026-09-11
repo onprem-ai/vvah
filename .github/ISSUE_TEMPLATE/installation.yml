@@ -43,7 +43,7 @@ body:
     id: command
     attributes:
       label: Command that fails
-      options: ["setup", "doctor", "scan", "remediate", "validate", "estimate", "install step", "other"]
+      options: ["setup", "doctor", "scan", "remediate", "validate", "ev-replay", "estimate", "install step", "other"]
     validations:
       required: true
   - type: textarea

@@ -23,6 +23,12 @@ Visa Vulnerability Agentic Harness (`vvaharness`) project.
 - [Scope](#scope)
 - [Disclosure Policy](#disclosure-policy)
 - [Security considerations](#security-considerations)
+  - [Exploit verification (S6) — a second egress path](#exploit-verification-s6--a-second-egress-path)
+    — including [a stale `EV_API_COLLECTION` re-arms it silently](#a-stale-ev_api_collection-re-arms-it-silently)
+  - [How the tool handles your data](#how-the-tool-handles-your-data)
+    — the per-route redaction table
+  - [Credential handling](#credential-handling)
+  - [Deployment recommendations](#deployment-recommendations)
 
 ---
 
@@ -104,14 +110,72 @@ every backend (see the table below). Keep scan credentials and config outside
 the repositories you scan, restrict tool access in CI/CD, and scope batch jobs
 to repositories your team is authorized to scan.
 
+### Exploit verification (S6) — a second egress path
+
+**What this means for you:** the optional exploit-verification feature (Beta — API only, off by
+default) is the one part of `vvaharness` that generates traffic rather than reading code. If you are
+deciding whether to allow it in your environment, these five properties are the ones to weigh. Full
+model: [`docs/exploit-verification.md`](docs/exploit-verification.md).
+
+#### Where it can send: loopback only, enforced in code
+
+The destination is pinned in code to a loopback host — enforced in code rather than left to
+convention, so a misconfigured profile cannot point it at a remote host. That control establishes
+*where* EV sends, not *what* is listening there: enable it only against a disposable local instance
+you are authorized to attack.
+
+#### Arming it is already live traffic
+
+There is no dry-run mode. As soon as EV is armed, a reachability pass calls every distinct path in
+your collection with its example body, before any finding is selected — so traffic reaches the
+target even if nothing in the repository maps to an endpoint. A method the run has not opted into is
+downgraded to `OPTIONS` for this pass, so a `DELETE` route is never actually exercised here.
+
+#### A stale `EV_API_COLLECTION` re-arms it silently
+
+This is the failure mode to guard against operationally. EV arms whenever `EV_API_COLLECTION` is
+set — including a value left behind in `.env` from an earlier session, which re-arms live attack
+traffic on every later scan, and a `--resume` run re-arms from the checkpointed collection even with
+the variable unset. An armed run announces itself on stderr (a collection-gate line, then per-path
+probe lines), but there is no confirmation prompt and no CLI flag either way, so nothing stops it
+before the first live request. Unset the variable when you are done, and see the exploit-verification
+bullet under [Deployment recommendations](#deployment-recommendations) for the one profile switch
+that turns a stale value into a startup error instead.
+
+#### The target's responses come back into the run, filtered
+
+EV is not a one-way channel: what the target returns reaches the model endpoint too, so the target's
+data is egressed along with the repository's. It is filtered on the way. The transcript the judge
+adjudicates is redacted, and the adaptive attacker loop reads responses back as tool results that
+are likewise masked **before** they are size-capped — masking first so that a credential cannot
+straddle the cut and survive as a fragment no layer would then recognise. Filtered, not absent: this
+is the TL;DR's "not a universal pre-egress guarantee" caveat in practice. See
+[`docs/security.md` → Data sent to the LLM provider](docs/security.md#data-sent-to-the-llm-provider).
+
+#### Which credentials can reach the target
+
+More than one channel carries a secret to the target, so inventory all four before you arm it: the
+`EV_AUTH_*` environment variables (clear text in `.env`), the client-key passphrase
+`EV_TARGET_CLIENT_KEY_PASSPHRASE`, any token saved inside the collection you supply, and any
+hardcoded credential the attacker agent finds in the scanned repository and replays. EV's own auth
+credentials are never read from a profile or a CLI flag — see
+[Credential handling](#credential-handling) below.
+
 ### How the tool handles your data
+
+**Why we publish the table below.** Where redaction applies is a per-route
+property, not a product-wide promise, and that difference decides which routes
+you can safely point at sensitive code. We would rather you make that call from a
+stated, auditable matrix than from a marketing claim — so the table names every
+route we ship, including the two places where pre-egress redaction does **not**
+apply. Every row is verified against the code, not against intent.
 
 Repository content can leave the host at two boundaries: tool results returned
 to the model during a scan (pre-egress), and the reports written to disk
 afterward. Redaction — masking of credentials, private keys, and payment card
-data — is always applied at the report write boundary (Markdown and SARIF, on
-every backend). Whether it is also applied *before* content reaches the model
-depends on the route:
+data — is always applied at the report write boundary (Markdown, SARIF and
+`findings.json`, on every backend). Whether it is also applied *before* content
+reaches the model depends on the route:
 
 | Route | Pre-egress (tool results → model) | Report boundary |
 |---|---|---|
@@ -119,8 +183,9 @@ depends on the route:
 | `sdk` | Yes — tool results scrubbed before returning to the model (best effort) | Yes |
 | `openai` | Yes — tool results scrubbed before returning to the model (best effort) | Yes |
 | `deepagents` — single-prompt detection | n/a — the model gets no tools; the prompt is the only egress | Yes |
-| `deepagents` — agentic detection (the S1 explorer, the S6 verifier, and S2 when `step2.agentic` is on) and S11 validation | Yes — filesystem reads masked by read-only session middleware (best effort) | Yes |
-| `deepagents` — S10 fix mode | **No when the agent can write** — a flat fix agent cannot redact, because `edit_file` needs the byte-exact `old_string` from that same read; an S10 orchestrator with sub-agents does redact (best effort) | Yes |
+| `deepagents` — agentic detection (the S1 explorer, the static S6 verifier, and S2 when `step2.agentic` is on) and S11 validation | Yes — filesystem reads masked by read-only session middleware (best effort) | Yes |
+| `deepagents` — S10 fix mode | **Split** — fix mode always runs as an orchestrator plus a `fixer` sub-agent: the orchestrator's reads **are** redacted (best effort), the `fixer`'s are **not**, because an agent permitted to write cannot mask what it reads — `edit_file` needs the byte-exact `old_string` from that same read. Treat S10 fix-mode prompts as carrying unmasked repository content | Yes |
+| exploit verification (S6) — Beta, API only | Yes — the target's live responses are masked at value level before they reach the judge and attacker models (best effort) | Yes |
 
 On the single-prompt `deepagents` detection path, tools are withheld from
 every model request *and* a fail-closed executor gate refuses any tool call
@@ -128,6 +193,30 @@ outside the permitted set (empty on this path) — so the graph's built-in
 general-purpose sub-agent and every other registered tool are unreachable
 even to a forged tool_call (see
 [`docs/deepagents.md`](docs/deepagents.md)).
+
+**One more egress path, off by default.** After S9 the run can POST the finished
+Markdown report and SARIF file — the complete finding set — to a report-ingest
+endpoint with a bearer token. It is armed only by setting both
+`VVAHARNESS_INGEST_URL` and `VVAHARNESS_INGEST_TOKEN`; every shipped profile
+leaves both empty, and with either unset the upload is skipped. Three properties
+to weigh before arming it: the destination is not restricted to any host or
+scheme, unlike exploit verification's loopback-only envelope; the upload honours
+ambient proxy environment variables; and TLS verification follows
+`output.ingest_verify`, which `default.yaml` ships as `false` while the other
+three profiles ship `true`. A configured CA-bundle path that does not exist
+warns and then proceeds without verification. `--stop-after s9` does not avoid
+the upload, and a successful one is checkpointed so `--resume` will not repeat
+it.
+
+**If you arm it, do these three things.** Turn verification on explicitly —
+set `output.ingest_verify: true` (or `VVAHARNESS_INGEST_VERIFY=true`) rather than
+inheriting `default.yaml`'s `false`. Behind a private CA, give `ingest_verify`
+the CA-bundle **path** instead of `true`, and confirm that path resolves on the
+scanning host, because an unresolvable one warns and then falls back to *no*
+verification rather than failing the upload. And restrict the destination
+yourself — pin `VVAHARNESS_INGEST_URL` to a host your team controls, and enforce
+it at the network layer, since nothing in the tool constrains that URL the way
+EV's loopback envelope constrains its target.
 
 Filesystem access is fenced independently of redaction. File reads through
 vvaharness's own tool loop (`via: sdk` / `via: openai`) and the s1 inventory
@@ -163,15 +252,31 @@ All shipped profiles currently preserve both `security-scan` and
 ### Credential handling
 
 API keys and git tokens are kept in environment variables and sent as request
-credentials; they should not appear in prompts. The config loader backs this
+credentials rather than prompt text. The config loader backs this
 with a hard rule: an environment variable whose name matches a secret pattern
 may interpolate only into the four credential keys (`sdk.api_key`,
 `openai.api_key`, `batch.git_token`, `output.ingest_token`) — any other
-placement fails the load with a `ConfigPolicyError`. Two properties of that
+placement fails the load with a `ConfigPolicyError`. **Why this gate exists:**
+those four keys are the only ones the tool treats as credential-bearing — it
+sends them as request credentials and keeps them out of its own diagnostics: the
+config-provenance banner prints only whether such a key is *set*, and the run
+manifest's config snapshot omits them entirely. A secret interpolated anywhere
+else is handled as ordinary
+configuration and can travel wherever that key travels, including into a request
+URL or header that reaches your model endpoint. Rather than let a misplaced secret
+become an egress, the loader refuses to start: the run fails at config-load time,
+before a single request is made. Two properties of that
 gate are easy to miss. It keys on the variable **name**, not its value, so a
 secret written literally into another key still loads. And it fails closed
 even when the variable is unset, so a profile fails the same way on every
 machine instead of only where the secret is present.
+
+Exploit verification carries its own credential class, separate from these four
+config keys and never interpolated into a profile. It reads its auth credentials
+from the `EV_AUTH_*` environment variables and the target client-key passphrase
+from `EV_TARGET_CLIENT_KEY_PASSPHRASE` — never from a profile or a CLI flag.
+Those are not the only channels by which a secret can reach the target; see
+the exploit-verification note under **Deployment recommendations** below.
 
 For a full description of redaction patterns and credential handling, see
 [`docs/security.md`](docs/security.md); backend TLS settings (CA bundles,
@@ -191,6 +296,24 @@ and [`docs/configuration.md`](docs/configuration.md#backend-transport-sdk--opena
   ensure sandboxing to reduce risk.
 - **Keep batch manifests under security-team control** and restrict the git
   host to your internal domain.
+- **Treat exploit verification (S6) as live testing, not analysis** — schedule and
+  authorize it the way you would a pen test, not a scan. It is Beta — API only,
+  and off by default. When armed it sends live payloads to the target
+  `EV_TARGET_URL` names — `POST` always, and `PUT`/`PATCH` too, because every
+  shipped profile enables `allow_state_changing_methods` — so an armed run can
+  create records, trigger jobs, and modify existing resources. The five
+  properties to weigh before allowing it, including the stale-`EV_API_COLLECTION`
+  hazard, are in
+  [Exploit verification (S6) — a second egress path](#exploit-verification-s6--a-second-egress-path)
+  above. Two additions specific to deployment: setting
+  `step6_exploit_verification.enabled: false` in your profile turns a stale
+  `EV_API_COLLECTION` into a startup error rather than a silent arm, which is the
+  control to standardise on for hosts that must never arm it — but it is **not** a
+  global off switch. It gates only the scan path and `--stop-after ev`; the
+  `ev-replay` command does not consult it and still re-sends stored payloads at
+  the target, so control replay separately by not invoking it and by managing the
+  stored payloads and target it would reuse. Full model:
+  [`docs/exploit-verification.md`](docs/exploit-verification.md).
 - **Pin model versions in config.** All four shipped profiles already pin
   explicit model ids; keep it that way rather than floating to a provider's
   newest, so model upgrades are tested before they roll out to CI.
@@ -201,10 +324,12 @@ and [`docs/configuration.md`](docs/configuration.md#backend-transport-sdk--opena
 
 As with any analysis tool, `vvaharness` processes repository content as part
 of its normal operation. Findings and artifacts are produced for human review.
-With remediation enabled, a plain default-profile scan can also edit target
-source when S10 has findings, credentials, and a successful fix-mode session;
-use `--stop-after s9` for detection-only operation. Apply the same judgement to
-SARIF and generated patches that you would to any automated tool result.
+The packaged default skips S10 remediation and S11 validation. Remediation
+enabled by `--remediate` or the effective config (as in `sdk`/`full`) can edit
+target source when S10 has findings, credentials, and a successful fix-mode
+session. Use `--stop-after s9` to explicitly skip S10/S11 with any profile.
+Apply the same judgement to SARIF and generated patches that you would to any
+automated tool result.
 
 ### What not to scan
 
@@ -215,6 +340,9 @@ SARIF and generated patches that you would to any automated tool result.
 - Directories containing only binaries, generated code, or vendored
   dependencies — exclude these via `exclude_dirs` in your config to keep
   results focused.
+- **Any target you point exploit verification at without authorization to attack it.** EV replays
+  real attack payloads against a running service; treat the target as production-hostile and
+  confirm you own it.
 
 ### Operator responsibility and authorized use
 

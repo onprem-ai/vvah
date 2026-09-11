@@ -264,13 +264,21 @@ def _report_credential_gap(message: str, roles: Iterable[str], *remedies: str) -
     return True
 
 
-def check_backends(cfg) -> bool:
+def check_backends(cfg, *, skip_roles: Iterable[str] = ()) -> bool:
     """
     Verify whichever backend(s) the config actually uses:
       - any role with via:cli  → `claude` must be on PATH
       - any role with via:sdk  → ANTHROPIC_SDK_API_KEY (or cfg.sdk.api_key) must be set
+
+    ``skip_roles`` drops roles this invocation cannot reach, so their backends are not
+    required. Exploit verification is the case that needs it: it is off unless a
+    collection is supplied, and a credential gap on a *detection-era* role is fatal (see
+    :func:`_post_scan_only`) — so a profile naming an EV model on some other backend
+    would otherwise demand that credential from every scan, including the ones that
+    never enable EV.
     """
-    model_roles = list(_iter_model_roles(cfg))
+    skip = set(skip_roles)
+    model_roles = [(r, m) for r, m in _iter_model_roles(cfg) if r not in skip]
     vias = {resolve_model(m).via for _, m in model_roles}
     # Which roles depend on each backend — decides whether a gap is fatal (any
     # detection role) or a skip-this-stage WARN (post-scan roles only).

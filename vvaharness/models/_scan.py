@@ -88,6 +88,23 @@ def _md_cell(text) -> str:
     return s.replace("\\", "\\\\").replace("|", "\\|").strip()
 
 
+def _render_repro_block(detail: dict) -> list[str]:
+    """Render an exploit-verification repro (curl + observed response).
+
+    The renderer lives in ``exploit_verification.verify.repro`` and is imported
+    lazily: this module is a leaf (stdlib + pydantic only), and importing an
+    exploit_verification package at module scope would invert that. A failure
+    here must never cost us the whole report, so it degrades to no block — the
+    one-line ``**Repro:**`` field above it still carries the request.
+    """
+    try:
+        from vvaharness.exploit_verification.verify.model import ReproDetail
+        from vvaharness.exploit_verification.verify.repro import render_block
+        return render_block(ReproDetail.model_validate(detail))
+    except Exception:  # noqa: BLE001 — report generation is never worth crashing
+        return []
+
+
 # LLM-output coercion helpers
 #
 # Several fields below are strict Literal[...] / Enum / int types that get
@@ -224,6 +241,37 @@ def _coerce_str_list(v, label: str):
         s = str(v).strip()
         return [s] if s else []
     return v                                  # unrecognisable — let Pydantic reject
+
+
+# ── Exploit-verification report vocabulary ──────────────────────────────────────
+# The labels a person reads are deliberately NOT the internal ``ev_status`` values.
+# "INCONCLUSIVE" and "NOT TESTED" read as verdicts on the FINDING, and a reader who takes
+# them that way dismisses a static finding that nothing has argued against — exploit
+# verification is additive and positive-only, so CONFIRMED is the only verdict it owns.
+# The wire values are unchanged (state store, ``--resume``, the report/enrich.py
+# round-trip); only the words change, and enrich.py maps them back.
+_EV_VERDICT_LABEL = {
+    "CONFIRMED": "CONFIRMED (beta)",
+    "NOT_CONFIRMED": "NOT CONFIRMED (beta)",
+    "INCONCLUSIVE": "REQUIRES REVIEW (beta)",
+    "NOT_TESTED": "SAST-ONLY (beta; not live-testable)",
+}
+# Where the `Why:` reason came from. A deterministic routing fact and a model's reading
+# render as identical prose and are not worth the same, so the reason names which it is.
+_EV_REASON_TAG = {
+    "rule": "[rule] ",
+    "triage": "[triage] ",
+    "judge": "[judge] ",
+}
+# Stated on every non-confirmed block, because the block is where the misreading happens
+# and a one-word label cannot carry the point on its own.
+_EV_NOT_A_FP_NOTE = ("_Not a false positive: exploit verification only ever adds a live "
+                     "confirmation. This finding's verdict comes from static "
+                     "verification._")
+# The same point once more, next to the run-level tally.
+_EV_POSITIVE_ONLY_NOTE = ("Exploit verification is additive and positive-only: a finding "
+                          "it did not confirm live is not a false positive — the static "
+                          "verifier owns that verdict.")
 
 
 # Injected context (loaded once, threaded through every step)
@@ -889,6 +937,11 @@ class ContextPackage(BaseModel):
     app_profile: AppProfile | None = None     # injected (CMDB)
     threat_model: ThreatModel | None = None   # s2 output, attached to ctx after s2
     notes: str = ""                           # free-form Opus observations
+    # Exploit-verification: reachability-annotated normalized API collection,
+    # attached at S1 prep when EV_API_COLLECTION is set. Stored as a plain
+    # dict (a dumped exploit_verification.collection.model.NormalizedCollection)
+    # to keep core models free of an exploit_verification import. None = EV off.
+    ev_collection: dict | None = None
     # Edge-selection diagnostics from the most recent ast_context_view() call
     # on this object (hot/cold/dropped-by-cap breakdown). Empty on an object
     # that was never passed through ast_context_view. Both s2 and s3 call that
@@ -1581,6 +1634,39 @@ class Finding(BaseModel):
     cvss_rating: str | None = None            # None/Low/Medium/High/Critical (cvss.rating(), CVSS 3.1 bands)
     verifier_reasoning: str = ""              # internal pre-verdict diagnostic text
 
+    # ── Exploit verification (set by exploit_verification.verify.router; additive) ──
+    # "CONFIRMED" | "NOT_CONFIRMED" | "INCONCLUSIVE" (EV probed it) | "NOT_TESTED" (EV
+    # did not: not live-testable, no endpoint in the collection, or auth unusable —
+    # ``ev_evidence`` carries the reason). None = EV did not run at all this scan.
+    # These are wire values: the report renders them through ``_EV_VERDICT_LABEL``, which
+    # deliberately words the two non-verdicts differently — see the note there.
+    ev_status: str | None = None
+    ev_evidence: str = ""                     # concrete tell + offending request (guard-verified)
+    # Where ev_evidence came from: "rule" (a deterministic routing or oracle outcome),
+    # "triage" (the classifier model's own one-clause reason), "judge" (the independent
+    # judge's ruling). Rendered as a tag on the report's `Why:` line so a reader can see
+    # whether the sentence is a routing fact or a model's reading. "" when EV set none.
+    ev_reason_source: str = ""
+    ev_repro: str = ""                        # redacted, replayable request line
+    ev_method: str = ""                       # "deterministic-backed" (judge + oracle tell) | "agent-judged" (judge on reasoning)
+    ev_confidence: str = ""                   # "high" | "medium" | "low" (proof tier)
+    # EV's 0-10 confidence in its live result — the judge's certainty in the verdict it
+    # made (like the static verifier's own N/10), falling back to the proof tier when no
+    # judge number is available. Distinct axis from static's verdict_confidence: it scores
+    # "is EV sure of the live outcome", not "is the finding a true positive". None when EV
+    # did not live-test this finding (NOT_TESTED carries no score).
+    ev_confidence_score: int | None = None
+    # EV's own CVSS, scored by the confirming judge from the OBSERVED impact and
+    # advisory only — static's cvss_score above remains the ranking authority (see
+    # exploit_verification.verify.router). Shown next to it, "surfaced not reconciled".
+    ev_cvss_vector: str = ""                  # CVSS 3.1 vector the judge emitted for the confirmed exploit
+    ev_cvss_score: float | None = None        # 0.0–10.0, computed from ev_cvss_vector via report.cvss
+    ev_cvss_rating: str | None = None         # None/Low/Medium/High/Critical
+    # Confirming request/response, for a replayable curl/Postman repro. A plain
+    # dict (an exploit_verification ReproDetail dumped) so this module stays a
+    # leaf — see the lazy import in to_markdown below.
+    ev_repro_detail: dict = Field(default_factory=dict)
+
     # ── Post-s7 environmental enrichment (set by pipeline._enrich_findings) ──
     vsvs_vector: str | None = None            # CVSS env vector w/ CR/IR/AR/MAV
     vsvs_score: float | None = None           # 0.0–10.0
@@ -1761,6 +1847,24 @@ class FinalReport(BaseModel):
             f"- Verifier errors (excluded — undetermined, not confirmed clean): {verr}",
             f"- Duplicates collapsed (all passes): {dup}",
             f"- Verification precision: {precision:.1f}%",
+        ])
+        # Exploit-verification tally, when EV live-tested at least one reported finding.
+        # Counts findings IN THIS REPORT: a NOT_CONFIRMED finding the static verifier also
+        # dropped is not here (only CONFIRMED is rescued from a static drop), so the
+        # authoritative live-tested total is the S6 funnel log line, not this.
+        _ev = [rf.finding.ev_status for rf in self.findings]
+        ev_confirmed = _ev.count("CONFIRMED")
+        ev_not = _ev.count("NOT_CONFIRMED")
+        ev_inconc = _ev.count("INCONCLUSIVE")
+        ev_tested = ev_confirmed + ev_not + ev_inconc
+        if ev_tested:
+            out.extend([
+                f"- Exploit verification: {ev_confirmed} confirmed live, "
+                f"{ev_not} not confirmed, {ev_inconc} requiring review "
+                f"({ev_tested} live-tested)",
+                f"  - {_EV_POSITIVE_ONLY_NOTE}",
+            ])
+        out.extend([
             "",
             f"## Findings ({len(self.findings)})",
             "",
@@ -1857,6 +1961,76 @@ class FinalReport(BaseModel):
                     f"{_demote_md_headings(f.verdict_reason)}",
                     "",
                 ])
+            # Every finding EV live-tested gets a verdict block — CONFIRMED and the two
+            # non-confirming outcomes alike — so the report shows what EV tried, not only
+            # what it proved. Every finding EV touched gets a verdict — CONFIRMED,
+            # NOT CONFIRMED, INCONCLUSIVE, or NOT TESTED (EV ran but never attacked this
+            # one: unmapped / not observable — the reason is in ev_evidence). Only
+            # ev_status None is skipped: that means EV did not run this scan at all, so a
+            # verdict line would be noise. The "**Exploit Verification:**" inline line is
+            # the SARIF-parseable carrier (report/enrich.py); its verdict word is the anchor.
+            if f.ev_status in _EV_VERDICT_LABEL:
+                verdict = _EV_VERDICT_LABEL[f.ev_status]
+                reason = _demote_md_headings(f.ev_evidence) if f.ev_evidence else ""
+                out.append("#### Exploit Verification")
+                # EV's confidence in its live result: the judge's 0-10 (else tier-derived),
+                # rendered on every outcome EV live-tested. Number only — for CONFIRMED the
+                # method (deterministic-backed / agent-judged) is on the EV Method line just
+                # below; the non-confirming outcomes have no "backing" to name. Labelled
+                # "EV Confidence" (not bare "Confidence") for the same reason as EV Method /
+                # EV CVSS: the finding already carries a static "**Confidence:**" line (a
+                # 0-1 verdict confidence), and an unprefixed label would both read as that
+                # and be swallowed by report.enrich's CONFIDENCE_LINE parser.
+                conf_line = (f"**EV Confidence:** {f.ev_confidence_score}/10"
+                             if f.ev_confidence_score is not None else None)
+                if f.ev_status == "CONFIRMED":
+                    # A confirmation's evidence IS the proof, so it stays on the verdict
+                    # line where every reader and the SARIF parser already expect it.
+                    out.extend([
+                        f"**Exploit Verification:** {verdict}"
+                        + (f" — {reason}" if reason else ""),
+                        "",
+                    ])
+                    if conf_line:
+                        out.extend([conf_line, ""])
+                else:
+                    # For the three non-confirming outcomes the reason is the whole
+                    # message, so it gets its own labelled line rather than trailing an
+                    # em dash after a word the reader has already misread. The tag says
+                    # whether a rule or a model authored it.
+                    out.extend([f"**Exploit Verification:** {verdict}", ""])
+                    if conf_line:
+                        out.extend([conf_line, ""])
+                    if reason:
+                        out.extend([
+                            f"**Why:** {_EV_REASON_TAG.get(f.ev_reason_source, '')}{reason}",
+                            "",
+                        ])
+                    out.extend([_EV_NOT_A_FP_NOTE, ""])
+                # Method / CVSS / repro describe HOW something confirmed, so they exist only
+                # for a CONFIRMED verdict; a non-confirming block is verdict + judge reason.
+                if f.ev_status == "CONFIRMED":
+                    if f.ev_method or f.ev_confidence:
+                        out.extend([
+                            f"**EV Method:** {f.ev_method or 'deterministic-backed'} "
+                            f"({f.ev_confidence or 'medium'})",
+                            "",
+                        ])
+                    if f.ev_cvss_score is not None:
+                        # EV's own CVSS, scored by the judge from the observed impact —
+                        # advisory (static's cvss_score owns ranking), shown for the reader.
+                        # Labelled "EV CVSS" (not bare "CVSS") so report.enrich's static-CVSS
+                        # line parser does not swallow it as the finding's ranking score.
+                        out.extend([
+                            f"**EV CVSS:** {f.ev_cvss_score}"
+                            + (f" ({f.ev_cvss_rating})" if f.ev_cvss_rating else "")
+                            + (f" `{f.ev_cvss_vector}`" if f.ev_cvss_vector else ""),
+                            "",
+                        ])
+                    if f.ev_repro:
+                        out.extend([f"**Repro:** `{_md_cell(f.ev_repro)}`", ""])
+                    if f.ev_repro_detail:
+                        out.extend(_render_repro_block(f.ev_repro_detail))
         if self.chains:
             out.extend(["## Exploit Chains", ""])
             for c in self.chains:

@@ -1053,7 +1053,9 @@ def test_payload_shape_reports_non_text_blocks_without_content():
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# agentic() tool execution, the result cap, and the forced-final at the turn budget.
+# agentic() caller-supplied tools (extra_tools / extra_dispatch), the result cap,
+# and Anthropic→OpenAI schema conversion. These back the exploit-verification
+# attacker loop when its model resolves `via: openai`.
 # ─────────────────────────────────────────────────────────────────────────────
 import json as _json
 
@@ -1117,33 +1119,59 @@ def _seq_oai_client(monkeypatch, responses):
     return rec
 
 
+def _probe_anthropic_schema():
+    return {"name": "probe", "description": "run a probe",
+            "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}}}
+
+
 def _tool_msgs(create_kwargs):
     return [m for m in create_kwargs["messages"] if m.get("role") == "tool"]
 
 
-def test_agentic_executes_a_localtool_and_feeds_the_result_back(monkeypatch):
+def test_anthropic_tool_to_openai_conversion():
+    out = oai._anthropic_tool_to_openai(_probe_anthropic_schema())
+    assert out["type"] == "function"
+    assert out["function"]["name"] == "probe"
+    assert out["function"]["parameters"]["properties"]["q"]["type"] == "string"
+
+
+def test_agentic_dispatches_extra_tool_then_returns_final(monkeypatch):
+    rec = _seq_oai_client(monkeypatch, [
+        _ARsp(_AMsg(tool_calls=[_ATC("t1", "probe", _json.dumps({"q": "x"}))])),
+        _ARsp(_AMsg(content="VERDICT")),
+    ])
+    seen = []
+    out = oai.agentic("go", model="m", system_prompt="sys", allowed_tools=[], cwd=".",
+                      extra_tools=[_probe_anthropic_schema()],
+                      extra_dispatch=lambda n, a: (seen.append((n, a)) or "TOOLOUT"))
+    assert out == "VERDICT"
+    assert seen == [("probe", {"q": "x"})]
+    # the converted tool was advertised to the model
+    assert any(t["function"]["name"] == "probe" for t in rec[0]["tools"])
+    # its result was fed back as a role:tool message on turn 2
+    assert _tool_msgs(rec[1])[0]["content"] == "TOOLOUT"
+
+
+def test_agentic_extra_dispatch_defers_to_localtools(monkeypatch):
     monkeypatch.setattr(oai._localtools, "execute",
                         lambda name, args, *, cwd: f"FILE:{name}")
     rec = _seq_oai_client(monkeypatch, [
         _ARsp(_AMsg(tool_calls=[_ATC("t1", "Read", _json.dumps({"path": "app.py"}))])),
         _ARsp(_AMsg(content="ok")),
     ])
-    out = oai.agentic("go", model="m", system_prompt="s", allowed_tools=["Read"], cwd="/repo")
+    out = oai.agentic("go", model="m", system_prompt="s", allowed_tools=["Read"], cwd="/repo",
+                      extra_tools=[_probe_anthropic_schema()], extra_dispatch=lambda n, a: None)
     assert out == "ok"
-    assert _tool_msgs(rec[1])[0]["content"] == "FILE:Read"   # localtools ran, fed back
-    # the localtool was advertised to the model in OpenAI's function envelope
-    assert any(t["function"]["name"] == "Read" for t in rec[0]["tools"])
+    assert _tool_msgs(rec[1])[0]["content"] == "FILE:Read"   # localtools ran on the defer
 
 
 def test_agentic_forces_final_at_turn_budget(monkeypatch):
-    monkeypatch.setattr(oai._localtools, "execute",
-                        lambda name, args, *, cwd: "R")
-
     def tool_turn():
-        return _ARsp(_AMsg(tool_calls=[_ATC("t", "Read", _json.dumps({"path": "a.py"}))]))
+        return _ARsp(_AMsg(tool_calls=[_ATC("t", "probe", "{}")]))
     _seq_oai_client(monkeypatch,
                     [tool_turn(), tool_turn(), _ARsp(_AMsg(content="FORCED"))])
-    out = oai.agentic("go", model="m", system_prompt="s", allowed_tools=["Read"], cwd=".",
+    out = oai.agentic("go", model="m", system_prompt="s", allowed_tools=[], cwd=".",
+                      extra_tools=[_probe_anthropic_schema()], extra_dispatch=lambda n, a: "R",
                       max_turns=2)
     assert out == "FORCED"
 

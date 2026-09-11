@@ -30,4 +30,14 @@ Critical rules (full details in AGENTS.md):
 Detection-only quick start: `pipx install .` → `vvaharness setup` →
 `vvaharness scan --repo <path> --stop-after s9`.
 
-A plain `scan` may edit target source through default S10 fix-mode remediation.
+The packaged default sets `step_remediate.enabled: false` and
+`step_validate.enabled: false`, so a plain scan using it skips S10/S11.
+Other configs or a local overlay can enable them (`sdk`/`full` still do).
+`--remediate` enables S10 only and can edit target source; in-scan S11 requires
+its own config opt-in. Standalone `remediate` and `validate` remain available.
+Keep `--stop-after s9` to explicitly skip both stages with any profile.
+
+- **Beta — API only.** Exploit verification needs a Postman/OpenAPI/Swagger
+  collection and can only verify findings that map to an HTTP endpoint;
+  everything else stays SAST-only. It is localhost-only, sends live attack
+  traffic, and is off unless `EV_API_COLLECTION` is set.

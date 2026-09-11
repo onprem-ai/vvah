@@ -24,12 +24,19 @@ from vvaharness import config as config_mod
 from vvaharness.backends.harness.models import AuthenticationError, ProxyError
 from vvaharness.orchestrator.batch import run_batch
 from vvaharness.orchestrator.cmdb import _cmdb_path, _set_cmdb_path
-from vvaharness.orchestrator.config_paths import _default_config
+from vvaharness.orchestrator.config_paths import _default_config, EV_MODEL_ROLES
 from vvaharness.orchestrator.preflight import check_backends, configure_backends
 from vvaharness.orchestrator.scan import scan_repo
 from vvaharness.pipeline.stages.s1_preprocess import EmptyScopeError
 from vvaharness.report.redact import redact
 from vvaharness.util import errlog as _errlog
+from vvaharness.exploit_verification.options import (
+    collection_path as ev_collection_path,
+    load_options as ev_load_options,
+    may_run as ev_may_run,
+    resolution_error as ev_resolution_error)
+from vvaharness.exploit_verification.errors import (EVInputError,
+                                                    EVUnreachableError)
 
 for _s in (sys.stdout, sys.stderr):
     try:
@@ -45,6 +52,50 @@ def _top_arg(raw: str):
         return _coerce_top_value(raw, source="--top")
     except ValueError as e:
         raise argparse.ArgumentTypeError(str(e))
+
+
+def _ev_gate(args, cfg) -> tuple[int | None, object]:
+    """Run the OFFLINE exploit-verification collection gate.
+
+    Returns ``(exit_code_or_None, collection)``: the exit code aborts ``main()`` when
+    not ``None``; the collection is the parsed, normalized one for ``main`` to hand to
+    the scan in memory (``None`` when EV was not requested here). Never touches the
+    network or a model.
+
+    With no collection path there is nothing to parse here. A ``--resume`` run may
+    still have a checkpointed collection, so it continues with ``(None, None)`` —
+    ``scan.py``'s EV prep loads that from the SQLite state store and runs these same
+    checks over it (see ``gate.run_gate``'s ``collection`` argument).
+    """
+    path = ev_collection_path(os.environ)
+    if not path:
+        if (getattr(args, "stop_after", None) == "ev"
+                and not getattr(args, "resume", False)):
+            print("ERROR: --stop-after ev requires EV_API_COLLECTION to be set "
+                  "(or --resume, to re-probe this run's checkpointed collection)",
+                  file=sys.stderr)
+            return 2, None
+        return None, None
+    if config_mod.is_network_path(path):
+        print(f"ERROR: EV_API_COLLECTION must be a local path; refusing "
+              f"network/UNC path {path}", file=sys.stderr)
+        return 2, None
+    if args.repo_file:
+        # One EV_TARGET_URL cannot stand in for every repo in a batch, so a batch run
+        # verifies nothing rather than sending one target's payloads for all of them.
+        print("  WARN: exploit verification is single-repo only; ignoring "
+              "EV_API_COLLECTION for this batch (--repo-file) run.", file=sys.stderr)
+        return None, None
+    from vvaharness.exploit_verification import gate as ev_gate
+    try:
+        result = ev_gate.run_gate(ev_load_options(cfg, os.environ))
+    except EVInputError as e:
+        print(f"  ✗ exploit verification: {redact(str(e))}", file=sys.stderr)
+        return 2, None
+    if result.enabled:
+        print("  [exploit-verification] collection gate:", file=sys.stderr)
+        print(ev_gate.format_checks(result.checks), file=sys.stderr)
+    return None, result.collection
 
 
 def _resolve_auto_step1(flag: bool, cfg,
@@ -99,11 +150,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--resume", action="store_true",
                     help="reuse existing checkpoints for completed steps")
     ap.add_argument("--stop-after",
-                    choices=["clone", "s0", "s1", "s2", "s3", "s4", "s5",
+                    choices=["clone", "ev", "s0", "s1", "s2", "s3", "s4", "s5",
                              "s6", "s7", "s8", "s9", "s10", "s11"],
                     help="stop after the named step (for debugging); "
                          "'clone' stops right after acquiring repos in batch "
-                         "mode and implies --keep-clones")
+                         "mode and implies --keep-clones; 'ev' verifies the "
+                         "collection named by EV_API_COLLECTION (parse + "
+                         "reachability probe) and stops before S1)")
     ap.add_argument("--s6-progress-file", action="store_true",
                     help="write state/s6_progress/<run_id>/s6_progress.json "
                          "after each S6 verification")
@@ -214,10 +267,35 @@ def main(argv: list[str] | None = None) -> int:
 
     configure_backends(cfg, cfg_dir)
 
+    # ── Exploit verification: profile switch vs command line, before anything acts on
+    #    either. `enabled: true`/`false` are hard — one requires verification, the other
+    #    forbids it — so either paired with the opposite command line stops the run here.
+    #    Cheaper than the alternative: a full scan whose report cannot say whether EV was
+    #    skipped. `auto` is defined by the command line and never conflicts.
+    _ev_err = ev_resolution_error(cfg, args)
+    if _ev_err:
+        print(f"ERROR: {_ev_err}", file=sys.stderr)
+        return 2
+
+    # ── Exploit verification: OFFLINE collection gate, before any model spend.
+    #    Validates the collection named by EV_API_COLLECTION is complete (parse + auth
+    #    creds) and returns it to hand to the scan in memory. Hard-fails (return 2)
+    #    when EV was requested but the collection can't run; a no-op otherwise.
+    rc, ev_collection_in = _ev_gate(args, cfg)
+    if rc is not None:
+        return rc
+
     # ── Verify whichever backend(s) the config uses ────────────────────
-    if not args.skip_preflight and args.stop_after != "clone":
+    # 'ev' (collection check only) needs no model backend — skip the backend
+    # verification so it stays fast and spend-free (the online reachability probe
+    # still runs later, in scan_repo's EV prep).
+    if not args.skip_preflight and args.stop_after not in ("clone", "ev"):
+        # A stage this command cannot reach must not demand a credential. EV is off
+        # unless a collection is supplied, and its roles are detection-era, so a gap on
+        # one is fatal rather than a skip-this-stage WARN.
+        _skip = () if (not args.repo_file and ev_may_run(cfg, os.environ)) else EV_MODEL_ROLES
         try:
-            if not check_backends(cfg):
+            if not check_backends(cfg, skip_roles=_skip):
                 return 1
         except KeyboardInterrupt:
             print("\n  ✗ scan aborted by user (Ctrl-C).", file=sys.stderr)
@@ -236,7 +314,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     repo_name = _repo_name(repo, args.repo_name)
     try:
-        outcome = scan_repo(repo, repo_name, args.application_id, args, cfg)
+        outcome = scan_repo(repo, repo_name, args.application_id, args, cfg,
+                            ev_collection_in=ev_collection_in)
     except KeyboardInterrupt:
         print("\n  ✗ scan aborted by user (Ctrl-C).", file=sys.stderr)
         return 130
@@ -259,6 +338,17 @@ def main(argv: list[str] | None = None) -> int:
         print("  (use `vvaharness doctor` to verify network/TLS settings)",
               file=sys.stderr)
         return 1
+    except EVUnreachableError as e:
+        # EV target unreachable (nothing live). This aborts the run early, before
+        # S2+ model spend — fix connectivity/auth or unset EV_API_COLLECTION.
+        print(f"  ✗ exploit verification: {redact(str(e))}", file=sys.stderr)
+        return 2
+    except EVInputError as e:
+        # A resumed run's checkpointed collection failed the offline gate's
+        # environment checks (see scan._ev_prep) — the same checklist and exit code
+        # the pre-scan gate above produces for a supplied collection.
+        print(f"  ✗ exploit verification: {redact(str(e))}", file=sys.stderr)
+        return 2
     except EmptyScopeError as e:
         # Exit 2 = refused pre-spend, not 1 — must precede `except Exception`.
         print(f"\n  ✗ {e}", file=sys.stderr)

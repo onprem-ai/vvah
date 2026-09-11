@@ -27,7 +27,7 @@ or user home — so never commit tokens into `config.yaml`.
 
 | Want to… | Set |
 |---|---|
-| scan without touching the target's source | `--stop-after s9`, or `step_remediate.enabled: false` + `step_validate.enabled: false` |
+| scan without touching the target's source | The packaged default already sets `step_remediate.enabled: false` + `step_validate.enabled: false`. `--stop-after s9` explicitly skips S10/S11 with any profile. |
 | spend less | `step4.parallel` ↓, `step4.max_findings_per_run` ↓ (see [`step4`](#step4--deep-dive) for what lowering it discards and which report line shows the cost), `step3.catchall_enabled: false` on huge third-party trees |
 | catch more, spend more | `step3.catchall_mode: all`, `step6_verify.min_confidence` ↓, add specialist lenses |
 | cut false positives | `step4.runs` ≥ 3 **with a temperature-capable deepdive** (see [models.md](models.md)), `step6_verify.min_confidence` ↑ |
@@ -54,6 +54,7 @@ or user home — so never commit tokens into `config.yaml`.
 [`step3`](#step3--decompose) ·
 [`step4`](#step4--deep-dive) ·
 [`step5`/`step6`](#step5_prefilter--step6_verify) ·
+[`step6_exploit_verification`](#step6_exploit_verification--live-exploit-verification-s6-ev) ·
 [`step7`/`step8`](#step7_dedup--step8) ·
 [`step_remediate`](#step_remediate--remediation-agent-s10) ·
 [`step_validate`](#step_validate--validator-s11)
@@ -106,7 +107,7 @@ never has to be exhaustive.
 > credentials, or TLS settings. The two halves have different reach: the `.env`
 > half runs before subcommand dispatch and so applies to **every** command,
 > while the config half is enforced by `scan` in single-`--repo` mode only —
-> `remediate`, `validate`/`s11` and `--repo-file` batch mode resolve
+> `remediate`, `ev-replay`, `validate`/`s11` and `--repo-file` batch mode resolve
 > `--config` without it, so keep config outside the target rather than relying on
 > the gate there. The CLI never searches arbitrary ancestor
 > directories for `.env`, and it ignores a cwd/home `.env` whose file or parent
@@ -131,10 +132,10 @@ All four live in `vvaharness/config/profiles/`:
 
 | Profile | Backends | Auth you need | Use when |
 |---|---|---|---|
-| **`default.yaml`** | S0 enabled (`callgraph_detection: llm`); S1–S11 all `via: deepagents` (`provider: anthropic`; `claude-opus-4-7`, S1 `preprocess` `claude-sonnet-4-6`) | any one of `ANTHROPIC_SDK_API_KEY` (highest precedence, carries the `sdk:` gateway/mTLS knobs), `ANTHROPIC_API_KEY`, or `ANTHROPIC_AUTH_TOKEN` — one credential covers every stage | The built-in default. Local static seed, then every model stage on the DeepAgents route. |
+| **`default.yaml`** | S0 enabled (`callgraph_detection: llm`); S1–S9 all `via: deepagents` (`provider: anthropic`; `claude-opus-4-7`, S1 `preprocess` `claude-sonnet-4-6`); **S10/S11 disabled**, with DeepAgents model settings retained for opt-in use | any one of `ANTHROPIC_SDK_API_KEY` (highest precedence, carries the `sdk:` gateway/mTLS knobs), `ANTHROPIC_API_KEY`, or `ANTHROPIC_AUTH_TOKEN` — one credential covers every enabled stage, exploit verification included — all four of its roles ship `via: deepagents` (`provider: anthropic`), so arming EV adds no new credential here | The built-in default: detection through S9, without automatic remediation or validation. |
 | **`sdk.yaml`** | S0 disabled; every model role spelled `via: sdk`. Detection uses the Anthropic Python SDK; S10 fix and S11 use Claude Agent SDK paths. No Bash. | `ANTHROPIC_SDK_API_KEY` for S1–S10; S11 pins external `claude` and uses Claude login/OAuth or standard Anthropic auth (or one standard credential can cover every stage via the sole-SDK fallback) | You want every role on one SDK credential with no Bash anywhere. Note it ships `step4.runs: 1`, so **majority voting is off** despite its temperature-capable deepdive — use `full.yaml` (`runs: 3`) for voting, or raise `step4.runs` here. |
-| **`full.yaml`** | S0 enabled; **as shipped** every *detection* role is `via: deepagents` (Anthropic), with commented `cli` / `sdk` / `openai` alternatives beside the roles that accept them. Ships `step4.runs: 3` / `vote_threshold: 2` — the only shipped profile with s4 voting on | As shipped, one Anthropic credential (`ANTHROPIC_SDK_API_KEY`, `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`) covers every stage — no `claude` binary and no `OPENAI_API_KEY` needed. Uncomment a `via: openai` role and you must add `OPENAI_API_KEY`; uncomment a `via: cli` role and you must add Claude CLI auth | You want s4 majority voting, or a template to spread roles across backends. |
-| **`taint.yaml`** | S0 enabled (`callgraph_detection: rules`); S1–S9 all `via: deepagents` (Anthropic); **S10/S11 disabled** | One Anthropic credential (`ANTHROPIC_SDK_API_KEY`, `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`) — no `claude` binary needed. Supply generated source/sink rules for a non-empty rules-mode S0 seed. | Taint-first source→sink scanning when S0 has usable specs. With a non-empty seed, `step1.mode: gap_fill` skips agentic S1 unless the repo has >500 source files, a web-api/web-app/service classification, and either zero sinks or ≥10 entry points with <5 sinks; an empty seed takes the agentic S1 path. `catchall_mode: all` (with `catchall_deduct_lens_coverage: true`, the catch-all sweep runs after the specialist passes). Use: `--config vvaharness/config/profiles/taint.yaml`. |
+| **`full.yaml`** | S0 enabled; **as shipped** every *detection* role is `via: deepagents` (Anthropic), with commented `cli` / `sdk` / `openai` alternatives beside the roles that accept them. Its exploit-verification roles all ship `via: deepagents`, and are the cross-vendor example: `attacker` / `classify` / `mapper` on `provider: anthropic`, `judge` on `provider: openai`. Ships `step4.runs: 3` / `vote_threshold: 2` — the only shipped profile with s4 voting on | For a detection-only run, one Anthropic credential (`ANTHROPIC_SDK_API_KEY`, `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`) covers it. **Arming exploit verification additionally requires `OPENAI_API_KEY`**, with nothing to uncomment — its `judge` is already `provider: openai`. Uncomment a `via: cli` role and you must add Claude CLI auth | You want s4 majority voting, or a template to spread roles across backends. |
+| **`taint.yaml`** | S0 enabled (`callgraph_detection: rules`); S1–S9 all `via: deepagents` (Anthropic); **S10/S11 disabled** | One Anthropic credential (`ANTHROPIC_SDK_API_KEY`, `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`) — no `claude` binary needed, and that one credential also covers an EV-armed run, since all four exploit-verification roles ship `via: deepagents` (`provider: anthropic`). Supply generated source/sink rules for a non-empty rules-mode S0 seed. | Taint-first source→sink scanning when S0 has usable specs. With a non-empty seed, `step1.mode: gap_fill` skips agentic S1 unless the repo has >500 source files, a web-api/web-app/service classification, and either zero sinks or ≥10 entry points with <5 sinks; an empty seed takes the agentic S1 path. `catchall_mode: all` (with `catchall_deduct_lens_coverage: true`, the catch-all sweep runs after the specialist passes). Use: `--config vvaharness/config/profiles/taint.yaml`. |
 
 > **No shipped profile grants `Bash`.** Only the `cli` backend can shell out; to
 > enable it, add `- Bash` to a `via: cli` role's `allowed_tools` (e.g. `step1`,
@@ -151,14 +152,16 @@ have and recommends a profile.
 | detection backend | all `deepagents` | all `sdk` | all `deepagents` | all `deepagents` |
 | s4 voting (`runs`/`threshold`) | 1 / 1 | 1 / 1 | **3 / 2** | 1 / 1 |
 | deepdive temperature | none | 0.4 | none | none |
-| `step3.catchall_mode` | `reachable_only` | `reachable_only` | `reachable_only` | `all` |
-| S10 remediate | **on** | **on** | **on** | off |
-| S11 validate | **on** | **on** | **on** | off |
+| `step3.catchall_mode` | `reachable_only` | `all` | `all` | `all` |
+| S10 remediate | off | **on** | **on** | off |
+| S11 validate | off | **on** | **on** | off |
 | `scan_progress` | on, `compact` | off | on, `compact` | on, `verbose` |
 
-Two things this table is meant to make obvious. **S10 remediate is on in three of
-four profiles**, and in fix mode it edits files in the scanned repository — pass
-`--stop-after s9` if you do not want that. And **voting is not just `runs: 3`**:
+Two things this table is meant to make obvious. **S10 remediation and S11
+validation are on only in `sdk` and `full`; both are off in `default` and
+`taint`.** When enabled, S10 runs in fix mode and can edit files in the scanned
+repository — pass `--stop-after s9` to explicitly skip both stages with any
+profile. And **voting is not just `runs: 3`**:
 it needs deepdive runs that can disagree. Only `sdk` pins a temperature
 (`0.4`), and it ships `runs: 1`; the other three route deepdive via
 `deepagents`, which never sends a `temperature` at all — so `full` votes on
@@ -263,6 +266,7 @@ post-scan launcher; apply the Agent-SDK S11 caveat above.
 | `sdk:` / `openai:` / `cli:` | Backend transport (TLS/proxy). See [Backend transport](#backend-transport-sdk--openai--cli) below. | [SETUP_GUIDE.md](SETUP_GUIDE.md) |
 | `step0:` | Static AST seed enablement, rules/LLM detection mode, optional external rule files | below |
 | `step1:` … `step8:` | Per-stage scan tuning (cost, depth, precision) | below |
+| `step6_exploit_verification:` | Live exploit-verification (S6-EV) pass — **Beta**, API-only, localhost-only, and inert unless `EV_API_COLLECTION` is set. All four shipped profiles carry the block, plus a `models.exploit_verification` role set | [below](#step6_exploit_verification--live-exploit-verification-s6-ev) · [exploit-verification.md](exploit-verification.md) |
 | `step_remediate:` / `step_validate:` | Remediation Agent (s10) and validator (s11) tuning | below |
 | `inject:` | Optional CVE/controls/CMDB context plus remediation policy/playbook paths | [outputs.md](outputs.md#cmdb-enrichment) |
 | `rules:` | Optional external S4 CWE knowledge-base overlays | below |
@@ -622,7 +626,7 @@ and TypeScript can emit typed taint evidence; only Python/Java/C# add response
 output sink detection. Go emits call-graph reachability plus field/container
 facts and no interprocedural propagation facts. Languages without a plugin
 receive no S0 seed, but S1–S9 still run. See
-[SETUP_GUIDE.md](SETUP_GUIDE.md#optional-external-sourcesink-rule-files-s0)
+[SETUP_GUIDE.md](SETUP_GUIDE.md#generated-sourcesink-rule-files-taint-profile)
 for rule-pack generation.
 
 ## `step1:` — repo intake & file inventory
@@ -673,7 +677,7 @@ overlay's `config_dedup.exts` wins outright).
 |---|---|
 | `auto_exclude` | Registered default `false`, but **all four shipped profiles set it `true`**, so it is on unless you opt out. After each clone, AI-survey the target to derive a per-target Step-1 exclusion overlay before s1 — same as `--auto-step1`. Costs one `models.autoexclude` call per target per fresh scan, and the overlay changes which files every later stage sees. Flag and config OR together; `--no-auto-step1` or `auto_exclude: false` opts out, `--step1-config` overrides. |
 | `auto_exclude_max_tokens` | Output cap for the auto-exclude survey call (`models.autoexclude`). Default `8000`. |
-| `mode` | `full` normally. With a non-empty seed, `gap_fill` skips the S1 model call unless the repo has >500 source files, a web-api/web-app/service classification, and either zero sinks or ≥10 entry points with <5 sinks. An empty seed is falsey and takes the agentic S1 path; if S1 still yields no entry points or sinks, S3 restores `catchall_mode: all`. |
+| `mode` | Built-in default `full`; the shipped `default`, `full` and `taint` profiles all ship `gap_fill` (only `sdk.yaml` omits the key and runs `full`). With a non-empty seed, `gap_fill` skips the S1 model call unless the repo has >500 source files, a web-api/web-app/service classification, and either zero sinks or ≥10 entry points with <5 sinks. An empty seed is falsey and takes the agentic S1 path; if S1 still yields no entry points or sinks, S3 restores `catchall_mode: all`. |
 | `call_graph` | `regex` built-in default; `tree_sitter` in the `default`, `full` and `taint` profiles for AST-backed call/definition spans. Only `sdk.yaml` omits the key and inherits `regex`. |
 | `max_budget_usd` | Dollar limit forwarded only when the selected `via: cli` binary advertises `--max-budget-usd`; raw SDK/OpenAI routes — and detection `via: deepagents` roles — ignore it. Otherwise the subprocess timeout remains the bound. Default `25.0`. |
 | `max_turns` | Tool-loop cap for `via: sdk` / `via: openai`; also forwarded when an installed `via: cli` build advertises `--max-turns`. Default `40`. |
@@ -716,16 +720,21 @@ thousands of structurally identical files. The dedup pass:
 - never drops a file that is unique, unparseable, oversized, or in a
   cluster smaller than `min_cluster_size`.
 
+The block below shows the built-in defaults, with the one exception flagged
+inline: `min_cluster_size` is the value all four shipped profiles set, not the
+built-in default (which is `3`). Every other
+line matches the built-in default:
+
 ```yaml
 step1:
   config_dedup:
-    enabled: true
-    min_cluster_size: 5
-    keep_per_top_dir: true
-    promote_on_secret_hit: true
-    promote_on_insecure_value: true
-    max_file_kb: 512   # dedup-pass oversize cut (distinct from step1.max_file_kb); files larger than this are kept, never dropped
-    exts: [.yml, .yaml, .json, .toml, .ini, .properties, .conf, .cfg, .env]
+    enabled: true              # built-in default
+    min_cluster_size: 5        # value all four shipped profiles set; built-in default is 3
+    keep_per_top_dir: true     # built-in default
+    promote_on_secret_hit: true       # built-in default
+    promote_on_insecure_value: true   # built-in default
+    max_file_kb: 512   # built-in default; dedup-pass oversize cut (distinct from step1.max_file_kb) — files larger than this are kept, never dropped
+    exts: [.yml, .yaml, .json, .toml, .ini, .properties, .conf, .cfg, .env]  # built-in default
 ```
 
 ## `step2:` — threat model
@@ -843,11 +852,17 @@ name yields an empty lens rather than an error — so check spelling against
 this list. All four bundled profiles — `default.yaml`, `sdk.yaml`,
 `full.yaml` and `taint.yaml` — enable all eleven.
 
-`reachable_only` is a cost optimization shipped by `default.yaml`, `sdk.yaml`
-and `full.yaml`, not a proof of whole-repo unreachability. Its ratio/file guards fail open to `all` when the graph is too
-sparse. Function slicing reduces prompt size but may fall back to whole-file or
-head excerpts when definition spans are incomplete; use `file` for guaranteed
-whole-file chunk content.
+`reachable_only` is a cost optimization, not a proof of whole-repo
+unreachability, and `default.yaml` is now the only shipped profile that selects
+it — `sdk.yaml`, `full.yaml` and `taint.yaml` all ship `catchall_mode: all`.
+There a sparsity guard (`catchall_reachable_min_ratio: 0.5`) fails the mode open
+to `all` when too few eligible files are reachable. `full.yaml` and `taint.yaml`
+carry the same guard values, but they are inert under `all`, and `sdk.yaml` omits
+both keys and inherits `0.0`/`0` (guard off, as `sdk.yaml` itself notes). So the
+guard only ever decides anything in `default.yaml`. Function slicing reduces prompt size but falls back to whole-file
+content when definition spans are incomplete — a fallback file is shipped
+whole, never truncated to a fixed head — so `file` is a prompt-size and
+latency choice, not a coverage fix.
 
 ## `step4:` — deep-dive
 
@@ -880,6 +895,8 @@ cap cost.
 ## `step5_prefilter:` / `step6_verify:`
 
 `min_pre_confidence`, `require_evidence`, `ast_backfill_evidence`,
+`line_tolerance` (trivial-dup line distance for the pre-verify deterministic
+dedup; when unset, falls back to `step7_dedup.line_tolerance`),
 `pre_verify_threshold` (when ≥N findings survive s5, run a semantic dedup pass
 *before* s6 verify to cut cost; code default `25`, `default.yaml` sets `0` =
 always run — the key is read from `step5_prefilter:`, and a value under
@@ -889,6 +906,29 @@ always run — the key is read from `step5_prefilter:`, and a value under
 `progress_file` (default `false`; write a per-verification s6 progress JSON
 under the run state, same as `--s6-progress-file`).
 
+## `step6_exploit_verification:` — live exploit verification (S6-EV)
+
+**Beta — API only.** This block configures the opt-in live exploit-verification
+pass (S6-EV). It is localhost-only, sends live attack traffic, and is off unless
+`EV_API_COLLECTION` is set. All four shipped profiles carry the block and a
+`models.exploit_verification` role set (routed `via: deepagents` in `default`,
+`full` and `taint`, and `via: sdk` in `sdk`).
+
+Every knob and its default is documented in one already-verified table in
+[exploit-verification.md](exploit-verification.md#profile-configuration): the
+pass-level settings (`enabled`, `on_unreachable`, `ev_overrides_static`,
+`parallel`, `store_probes`), the per-sender transport/safety/budget knobs
+(`timeout_s`, `safe_mode`, `allow_state_changing_methods`, `rate_limit_rps`,
+`max_requests_per_finding`, `oob`, …), the credential-freshness and `ev-replay`
+keys, and the per-module `classify:` / `mapper:` / `attacker:` / `judge:`
+sub-blocks. That page is the single source for these values; they are not
+duplicated here.
+
+One safety point worth repeating: exploit verification is **not read-only**.
+Every shipped profile sets `allow_state_changing_methods: true`, so an armed run
+can create, modify, or trigger resources on the target — point it only at a
+disposable local instance you are authorised to attack.
+
 ## `step7_dedup:` / `step8:`
 
 `line_tolerance`, `semantic`, `pre_verify_threshold` (back-compat fallback for
@@ -896,18 +936,19 @@ the `step5_prefilter:` key above), `max_tokens` · `max_tokens`, `timeout`.
 
 ## `step_remediate:` — Remediation Agent (s10)
 
-Tunes the `remediate` command and in-scan S10. The shipped `default.yaml`,
-`sdk.yaml`, and `full.yaml` enable it; `taint.yaml` disables it. `--remediate`
-forces it on for a scan.
+Tunes the `remediate` command and in-scan S10. The shipped `default.yaml` and
+`taint.yaml` disable in-scan S10; `sdk.yaml` and `full.yaml` enable it.
+`--remediate` forces S10 on for a scan, but does not enable S11. The standalone
+`vvaharness remediate` command remains available regardless of `enabled`.
 
 | Key | Effect |
 |---|---|
-| `enabled` | `true` in default/sdk/full; `false` in taint. Run the Remediation Agent. |
+| `enabled` | `false` in default/taint; `true` in sdk/full. Run the Remediation Agent as in-scan S10; `--remediate` forces it on. Does not gate the standalone command. |
 | `top_n_findings` | Remediate only the top-N findings by CVSS: `5` in default/sdk/taint, `20` in full and the built-in fallback. `--top N` overrides; `all`/`*`/`null` remediates every finding. |
 | `max_budget_usd` | Per-finding cap passed to the backend (default `10.0`). Compatible Claude CLI and Claude Agent SDK routes enforce it; raw SDK/OpenAI and DeepAgents routes ignore it. Token accounting does not enforce the cap. |
 | `max_turns` | Per-finding loop cap (default `40`): forwarded to compatible Claude CLI builds and Claude Agent SDK, enforced by raw SDK/OpenAI loops, and mapped to a DeepAgents recursion limit. |
 | `allowed_tools` | Fix-mode tools: `[Read, Glob, Grep, Edit, Write]` — `Edit`/`Write` apply diffs without a host shell. **Bash is omitted by design.** DeepAgents uses a repo-rooted, traversal-safe filesystem backend with no command execution; the SDK gate denies Bash even if re-added. A custom `via: cli` remediation role would grant Bash if you re-added it, so do not. |
-| `enforce_policy` | `true` in every shipped profile and when omitted. Deny-list/playbook gate + diff post-gate (reverts forbidden-path edits); set `false` only for a trusted target. Taint leaves S10 disabled, so its setting matters only if S10 is forced on. |
+| `enforce_policy` | `true` in every shipped profile and when omitted. Deny-list/playbook gate + diff post-gate (reverts forbidden-path edits); set `false` only for a trusted target. It remains enforced when remediation is explicitly enabled or invoked standalone, including in default/taint. |
 | `policy_file` | Optional remediation-policy override. Resolves relative to the active config; unset, empty, or unresolved falls back to the installed default. |
 | `playbook_file` | Optional remediation-playbook override with the same resolution/fallback behavior. |
 
@@ -924,12 +965,16 @@ Full command reference — modes, policy gate, kill-switch — in
 
 ## `step_validate:` — validator (s11)
 
-Tunes the `validate` / `s11` command. It is enabled in default/sdk/full and
-disabled in taint. A config that omits the key inherits the built-in `false`.
+Tunes the `validate` / `s11` command and in-scan S11. In-scan validation is
+disabled in default/taint and enabled in sdk/full. A config that omits the key
+inherits the built-in `false`. Scan has no `--validate` flag: set
+`step_validate.enabled: true` in the effective config to enable in-scan S11.
+`--remediate` does not enable it. The standalone `vvaharness validate` command
+remains available regardless of `enabled`, and requires remediation DTOs.
 
 | Key | Effect |
 |---|---|
-| `enabled` | `true` in default/sdk/full; `false` in taint and in the built-in fallback. |
+| `enabled` | `false` in default/taint and in the built-in fallback; `true` in sdk/full. Controls in-scan S11 only, not the standalone command. |
 | `effort` | Reasoning effort for each panel session (default `high`); DeepAgents ignores it. |
 | `max_turns` | Per-finding panel-session turn cap (default `50`); DeepAgents maps it to a recursion limit. |
 | `max_budget_usd` | Per-finding panel-session cap (default `15.0`) enforced by the Claude Agent SDK Harness; DeepAgents ignores it. |
@@ -996,7 +1041,10 @@ are listed in the report (enabled by `taint.yaml`, otherwise `false`).
 `ingest_url` / `ingest_verify` / `ingest_token` (env `VVAHARNESS_INGEST_URL` /
 `VVAHARNESS_INGEST_VERIFY` / `VVAHARNESS_INGEST_TOKEN`) name an optional
 endpoint the S9 report is uploaded to, whether that upload's TLS is verified,
-and its bearer token; with no URL or token the upload is skipped. See
+and its bearer token; with no URL or token the upload is skipped. `ingest_verify`
+is the one asymmetric default here: `default.yaml` ships `false` while
+`full.yaml`, `sdk.yaml` and `taint.yaml` ship `true`, so set it explicitly if you
+rely on TLS verification for this upload under the default profile. See
 [USER_GUIDE.md](USER_GUIDE.md).
 
 The appendix separates files **still covered by a specialist pass** from those
@@ -1005,6 +1053,7 @@ Files added back by the catch-all coverage backstop are reviewed and so do not
 appear at all; note the backstop has its own skip list (see
 [features.md](features.md#10-capabilities-that-ride-on-top)), so it does not
 add back every unreviewed file. The remedy the appendix suggests is `step3.catchall_mode: all` —
-which `taint.yaml` already sets, while `default.yaml`, `sdk.yaml` and
-`full.yaml` set `reachable_only`. So overriding the key to `all` in your own
-copy of one of those three profiles is what changes the outcome.
+which `sdk.yaml`, `full.yaml` and `taint.yaml` already set, so on those three the
+appendix is expected to be empty. Only `default.yaml` ships `reachable_only`, so
+overriding the key to `all` in your own copy of that profile is what changes the
+outcome.

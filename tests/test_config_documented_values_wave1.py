@@ -38,8 +38,8 @@ It asserts three kinds of claim:
 
 It deliberately does NOT pin values no comment cites — that is
 ``test_config_stage_key_defaults.py``'s job — and it never touches the
-cache-regime invariant pinned there (no shipped profile pre-declares
-``cache_route``).
+cache-regime invariant pinned there (all four shipped profiles pre-declare
+``cache_route: anthropic`` — the sibling test encodes exactly that).
 """
 from pathlib import Path
 
@@ -105,11 +105,11 @@ _DOCUMENTED_EFFECTIVE = [
     ("taint",   "step3", "taint_max_chunks", 120),
     ("sdk",     "step3", "taint_max_chunks", 60),
     ("full",    "step3", "taint_max_chunks", 120),
-    # max_findings_per_run: "25 in default.yaml, 20 in full.yaml, 10 in sdk/taint"
+    # max_findings_per_run: registered default 10; all four shipped profiles raise it to 25
     ("default", "step4", "max_findings_per_run", 25),
-    ("sdk",     "step4", "max_findings_per_run", 10),
-    ("full",    "step4", "max_findings_per_run", 20),
-    ("taint",   "step4", "max_findings_per_run", 10),
+    ("sdk",     "step4", "max_findings_per_run", 25),
+    ("full",    "step4", "max_findings_per_run", 25),
+    ("taint",   "step4", "max_findings_per_run", 25),
     # step3 prompt-frontier caps: default.yaml raises entry points/sinks/edges
     # to 200/200/200 and notes to 5000; files/modules agree across layers
     # (180/24, inherited — default.yaml sets neither).

@@ -190,6 +190,32 @@ def _remediate(rest: list[str]) -> int:
     return remediate(repo, rest, cfg)
 
 
+def _ev_replay(rest: list[str]) -> int:
+    """Re-check previously exploit-verified findings against a REDEPLOYED target.
+
+    Reads the confirming exchanges a prior scan stored (``store.ev_replays``) and
+    re-sends each, deciding whether the finding was remediated. No scan artefacts are
+    read and no source is touched; the target + credentials come from ``EV_*`` env,
+    exactly as a scan's exploit-verification stage does. Delegates to
+    :func:`..exploit_verification.replay.run.replay_run`."""
+    from vvaharness import config as config_mod
+    from vvaharness.orchestrator import configure_backends
+    from vvaharness.exploit_verification.replay.run import replay_run
+    repo = _repo_from(rest)
+    if not repo:
+        print("usage: vvaharness ev-replay --repo <path>", file=sys.stderr)
+        return 2
+    cfg_path = _config_path_from(rest)
+    if not Path(cfg_path).exists():
+        print(f"ev-replay: config not found: {cfg_path}", file=sys.stderr)
+        return 2
+    cfg = config_mod.load(cfg_path)
+    # The remediation judge (for tell-gone cases) uses the same model backend a scan
+    # configures; configure it here so an env-only invocation still resolves it.
+    configure_backends(cfg, Path(cfg_path).resolve().parent)
+    return replay_run(repo, rest, cfg)
+
+
 def _config_path_from(rest: list[str]) -> str:
     """Resolve the effective --config path (or =-joined form), else the packaged default."""
     from vvaharness.orchestrator import _default_config
@@ -482,9 +508,11 @@ def _setup(rest: list[str]) -> int:
               f"then `vvaharness scan`.\n")
         return 1
     print("\n  Ready ✓  →  vvaharness scan --repo /path/to/target")
-    print("  ⚠ the shipped default profile runs remediation in fix mode, so `scan` EDITS "
-          "source files in the target repo.")
-    print("    For detection only (no code changes): vvaharness scan --repo … --stop-after s9\n")
+    print("  The packaged default profile skips S10 remediation and S11 validation.")
+    print("  ⚠ --remediate enables S10 only and can edit target source; "
+          "in-scan S11 needs step_validate.enabled: true.")
+    print("    Other profiles or a local overlay can enable S10/S11; "
+          "--stop-after s9 skips both with any profile.\n")
     return 0
 
 
@@ -531,7 +559,8 @@ Commands:
   estimate   Print a rough scope/cost preview for a repo (no API spend)
   gc         Delete old checkpoint runs (--keep-runs / --max-age-days / --dry-run)
   scan       Scan a repo (or --repo-file batch) for vulnerabilities
-             (⚠ default profile EDITS source files in fix mode — `--stop-after s9` = detection only)
+             (packaged default skips S10/S11; --remediate enables S10 only and can edit source)
+             (in-scan S11 needs step_validate.enabled: true; --stop-after s9 skips both)
   remediate  Walk findings from a prior scan and remediate them (Remediation Agent)
              (--interactive/-i to pick issues from a menu; --mode fix|report-only;
               --top N overrides step_remediate.top_n_findings to remediate only
@@ -539,17 +568,22 @@ Commands:
               --verbose/-v to print the prompt + raw LLM response per finding)
   validate   Run the s11 agentic validation agent on applied remediations
   s11        Alias for `validate` — the s11 agentic validation stage
+  ev-replay  Re-check exploit-verified findings against a REDEPLOYED target: re-send
+             each stored confirming payload and report remediated / still-vulnerable
+             (needs a prior scan run with EV_API_COLLECTION; EV_TARGET_URL + EV_* env)
 
 Run 'vvaharness scan --help' for the full list of scan options.
 Run 'vvaharness validate --help' (or 'vvaharness s11 --help') for validation options.
 Config:
   vvaharness uses ./config.yaml when present; otherwise it uses the packaged default.
   Customise: cp vvaharness/config/profiles/sdk.yaml config.yaml   (all-SDK profile; see also full.yaml)
+    sdk/full profiles enable S10/S11; default/taint disable them. A local overlay can override these flags.
+    Standalone remediate and validate remain available when the scan flags are false.
 Quick start:
   vvaharness setup
   vvaharness estimate --repo /path/to/target
-  vvaharness scan --repo /path/to/target --application-id 12345   # ⚠ edits source by default (S10 fix mode)
-  vvaharness scan --repo /path/to/target --stop-after s9          # detection only — no code changes
+    vvaharness scan --repo /path/to/target --application-id 12345   # packaged default skips S10/S11
+    vvaharness scan --repo /path/to/target --stop-after s9          # explicitly skip S10/S11 with any profile
 """)
 
 
@@ -619,6 +653,8 @@ def main(argv: list[str] | None = None) -> int:
             return _gc(args[1:])
         if cmd == "remediate":
             return _remediate(args[1:])
+        if cmd == "ev-replay":
+            return _ev_replay(args[1:])
         if cmd in VALIDATE_COMMANDS:
             return _validate(args[1:])
         if cmd == "scan":

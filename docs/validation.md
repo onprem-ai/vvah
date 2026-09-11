@@ -21,21 +21,36 @@ the [Remediation Agent](remediation.md) (step 10) produced. For the trust model
 see [security.md](security.md); for config knobs see
 [configuration.md](configuration.md#step_validate--validator-s11).
 
+> **Not the live re-check for exploit verification.** The panel grades a fix from
+> the repo and the remediation DTO only; it consumes no `ev_*` finding fields, so
+> a finding that [exploit verification](exploit-verification.md) confirmed live is
+> graded with no extra evidence from that confirmation. The live re-check for a
+> remediated EV-confirmed finding is the separate
+> [`ev-replay`](exploit-verification.md#re-checking-a-fix-ev-replay) command,
+> which re-sends the stored exploit against the redeployed target.
+
 ## What it does
 
 `vvaharness validate` (alias `vvaharness s11`) runs two phases over the
 remediation DTOs under `<repo>/security-remediation/<NN_slug>/finding_case.json`:
 
 1. **discover** *(deterministic, no model spend)* — locate DTOs in a
-  validatable state (`state` = `open`, `remediated`, or `failed`).
+  validatable state (`state` = `open`, `remediated`, or `failed`; a `declined`
+  case is validatable only when its latest attempt's disposition is
+  `not_applicable`, never a false positive, a policy denial, or an accepted
+  risk). A `pending` case is not validatable.
 2. **s11 — panel** — an agentic adversarial panel scores each fix and writes
    the verdict back into the DTO. The default runtime is the DeepAgents backend
    (`via: deepagents`); the `cli` and `sdk` backends run the bundled Claude Agent
    SDK instead.
 
-> **Default-on.** With the shipped `default.yaml` (`step_validate.enabled: true`)
-> this runs automatically as **Step 11** at the end of `vvaharness scan`, right
-> after step-10 remediation. It is also a standalone command (below).
+> **Opt-in in the default profile.** The shipped `default.yaml` sets
+> `step_validate.enabled: false`, so a plain scan using that profile skips
+> **Step 11**. Set `step_validate.enabled: true` in the effective config to run
+> it in-scan; `sdk` and `full` still enable it, while `taint` leaves it off.
+> Scan has no `--validate` flag, and `--remediate` enables S10 only. Standalone
+> `vvaharness validate` remains available with `enabled: false` and grades
+> existing remediation DTOs (below).
 
 ## The panel
 
@@ -45,7 +60,12 @@ Three persona subagents (`vvaharness/validation/subagents/`):
 |---|---|---|
 | `security-architect` | always on | Reviews the fix design / root-cause coverage. |
 | `penetration-tester` | always on | Adversarial: tries to bypass the fix. (Per-CWE bypass cheatsheets from `./inputs/validator_hints.yaml` are injected into the shared session launch prompt's finding-details block, available to the whole panel — not scoped to this persona.) |
-| `cross-repo-analyzer` | always on | Checks cross-repo consistency and coverage from a multi-repo perspective; returns `skip` for gates outside that scope. |
+| `cross-repo-analyzer` | conditional | The orchestrator is instructed to spawn it **only when the launch prompt indicates 2+ repositories**; it checks cross-repo consistency and coverage from a multi-repo perspective and returns `skip` for gates outside that scope. |
+
+The panel stages one finding per session in a single workspace, so its launch
+prompt never indicates 2+ repositories and the `cross-repo-analyzer` persona
+effectively never runs. In practice, consensus rests on the two always-on
+personas against a `MIN_CONSENSUS_VOTES` of 2 — a two-persona majority.
 
 All three inherit `models.validate.orchestrator` when unset. Override only their
 model IDs with the nested keys `models.validate.security_architect`,
@@ -171,7 +191,7 @@ numerator/denominator therefore applies only when its consensus is not
 flagged (in practice, the `cli`/`sdk` path, where the confidence marker is
 model-authored).
 
-The verdict is written into the most recent attempt's validation block, and the
+The verdict is written into the most recent attempt's `verdict` key, and the
 case `state` is derived from it:
 
 - `validated` — the fix was judged fixed
@@ -190,15 +210,16 @@ vvaharness validate --repo /path/to/target
 | `--repo <path>` | Target repo whose `security-remediation/` DTOs are validated. **Required.** |
 | `--config <file>` | Config profile path; else `./config.yaml` if present, else the packaged `default.yaml`. |
 | `--finding <id>` | Validate this finding id (repeatable); these exact ids only, no cap. |
-| `--all` | Validate every validatable finding (`open` / `remediated` / `failed`); bypasses the `max_findings` cap. |
+| `--all` | Validate every validatable finding (`open` / `remediated` / `failed`, plus `declined` with a `not_applicable` disposition); bypasses the `max_findings` cap. |
 | `--max-findings <n>` | Cap to the top-N validatable findings by CVSS (overrides `step_validate.max_findings`). |
 | `--workspace <path>` | Staging root for per-finding copies. **Ephemeral** — removed on completion; a non-empty path is refused. Default `<repo>/security-remediation/validation`. |
 | `--resume` | Reuse a matching cached validation checkpoint for each selected validatable finding. Terminal `validated` cases are excluded by state with or without this flag. |
 | `--scan-report <file>` | Combined report (`.md`) to enrich with validation results; defaults to the newest report under `<repo>/security-remediation/`. |
 
 Re-runs **re-validate by default**: terminal `validated` DTOs are excluded;
-`open`, `remediated`, and `failed` states remain validatable. `--resume` may
-reuse a matching validation checkpoint for selected validatable DTOs.
+`open`, `remediated`, and `failed` states remain validatable, as does `declined`
+with a `not_applicable` disposition. `--resume` may reuse a matching validation
+checkpoint for selected validatable DTOs.
 
 ### Exit codes
 
@@ -227,8 +248,8 @@ that broke is never reported as a run that merely failed to fix anything.
 
 | Key | Default | Effect |
 |---|---|---|
-| `enabled` | `true` in the shipped `default`/`sdk`/`full` profiles; the built-in fallback when a config omits the key is `false` (`taint.yaml` also sets it `false` explicitly) | Run the validator (also as Step 11 of a scan). |
-| `effort` | `high` | Reasoning effort for each panel session; DeepAgents ignores it. |
+| `enabled` | `false` in default/taint and in the built-in fallback; `true` in sdk/full | Run the validator as in-scan Step 11. `--remediate` does not enable it. Does not gate standalone `validate`. |
+| `effort` | `high` | Reasoning effort for each panel session. Threaded to the model on the DeepAgents `provider: openai` branch (mapped to `reasoning_effort`, with a runtime fallback if the endpoint rejects it); ignored only on the DeepAgents Anthropic branch. |
 | `max_turns` | `50` | Per-finding panel-session turn cap; DeepAgents maps it to a recursion limit. |
 | `max_budget_usd` | `15.0` | Per-finding panel-session cap enforced by the Claude Agent SDK Harness; DeepAgents ignores it. |
 | `max_findings` | `20` | Top-N validatable by CVSS; applies to both standalone `vvaharness validate` and in-scan Step 11. `--all` (standalone only) bypasses, `--finding` ignores. |
@@ -245,7 +266,7 @@ temporary artifacts, recomputes the score, updates the DTO, and removes the
 workspace. It never applies a patch, mutates source, or runs target code. Per
 DTO the host produces:
 
-- the `validation` block merged into the most recent attempt in
+- the `verdict` merged into the most recent attempt in
   `finding_case.json`; the case `state` is derived from that verdict
 - temporary `validation_report.json` — the panel's per-DTO findings
 - temporary `synthesized_gates.json` — qualitative consensus gate outcomes;
@@ -254,5 +275,13 @@ DTO the host produces:
 The two JSON artifacts above live only in the staging workspace and are folded
 into the DTO before that workspace is deleted. A redacted session transcript
 may be persisted beside the DTO for audit.
+
+Two host-side controls bound what an agent's structured output can put into the
+DTO. An out-of-range `raw_score` is **clamped** into `[0.0, 1.0]` (and the clamp
+logged) rather than rejected — rejecting the field would drop the finding from
+the report entirely. The agent-supplied file lists (`affected_files`,
+`files_needing_fixes`) are **redacted first, then length-capped**; doing it in
+that order avoids bisecting a secret at the truncation boundary and leaving an
+unredactable fragment behind.
 
 See [security.md](security.md) for the full validation trust model.

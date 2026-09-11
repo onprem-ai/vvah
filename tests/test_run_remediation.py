@@ -14,7 +14,7 @@
 
 """Tests for the in-pipeline remediation wiring and the shared per-finding loop.
 
-The default-on auto-editing in-pipeline path
+When enabled, the auto-editing in-pipeline path
 (``orchestrator.scan._run_remediation``) applies the top-N cap and DELEGATES the
 per-finding loop to the SAME ``runner.process_targets`` the standalone
 ``remediate`` command uses — one loop, not two. These tests lock:

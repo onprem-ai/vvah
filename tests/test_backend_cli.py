@@ -887,6 +887,23 @@ def test_find_claude_cmd_bare_fallback_when_unresolvable(monkeypatch):
     assert claude_cli._find_claude_cmd() == ["claude"]   # last-resort, with warning
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Caller-supplied tools: the CLI runs its loop in a subprocess with only its
+# built-in tools, so it cannot carry one (e.g. exploit verification's
+# http_request). It must fail loud, before spawning anything, pointing the caller
+# at the backends that can (sdk / openai).
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_agentic_rejects_caller_supplied_tools():
+    schema = {"name": "http_request", "description": "x",
+              "input_schema": {"type": "object", "properties": {}}}
+    with pytest.raises(NotImplementedError) as ei:
+        claude_cli.agentic("go", model="m", cwd=".",
+                           extra_tools=[schema], extra_dispatch=lambda n, a: "x")
+    msg = str(ei.value)
+    assert "via: sdk" in msg and "via: openai" in msg   # names the way out
+
+
 def test_parse_envelope_carries_reported_spend():
     """num_turns / total_cost_usd reach the caller; absent stays None, never zero."""
     env = {"result": "ok", "usage": {"input_tokens": 5},

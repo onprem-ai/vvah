@@ -19,6 +19,9 @@ from __future__ import annotations
 from pathlib import Path
 
 from vvaharness.config import is_network_path
+# Safe at module scope: `exploit_verification/__init__` imports nothing and `options`
+# pulls only stdlib, so this adds no import weight and cannot cycle back here.
+from vvaharness.exploit_verification.settings import EV_MODULES as _EV_MODULES
 
 
 def _app_root() -> Path:
@@ -74,7 +77,7 @@ def _resolve_against(base: Path, p: str) -> str:
 # which had already drifted (it omitted graph_annotate).
 _MODEL_ROLES = ("graph_annotate", "callgraph_creation", "autoexclude",
                 "preprocess", "threatmodel", "decompose", "deepdive", "verify",
-                "dedup", "chain", "remediate", "validate")
+                "dedup", "chain", "remediate", "validate", "exploit_verification")
 
 # The S0 callgraph-annotator roles, live only under step0.callgraph_detection:
 # llm. In rules mode their models are never called at runtime (taint.yaml ships
@@ -98,6 +101,24 @@ def _callgraph_llm_selected(cfg) -> bool:
     return mode == "llm"
 
 
+#: Roles whose config is a MAP of sub-roles rather than a single model node, so the node
+#: to resolve is one level down. ``validate`` runs its whole panel on the orchestrator's
+#: backend, so only that one is checked; ``exploit_verification`` genuinely mixes
+#: backends per purpose, so each sub-role is yielded separately and checked on its own.
+#: ``exploit_verification``'s four names are imported rather than restated: the same tuple
+#: also names the behaviour sub-blocks under ``step6_exploit_verification``, so all three
+#: readers (this one, ``verify.run``, and the config block itself) share one definition.
+_SUB_ROLES: dict[str, tuple[str, ...]] = {
+    "validate": ("orchestrator",),
+    "exploit_verification": _EV_MODULES,
+}
+
+#: The role names :func:`_iter_model_roles` reports for exploit verification, derived
+#: from the map above so the two cannot drift. Callers that must exclude EV — the
+#: credential preflight on a run that cannot reach it — filter on these.
+EV_MODEL_ROLES: tuple[str, ...] = tuple(
+    f"exploit_verification.{s}" for s in _SUB_ROLES["exploit_verification"])
+
 def _iter_model_roles(cfg):
     """Yield ``(role, model_cfg_node)`` for every configured, ACTIVE model role.
 
@@ -112,12 +133,19 @@ def _iter_model_roles(cfg):
         m = getattr(cfg.models, r, None)
         if m is None:
             continue
-        # `validate` is a map of sub-roles; the whole panel runs on the orchestrator's
-        # backend, so that is the only node to check. It keeps reporting under the parent
-        # name because callers classify roles by it (`llm.POST_SCAN_ROLES` /
-        # `preflight._post_scan_only` downgrade a post-scan credential gap to a WARN).
-        if r == "validate":
-            m = getattr(m, "orchestrator", None)
-            if m is None:
+        subs = _SUB_ROLES.get(r)
+        if subs is None:
+            yield r, m
+            continue
+        for sub in subs:
+            node = getattr(m, sub, None)
+            # Absent sub-roles are skipped rather than reported: they are optional by
+            # design (EV without an `attacker` simply runs no adaptive loop), and
+            # demanding a credential for a role nobody configured would fail a scan
+            # over a feature it never intended to use.
+            if node is None:
                 continue
-        yield r, m
+            # `validate` keeps reporting under its own name: callers classify roles by it
+            # (see `llm.POST_SCAN_ROLES` / `preflight._post_scan_only`, which downgrade a
+            # post-scan credential gap to a WARN), and a sub-role name would not match.
+            yield (r if len(subs) == 1 else f"{r}.{sub}"), node

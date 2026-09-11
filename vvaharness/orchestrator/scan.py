@@ -15,6 +15,7 @@ from __future__ import annotations
 
 """orchestrator.scan — see package docstring."""
 import copy
+import os
 import subprocess
 import sys
 import time
@@ -38,7 +39,7 @@ from vvaharness.models import (
 from vvaharness.orchestrator import store as _store
 from vvaharness.orchestrator.artifacts import SCAN_DIR_NAME
 from vvaharness.orchestrator.case_ids import mint_case_ids
-from vvaharness.orchestrator.checkpoints import load_ckpt, run_id_for, save_ckpt
+from vvaharness.orchestrator.checkpoints import load_ckpt, run_id_for, save_ckpt, EV_COLLECTION_STEP
 from vvaharness.orchestrator.cmdb import _load_app_profile
 from vvaharness.orchestrator.config_paths import _iter_model_roles, _resolve_against
 from vvaharness.orchestrator.enrich_findings import _enrich_findings
@@ -67,6 +68,8 @@ from vvaharness.util.status import stage
 from vvaharness.util.tokens import TOKENS
 
 
+
+
 @dataclass(frozen=True)
 class ScanOutcome:
     """What one repo's scan produced, and whether every stage of it succeeded — ``exit_code`` reflects an in-pipeline remediation or validation failure instead of swallowing it."""
@@ -83,6 +86,174 @@ def _head_sha(repo: Path) -> str | None:
         return r.stdout.strip() if r.returncode == 0 else None
     except Exception:                                  # noqa: BLE001
         return None
+
+
+def _prune_ev_replays(run_id: str, canonical, ctx) -> None:
+    """Drop replay bundles for findings that S7 dedup collapsed.
+
+    EV stores its bundles at the end of S6, before dedup runs, so the stored set can
+    contain a finding that never reaches the report — ``ev-replay`` would then re-check
+    something the operator cannot look up. Best-effort and additive: a store failure
+    must never fail the scan, and a run where EV never armed has nothing to prune.
+    """
+    if not getattr(ctx, "ev_collection", None):
+        return
+    try:
+        from vvaharness.exploit_verification.verify.router import replay_key
+        removed = _store.prune_replays(run_id, {replay_key(f) for f in canonical})
+        if removed:
+            print(f"  [s6-ev] pruned {removed} replay bundle(s) for finding(s) "
+                  f"collapsed by dedup", file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001 — pruning is housekeeping, never fatal
+        print(f"  [s6-ev] WARN: could not prune replay bundles "
+              f"({type(exc).__name__})", file=sys.stderr)
+
+
+def _ev_collection_in(repo: Path, args, ckpt_dir: Path, run_id: str, collection_in=None):
+    """Resolve the collection EV should work from: ``(collection, resumed)``.
+
+    Two sources, in precedence order:
+
+    * ``EV_API_COLLECTION`` — the offline gate (orchestrator.entry) already parsed
+      it this invocation and handed the normalized object over in memory
+      (``collection_in``); use that. It is persisted to the SQLite checkpoint below,
+      which is the copy a later ``--resume`` reads.
+    * the ``ev_collection`` checkpoint — used ONLY on ``--resume`` with the variable
+      unset, so continuing a run keeps its EV input without the operator re-supplying
+      it. A fresh scan cannot reach this branch, and its ``reset_run`` has dropped the
+      row anyway: EV sends live payloads, so it must never switch itself on for a
+      command that never asked for it.
+
+    ``(None, False)`` means "no collection" — the caller leaves EV off.
+    """
+    from vvaharness.exploit_verification import options as ev_options
+
+    if ev_options.collection_path(os.environ):
+        if collection_in is None:
+            # The gate parses the configured path and hands the object over; reaching here
+            # without it means a caller invoked the scan directly without running the
+            # gate (e.g. a test). Nothing to verify against, so leave EV off.
+            print("  [ev-probe] no parsed collection handed to the scan; skipping "
+                  "exploit verification", file=sys.stderr)
+            return None, False
+        return collection_in, False
+
+    if not getattr(args, "resume", False):
+        return None, False
+    col = load_ckpt(ckpt_dir, run_id, EV_COLLECTION_STEP)
+    if col is None:
+        # Silent for an ordinary SAST-only resume; a --stop-after ev resume asked
+        # for an EV check specifically, so say why there is nothing to do.
+        if getattr(args, "stop_after", None) == "ev":
+            print("  [ev] no checkpointed collection for this run — set "
+                  "EV_API_COLLECTION", file=sys.stderr)
+        return None, False
+    print(f"  [ev] reusing the checkpointed collection "
+          f"({len(col.endpoints)} endpoint(s), {col.source_format}) — exploit "
+          f"verification is ON for this resumed run", file=sys.stderr)
+    return col, True
+
+
+def _ev_prep(repo: Path, args, cfg, *, ckpt_dir: Path, run_id: str,
+             collection_in=None) -> dict | None:
+    """Exploit-verification prep: probe the collection's reachability against the
+    live target and return the (reachability-annotated) collection as a dict to
+    attach to ``ctx.ev_collection``.
+
+    Runs BEFORE S1 (and before the auto-step1 survey) so a collection check
+    (``--stop-after ev``) needs no call graph and no model spend. Resolves the
+    collection (CLI artifact or checkpoint — see :func:`_ev_collection_in`), runs
+    the ONLINE safe probe, and checkpoints the collection so a later ``--resume``
+    can reuse it. Returns ``None`` when EV is disabled or the abort policy fired.
+    Raises :class:`EVUnreachableError` when nothing is reachable — caught in
+    ``orchestrator.entry.main`` and surfaced as a clean exit 2. Never edits the
+    target; the probe uses safe methods only. Fresh scans must reset stale run
+    state before calling this, because this function writes the live collection
+    checkpoint that resume relies on."""
+    from vvaharness.exploit_verification import options as ev_options, probe as ev_probe
+    from vvaharness.exploit_verification.errors import EVInputError
+
+    # Read the profile's master switch before resolving anything: looking for a
+    # collection reads from disk and logs, which a run with EV switched off must not do.
+    if ev_options.profile_disabled(cfg):
+        return None
+    col_in, resumed = _ev_collection_in(repo, args, ckpt_dir, run_id, collection_in)
+    if col_in is None:
+        # `enabled: true` means verification is required, and this is the first point
+        # that knows whether a collection exists — the startup check accepts a --resume
+        # because it cannot see inside the checkpoint. Returning None here would spend
+        # the whole scan and hand back a report with no Exploit Verification stamps, which a
+        # reader cannot tell apart from "EV ran and confirmed nothing".
+        if ev_options.required(cfg):
+            raise EVInputError(
+                "step6_exploit_verification.enabled: true requires a collection, and "
+                "this run resolved none (EV_API_COLLECTION unset, and no checkpointed "
+                "collection to resume). Set EV_API_COLLECTION, or set "
+                "enabled: auto to make verification optional.")
+        return None
+    opts = ev_options.load_options(cfg, os.environ, resumed_collection=resumed)
+    if not opts.enabled:
+        return None
+
+    # EV is going to verify, so its models must be usable. Checked here rather than only
+    # at startup because a resumed run reaches this point without having been checked:
+    # the collection came from the checkpoint, which the startup preflight cannot read.
+    # Mirrors _remediate_preflight / _validate_preflight, and fails rather than degrades
+    # — the collection was supplied, so verification was asked for.
+    _model_err = ev_options.model_preflight(cfg)
+    if _model_err:
+        raise EVInputError(_model_err)
+
+    if resumed:
+        # The offline gate in entry.main had no path to run on, so run its
+        # environment-dependent checks here — still before S1 and any model spend.
+        # EVInputError propagates to entry.main as a clean exit 2.
+        from vvaharness.exploit_verification import gate as ev_gate
+        result = ev_gate.run_gate(opts, os.environ, collection=col_in)
+        if result.checks:
+            print("  [exploit-verification] collection gate (from checkpoint):",
+                  file=sys.stderr)
+            print(ev_gate.format_checks(result.checks), file=sys.stderr)
+    else:
+        # Persist the parsed input, not the probe's annotations: reachability is a
+        # property of one deployment, and a resumed run re-probes from scratch.
+        save_ckpt(ckpt_dir, run_id, EV_COLLECTION_STEP, col_in)
+
+    col = ev_probe.run_probe(
+        col_in, opts,
+        allow_state_changing=bool(ev_options.ev_section(cfg).allow_state_changing_methods))
+    # None → the on_unreachable=abort policy disabled EV for this run.
+    if col is None:
+        return None
+    _ev_oob_selftest(opts)
+    return col.model_dump()
+
+
+def _ev_oob_selftest(opts) -> None:
+    """Validate the OOB listener early (before model spend) and log the outcome.
+
+    Starts the listener, self-tests it, logs clearly, then stops it — this stage
+    only *validates* the config; the S6 verify flow runs its own listener when it
+    fires blind payloads (wired with the payload/oracle steps). The self-test
+    proves reachability from our vantage — equal to the target's only for a
+    same-host (local) deployment (see executor.oob)."""
+    from vvaharness.exploit_verification.executor.oob import resolve_oob
+
+    mgr = resolve_oob(opts)
+    if not mgr.enabled:
+        if (opts.oob_mode or "auto") != "off":
+            print("  [ev-oob] out-of-band listener off (no EV_OOB_URL and the target "
+                  "is not loopback) — blind-only findings will fall to static",
+                  file=sys.stderr)
+        return
+    try:
+        mgr.start()
+        ok = mgr.self_test()
+        print(f"  [ev-oob] listener {'reachable ✓' if ok else 'NOT reachable ✗'} "
+              f"(self-test {mgr.advertised_url}); the target must be able to reach "
+              f"this URL", file=sys.stderr)
+    finally:
+        mgr.stop()
 
 
 def _hydrate_ctx_callgraph_from_store(run_id: str, ctx: ContextPackage,
@@ -112,6 +283,18 @@ def _upload_to_ingest(md_path: Path, sarif_path: Path, *,
 
     The upload is non-fatal by design: failures are logged and scanning
     continues.
+
+    Requires both ``output.ingest_url`` and ``output.ingest_token``; every shipped
+    profile leaves the two empty, so this is inert unless an operator sets them.
+    Three properties are worth knowing before changing anything here. The
+    destination is unrestricted -- there is no host or scheme check, in contrast
+    to the loopback-only envelope the exploit-verification package enforces in
+    ``exploit_verification.safety``. The client below is a plain ``httpx.Client``
+    rather than that package's ``hardened_client``, so it inherits httpx's
+    environment trust and carries the POST through any ambient proxy. And
+    ``ingest_verify`` decides TLS: ``default.yaml`` ships ``false`` while the
+    other three profiles ship ``true``, and a CA-bundle path that does not
+    resolve falls back to no verification (below).
     """
     output_cfg = getattr(cfg, "output", None)
     url = getattr(output_cfg, "ingest_url", None)
@@ -195,11 +378,18 @@ def _artifact_module_name(repo_name: str) -> str:
 
 def scan_repo(repo: Path, repo_name: str, application_id: str | None,
               args, cfg,
-              path_prefix: str | None = None) -> ScanOutcome:
+              path_prefix: str | None = None,
+              ev_collection_in=None) -> ScanOutcome:
     """
     Run the profile-selected S0-S11 workflow against one local checkout, returning a :class:`ScanOutcome`
     (raises on failure; the batch driver catches it).
+
+    ``ev_collection_in`` is the collection the offline gate already parsed this
+    invocation (``entry._ev_gate``), handed over in memory so EV prep does not
+    re-read it from disk. ``None`` on a ``--resume`` (the collection comes from the
+    SQLite checkpoint instead) or a batch run (EV is single-repo only).
     """
+
 
     run_id = run_id_for(repo)
 
@@ -214,7 +404,14 @@ def scan_repo(repo: Path, repo_name: str, application_id: str | None,
                         repo_name=repo_name, app_id=application_id)
 
     # Fresh scan (no --resume) == start over: purge this run's stale checkpoint rows so a later --resume can't load one from a prior scan.
-    if not args.resume:
+    #    `--stop-after ev` is a PREFLIGHT: it parses and probes the collection and
+    #     returns before S1, so it computes nothing a later --resume could confuse
+    #     itself with. Resetting there would clear a completed run's s1..s9 checkpoints
+    #     just to check one collection — including when the probe then fails, leaving
+    #     the command with nothing done and the state gone.
+    #     `_ev_prep` still overwrites the ev_collection row (INSERT OR REPLACE), so
+    #     re-checking with a different collection works exactly as before.
+    if not args.resume and args.stop_after != "ev":
         _cleared = _store.reset_run(run_id)
         if _cleared:
             print(f"  [ckpt] reset {run_id[:12]}… — cleared {_cleared} stale "
@@ -245,6 +442,17 @@ def scan_repo(repo: Path, repo_name: str, application_id: str | None,
     sarif_path = out_dir / f"{module_safe}_{ts_safe}_report.sarif"
     # Configure the per-scan error log BEFORE any stage can call _errlog.log(), so failures land in <repo>/security-scan/ rather than the module-global default.
     _errlog.configure(out_dir / f"{module_safe}_{ts_safe}_errors.jsonl")
+
+    # ── Exploit-verification prep — runs BEFORE auto-step1 / S1 so a collection
+    #    check (--stop-after ev) needs no call graph and no model spend. Probes
+    #    reachability and holds the result to attach to ctx after S1. Raises
+    #    EVUnreachableError (caught in entry.main → exit 2) on a dead target.
+    #    Deliberately AFTER the reset_run() above: it checkpoints the collection,
+    #    and a fresh scan's reset would otherwise delete the row it just wrote.
+    ev_collection = _ev_prep(repo, args, cfg, ckpt_dir=ckpt_dir, run_id=run_id,
+                             collection_in=ev_collection_in)
+    if args.stop_after == "ev":
+        return ScanOutcome(None, 0)
 
     # Runs once per cloned target, BEFORE s1, layering its exclusions on top of config.yaml's step1; cfg is deep-copied so batch entries don't accumulate each other's overlays.
     if getattr(args, "auto_step1", False):
@@ -348,6 +556,7 @@ def scan_repo(repo: Path, repo_name: str, application_id: str | None,
     _store.save_callgraph(run_id, "s1", ctx)
     ctx = _hydrate_ctx_callgraph_from_store(run_id, ctx, "s1", "s0")
     ctx.app_profile = app_profile
+    ctx.ev_collection = ev_collection      # from the pre-S1 EV probe (None when EV off)
     if args.stop_after == "s1":
         return ScanOutcome(None, 0)
 
@@ -471,7 +680,15 @@ def scan_repo(repo: Path, repo_name: str, application_id: str | None,
             _sp_start("s6", f"{_m('verify')}")
             with stage(f"Step 6 — Verify ({_m('verify')})", n=6, total=11,
                        stage_id="s6"), TOKENS.phase("s6-verify"):
-                verified, dropped = s6_verify.run(findings, ctx, cfg, run_id=run_id)
+                if getattr(ctx, "ev_collection", None):
+                    # Exploit verification is armed (a collection was probed at prep):
+                    # route live-verifiable findings to the confirm-agent, the rest to
+                    # the static verifier. Purely additive — SAST behavior is unchanged
+                    # for everything it doesn't confirm.
+                    from vvaharness.exploit_verification.verify import router as ev_router
+                    verified, dropped = ev_router.run(findings, ctx, cfg)
+                else:
+                    verified, dropped = s6_verify.run(findings, ctx, cfg, run_id=run_id)
             save_ckpt(ckpt_dir, run_id, "s6", {
                 "verified": verified,
                 "dropped": dropped,
@@ -491,6 +708,7 @@ def scan_repo(repo: Path, repo_name: str, application_id: str | None,
                    stage_id="s7"), TOKENS.phase("s7-dedup"):
             canonical, dup_dropped = s7_dedup.run(verified, cfg, ctx=ctx)
         _sp_done("s7", detail=f"canonical={len(canonical)} dup_dropped={len(dup_dropped)}")
+        _prune_ev_replays(run_id, canonical, ctx)
         save_ckpt(ckpt_dir, run_id, "s7",
                   (pre_dropped, verified, dropped, canonical, dup_dropped))
     elif len(s7_ckpt) == 5:
@@ -520,10 +738,15 @@ def scan_repo(repo: Path, repo_name: str, application_id: str | None,
     if report is None:
         end_ts = _metrics.now_iso()
         fp = sum(1 for d in dropped if d.reason == "FALSE_POSITIVE")
+        # Count actual TRUE_POSITIVE verdicts, not len(verified): exploit verification
+        # may retain an EV-confirmed finding the static verifier rejected (verdict
+        # FALSE_POSITIVE) so it stays visible — such a finding must not inflate the
+        # true-positive/precision metric.
+        true_pos = sum(1 for f in verified if getattr(f, "verdict", None) == "TRUE_POSITIVE")
         metrics = _metrics.build(
             ctx, manifest,
             repo_name=repo_name, start_ts=start_ts, end_ts=end_ts,
-            raw_findings=raw_count, true_pos=len(verified),
+            raw_findings=raw_count, true_pos=true_pos,
             false_pos=fp, duplicates=len(dup_dropped),
             chunk_outcomes=chunk_outcomes,
         )
