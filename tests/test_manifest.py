@@ -199,6 +199,59 @@ def test_capture_default_dest_avoids_overwrite_same_second(
     assert json.loads(second.read_text(encoding="utf-8"))["exit_code"] == 0
 
 
+def test_default_manifest_dest_two_calls_same_timestamp_get_different_files(tmp_path):
+    """Two scans racing on one timestamp (same second, no file written by either
+    yet) must not be handed the same manifest path."""
+    first = manifest._default_manifest_dest("2026-01-01T00:00:00+00:00", tmp_path)
+    second = manifest._default_manifest_dest("2026-01-01T00:00:00+00:00", tmp_path)
+    assert first != second
+    assert first.exists()
+    assert second.exists()
+
+
+def test_capture_writes_manifest_on_keyboard_interrupt(tmp_path, frozen_time,
+                                                        no_git, no_models):
+    """A scan stopped by Ctrl-C must still leave a manifest, naming the stage
+    reached and the cause, with the shell-convention exit code 130."""
+    from vvaharness.util.stage_telemetry import STAGES
+
+    STAGES.start("s4", "Step 4 — Deep-dive")
+    cfg = tmp_path / "profile.yaml"
+    cfg.write_text("x", encoding="utf-8")
+    out = tmp_path / "m.json"
+
+    with pytest.raises(KeyboardInterrupt):
+        with manifest.capture(cfg, ["scan"], out=out):
+            raise KeyboardInterrupt
+
+    assert out.exists()
+    written = json.loads(out.read_text(encoding="utf-8"))
+    assert written["exit_code"] == 130
+    assert written["exit_cause"] == "SIGINT"
+    assert "s4" in written["stages"]
+
+
+def test_capture_writes_manifest_on_sigterm(tmp_path, frozen_time, no_git, no_models):
+    """A scan stopped by SIGTERM must leave a manifest naming the cause "SIGTERM",
+    not the private exception class name, with the shell-convention exit code 143."""
+    from vvaharness.util.stage_telemetry import STAGES
+
+    STAGES.start("s4", "Step 4 — Deep-dive")
+    cfg = tmp_path / "profile.yaml"
+    cfg.write_text("x", encoding="utf-8")
+    out = tmp_path / "m.json"
+
+    with pytest.raises(manifest._Terminated):
+        with manifest.capture(cfg, ["scan"], out=out):
+            raise manifest._Terminated(143)
+
+    assert out.exists()
+    written = json.loads(out.read_text(encoding="utf-8"))
+    assert written["exit_code"] == 143
+    assert written["exit_cause"] == "SIGTERM"
+    assert "s4" in written["stages"]
+
+
 def test_capture_write_failure_is_swallowed(tmp_path, monkeypatch, frozen_time,
                                              no_git, no_models, capsys):
     """An OSError writing the manifest must not propagate."""
@@ -421,6 +474,16 @@ def test_git_sha_none_without_repo_arg():
     assert manifest._git_sha(["scan", "--verbose"]) is None
 
 
+def test_git_sha_directory_probe_error_is_best_effort(tmp_path, monkeypatch):
+    def failed_probe(path):
+        raise OSError(36, "path too long")
+
+    monkeypatch.setattr(manifest.Path, "is_dir", failed_probe)
+    monkeypatch.setattr(manifest.subprocess, "run",
+                        lambda *args, **kwargs: pytest.fail("must not spawn git"))
+    assert manifest._git_sha(["--repo", str(tmp_path)]) is None
+
+
 def test_git_sha_space_separated_repo(tmp_path, monkeypatch):
     captured = {}
 
@@ -459,6 +522,39 @@ def test_git_sha_empty_output_returns_none(tmp_path, monkeypatch):
         lambda *a, **k: types.SimpleNamespace(stdout="   \n", returncode=0),
     )
     assert manifest._git_sha(["--repo", str(tmp_path)]) is None
+
+
+def test_git_sha_nonzero_exit_does_not_report_stdout_as_revision(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(manifest.subprocess, "run",
+                        lambda *args, **kwargs: types.SimpleNamespace(stdout="not-a-sha", returncode=128))
+    assert manifest._git_sha(["--repo", str(tmp_path)]) is None
+    assert "git exited 128" in capsys.readouterr().err
+
+
+def test_metadata_failure_cannot_replace_primary_error(monkeypatch):
+    def closed_output(*args, **kwargs):
+        raise OSError("closed output")
+
+    monkeypatch.setattr(manifest.console, "write", closed_output)
+    manifest._metadata_failure("test", RuntimeError("primary"))
+
+
+def test_metadata_failure_redacts_exception_details(capsys):
+    manifest._metadata_failure("test", RuntimeError("https://user:password@example.com/path"))
+    output = capsys.readouterr().err
+    assert "RuntimeError" in output
+    assert "password" not in output
+
+
+@pytest.mark.parametrize("error", [manifest.subprocess.TimeoutExpired("git", 10),
+                                  UnicodeError("decode failure"), RuntimeError("unexpected")])
+def test_git_metadata_errors_are_diagnosed(tmp_path, monkeypatch, capsys, error):
+    def failed_run(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(manifest.subprocess, "run", failed_run)
+    assert manifest._git_sha(["--repo", str(tmp_path)]) is None
+    assert type(error).__name__ in capsys.readouterr().err
 
 
 def test_git_sha_subprocess_exception_returns_none(tmp_path, monkeypatch):
@@ -549,12 +645,14 @@ def test_models_extracts_roles(monkeypatch, tmp_path):
                                     "provider": None,
                                     "resolved_route": "anthropic",
                                     "resolved_transport": None,
-                                    "use_responses_api": None}
+                                    "use_responses_api": None,
+                                    "declared_via": "sdk", "effective_effort": None}
     assert roles["threatmodel"] == {"id": "model-y", "via": "cli",
                                     "provider": None,
                                     "resolved_route": "anthropic",
                                     "resolved_transport": None,
-                                    "use_responses_api": None}
+                                    "use_responses_api": None,
+                                    "declared_via": "cli", "effective_effort": None}
     # None roles are skipped entirely.
     assert "preprocess" not in roles
 
@@ -581,19 +679,22 @@ def test_models_records_post_scan_roles(monkeypatch, tmp_path):
                                   "provider": "anthropic",
                                   "resolved_route": "anthropic",
                                   "resolved_transport": None,
-                                  "use_responses_api": None}
+                                  "use_responses_api": None,
+                                  "declared_via": "deepagents", "effective_effort": None}
     assert roles["validate"] == {"id": "model-val", "via": "deepagents",
                                  "provider": None,
                                  "resolved_route": "openai",
                                  "resolved_transport": "responses",
-                                 "use_responses_api": None}
+                                 "use_responses_api": None,
+                                 "declared_via": "deepagents", "effective_effort": None}
     # cli is a fixed transport (the `claude` binary), so the non-claude model
     # name is irrelevant to the route.
     assert roles["deepdive"] == {"id": "model-dd", "via": "cli",
                                  "provider": None,
                                  "resolved_route": "anthropic",
                                  "resolved_transport": None,
-                                 "use_responses_api": None}
+                                 "use_responses_api": None,
+                                 "declared_via": "cli", "effective_effort": None}
 
 
 def test_models_resolved_route_anthropic_from_model_name(monkeypatch, tmp_path):
@@ -608,7 +709,8 @@ def test_models_resolved_route_anthropic_from_model_name(monkeypatch, tmp_path):
                                     "provider": None,
                                     "resolved_route": "anthropic",
                                     "resolved_transport": None,
-                                    "use_responses_api": None}
+                                    "use_responses_api": None,
+                                    "declared_via": "deepagents", "effective_effort": None}
 
 
 def test_models_explicit_provider_beats_model_name(monkeypatch, tmp_path):
@@ -628,12 +730,14 @@ def test_models_explicit_provider_beats_model_name(monkeypatch, tmp_path):
                               "provider": "openai",
                               "resolved_route": "openai",
                               "resolved_transport": "responses",
-                              "use_responses_api": None}
+                              "use_responses_api": None,
+                              "declared_via": "deepagents", "effective_effort": None}
     assert roles["chain"] == {"id": "gpt-5", "via": "openai",
                               "provider": "openai",
                               "resolved_route": "openai",
-                              "resolved_transport": None,
-                              "use_responses_api": None}
+                              "resolved_transport": "chat_completions",
+                              "use_responses_api": None,
+                              "declared_via": "openai", "effective_effort": None}
 
 
 def test_models_resolved_route_follows_via_not_model_name(monkeypatch, tmp_path):
@@ -664,8 +768,9 @@ def test_models_resolved_route_follows_via_not_model_name(monkeypatch, tmp_path)
     assert roles["verify"] == {"id": "claude-opus-4-7", "via": "openai",
                                "provider": "anthropic",
                                "resolved_route": "openai",
-                               "resolved_transport": None,
-                               "use_responses_api": None}
+                               "resolved_transport": "chat_completions",
+                               "use_responses_api": None,
+                               "declared_via": "openai", "effective_effort": None}
 
 
 def test_models_unknown_via_records_null_route(monkeypatch, tmp_path):
@@ -685,7 +790,8 @@ def test_models_unknown_via_records_null_route(monkeypatch, tmp_path):
                                     "provider": None,
                                     "resolved_route": None,
                                     "resolved_transport": None,
-                                    "use_responses_api": None}
+                                    "use_responses_api": None,
+                                    "declared_via": "grpc-sidecar", "effective_effort": None}
 
 
 def test_effective_scan_controls_include_cache_panel_and_input_hashes(tmp_path):
@@ -718,12 +824,12 @@ def test_effective_scan_controls_include_cache_panel_and_input_hashes(tmp_path):
     }
     assert controls["validation_panel"]["orchestrator"] == {
         "id": "val-model", "via": "deepagents", "provider": "anthropic",
-        "resolved_route": "anthropic",
+        "resolved_route": "anthropic", "declared_via": "deepagents",
     }
     # Personas inherit the orchestrator's route; a bare id never records "cli".
     assert controls["validation_panel"]["security_architect"] == {
         "id": "architect-model", "via": "deepagents", "provider": "anthropic",
-        "resolved_route": "anthropic",
+        "resolved_route": "anthropic", "declared_via": "deepagents",
     }
     assert controls["remediation_model"] == {
         "id": "rem-model", "via": "deepagents", "provider": "anthropic"
@@ -732,22 +838,6 @@ def test_effective_scan_controls_include_cache_panel_and_input_hashes(tmp_path):
         "path": "cves.json",
         "sha256": hashlib.sha256(cve.read_bytes()).hexdigest(),
     }
-
-
-@pytest.mark.parametrize("enabled", [False, True])
-def test_effective_scan_controls_include_catchall_deduct_lens_coverage(
-        tmp_path, enabled):
-    cfg = tmp_path / "profile.yaml"
-    cfg.write_text(
-        "models: {}\n"
-        "step3:\n"
-        f"  catchall_deduct_lens_coverage: {str(enabled).lower()}\n",
-        encoding="utf-8",
-    )
-
-    controls = manifest._effective_scan_controls(cfg)
-
-    assert controls["step3"]["catchall_deduct_lens_coverage"] is enabled
 
 
 def test_panel_persona_declared_route_is_ignored(tmp_path):
@@ -767,7 +857,7 @@ def test_panel_persona_declared_route_is_ignored(tmp_path):
 
     assert controls["validation_panel"]["security_architect"] == {
         "id": "architect-model", "via": "deepagents", "provider": "anthropic",
-        "resolved_route": "anthropic",
+        "resolved_route": "anthropic", "declared_via": "deepagents",
     }
 
 
@@ -784,9 +874,12 @@ def test_panel_orchestrator_legacy_openai_via_records_normalized_route(tmp_path)
 
     controls = manifest._effective_scan_controls(cfg)
 
+    # E6: declared_via keeps the raw "openai" spelling visible alongside the
+    # normalized "via", so a profile promising "no mixing" is never seen as
+    # silently mis-routed with no explanation in the manifest.
     assert controls["validation_panel"]["orchestrator"] == {
         "id": "gpt-5.5", "via": "deepagents", "provider": "openai",
-        "resolved_route": "openai",
+        "resolved_route": "openai", "declared_via": "openai",
     }
 
 
@@ -800,11 +893,14 @@ def test_models_validate_role_normalizes_legacy_openai_via(monkeypatch, tmp_path
     _patch_config(monkeypatch, models_obj)
 
     roles = manifest._models(tmp_path / "cfg.yaml")
+    # E6: declared_via pins the pre-normalization "openai" the profile wrote,
+    # distinct from the effective "via" the normalizer rewrote it to.
     assert roles["validate"] == {"id": "gpt-5.5", "via": "deepagents",
                                  "provider": "openai",
                                  "resolved_route": "openai",
                                  "resolved_transport": "responses",
-                                 "use_responses_api": None}
+                                 "use_responses_api": None,
+                                 "declared_via": "openai", "effective_effort": None}
 
 
 def test_panel_without_orchestrator_records_ids_only(tmp_path):
@@ -843,12 +939,14 @@ def test_models_via_defaults_to_cli(monkeypatch, tmp_path):
                                  "provider": None,
                                  "resolved_route": "anthropic",
                                  "resolved_transport": None,
-                                 "use_responses_api": None}
+                                 "use_responses_api": None,
+                                 "declared_via": "cli", "effective_effort": None}
     assert roles["verify"] == {"id": "null-via", "via": "cli",
                                "provider": None,
                                "resolved_route": "anthropic",
                                "resolved_transport": None,
-                               "use_responses_api": None}
+                               "use_responses_api": None,
+                               "declared_via": "cli", "effective_effort": None}
 
 
 def test_models_resolved_transport_records_the_responses_default(
@@ -893,6 +991,72 @@ def test_models_resolved_transport_is_null_off_the_openai_branch(
     assert roles["deepdive"]["resolved_transport"] is None
 
 
+def test_models_resolved_transport_reports_chat_for_a_learned_chat_only_model(
+        monkeypatch, tmp_path):
+    """A deepagents model the code LEARNED Chat-only (not a hard-pinned name)
+    reports that, not the stale "always Responses" default — the gap this
+    field existed to close."""
+    from vvaharness.backends.harness.deepagents.options import model_building
+    model_building._CHAT_COMPLETIONS_ONLY_MODELS.add("model-a")
+    try:
+        models_obj = types.SimpleNamespace(
+            deepdive=types.SimpleNamespace(id="model-a", via="deepagents"),
+        )
+        _patch_config(monkeypatch, models_obj)
+
+        roles = manifest._models(tmp_path / "cfg.yaml")
+        assert roles["deepdive"]["resolved_transport"] == "chat_completions"
+    finally:
+        model_building._CHAT_COMPLETIONS_ONLY_MODELS.discard("model-a")
+
+
+@pytest.mark.parametrize(
+    "override, in_tools_off",
+    [
+        pytest.param(None, True, id="learned_tools_conflict"),
+        pytest.param(True, False, id="explicit_override"),
+    ],
+)
+def test_models_resolved_transport_hops_a_via_openai_role_to_responses(
+        monkeypatch, tmp_path, override, in_tools_off):
+    """A via:openai role reports the Responses hop either on a learned
+    tools-conflict the resolver allows, or on an explicit `use_responses_api:
+    true` pin with no conflict at all; otherwise it stays on Chat Completions
+    (covered by the full-dict assertions elsewhere in this file)."""
+    from vvaharness.backends.llm.models import EFFORT_REJECTIONS
+    if in_tools_off:
+        EFFORT_REJECTIONS.tools_off.add("model-a")
+    try:
+        role = types.SimpleNamespace(id="model-a", via="openai")
+        if override is not None:
+            role.use_responses_api = override
+        models_obj = types.SimpleNamespace(chain=role)
+        _patch_config(monkeypatch, models_obj)
+
+        roles = manifest._models(tmp_path / "cfg.yaml")
+        assert roles["chain"]["resolved_transport"] == "responses"
+    finally:
+        EFFORT_REJECTIONS.tools_off.discard("model-a")
+
+
+def test_models_resolved_transport_chat_only_veto_beats_an_explicit_override(
+        monkeypatch, tmp_path):
+    """A via:openai model LEARNED Chat-only this process reports that, even
+    under an explicit `use_responses_api: true` pin — mirroring the openai
+    route's own `_responses_allowed`, which checks the veto before the pin."""
+    from vvaharness.backends.llm.models import TRANSPORT_MEMORY
+    TRANSPORT_MEMORY.chat_only.add("model-a")
+    try:
+        role = types.SimpleNamespace(id="model-a", via="openai", use_responses_api=True)
+        models_obj = types.SimpleNamespace(chain=role)
+        _patch_config(monkeypatch, models_obj)
+
+        roles = manifest._models(tmp_path / "cfg.yaml")
+        assert roles["chain"]["resolved_transport"] == "chat_completions"
+    finally:
+        TRANSPORT_MEMORY.chat_only.discard("model-a")
+
+
 def test_model_spec_records_the_transport_knob():
     """_effective_scan_controls' model spec carries a boolean use_responses_api."""
     pinned = types.SimpleNamespace(id="gpt-5.5", via="deepagents",
@@ -900,6 +1064,19 @@ def test_model_spec_records_the_transport_knob():
     unpinned = types.SimpleNamespace(id="gpt-5.5", via="deepagents")
     assert manifest._model_spec(pinned)["use_responses_api"] is False
     assert "use_responses_api" not in manifest._model_spec(unpinned)
+
+
+def test_models_extraction_failure_has_distinct_phase(monkeypatch, tmp_path, capsys):
+    _patch_config(monkeypatch, types.SimpleNamespace(deepdive=types.SimpleNamespace(id="test", via="sdk")))
+
+    def broken_route(*args, **kwargs):
+        raise RuntimeError("route unavailable")
+
+    monkeypatch.setattr(manifest, "_resolved_route", broken_route)
+    assert manifest._models(tmp_path / "cfg.yaml") == {}
+    error = capsys.readouterr().err
+    assert "could not extract model roles" in error
+    assert "RuntimeError" in error
 
 
 def test_models_load_failure_returns_empty(monkeypatch, tmp_path, capsys):
@@ -1220,3 +1397,59 @@ def test_manifest_covers_every_top_level_model_role():
     # Symmetric: a role the manifest records that the preflight never probes would mean a
     # model the manifest claims for the run and no credential check covers.
     assert not set(manifest._MODEL_ROLES) - set(config_paths._MODEL_ROLES)
+
+
+def test_models_records_every_top_level_roles_effort_knob(tmp_path):
+    """Each top-level role with an effort knob records the tier its stage reads
+    (autoexclude's lives in step1 under its own name); a role with no knob
+    records None."""
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(
+        "models:\n"
+        "  autoexclude: {id: model-a, via: sdk}\n"
+        "  verify:      {id: model-v, via: sdk}\n"
+        "  dedup:       {id: model-d, via: sdk}\n"
+        "  chain:       {id: model-c, via: sdk}\n"
+        "  deepdive:    {id: model-dd, via: sdk}\n"
+        "  remediate:   {id: model-r, via: sdk}\n"
+        "step1: {auto_exclude_effort: low}\n"
+        "step4: {effort: high}\n"
+        "step6_verify: {effort: medium}\n"
+        "step7_dedup: {effort: xhigh}\n"
+        "step8: {effort: max}\n", encoding="utf-8")
+    roles = manifest._models(cfg)
+    got = {name: roles[name]["effective_effort"]
+           for name in ("autoexclude", "verify", "dedup", "chain", "deepdive",
+                        "remediate")}
+    assert got == {"autoexclude": "low", "verify": "medium", "dedup": "xhigh",
+                   "chain": "max", "deepdive": "high", "remediate": None}
+
+
+def test_capture_refreshes_resolved_transport_after_a_mid_run_hop(
+        tmp_path, frozen_time, no_git, monkeypatch):
+    """A via:openai role's models snapshot is taken at the very start of the
+    run, before any call has learned a tools conflict. If that role hops to
+    Responses mid-run, the written manifest must report the hop, not the
+    stale Chat Completions transport the snapshot took at the start."""
+    from vvaharness.backends.llm.models import EFFORT_REJECTIONS
+    monkeypatch.setattr(manifest, "_models",
+                        lambda cfg_path: {"chain": {"id": "model-a",
+                                                    "via": "openai",
+                                                    "provider": None,
+                                                    "resolved_route": "openai",
+                                                    "resolved_transport": "chat_completions",
+                                                    "use_responses_api": None,
+                                                    "declared_via": "openai",
+                                                    "effective_effort": None}})
+    cfg = tmp_path / "profile.yaml"
+    cfg.write_text("k: v\n", encoding="utf-8")
+    out = tmp_path / "m.json"
+    try:
+        with manifest.capture(cfg, ["scan"], out=out) as m:
+            EFFORT_REJECTIONS.tools_off.add("model-a")
+            m["exit_code"] = 0
+    finally:
+        EFFORT_REJECTIONS.tools_off.discard("model-a")
+
+    written = json.loads(out.read_text(encoding="utf-8"))
+    assert written["models"]["chain"]["resolved_transport"] == "responses"

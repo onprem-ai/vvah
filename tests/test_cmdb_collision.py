@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CMDB id-collision guard for vvaharness.report.enrich.load_cmdb_csv.
+"""CMDB id-collision guard for vvaharness.report.appcontext.load_cmdb_csv.
 
 ``normalize_app_id`` strips leading zeros + surrounding whitespace, so distinct
 CMDB rows (e.g. ``042`` vs ``42``) can collide on one key. Last-wins is kept,
@@ -25,7 +25,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from vvaharness.report.enrich import load_cmdb_csv, normalize_app_id
+from vvaharness.report.appcontext import load_cmdb_csv, normalize_app_id
 
 _HEADER = "id,name,externally_facing,pci,pan,pii,parent_id\n"
 
@@ -54,8 +54,8 @@ def test_conflicting_collision_warns_and_keeps_last(tmp_path, capsys) -> None:
     assert survivor.pci_scoped is True
 
     # The drift is surfaced loudly, naming BOTH raw ids.
-    assert "[cmdb] WARN" in err
-    assert "'42'" in err and "'042'" in err
+    assert "WARN" in err
+    assert "app_id=42" in err and "prior_id=042" in err
 
 
 def test_benign_duplicate_collision_is_silent(tmp_path, capsys) -> None:
@@ -95,4 +95,4 @@ def test_parent_difference_counts_as_conflict(tmp_path, capsys) -> None:
     )
     load_cmdb_csv(path)
     err = capsys.readouterr().err
-    assert "[cmdb] WARN" in err
+    assert "WARN" in err

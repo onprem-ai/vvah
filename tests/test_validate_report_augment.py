@@ -56,6 +56,12 @@ Confirmed.
 """
 
 
+def _props(result: dict) -> dict:
+    """The result's ``properties`` bag — where every augmented block lives
+    (SARIF 2.1.0 forbids extra top-level result keys)."""
+    return result.get("properties") or {}
+
+
 def _finding(
     title: str = "Missing authz on mutations", file: str = "app/svc.py", line: int = 134
 ) -> Finding:
@@ -94,14 +100,14 @@ def test_augments_report_in_security_remediation(tmp_path: Path) -> None:
     repo = _combined_repo(tmp_path)
     augment_reports(repo, [ValidatedFinding(_finding(), _result())])
     doc = json.loads((repo / "security-remediation" / "demo_report.sarif").read_text())
-    assert "validation" in doc["runs"][0]["results"][0]
+    assert "validation" in _props(doc["runs"][0]["results"][0])
 
 
 def test_sarif_gains_validation_block(tmp_path: Path) -> None:
     repo = _combined_repo(tmp_path)
     augment_reports(repo, [ValidatedFinding(_finding(), _result())])
     doc = json.loads((repo / "security-remediation" / "demo_report.sarif").read_text())
-    block = doc["runs"][0]["results"][0]["validation"]
+    block = _props(doc["runs"][0]["results"][0])["validation"]
     assert block["validationStatus"] == "fixed"
     assert block["weightedScore"] == _FIX_CONFIDENCE
     assert block["mergeReadiness"] == MergeReadiness.READY.value
@@ -118,9 +124,9 @@ def test_scan_dir_is_never_read(tmp_path: Path) -> None:
     (scan / "demo_report.md").write_text(_MD)
     augment_reports(repo, [ValidatedFinding(_finding(), _result())])
     scan_doc = json.loads((scan / "demo_report.sarif").read_text())
-    assert "validation" not in scan_doc["runs"][0]["results"][0]
+    assert "validation" not in _props(scan_doc["runs"][0]["results"][0])
     rem_doc = json.loads((repo / "security-remediation" / "demo_report.sarif").read_text())
-    assert "validation" in rem_doc["runs"][0]["results"][0]
+    assert "validation" in _props(rem_doc["runs"][0]["results"][0])
 
 
 def test_md_gains_validation_section(tmp_path: Path) -> None:
@@ -143,7 +149,7 @@ def test_idempotent_no_duplicate_section(tmp_path: Path) -> None:
     assert md.count("### Validation") == 1
     doc = json.loads((repo / "security-remediation" / "demo_report.sarif").read_text())
     # still a single validation block, not nested/duplicated
-    assert isinstance(doc["runs"][0]["results"][0]["validation"], dict)
+    assert isinstance(_props(doc["runs"][0]["results"][0])["validation"], dict)
 
 
 def test_partially_fixed_status(tmp_path: Path) -> None:
@@ -152,13 +158,45 @@ def test_partially_fixed_status(tmp_path: Path) -> None:
     res.fixed, res.partially_fixed = "No", "Yes"
     augment_reports(repo, [ValidatedFinding(_finding(), res)])
     doc = json.loads((repo / "security-remediation" / "demo_report.sarif").read_text())
-    assert doc["runs"][0]["results"][0]["validation"]["validationStatus"] == "partially_fixed"
+    assert _props(doc["runs"][0]["results"][0])["validation"]["validationStatus"] == "partially_fixed"
 
 
 def test_missing_combined_report_no_crash(tmp_path: Path) -> None:
     # no combined report in security-remediation/ → best-effort no-op, no exception
     augment_reports(tmp_path, [ValidatedFinding(_finding(), _result())])
     assert not (tmp_path / "security-remediation").exists()
+
+
+def test_honest_inconclusive_result_is_not_mislabeled_not_fixed(tmp_path: Path) -> None:
+    """A model that genuinely couldn't decide (none of fixed/partially_fixed/not_fixed
+    came back "Yes") must read "inconclusive", not silently fall through to the false
+    "not_fixed" the old catch-all default produced."""
+    repo = _combined_repo(tmp_path)
+    res = _result()
+    res.fixed, res.partially_fixed, res.not_fixed = "No", "No", "No"
+    augment_reports(repo, [ValidatedFinding(_finding(), res)])
+    doc = json.loads((repo / "security-remediation" / "demo_report.sarif").read_text())
+    assert _props(doc["runs"][0]["results"][0])["validation"]["validationStatus"] == "inconclusive"
+    md = (repo / "security-remediation" / "demo_report.md").read_text()
+    assert "**Status:** Inconclusive" in md
+
+
+def test_crashed_session_reads_inconclusive_not_not_fixed(tmp_path: Path) -> None:
+    """A session that errored out (ValidatedCase.session_failed) has no real
+    model-authored verdict to read at all — it must still read "inconclusive",
+    never the false "not_fixed" a blank/garbage ValidationResult used to collapse into."""
+    repo = _combined_repo(tmp_path)
+    res = _result()
+    res.fixed, res.partially_fixed, res.not_fixed = "No", "No", "No"
+    res.reason_for_decision, res.justification = "", ""
+    augment_reports(repo, [ValidatedFinding(_finding(), res, session_failed=True)])
+    doc = json.loads((repo / "security-remediation" / "demo_report.sarif").read_text())
+    block = _props(doc["runs"][0]["results"][0])["validation"]
+    assert block["validationStatus"] == "inconclusive"
+    assert "session failed" in block["validationReason"]
+    md = (repo / "security-remediation" / "demo_report.md").read_text()
+    assert "**Status:** Inconclusive" in md
+    assert "session failed" in md
 
 
 # A combined report as s10 leaves it: the finding, then a report-level
@@ -326,7 +364,7 @@ def _write_combined(repo: Path, stem: str, md: str = _MD) -> Path:
 
 def _has_validation(repo: Path, stem: str) -> bool:
     doc = json.loads((repo / "security-remediation" / f"{stem}.sarif").read_text())
-    return "validation" in doc["runs"][0]["results"][0]
+    return "validation" in _props(doc["runs"][0]["results"][0])
 
 
 def test_multi_run_enriches_newest(tmp_path: Path) -> None:
@@ -358,9 +396,9 @@ def test_explicit_scan_report_md_rebased_to_remediation(tmp_path: Path) -> None:
     (scan / "demo_report.md").write_text(_MD)
     augment_reports(repo, [ValidatedFinding(_finding(), _result())], report_md=scan / "demo_report.md")
     rem_doc = json.loads((repo / "security-remediation" / "demo_report.sarif").read_text())
-    assert "validation" in rem_doc["runs"][0]["results"][0]
+    assert "validation" in _props(rem_doc["runs"][0]["results"][0])
     scan_doc = json.loads((scan / "demo_report.sarif").read_text())
-    assert "validation" not in scan_doc["runs"][0]["results"][0]
+    assert "validation" not in _props(scan_doc["runs"][0]["results"][0])
 
 
 # fail-closed matching (#3) + path-separator robustness (#6)
@@ -399,4 +437,178 @@ def test_loc_match_path_separator_insensitive(tmp_path: Path) -> None:
     finding = _finding(title="Totally different title", file="app\\svc.py")
     augment_reports(tmp_path, [ValidatedFinding(finding, _result())])
     doc = json.loads((tmp_path / "security-remediation" / "demo_report.sarif").read_text())
-    assert "validation" in doc["runs"][0]["results"][0]
+    assert "validation" in _props(doc["runs"][0]["results"][0])
+
+
+# ── fingerprint-first matching (Phase 2 of the reporting simplification) ─────
+
+def _sarif_with_fingerprints() -> dict:
+    """Two results at the SAME (file, line) with different CWEs — the
+    multi-CWE pileup real scans produce (up to 10 at one line observed) —
+    each carrying its inline vvaFindingId/v1 fingerprint."""
+    def _res(cwe: str, case_id: str, title: str) -> dict:
+        return {
+            "ruleId": cwe, "level": "error",
+            "message": {"text": f"{title}  [CVSS 9.8]"},
+            "locations": [{"physicalLocation": {
+                "artifactLocation": {"uri": "app/svc.py"},
+                "region": {"startLine": 134}}}],
+            "properties": {"severity": "high"},
+            "partialFingerprints": {"vvaFindingId/v1": case_id},
+        }
+    return {"version": "2.1.0", "runs": [{
+        "tool": {"driver": {"name": "Agentic SAST"}},
+        "results": [_res("CWE-862", "vvaf1_" + "a" * 32, "Missing authz"),
+                    _res("CWE-352", "vvaf1_" + "b" * 32, "CSRF on mutations")]}]}
+
+
+def test_fingerprint_disambiguates_same_line_multi_cwe(tmp_path: Path) -> None:
+    """The loc tuple alone piles every pair onto result #1; the fingerprint
+    routes each validation block to its own result."""
+    rem = tmp_path / "security-remediation"
+    rem.mkdir(parents=True)
+    sarif = rem / "demo_report.sarif"
+    sarif.write_text(json.dumps(_sarif_with_fingerprints(), indent=2))
+    (rem / "demo_report.md").write_text(_MD)
+
+    def _pair(case_id: str, title: str) -> ValidatedFinding:
+        f = Finding(title=title, file="app/svc.py", line_start=134,
+                    vuln_class="logic-flaw", case_id=case_id)
+        row = _result()
+        row = row.model_copy(update={"tracking_id": case_id,
+                                     "finding_title": title})
+        return ValidatedFinding(f, row)
+
+    augment_reports(tmp_path, [_pair("vvaf1_" + "b" * 32, "CSRF on mutations"),
+                               _pair("vvaf1_" + "a" * 32, "Missing authz")])
+    results = json.loads(sarif.read_text())["runs"][0]["results"]
+    assert "validation" in _props(results[0]) and "validation" in _props(results[1])
+
+
+def test_foreign_fingerprint_result_is_excluded_from_fallback(tmp_path: Path) -> None:
+    """A result that CARRIES a different fingerprint must not absorb another
+    finding's block via the loc tuple — the key overrules the location."""
+    doc = _sarif_with_fingerprints()
+    doc["runs"][0]["results"] = doc["runs"][0]["results"][:1]
+    rem = tmp_path / "security-remediation"
+    rem.mkdir(parents=True)
+    sarif = rem / "demo_report.sarif"
+    sarif.write_text(json.dumps(doc, indent=2))
+    (rem / "demo_report.md").write_text(_MD)
+
+    stranger = Finding(title="Missing authz", file="app/svc.py",
+                       line_start=134, vuln_class="logic-flaw",
+                       case_id="vvaf1_" + "c" * 32)      # id not in the SARIF
+    augment_reports(tmp_path, [ValidatedFinding(stranger, _result().model_copy(
+        update={"tracking_id": "vvaf1_" + "c" * 32}))])
+    results = json.loads(sarif.read_text())["runs"][0]["results"]
+    assert "validation" not in _props(results[0])
+
+
+def test_fingerprintless_sarif_still_matches_by_loc(tmp_path: Path) -> None:
+    """Legacy artifacts (pre-fingerprint SARIFs, derived-id case files) keep
+    working through the loc/title fallback."""
+    repo = _combined_repo(tmp_path)      # the fixture SARIF has no fingerprints
+    augment_reports(repo, [ValidatedFinding(_finding(), _result())])
+    sarif = repo / "security-remediation" / "demo_report.sarif"
+    assert "validation" in _props(json.loads(sarif.read_text())["runs"][0]["results"][0])
+
+
+def test_hallucinated_tracking_id_cannot_poison_the_join(tmp_path: Path) -> None:
+    """tracking_id is validation-model OUTPUT and can be wrong; the
+    harness-stamped finding.case_id must win the join. Were the bogus
+    tracking_id preferred, it would miss every fingerprint AND exclude the
+    fingerprinted results from the loc fallback — the block would be lost."""
+    rem = tmp_path / "security-remediation"
+    rem.mkdir(parents=True)
+    sarif = rem / "demo_report.sarif"
+    sarif.write_text(json.dumps(_sarif_with_fingerprints(), indent=2))
+    (rem / "demo_report.md").write_text(_MD)
+
+    f = Finding(title="Missing authz", file="app/svc.py", line_start=134,
+                vuln_class="logic-flaw", case_id="vvaf1_" + "a" * 32)
+    row = _result().model_copy(update={"tracking_id": "vvaf1_" + "f" * 32})
+    augment_reports(tmp_path, [ValidatedFinding(f, row)])
+    results = json.loads(sarif.read_text())["runs"][0]["results"]
+    assert "validation" in _props(results[0])        # matched via finding.case_id
+    assert "validation" not in _props(results[1])
+
+
+# ── one row, N cases: the S9 duplicate-emit guard's alias list ───────────────
+# (the aliased-SARIF shape comes from the shared `aliased_sarif` conftest fixture)
+
+
+def test_alias_case_never_overwrites_the_survivors_block(
+        tmp_path: Path, aliased_sarif) -> None:
+    """Both cases match the one row; the row keeps the verdict its OWN
+    fingerprint promises and the alias's verdict is recorded beside it.
+
+    The defect: a blind ``match["validation"] = …`` let the twin's block land on
+    the survivor's row, so a row whose fingerprint says case-A shipped case-B's
+    "not_fixed" — and the counter still printed "matched 2/2"."""
+    survivor = "vvaf1_" + "a" * 32
+    twin = "vvaf1_" + "b" * 32
+    rem = tmp_path / "security-remediation"
+    rem.mkdir(parents=True)
+    sarif = rem / "demo_report.sarif"
+    sarif.write_text(json.dumps(aliased_sarif(survivor, twin), indent=2))
+    (rem / "demo_report.md").write_text(_MD)
+
+    def _pair(case_id: str, fixed: str) -> ValidatedFinding:
+        f = Finding(title="Missing authz", file="app/svc.py", line_start=134,
+                    vuln_class="logic-flaw", case_id=case_id)
+        return ValidatedFinding(f, _result().model_copy(update={
+            "tracking_id": case_id, "fixed": fixed,
+            "not_fixed": "Yes" if fixed == "No" else "No"}))
+
+    # the survivor first, the order in which the pre-fix overwrite always cost it
+    augment_reports(tmp_path, [_pair(survivor, "Yes"), _pair(twin, "No")])
+    result = json.loads(sarif.read_text())["runs"][0]["results"][0]
+    assert _props(result)["validation"]["validationStatus"] == "fixed"
+    assert _props(result)["validationAliases"][twin]["validationStatus"] == "not_fixed"
+
+
+# ── segmentation across ``## ``-level headings between finding sections ──────
+
+
+_MD_WITH_POSTURE = """# Agentic SAST — demo
+
+## Findings (1)
+
+### 1. [HIGH] Missing authz on mutations
+
+#### Description
+Unauthenticated mutation endpoints.
+
+## Posture Findings (1)
+
+_Build, deploy, and dependency-posture findings._
+
+### 2. [LOW] Unmaintained base image
+
+#### Description
+Old base image.
+"""
+
+
+def test_md_block_stays_above_an_interleaved_posture_heading(tmp_path: Path) -> None:
+    """`## Posture Findings` sits BETWEEN finding sections; segmenting on
+    `### ` alone attached finding #1's Validation block below the posture
+    heading and its intro text."""
+    _write_combined(tmp_path, "demo_report", md=_MD_WITH_POSTURE)
+    augment_reports(tmp_path, [
+        _pair("Missing authz on mutations", "MAIN-BLOCK"),
+        ValidatedFinding(
+            _finding(title="Unmaintained base image", line=999),
+            _result().model_copy(update={
+                "finding_title": "Unmaintained base image",
+                "justification": "POSTURE-BLOCK"})),
+    ])
+    md = (tmp_path / "security-remediation" / "demo_report.md").read_text()
+    assert md.count("### Validation") == 2
+    # finding #1's block sits ABOVE the posture heading, not under it
+    assert md.index("MAIN-BLOCK") < md.index("## Posture Findings")
+    # the posture finding's own block still lands in its own section
+    assert md.index("POSTURE-BLOCK") > md.index("### 2. [LOW]")
+    # the posture intro text is preserved verbatim below the heading
+    assert "_Build, deploy, and dependency-posture findings._" in md

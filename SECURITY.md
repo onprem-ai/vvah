@@ -29,6 +29,9 @@ Visa Vulnerability Agentic Harness (`vvaharness`) project.
     — the per-route redaction table
   - [Credential handling](#credential-handling)
   - [Deployment recommendations](#deployment-recommendations)
+  - [Input handling](#input-handling)
+  - [What not to scan](#what-not-to-scan)
+  - [Operator responsibility and authorized use](#operator-responsibility-and-authorized-use)
 
 ---
 
@@ -113,9 +116,11 @@ to repositories your team is authorized to scan.
 ### Exploit verification (S6) — a second egress path
 
 **What this means for you:** the optional exploit-verification feature (Beta — API only, off by
-default) is the one part of `vvaharness` that generates traffic rather than reading code. If you are
-deciding whether to allow it in your environment, these five properties are the ones to weigh. Full
-model: [`docs/exploit-verification.md`](docs/exploit-verification.md).
+default) is the only part of `vvaharness` that sends requests to the application you scan. (Model
+calls, batch clones, and the optional report upload also send network traffic, to other
+destinations.) If you are
+deciding whether to allow it in your environment, these five properties are the ones to weigh.
+Overview: [exploit verification](docs/features.md#exploit-verification-add-live-api-evidence).
 
 #### Where it can send: loopback only, enforced in code
 
@@ -129,7 +134,8 @@ you are authorized to attack.
 There is no dry-run mode. As soon as EV is armed, a reachability pass calls every distinct path in
 your collection with its example body, before any finding is selected — so traffic reaches the
 target even if nothing in the repository maps to an endpoint. A method the run has not opted into is
-downgraded to `OPTIONS` for this pass, so a `DELETE` route is never actually exercised here.
+downgraded to `OPTIONS` for this pass, so on the shipped profiles (`safe_mode: true`) a `DELETE`
+route is never exercised here.
 
 #### A stale `EV_API_COLLECTION` re-arms it silently
 
@@ -167,7 +173,7 @@ credentials are never read from a profile or a CLI flag — see
 property, not a product-wide promise, and that difference decides which routes
 you can safely point at sensitive code. We would rather you make that call from a
 stated, auditable matrix than from a marketing claim — so the table names every
-route we ship, including the two places where pre-egress redaction does **not**
+route we ship, including the places where pre-egress redaction does **not**
 apply. Every row is verified against the code, not against intent.
 
 Repository content can leave the host at two boundaries: tool results returned
@@ -179,11 +185,11 @@ reaches the model depends on the route:
 
 | Route | Pre-egress (tool results → model) | Report boundary |
 |---|---|---|
-| `cli` | **No** — the `claude` CLI's native tools return raw content | Yes |
-| `sdk` | Yes — tool results scrubbed before returning to the model (best effort) | Yes |
-| `openai` | Yes — tool results scrubbed before returning to the model (best effort) | Yes |
+| `cli` | **No** on plain subprocess sessions — the `claude` CLI's native tools return raw content; MCP-bridged detection sessions are masked (best effort) | Yes |
+| `sdk` | Yes for detection and S10 fix mode — file-content tool results scrubbed before returning to the model (best effort); **No** for S11 validation, whose Claude Agent SDK tools return raw content | Yes |
+| `openai` | Yes — file-content tool results scrubbed before returning to the model (best effort) | Yes |
 | `deepagents` — single-prompt detection | n/a — the model gets no tools; the prompt is the only egress | Yes |
-| `deepagents` — agentic detection (the S1 explorer, the static S6 verifier, and S2 when `step2.agentic` is on) and S11 validation | Yes — filesystem reads masked by read-only session middleware (best effort) | Yes |
+| `deepagents` — agentic detection (S2, S4, and the static S6 verifier) and S11 validation | Yes — filesystem reads masked by read-only session middleware (best effort) | Yes |
 | `deepagents` — S10 fix mode | **Split** — fix mode always runs as an orchestrator plus a `fixer` sub-agent: the orchestrator's reads **are** redacted (best effort), the `fixer`'s are **not**, because an agent permitted to write cannot mask what it reads — `edit_file` needs the byte-exact `old_string` from that same read. Treat S10 fix-mode prompts as carrying unmasked repository content | Yes |
 | exploit verification (S6) — Beta, API only | Yes — the target's live responses are masked at value level before they reach the judge and attacker models (best effort) | Yes |
 
@@ -192,7 +198,7 @@ every model request *and* a fail-closed executor gate refuses any tool call
 outside the permitted set (empty on this path) — so the graph's built-in
 general-purpose sub-agent and every other registered tool are unreachable
 even to a forged tool_call (see
-[`docs/deepagents.md`](docs/deepagents.md)).
+[Deep Agents route](docs/features.md#deep-agents-route)).
 
 **One more egress path, off by default.** After S9 the run can POST the finished
 Markdown report and SARIF file — the complete finding set — to a report-ingest
@@ -202,34 +208,36 @@ leaves both empty, and with either unset the upload is skipped. Three properties
 to weigh before arming it: the destination is not restricted to any host or
 scheme, unlike exploit verification's loopback-only envelope; the upload honours
 ambient proxy environment variables; and TLS verification follows
-`output.ingest_verify`, which `default.yaml` ships as `false` while the other
-three profiles ship `true`. A configured CA-bundle path that does not exist
-warns and then proceeds without verification. `--stop-after s9` does not avoid
-the upload, and a successful one is checkpointed so `--resume` will not repeat
-it.
+`output.ingest_verify`, which every shipped profile defaults to `true`; the
+`VVAHARNESS_INGEST_VERIFY` environment variable overrides it (see
+[environment variables](docs/USER_GUIDE.md#environment-variables)). A
+configured CA-bundle path that does not exist records an error and skips the
+upload. `--stop-after s9` does not avoid the upload, and a successful one is
+checkpointed so `--resume` will not repeat it.
 
-**If you arm it, do these three things.** Turn verification on explicitly —
-set `output.ingest_verify: true` (or `VVAHARNESS_INGEST_VERIFY=true`) rather than
-inheriting `default.yaml`'s `false`. Behind a private CA, give `ingest_verify`
-the CA-bundle **path** instead of `true`, and confirm that path resolves on the
-scanning host, because an unresolvable one warns and then falls back to *no*
-verification rather than failing the upload. And restrict the destination
-yourself — pin `VVAHARNESS_INGEST_URL` to a host your team controls, and enforce
-it at the network layer, since nothing in the tool constrains that URL the way
-EV's loopback envelope constrains its target.
+**If you enable ingestion, keep TLS verification on and restrict the
+destination.** Behind a private CA, set `ingest_verify` to the CA-bundle path and
+confirm that the path resolves on the scanning host. Pin
+`VVAHARNESS_INGEST_URL` to a host your team controls and enforce the destination
+at the network layer, because report ingestion does not apply EV's loopback-only
+destination rule.
 
-Filesystem access is fenced independently of redaction. File reads through
-vvaharness's own tool loop (`via: sdk` / `via: openai`) and the s1 inventory
-are confined to the repository root — symlinks and path traversals that point
-outside it are rejected — and, once s1 registers it, further restricted to the
-scan's exclusion-filtered file inventory, with VCS metadata and the scanner's
-own output directories refused unconditionally. DeepAgents detection sessions
-apply that same inventory restriction to their built-in filesystem tools; the
-frozen post-scan remediation and validation stages deliberately keep
-repository-root-wide reads, which applying and validating fixes requires. On
-`via: cli` the harness sets the `claude` subprocess's working directory and
-forwards the role's allowed-tool and permission-mode flags, but adds no path
-jail of its own for that subprocess. For full detail see
+Filesystem access is fenced independently of redaction. On detection, file
+reads through vvaharness's own tool loop (`via: sdk` / `via: openai`) and the s1
+inventory are confined to the repository root — symlinks and path traversals
+that point outside it are rejected — and, once s1 registers it, further
+restricted to the scan's exclusion-filtered file inventory, with VCS metadata
+and the scanner's own output directories refused unconditionally. DeepAgents
+detection sessions apply that same inventory restriction to their built-in
+filesystem tools. The frozen post-scan remediation and validation stages
+deliberately keep wider read access, which applying and validating fixes
+requires; [`docs/security.md`](docs/security.md#execution-boundary) gives the
+read scope per route. On `via: cli`, the plain subprocess route uses
+`cli.restricted: true` by default to confine file tools to the working
+directory; the MCP bridge applies case-insensitive deny rules and a
+path-validation hook instead. These protections depend on support in the
+installed CLI, so keep it current and review any startup warning. For full
+detail see
 [`docs/security.md`](docs/security.md).
 
 One ambient-environment hazard deserves its own callout: if a
@@ -242,17 +250,17 @@ merely rejected. `vvaharness` never sets these variables, and `setup` /
 hosts; the full variable-precedence and behavior detail is in
 [`docs/security.md` → ambient tracing variables](docs/security.md#ambient-tracing-variables-are-a-third-party-egress-channel).
 
-Batch mode clones each repository into an isolated workspace directory and
-scans it. Unless you pass `--keep-clones`, the clone is removed when the scan
+Batch mode clones each repository into its own directory under `--workspace`
+and scans it. Unless you pass `--keep-clones`, the clone is removed when the scan
 completes, preserving only folders listed in `output.preserve_on_cleanup`.
-All shipped profiles currently preserve both `security-scan` and
+Every shipped profile preserves both `security-scan` and
 `security-remediation`. See
 [`docs/security.md`](docs/security.md) for details.
 
 ### Credential handling
 
-API keys and git tokens are kept in environment variables and sent as request
-credentials rather than prompt text. The config loader backs this
+API keys and git tokens are read from environment variables and sent as request
+credentials, never as prompt text. The config loader backs this
 with a hard rule: an environment variable whose name matches a secret pattern
 may interpolate only into the four credential keys (`sdk.api_key`,
 `openai.api_key`, `batch.git_token`, `output.ingest_token`) — any other
@@ -281,21 +289,24 @@ the exploit-verification note under **Deployment recommendations** below.
 For a full description of redaction patterns and credential handling, see
 [`docs/security.md`](docs/security.md); backend TLS settings (CA bundles,
 mTLS, `verify_ssl`) are covered in
-[`docs/SETUP_GUIDE.md`](docs/SETUP_GUIDE.md#endpoints--tls--base-urls-and-certificates)
-and [`docs/configuration.md`](docs/configuration.md#backend-transport-sdk--openai--cli).
+[`docs/USER_GUIDE.md`](docs/USER_GUIDE.md#tls-and-private-gateways).
 
 ### Deployment recommendations
 
-- **Only scan repositories you trust.** The scanned repository is an input to
-  the pipeline; treat it with the same caution as any other untrusted input
-  to a privileged process.
+- **Treat the scanned repository as untrusted input.** The in-process controls
+  assume a repository you trust; for a less-trusted one, apply the host-level
+  controls in
+  [`docs/security.md` → Hardening](docs/security.md#hardening-for-less-trusted-or-sensitive-targets)
+  first.
 - **Keep scan infrastructure separate from scan targets.** Store config and
   credentials in directories outside the repositories you scan. Run scans from
   a working directory that is **not** inside the target repository.
-- **Restrict tool access in CI/CD.** Review and restrict tool access, and
-  ensure sandboxing to reduce risk.
-- **Keep batch manifests under security-team control** and restrict the git
-  host to your internal domain.
+- **Keep detection read-only in CI/CD.** No shipped profile gives a detection
+  stage a shell or a write tool. Do not add `Bash` to a role's `allowed_tools`
+  or set `step2.bash` / `step4.bash`: a shell lets prompt injection in the
+  target run commands on the runner.
+- **Keep batch manifests under security-team control** and restrict cloning to
+  approved git hosts.
 - **Treat exploit verification (S6) as live testing, not analysis** — schedule and
   authorize it the way you would a pen test, not a scan. It is Beta — API only,
   and off by default. When armed it sends live payloads to the target
@@ -312,9 +323,9 @@ and [`docs/configuration.md`](docs/configuration.md#backend-transport-sdk--opena
   global off switch. It gates only the scan path and `--stop-after ev`; the
   `ev-replay` command does not consult it and still re-sends stored payloads at
   the target, so control replay separately by not invoking it and by managing the
-  stored payloads and target it would reuse. Full model:
-  [`docs/exploit-verification.md`](docs/exploit-verification.md).
-- **Pin model versions in config.** All four shipped profiles already pin
+  stored payloads and target it would reuse. Overview:
+  [exploit verification](docs/features.md#exploit-verification-add-live-api-evidence).
+- **Pin model versions in config.** All five shipped profiles already pin
   explicit model ids; keep it that way rather than floating to a provider's
   newest, so model upgrades are tested before they roll out to CI.
 - **Rotate provider credentials on a regular cadence.** Treat the scanner's
@@ -334,12 +345,15 @@ automated tool result.
 ### What not to scan
 
 - Repositories your team is not authorized to scan.
-- **Repositories whose committers you do not fully trust.**
+- **Repositories whose committers you do not fully trust**, unless you apply the
+  hardening controls in
+  [`docs/security.md` → Hardening](docs/security.md#hardening-for-less-trusted-or-sensitive-targets).
 - Large monorepos without first scoping the scan using `vvaharness estimate`,
   `--stop-after`, or `--auto-step1`.
 - Directories containing only binaries, generated code, or vendored
-  dependencies — exclude these via `exclude_dirs` in your config to keep
-  results focused.
+  dependencies — exclude these with a `--step1-config` overlay, or
+  `step1.exclude_dirs` in your `config.local.yaml` overlay, to keep results
+  focused.
 - **Any target you point exploit verification at without authorization to attack it.** EV replays
   real attack payloads against a running service; treat the target as production-hostile and
   confirm you own it.
@@ -349,7 +363,7 @@ automated tool result.
 - **Scan only code you own or are explicitly authorized to scan.** This is an
   advisory requirement — nothing in the tool verifies or enforces it. The
   operator is responsible for having that authorization.
-- **Run targets under container or VM isolation**,
+- **Run scans in a disposable container or VM**,
   with scan credentials and config stored outside the scanned tree; see
   [`docs/security.md` → Hardening](docs/security.md#hardening-for-less-trusted-or-sensitive-targets).
 - **Review all findings and fixes before acting on them.** Output is

@@ -23,7 +23,6 @@ __all__ = [
     "TRIAGE_JSON",
 ]
 
-# Evidence artefacts live in a subfolder; the canonical case file sits at the root.
 EVIDENCE_DIR = "evidence"
 TRIAGE_JSON = "triage.json"
 SUMMARY_MD = "summary.md"

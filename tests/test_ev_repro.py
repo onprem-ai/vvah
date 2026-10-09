@@ -171,7 +171,7 @@ def test_block_emits_parseable_curl_line_outside_the_details():
     lines = render_block(detail_from_record(_rec()))
     curl_at = next(i for i, ln in enumerate(lines) if ln.startswith("**Curl:**"))
     details_at = next(i for i, ln in enumerate(lines) if ln.startswith("<details"))
-    # enrich.py skips <details> wholesale, so the curl must precede it to reach SARIF
+    # the renderer tags the <details> block MD-only wholesale, so the curl rides its own line
     assert curl_at < details_at
     assert lines[-2] == "</details>"
 
@@ -179,6 +179,20 @@ def test_block_emits_parseable_curl_line_outside_the_details():
 def test_block_surfaces_the_best_effort_note():
     d = detail_from_record(_rec(), note="best-effort: agent-judged")
     assert "# best-effort: agent-judged" in "\n".join(render_block(d))
+
+
+def test_block_fences_cannot_be_closed_by_backticks_in_the_exchange():
+    # A ``` line in the response body (target-authored) or the request body must stay
+    # fenced, not close the block and render the tag after it as live HTML.
+    d = ReproDetail(method="POST", url="http://h/user", body="a\n```\n<img src=x onerror=1>",
+                    resp_status=200, resp_body="ok\n````\n<img src=x onerror=2>")
+    lines = render_block(d)
+    curl_line = lines[0]
+    assert "\n" not in curl_line and curl_line.startswith("**Curl:** ````")
+    open_bash = next(ln for ln in lines if ln.endswith("bash"))
+    assert open_bash == "````bash"                 # longer than the request body's ``` run
+    assert lines.count("````") == 1                # closes the bash block, not the body's own
+    assert lines.count("`````") == 2               # response fence beats the body's ```` run
 
 
 def test_to_line_matches_the_one_line_repro_format():

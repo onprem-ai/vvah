@@ -58,3 +58,20 @@ def test_context_argument_is_ignored(tmp_path: Path) -> None:
     policy = PermissionsPolicy(target_dir=tmp_path)
     result = _decide(policy, "Grep", {})
     assert isinstance(result, PermissionResultAllow)
+
+
+def test_validation_policy_still_statically_denies_write_and_friends() -> None:
+    """`_permissions_callback` is wired as `can_use_tool`, which the SDK shadows
+    for any tool a BARE `allowed_tools`/`disallowed_tools` entry already
+    covers (PermissionsPolicy's own docstring, alongside the agent_sdk/cli_mcp
+    write-gate audit this session). This callback's Write/Edit/NotebookEdit/
+    Bash decisions are today safely DEAD CODE because VALIDATION_POLICY denies
+    every one of them statically too. If this ever stops being true -- one of
+    these names moves into VALIDATION_POLICY.allowed_tools without this
+    callback becoming a PreToolUse hook -- this test catches the drift before
+    a real write gate goes dark the way agent_sdk.py's did."""
+    from vvaharness.validation.constants.policy import VALIDATION_POLICY
+
+    for mutating in ("Write", "Edit", "NotebookEdit", "Bash"):
+        assert mutating not in VALIDATION_POLICY.allowed_tools
+        assert mutating in VALIDATION_POLICY.disallowed_tools

@@ -15,7 +15,10 @@
 """Unit tests for vvaharness.cli helpers: _config_path_from, _check_python,
 _load_dotenv. Fully offline/deterministic — importlib.metadata and dotenv are
 monkeypatched; no network, no real subprocess, no LLM calls."""
+
 import importlib.metadata as ilm
+import io
+import os
 import sys
 
 import pytest
@@ -23,6 +26,7 @@ import pytest
 from vvaharness import cli
 from vvaharness import __version__
 from vvaharness.orchestrator import _default_config, entry
+from vvaharness.util import console
 
 
 @pytest.fixture(autouse=True)
@@ -83,12 +87,168 @@ def test_config_path_from_empty_string_value_is_honoured():
     assert cli._config_path_from(["--config", ""]) == ""
 
 
+# --------------------------------------------------------------------------- #
+# _config_path_from_explicit / _config_trust_boundary
+# --------------------------------------------------------------------------- #
+def test_config_path_from_explicit_true_when_given():
+    assert cli._config_path_from_explicit(["--config", "/etc/foo.yaml"]) == \
+        ("/etc/foo.yaml", True)
+
+
+def test_config_path_from_explicit_false_when_absent():
+    assert cli._config_path_from_explicit([]) == (str(_default_config()), False)
+
+
+def test_config_path_from_explicit_false_on_dangling_flag():
+    # Matches _config_path_from's existing behaviour: a dangling --config with
+    # no value is treated as absent, not explicit.
+    assert cli._config_path_from_explicit(["--config"]) == \
+        (str(_default_config()), False)
+
+
+def test_config_trust_boundary_uses_repo_when_given():
+    assert cli._config_trust_boundary(["--repo", "/x", "--config", "/c.yaml"]) == "/x"
+
+
+def test_config_trust_boundary_none_for_repo_file(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    assert cli._config_trust_boundary(["--repo-file", "/list.txt"]) is None
+
+
+def test_config_trust_boundary_none_when_neither_flag_present():
+    assert cli._config_trust_boundary(["--config", "/x.yaml"]) is None
+
+
 # _doctor — config existence guard
 
 def test_doctor_missing_config_returns_nonzero_without_raising(capsys):
     rc = cli._doctor(["--config", "/no/such/config-does-not-exist.yaml"])
     assert rc != 0
     assert "config not found" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("content", ["models: [", "- item\n", "scalar\n"])
+def test_doctor_bad_config_returns_2_before_checks(tmp_path, monkeypatch, capsys, content):
+    from vvaharness.util import environment as env
+
+    config = tmp_path / "bad.yaml"
+    config.write_text(content, encoding="utf-8")
+    monkeypatch.setattr(env, "run_checks", lambda *args: pytest.fail("must not probe"))
+    assert cli._doctor(["--config", str(config)]) == 2
+    assert "Traceback" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("content", [None, "models: [", "- item\n", "scalar\n"])
+def test_scan_bad_config_has_no_manifest_or_backend_work(tmp_path, monkeypatch, capsys, content):
+    from vvaharness import manifest, orchestrator
+
+    target = tmp_path / "target"
+    target.mkdir()
+    config = tmp_path / "broken.yaml"
+    if content is not None:
+        config.write_text(content, encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(manifest, "capture",
+                        lambda *args, **kwargs: pytest.fail("no manifest for config refusal"))
+    monkeypatch.setattr(orchestrator, "main",
+                        lambda *args: pytest.fail("no backend work for config refusal"))
+    assert cli.main(["scan", "--repo", str(target), "--config", str(config)]) == 2
+    error = capsys.readouterr().err
+    assert "Traceback" not in error
+    assert "[manifest]" not in error
+    assert not list(tmp_path.glob("run_manifest_*.json"))
+
+
+def test_scan_help_does_not_validate_config(tmp_path, monkeypatch):
+    from vvaharness import config
+
+    monkeypatch.setattr(config, "read_primary", lambda *args: pytest.fail("help must not read config"))
+    assert cli.main(["scan", "--help", "--config", str(tmp_path / "missing.yaml")]) == 0
+
+
+def test_doctor_reconciles_tls_warning_when_probe_succeeds(monkeypatch, capsys):
+    """tls_check() only ever sees Python's own trust store (or
+    NODE_EXTRA_CA_CERTS) — it cannot see a CA a via:cli Node subprocess
+    trusts through the OS's own certificate store (e.g. a corporate root
+    installed via macOS Keychain/MDM). A successful live probe, which
+    actually exercises the configured route, must reconcile a WARN/FAIL
+    from that check rather than leaving a contradicted warning as the last
+    thing the operator reads."""
+    from vvaharness import orchestrator
+    from vvaharness.util import environment
+
+    fake_checks = [environment.Check(
+        "TLS / CA cert", environment.WARN,
+        "could not verify api.anthropic.com:443 (TimeoutError) — skipping "
+        "CA determination; the live probe will confirm")]
+    monkeypatch.setattr(environment, "run_checks", lambda cfg_path: fake_checks)
+    monkeypatch.setattr(cli, "_load_and_configure",
+                        lambda cfg_path, label: object())
+    monkeypatch.setattr(orchestrator, "probe_backends", lambda cfg: True)
+
+    rc = cli._doctor([])
+
+    assert rc == 0
+    assert "didn't block anything" in capsys.readouterr().out
+
+
+def test_doctor_does_not_reconcile_when_tls_check_is_ok(monkeypatch, capsys):
+    """No contradiction to reconcile when the TLS check already passed —
+    the note must not appear."""
+    from vvaharness import orchestrator
+    from vvaharness.util import environment
+
+    fake_checks = [environment.Check(
+        "TLS / CA cert", environment.OK,
+        "api.anthropic.com:443 verified (system trust store)")]
+    monkeypatch.setattr(environment, "run_checks", lambda cfg_path: fake_checks)
+    monkeypatch.setattr(cli, "_load_and_configure",
+                        lambda cfg_path, label: object())
+    monkeypatch.setattr(orchestrator, "probe_backends", lambda cfg: True)
+
+    rc = cli._doctor([])
+
+    assert rc == 0
+    assert "didn't block anything" not in capsys.readouterr().out
+
+
+def _blocking_client_trust():
+    from vvaharness.util import environment as env
+
+    return env.Check(
+        "TLS / client trust", env.FAIL,
+        "gw:443 is rejected by the OS trust store but accepted with NODE_EXTRA_CA_CERTS "
+        "— Fix: export SSL_CERT_FILE=/tmp/ca.pem", required=True)
+
+
+def test_doctor_fails_before_the_probe_when_the_client_trust_check_blocks(monkeypatch, capsys):
+
+    from vvaharness import orchestrator
+    from vvaharness.util import environment as env
+
+    monkeypatch.setattr(env, "run_checks", lambda cfg_path: [_blocking_client_trust()])
+    monkeypatch.setattr(cli, "_load_and_configure", lambda cfg_path, label: object())
+    monkeypatch.setattr(orchestrator, "probe_backends",
+                        lambda cfg: pytest.fail("probe must not run past a blocking item"))
+
+    rc = cli._doctor([])
+
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "1 blocking issue(s)" in out
+    assert "export SSL_CERT_FILE=/tmp/ca.pem" in out
+
+
+def test_setup_is_not_ready_when_the_client_trust_check_blocks(monkeypatch, tmp_path, capsys):
+    _stub_setup_ok(monkeypatch, None)
+    from vvaharness.util import environment as env
+
+    monkeypatch.setattr(env, "run_checks", lambda cfg: [_blocking_client_trust()])
+    monkeypatch.chdir(tmp_path)
+
+    assert cli._setup([]) != 0
+    out = capsys.readouterr().out
+    assert "Not ready" in out and "Ready ✓" not in out
 
 
 def test_version_prints_package_version_without_loading_dotenv(monkeypatch, capsys):
@@ -133,6 +293,35 @@ def test_agent_instructions_describe_default_off_post_scan_stages(variant):
     assert "Other profiles or a local overlay can enable them" in text
     assert "explicitly skip both stages with any profile" in text
     assert "plain default-profile `scan` continues into S10" not in text
+
+
+def test_app_run_unknown_command_returns_2_with_usage_message(capsys):
+    """An unknown command is a Typer/Click usage error, not a traceback: run()
+    must return 2 and print the usage text, matching argparse's own exit 2."""
+    from vvaharness.cli import _app
+
+    rc = _app.run(["no-such-command"])
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "Usage:" in err
+    assert "No such command" in err
+
+
+def test_app_run_eof_from_dispatch_raises_keyboard_interrupt(monkeypatch):
+    """A handler EOFError (e.g. an unattended stdin prompt) must surface as
+    KeyboardInterrupt, the same signal a real Ctrl-C produces, so main()'s
+    shared handler can report it and exit 130 rather than let a Typer Abort
+    escape uncaught."""
+    from vvaharness import cli
+    from vvaharness.cli import _app
+
+    def _raise_eof(_args):
+        raise EOFError()
+
+    monkeypatch.setattr(cli, "_dispatch", _raise_eof)
+
+    with pytest.raises(KeyboardInterrupt):
+        _app.run(["doctor"])
 
 
 @pytest.mark.parametrize(("argv", "target"), [
@@ -265,6 +454,18 @@ def test_path_within_detects_in_target(tmp_path):
     assert _path_within(tmp_path / "config.yaml", repo) is False   # sibling
     assert _path_within(tmp_path / "other" / "x", repo) is False
 
+
+def test_path_within_case_variant_root_on_case_insensitive_fs(tmp_path):
+    from vvaharness.orchestrator.config_paths import _path_within
+    repo = tmp_path / "Repo"
+    repo.mkdir()
+    (repo / ".env").write_text("X=1\n")
+    variant = tmp_path / "REPO"
+    if not variant.exists():
+        pytest.skip("case-sensitive filesystem")
+    assert _path_within(repo / ".env", variant) is True
+    assert _path_within(repo / "evil.yaml", variant) is True   # not-yet-existing file
+    assert _path_within(tmp_path / ".env", variant) is False
 
 def test_load_dotenv_refuses_env_inside_scan_target(monkeypatch, tmp_path):
     monkeypatch.delenv("VVAHARNESS_ALLOW_CWD_CONFIG", raising=False)
@@ -499,6 +700,13 @@ def _stub_setup_ok(monkeypatch, gateway):
     monkeypatch.setattr(env, "detect_gateway", lambda: (gateway, "environment"))
     monkeypatch.setattr(env, "detect_ca_cert", lambda: None)
     monkeypatch.setattr(cli, "_prompt_for_remediation_inputs", lambda: None)
+    from vvaharness import config as config_mod
+    cfg = config_mod.Config({"models": {"deepdive": {"id": "test", "via": "sdk"}},
+                             "sdk": {"base_url": gateway}, "cache_route": "auto"})
+    monkeypatch.setattr(config_mod, "load", lambda path: cfg)
+    monkeypatch.delenv("ANTHROPIC_SDK_BASE_URL", raising=False)
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    return cfg
 
 
 def test_setup_describes_default_off_post_scan_stages(monkeypatch, tmp_path, capsys):
@@ -564,6 +772,97 @@ def test_setup_stays_quiet_when_no_gateway_was_detected(monkeypatch, tmp_path,
     assert "cache_route: anthropic" not in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("error", [OSError(36, "path too long"),
+                                  OSError(22, "Windows path error", None, 206),
+                                  ValueError("embedded null character")])
+def test_scan_invalid_repo_path_precedes_backend_work(monkeypatch, tmp_path, capsys, error):
+    from pathlib import Path
+
+    target = tmp_path / "invalid-target"
+    original_stat = Path.stat
+
+    def path_stat(path, *args, **kwargs):
+        if path == target:
+            raise error
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", path_stat)
+    monkeypatch.setattr(entry, "configure_backends",
+                        lambda *args, **kwargs: pytest.fail("backend work on invalid path"))
+    assert entry.main(["--repo", str(target)]) == 2
+    assert "Traceback" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("route", ["anthropic", "vertex", "bedrock", "none", False])
+def test_setup_cache_advice_respects_declared_route(monkeypatch, tmp_path, capsys, route):
+    cfg = _stub_setup_ok(monkeypatch, "https://unknown.example/")
+    cfg._data["cache_route"] = route
+    monkeypatch.chdir(tmp_path)
+    cli._setup([])
+    assert "cache_route: anthropic" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("via", ["deepagents", "openai", "cli"])
+def test_setup_cache_advice_is_sdk_specific(monkeypatch, tmp_path, capsys, via):
+    cfg = _stub_setup_ok(monkeypatch, "https://unknown.example/")
+    cfg._data["models"]["deepdive"]["via"] = via
+    monkeypatch.chdir(tmp_path)
+    cli._setup([])
+    assert "cache_route: anthropic" not in capsys.readouterr().out
+
+
+def test_setup_cache_advice_respects_disabled_markers(monkeypatch, tmp_path, capsys):
+    cfg = _stub_setup_ok(monkeypatch, "https://unknown.example/")
+    cfg._data["cache_markers"] = False
+    monkeypatch.chdir(tmp_path)
+    cli._setup([])
+    assert "cache_route: anthropic" not in capsys.readouterr().out
+
+
+def test_setup_cache_advice_uses_selected_endpoint(monkeypatch, tmp_path, capsys):
+    cfg = _stub_setup_ok(monkeypatch, "https://unknown.example/")
+    cfg._data["sdk"]["base_url"] = "https://api.anthropic.com"
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://other.example")
+    monkeypatch.chdir(tmp_path)
+    cli._setup([])
+    assert "cache_route: anthropic" not in capsys.readouterr().out
+
+
+def test_cache_advice_loads_real_overlay_without_mutating_sdk(tmp_path, monkeypatch, capsys):
+    from vvaharness.backends.llm import sdk
+    from vvaharness.cli._setup import _cache_advisory
+
+    monkeypatch.delenv("VVAHARNESS_NO_LOCAL_CONFIG", raising=False)
+    profile = tmp_path / "profile.yaml"
+    profile.write_text("models:\n  deepdive: {id: test, via: sdk}\n"
+                       "sdk: {base_url: 'https://unknown.example'}\n"
+                       "cache_route: auto\n", encoding="utf-8")
+    before = dict(sdk._cfg)
+    client = sdk._client
+    noted = set(sdk._CACHE_ROUTE_NOTED)
+    _cache_advisory(str(profile))
+    output = capsys.readouterr().out
+    assert "cache_route: anthropic" in output
+    assert "spends model tokens" in output
+    assert "every prompt token bills" not in output
+    overlay = tmp_path / "config.local.yaml"
+    overlay.write_text("cache_route: anthropic\n", encoding="utf-8")
+    overlay.chmod(0o600)
+    _cache_advisory(str(profile))
+    assert "cache_route: anthropic" not in capsys.readouterr().out
+    assert sdk._cfg == before
+    assert sdk._client is client
+    assert sdk._CACHE_ROUTE_NOTED == noted
+
+
+def test_cache_advice_ignores_unreferenced_sdk_endpoint_variable(monkeypatch, tmp_path, capsys):
+    _stub_setup_ok(monkeypatch, None)
+    monkeypatch.setenv("ANTHROPIC_SDK_BASE_URL", "https://unused.example")
+    monkeypatch.chdir(tmp_path)
+    cli._setup([])
+    assert "cache_route: anthropic" not in capsys.readouterr().out
+
+
 def test_scan_step1_config_policy_refusal_returns_2(tmp_path, capsys, monkeypatch):
     """A refused interpolation in --step1-config is exit 2, not a traceback."""
     monkeypatch.setenv("MY_TOKEN", "t")
@@ -579,3 +878,128 @@ def test_scan_step1_config_policy_refusal_returns_2(tmp_path, capsys, monkeypatc
 
     assert rc == 2
     assert "MY_TOKEN" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("content", [
+    b"exclude_dirs: [foo, bar\n  - unbalanced",
+    b"\xff\xfe\x00\x01binary-garbage-not-utf8",
+])
+def test_scan_step1_config_unreadable_overlay_returns_2(tmp_path, capsys, content):
+    """A malformed or non-UTF-8 --step1-config is exit 2 with one line, not a traceback."""
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("models:\n  deepdive: {id: x, via: cli}\n", encoding="utf-8")
+    overlay = tmp_path / "step1.yaml"
+    overlay.write_bytes(content)
+    repo = tmp_path / "target"
+    repo.mkdir()
+
+    rc = entry.main(["--repo", str(repo), "--config", str(cfg),
+                     "--step1-config", str(overlay)])
+
+    err = capsys.readouterr().err
+    assert rc == 2
+    assert "step1 overlay" in err
+    assert "Traceback" not in err
+
+
+@pytest.mark.skipif(os.name != "posix", reason="symlink refusal is POSIX-only")
+def test_ev_replay_symlinked_state_dir_exits_2_via_main(tmp_path, monkeypatch, capsys):
+    """A StoreError from a non-scan subcommand (here ev-replay) reaches the
+    operator as one line and exit 2 via main's shared dispatch, not a traceback."""
+    real = tmp_path / "real"
+    real.mkdir(mode=0o700)
+    link = tmp_path / "state"
+    link.symlink_to(real)
+    monkeypatch.setenv("VVAHARNESS_STATE_DIR", str(link))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    assert cli.main(["ev-replay", "--repo", str(repo)]) == 2
+    err = capsys.readouterr().err
+    assert "refusing to use state directory" in err and "Traceback" not in err
+
+
+class _Tty(io.StringIO):
+    """A text stream that claims to be a terminal, so banner() takes its interactive path."""
+
+    encoding = "utf-8"
+
+    def isatty(self) -> bool:
+        """Always a terminal."""
+        return True
+
+
+def test_banner_is_suppressed_when_the_stream_is_not_a_terminal(monkeypatch, capsys):
+    """Piped or captured output must stay machine-readable, so the wordmark is withheld."""
+    monkeypatch.delenv(console.NO_BANNER_ENV, raising=False)
+    assert console.banner(err=False) is False
+    assert capsys.readouterr().out == ""
+
+
+def test_banner_is_suppressed_by_the_opt_out_env_var(monkeypatch):
+    """A terminal still gets no wordmark once the operator sets the opt-out."""
+    monkeypatch.setenv(console.NO_BANNER_ENV, "1")
+    monkeypatch.setattr(sys, "stdout", _Tty())
+    assert console.banner(err=False) is False
+    assert sys.stdout.getvalue() == ""
+
+
+def test_banner_prints_the_wordmark_and_version_on_a_terminal(monkeypatch):
+    """The interactive path renders all six wordmark rows plus the version tagline."""
+    monkeypatch.delenv(console.NO_BANNER_ENV, raising=False)
+    monkeypatch.setenv("NO_COLOR", "1")
+    monkeypatch.setattr(sys, "stdout", _Tty())
+    assert console.banner(err=False) is True
+    out = sys.stdout.getvalue()
+    for row in console._WORDMARK:
+        assert row in out
+    assert f"v{__version__}" in out
+    assert "agentic SAST" in out
+
+
+def test_banner_falls_back_to_plain_text_when_the_encoding_cannot_carry_it(monkeypatch):
+    """A legacy codepage console gets the name, not a UnicodeEncodeError."""
+    monkeypatch.delenv(console.NO_BANNER_ENV, raising=False)
+    monkeypatch.setenv("NO_COLOR", "1")
+    stream = _Tty()
+    stream.encoding = "cp1252"
+    monkeypatch.setattr(sys, "stdout", stream)
+    assert console.banner(err=False) is True
+    out = stream.getvalue()
+    assert "VVAH" in out
+    assert console._WORDMARK[0] not in out
+
+
+def test_help_prints_the_text_header_when_the_banner_is_withheld(capsys):
+    """Captured help keeps the version line, so no output path loses the version entirely."""
+    cli._print_help()
+    assert f"vvaharness {__version__}" in capsys.readouterr().out
+
+
+def test_welcome_table_lists_exactly_the_app_s_visible_commands():
+    """The welcome table once advertised the hidden `s11` alias; pin it to the app both ways."""
+    from vvaharness.cli._app import app
+
+    listed = tuple(name for name, _ in cli._COMMAND_HELP)
+    visible = tuple(c.name for c in app.registered_commands if not c.hidden)
+    hidden = {c.name for c in app.registered_commands if c.hidden}
+    assert listed == visible, f"welcome table {listed} != app's visible commands {visible}"
+    assert not (set(listed) & hidden), f"welcome table advertises hidden alias(es): {set(listed) & hidden}"
+
+
+def test_commands_frozenset_covers_every_registered_command():
+    """A command missing from COMMANDS is silently run as `scan <name>`, so pin every one."""
+    from vvaharness.cli._app import COMMANDS, app
+
+    registered = {c.name for c in app.registered_commands}
+    assert registered == set(COMMANDS), (
+        f"missing from COMMANDS: {sorted(registered - set(COMMANDS))}; "
+        f"extra in COMMANDS: {sorted(set(COMMANDS) - registered)}")
+
+
+def test_every_registered_command_dispatches_without_an_implicit_scan():
+    """No command token may fall through `_with_command` into `scan` and run a junk repo."""
+    from vvaharness.cli._app import app
+
+    for name in (c.name for c in app.registered_commands):
+        assert cli._with_command([name]) == [name], f"{name} was rewritten to scan"
+

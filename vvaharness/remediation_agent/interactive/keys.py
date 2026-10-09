@@ -12,12 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""remediation_agent.interactive.keys — raw key input + decoding.
-
-The dependency-free terminal key reader: :func:`decode_key` (a pure function
-mapping a raw escape sequence to an UP/DOWN/ENTER/QUIT/OTHER token) and
-:func:`_read_key` (POSIX/Windows raw-TTY reader). Raising on a non-TTY stream
-lets the loop fall back to the numbered prompt."""
+"""Dependency-free terminal key input: :func:`decode_key` plus the POSIX/Windows raw-TTY reader."""
 from __future__ import annotations
 
 import sys
@@ -27,11 +22,7 @@ UP, DOWN, ENTER, QUIT, OTHER = "up", "down", "enter", "quit", "other"
 
 
 def decode_key(seq: str) -> str:
-    """Map a raw key sequence to one of the UP/DOWN/ENTER/QUIT/OTHER tokens.
-
-    Pure function (no I/O) so it is unit-testable with a fake key stream.
-    Handles arrow escape sequences (``\\x1b[A``/``\\x1b[B``), ``k``/``j`` vi-keys,
-    Enter (CR/LF), and q/Esc/Ctrl-C/Ctrl-D as quit."""
+    """Map a raw key sequence to one of the UP/DOWN/ENTER/QUIT/OTHER tokens."""
     if seq in ("\x1b[A", "\x1bOA", "k"):
         return UP
     if seq in ("\x1b[B", "\x1bOB", "j"):
@@ -44,9 +35,7 @@ def decode_key(seq: str) -> str:
 
 
 def _read_key() -> str:
-    """Read one keypress (incl. multi-byte arrow escapes) from a POSIX/Windows
-    TTY and return it decoded. Raises RuntimeError when no raw TTY is available
-    so the caller can fall back to the numbered prompt."""
+    """Read one keypress; RAISES on a non-TTY stream, which is how the loop picks the numbered prompt."""
     if sys.platform == "win32":  # pragma: no cover - platform-specific
         try:
             import msvcrt

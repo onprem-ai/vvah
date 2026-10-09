@@ -340,6 +340,40 @@ def test_agentic_prompt_cache_key_is_stable_across_turns(monkeypatch):
     assert seen[0]["prompt_cache_key"] == seen[1]["prompt_cache_key"]
 
 
+def test_key_cardinality_tracks_the_sharing_group(monkeypatch):
+    """The key names the sharing group and nothing coarser: N agentic sessions
+    with N distinct leads get N keys, one shared fan-out prefix gets exactly
+    one, and only sub-minimum prefixes fall back to the bounded ring."""
+    sessions = 24
+    seen = _make_agentic_client(monkeypatch, [_resp(content="done")])
+    for i in range(sessions):
+        # One stage-constant system prompt, a per-session user prompt: the two
+        # together are this session's own rendered lead.
+        oai.agentic(f"investigate finding F-{i}", model="gpt-x", cwd="/tmp",
+                    system_prompt=_ABOVE_MIN_PREFIX, tag=f"s6 verify F-{i}",
+                    allowed_tools=["Read"])
+    keys = {kw["prompt_cache_key"] for kw in seen}
+    assert len(keys) == sessions, (
+        f"{sessions} sessions collapsed onto {len(keys)} cache keys: the "
+        "agentic key must name THIS session's lead (system + user prompt), "
+        "not the stage-constant system prompt alone")
+    # The other half: one byte-identical cacheable prefix across many chunk
+    # tags is ONE sharing group (the s4 deep-dive shape) and must stay on ONE
+    # key — the digest must not be crossed with the tag ring.
+    fanout = {oai._prompt_cache_key(f"s4 chunk-{i:03d}", "gpt-5",
+                                    cache_prefix=_ABOVE_MIN_PREFIX)
+              for i in range(20)}
+    assert len(fanout) == 1, (
+        f"20 calls sharing one prefix split across {len(fanout)} cache keys: "
+        "a meets-minimum prefix must key on its digest alone")
+    # The ring is still live for prefixes that cannot cache on their own, so
+    # a later "simplify" cannot drop `_CACHE_KEY_SHARDS`.
+    ring = {oai._prompt_cache_key(f"s4 chunk-{i:03d}", "gpt-5",
+                                  cache_prefix=_BELOW_MIN_PREFIX + str(i))
+            for i in range(20)}
+    assert 2 <= len(ring) <= oai._CACHE_KEY_SHARDS
+
+
 def test_agentic_kill_switch_suppresses_the_prompt_cache_key(monkeypatch):
     oai.configure(cache_markers="off")
     seen = _make_agentic_client(monkeypatch, [_resp(content="done")])
@@ -370,6 +404,8 @@ def test_agentic_self_heals_when_the_gateway_rejects_the_key(monkeypatch):
 
     monkeypatch.setattr(oai, "openai",
                         types.SimpleNamespace(BadRequestError=_Err,
+                                              UnprocessableEntityError=type(
+                                                  "U", (Exception,), {}),
                                               APIStatusError=type("A", (Exception,), {}),
                                               APIConnectionError=type("C", (Exception,), {})),
                         raising=False)
@@ -518,6 +554,31 @@ def test_normalise_usage_never_goes_negative():
                                   "cache_write_tokens": 80},
     })
     assert norm["input_tokens"] == 0
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# completion_tokens_details.reasoning_tokens: a reasoning model's usage detail,
+# already billed as ordinary output tokens — carried through as observability,
+# never added to any total a second time.
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_normalise_usage_parses_reasoning_tokens_when_present():
+    norm = oai._normalise_usage({
+        "prompt_tokens": 100, "completion_tokens": 500,
+        "completion_tokens_details": {"reasoning_tokens": 320},
+    })
+    assert norm["reasoning_tokens"] == 320
+    # Detail only: output_tokens still carries the FULL billed count, not the
+    # visible-text share — reasoning tokens are a subset already inside it.
+    assert norm["output_tokens"] == 500
+
+
+def test_normalise_usage_absent_reasoning_field_is_not_recorded_as_zero():
+    # A non-reasoning model never reports this detail; the normalised dict
+    # must omit the field entirely, matching cache_write_tokens' own
+    # absent-vs-zero convention.
+    norm = oai._normalise_usage({"prompt_tokens": 100, "completion_tokens": 5})
+    assert "reasoning_tokens" not in norm
 
 
 def test_prompt_records_cache_write_through_tokens(monkeypatch):

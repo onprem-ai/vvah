@@ -17,16 +17,25 @@
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
 
 from pydantic import ValidationError
 
 from vvaharness.models import FinalReport
-from vvaharness.orchestrator.artifacts import FINDINGS_JSON_NAME, SCAN_DIR_NAME
+from vvaharness.orchestrator.artifacts import (
+    FINDINGS_JSON_NAME,
+    SCAN_DIR_NAME,
+    artifact_dir,
+)
 from vvaharness.report.redact import redact_tree
 
-__all__ = ["findings_json_path", "read_findings_json", "write_findings_json"]
+__all__ = ["InvalidFindingsJSON", "findings_json_path", "read_findings_json",
+           "write_findings_json"]
+
+
+class InvalidFindingsJSON(ValueError):
+    """A findings.json exists but does not validate as a FinalReport."""
+    # Distinct from absence on purpose: a corrupt contract file must not fall back to the Markdown
 
 
 def findings_json_path(repo: Path | str) -> Path:
@@ -35,9 +44,10 @@ def findings_json_path(repo: Path | str) -> Path:
 
 
 def write_findings_json(report: FinalReport, repo: Path | str) -> Path:
-    """Persist *report* as JSON under ``<repo>/security-scan/`` and return the path, atomically so a reader in another process never sees a half-written document."""
-    path = findings_json_path(repo)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    """Persist *report* as JSON under ``<repo>/security-scan/`` and return the path, atomically so a reader in a..."""
+    out_dir = artifact_dir(repo, SCAN_DIR_NAME)
+    path = out_dir / FINDINGS_JSON_NAME
+    out_dir.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(redact_tree(report.model_dump(mode="json")), indent=2) + "\n"
     tmp = path.with_suffix(f"{path.suffix}.tmp")
     tmp.write_text(payload, encoding="utf-8")
@@ -46,21 +56,17 @@ def write_findings_json(report: FinalReport, repo: Path | str) -> Path:
 
 
 def read_findings_json(repo: Path | str) -> FinalReport | None:
-    """Load the typed result for *repo*, or ``None`` (a routine answer, not an error) when a checkout scanned by an older build has no such file."""
+    """Load the typed result for *repo*."""
+    # ``None`` when absent (older build); raises when present but invalid — never partially trusted
     path = findings_json_path(repo)
     if not path.is_file():
         return None
     return _validated(path)
 
 
-def _validated(path: Path) -> FinalReport | None:
-    """Parse and validate *path*, degrading to ``None`` with a notice on a bad document rather than partially trusting it."""
+def _validated(path: Path) -> FinalReport:
     try:
         return FinalReport.model_validate_json(path.read_text(encoding="utf-8"))
     except (OSError, ValidationError, ValueError) as exc:
-        print(
-            f"  [findings] WARN: {path} is not a readable scan result ({exc}); "
-            "ignoring it",
-            file=sys.stderr,
-        )
-        return None
+        raise InvalidFindingsJSON(
+            f"{path} is not a readable scan result: {exc}") from exc

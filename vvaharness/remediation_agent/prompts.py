@@ -104,12 +104,8 @@ RULES:
 
 
 def build_orchestrator_system() -> str:
-    """SYSTEM prompt for the DeepAgents orchestrator parent in multi-agent fix mode.
-
-    The orchestrator reads (possibly redacted) context to plan the fix, then
-    dispatches the actual file edit to the fixer subagent via task(). It never
-    calls edit_file directly — it has only read tools.
-    """
+    """SYSTEM prompt for the DeepAgents orchestrator parent in multi-agent fix mode."""
+    # Orchestrator plans from redacted context and dispatches via task(); it has only read tools
     return """\
 You are an application-security REMEDIATION orchestrator. You have read tools
 scoped to the repo. A fixer subagent (with write tools) will apply edits you plan.

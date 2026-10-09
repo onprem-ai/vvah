@@ -161,6 +161,43 @@ def test_secret_pattern_scan_uses_s1_test_file_glob_exclusions(tmp_path) -> None
     assert scan[-1]["files_scanned"] == 1
 
 
+def test_iter_in_scope_files_walks_target_dir_without_build_marker(tmp_path) -> None:
+    """Mirrors s1_preprocess's target/ carve-out
+    (tests/test_s1_preprocess.py::test_walk_repo_scans_target_dir_without_build_marker):
+    a directory literally named target/ with NO Maven/Gradle/Cargo/sbt/Leiningen
+    marker next to it is ordinary app code and must be walked, so the fact tools
+    never disagree with the production scope about what is build output."""
+    from vvaharness.validation.tools._scope import iter_in_scope_files
+
+    (tmp_path / "target").mkdir()
+    (tmp_path / "target" / "app.py").write_text("x = 1\n", encoding="utf-8")
+
+    rels = {p.relative_to(tmp_path).as_posix()
+            for p in iter_in_scope_files(tmp_path, include_tests=False)}
+
+    assert rels == {"target/app.py"}
+
+
+def test_iter_in_scope_files_skips_target_dir_next_to_pom_xml(tmp_path) -> None:
+    """Mirrors tests/test_s1_preprocess.py::test_walk_repo_excludes_target_dir_next_to_pom_xml:
+    a target/ dir that sits beside a pom.xml is Maven build output and stays
+    excluded, while sibling source is still yielded."""
+    from vvaharness.validation.tools._scope import iter_in_scope_files
+
+    (tmp_path / "target").mkdir()
+    (tmp_path / "pom.xml").write_text("<project/>\n", encoding="utf-8")
+    (tmp_path / "target" / "generated-manifest.txt").write_text(
+        "built\n", encoding="utf-8")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "App.java").write_text("class App {}\n", encoding="utf-8")
+
+    rels = {p.relative_to(tmp_path).as_posix()
+            for p in iter_in_scope_files(tmp_path, include_tests=False)}
+
+    assert "target/generated-manifest.txt" not in rels
+    assert {"pom.xml", "src/App.java"} <= rels
+
+
 def test_pattern_scan_bounds_files_and_results_with_explicit_signal(
     tmp_path, monkeypatch
 ) -> None:
@@ -237,3 +274,16 @@ def test_pattern_scan_signals_overall_file_and_byte_limits(tmp_path, monkeypatch
     assert file_limited["files_considered"] == 0
     assert file_limited["truncated"] is True
     assert file_limited["truncation_reasons"] == ["overall_file_limit"]
+
+
+def test_pattern_scan_unknown_set_returns_error_entry_not_raise(tmp_path) -> None:
+    """A model-supplied unknown pattern_set must come back as a tool result the
+    S11 session can read, not an uncaught ValueError that kills the session."""
+    from vvaharness.validation.tools.pattern_scanner import pattern_scan
+
+    result = pattern_scan(tmp_path, "not_a_real_set")
+    assert result == [{
+        "kind": "error",
+        "error": "unknown pattern_set 'not_a_real_set'; available: "
+                 "['insecure_value', 'secret_exposure']",
+    }]

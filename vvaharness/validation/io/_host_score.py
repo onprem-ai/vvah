@@ -17,20 +17,19 @@
 from __future__ import annotations
 
 import json
-import logging
 from collections.abc import Mapping
-from typing import NamedTuple
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from vvaharness.models import Decision, Provenance, ScoringPolicy, Verdict
+from vvaharness.util import logs
 from vvaharness.validation.constants.artifacts import SYNTHESIZED_GATES_FILENAME
 from vvaharness.validation.scoring import score_fix
 
 if TYPE_CHECKING:
     from vvaharness.validation.models.output import OutputFinding
 
-log = logging.getLogger(__name__)
+log = logs.get_logger(__name__)
 
 __all__ = ["conformant", "load_synthesized_gates", "verdict_for"]
 
@@ -46,7 +45,6 @@ def _read_gates_text(workspace_dir: Path) -> str | None:
     try:
         return (workspace_dir / SYNTHESIZED_GATES_FILENAME).read_text(encoding="utf-8")
     except OSError:
-        # No file written: the agent produced no gates. Normal; fail closed silently.
         return None
 
 

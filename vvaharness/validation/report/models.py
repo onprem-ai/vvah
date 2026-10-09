@@ -39,10 +39,11 @@ class CombinedReportPaths(NamedTuple):
 
 
 class ValidatedFinding(NamedTuple):
-    """One validated finding and its render row; the finding carries SARIF fields the row lacks."""
+    """One validated finding and its render row; ``session_failed`` is host-known, not inferable from the model's own ``row`` fields."""
 
     finding: Finding
     row: ValidationResult
+    session_failed: bool = False
 
 
 # A raw SARIF ``result`` object; kept loosely typed since we only read a few known fields.

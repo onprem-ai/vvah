@@ -65,11 +65,16 @@ host persists every artifact from it.
 Read `diff.patch`, `manifest.json`, and the two rules files above. Do not perform
 deep code exploration yourself — that is the personas' job.
 
-### Step 2 — Spawn all personas in one message
-Spawn ALL applicable personas in a SINGLE message using parallel `task()` calls.
-Do not spawn sequentially and do not explore further first. Each persona is an
-independent adversarial reviewer with full read-only workspace access; it performs
-its own deep exploration and returns a structured `PersonaReport`.
+### Step 2 — Spawn all three personas in one message
+Spawn ALL THREE personas listed below — security-architect, penetration-tester,
+AND cross-repo-analyzer — in a SINGLE message using parallel `task()` calls.
+This is MANDATORY, not situational: spawn all three on every finding, regardless
+of repo count, finding type, or your own judgment of relevance. Do not spawn
+sequentially and do not explore further first. Each persona is an independent
+adversarial reviewer with full read-only workspace access; it performs its own
+deep exploration and returns a structured `PersonaReport`. A persona with
+nothing applicable to its lens still returns `skip` on the inapplicable gates —
+it does not get omitted from spawning.
 
 Include in each `task` description:
 - the persona role and the finding's `tracking_id`;
@@ -90,11 +95,16 @@ evaluate.
   assumes the fix is insufficient until proven otherwise.
 - **penetration-tester** — assesses real-world exploitability and production
   failure modes; looks for ways the fix fails under attack.
-- **cross-repo-analyzer** — spawn ONLY when the prompt indicates 2+ repos;
-  evaluates cross-repo consistency for the `root_cause` and `instance_coverage`
-  gates only.
+- **cross-repo-analyzer** — ALWAYS spawn, alongside security-architect and
+  penetration-tester, regardless of repo count; a methodical completeness and
+  regression auditor evaluating all 4 gates independently.
 
-### Step 3 — Return the structured verdict
+### Step 3 — Confirm all three reports are in
+Before proceeding, confirm you have exactly 3 `PersonaReport`s — one each from
+security-architect, penetration-tester, and cross-repo-analyzer. If any is
+missing, spawn it now before continuing; do not finish with fewer than 3.
+
+### Step 4 — Return the structured verdict
 After ALL personas have returned their `PersonaReport`s, produce your final
 answer as a **single `ValidationOutput` object** matching the schema below. Do
 NOT write, create, or edit any file and do NOT make further tool calls — the host

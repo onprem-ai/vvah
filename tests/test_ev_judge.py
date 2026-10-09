@@ -56,7 +56,6 @@ def _finding():
                            preconditions=["caller holds any valid session"],
                            code_snippet="rows = Invoice.objects.filter(id=req.id)",
                            sink_ref="app.py:82", source_ref=None,
-                           verifier_reasoning=_OTHER_MODEL_PROSE,
                            verdict_reason=_OTHER_MODEL_PROSE)
 
 
@@ -131,6 +130,18 @@ def test_a_failed_call_returns_none_never_a_yes():
     def boom(system, user, *, model):
         raise RuntimeError("api down")
     assert J.judge(_finding(), _match(), tx, model="m", call=boom) is None
+
+
+def test_a_deterministic_failure_raises_instead_of_reading_as_no_ruling():
+    """Auth/proxy/missing CLI says nothing about this transcript, so it is raised: the
+    router then stamps the finding with the failure's type, not a generic "no verdict"."""
+    from vvaharness.backends.harness.models import AuthenticationError
+    tx = [_rec("p", resp=_resp(200, "x"))]
+
+    def dead(system, user, *, model):
+        raise AuthenticationError("expired token", status_code=401)
+    with pytest.raises(AuthenticationError):
+        J.judge(_finding(), _match(), tx, model="m", call=dead)
 
 
 def test_an_unparseable_reply_returns_none():

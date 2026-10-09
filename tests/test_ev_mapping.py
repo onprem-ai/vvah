@@ -221,6 +221,31 @@ def test_an_unparseable_chunk_is_retried_then_drops(repo):
     assert calls["n"] == 3 and [e.path for e in idx.dropped] == ["/x"]
 
 
+def test_a_chunk_that_raises_once_is_retried_and_used(repo):
+    calls = {"n": 0}
+
+    def run(routes, entry_hint, *, repo_root, model, max_turns):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("reply too short")
+        return json.dumps([{"method": "GET", "path": "/x", "found": True, "file": "app.py",
+                            "function": "h", "decl_line": 2, "body_start": 2, "body_end": 4}])
+    idx = build_index(_col(("GET", "/x")), _ctx(), model="m", repo_root=repo, runner=run)
+    assert calls["n"] == 2 and [e.path for e in idx.located] == ["/x"]
+
+
+def test_a_deterministic_failure_is_not_retried(repo):
+    from vvaharness.backends.harness.models import AuthenticationError
+    calls = {"n": 0}
+
+    def run(routes, entry_hint, *, repo_root, model, max_turns):
+        calls["n"] += 1
+        raise AuthenticationError("expired token", status_code=401)
+    idx = build_index(_col(("GET", "/x")), _ctx(), model="m", repo_root=repo,
+                      runner=run, attempts=3)
+    assert calls["n"] == 1 and [e.path for e in idx.dropped] == ["/x"]
+
+
 # ── degradation ──────────────────────────────────────────────────────────────
 
 def test_no_repo_yields_an_empty_index_with_everything_dropped():
@@ -465,6 +490,35 @@ def test_unparseable_chunk_is_retried_then_all_go_to_static():
     out = map_to_endpoints([_f("F", line=2)], idx, col, None, runner=run,
                            attempts=3, **_COMMON)
     assert calls["n"] == 3 and out == {}
+
+
+def test_a_finding_chunk_that_raises_once_is_retried_and_used():
+    col = _fm_col(("GET", "/u", None))
+    idx = _idx(("GET", "/u", "u", 1, 9))
+    calls = {"n": 0}
+
+    def run(index_payload, findings_payload, *, repo_root, model, max_turns):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("reply too short")
+        return json.dumps([{"id": p["id"], "mapped": True, "endpoints": [
+            {"method": "GET", "path": "/u"}]} for p in findings_payload])
+    out = map_to_endpoints([_f("F", line=2)], idx, col, None, runner=run, **_COMMON)
+    assert calls["n"] == 2 and list(out) == ["F"]
+
+
+def test_a_deterministic_finding_map_failure_is_not_retried():
+    from vvaharness.backends.harness.models import AuthenticationError
+    col = _fm_col(("GET", "/u", None))
+    idx = _idx(("GET", "/u", "u", 1, 9))
+    calls = {"n": 0}
+
+    def run(index_payload, findings_payload, *, repo_root, model, max_turns):
+        calls["n"] += 1
+        raise AuthenticationError("expired token", status_code=401)
+    out = map_to_endpoints([_f("F", line=2)], idx, col, None, runner=run,
+                           attempts=3, **_COMMON)
+    assert calls["n"] == 1 and out == {}
 
 
 # ── degradation ──────────────────────────────────────────────────────────────

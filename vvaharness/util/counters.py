@@ -12,27 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""
-Process-wide stage counters, read once by util.metrics.build().
-
-Why this exists: ScanMetrics is built after the fact, from ctx + manifest
-(util/metrics.py). A stage that wants to report "I dropped 3 unresolvable file
-references" has no metrics object to write to while it runs, and the fact is not
-recoverable from the finished manifest -- the dropped paths are gone.
-
-This mirrors the pattern the package already uses twice: TOKENS
-(util/tokens.py) and errlog.counts_by_stage() are both process-wide sinks that
-stages write to and metrics.build() reads. Same shape, same reset discipline, so
-there is one convention rather than three.
-
-    from vvaharness.util.counters import COUNTERS
-    COUNTERS.bump("s3_dropped_paths")
-    COUNTERS.note("s3_output_shape", "ids")
-
-Batch mode must reset between repos, exactly like TOKENS.reset()
-(orchestrator/batch.py) -- otherwise repo N+1 inherits repo N's tallies.
-"""
+"""Process-wide stage counters, read once by util.metrics.build()."""
+# Batch mode must reset between repos, like TOKENS.reset() -- else repo N+1 inherits N's tallies.
 from __future__ import annotations
+
 import threading
 
 
@@ -43,19 +26,11 @@ class _Counters:
         self._lock = threading.Lock()
         self._ints: dict[str, int] = {}
         self._notes: dict[str, str] = {}
-        # Totals carried over from before each reset(), so a batch run can still
-        # report the whole invocation. Never cleared.
+        # Never cleared by reset(): carries the whole batch invocation's totals.
         self._retired_ints: dict[str, int] = {}
         self._retired_notes: dict[str, str] = {}
 
-    # snapshot() merges the two maps into one dict, so a name used for both a
-    # count and a note would silently shadow the count and reach the report as a
-    # string where a number was expected. No name is used both ways today; these
-    # two guards make that a loud error at the write site rather than a quiet
-    # wrong value in a finished report. They consult the RETIRED maps as well,
-    # so a batch reset cannot be used to sneak a name across kinds — otherwise a
-    # name counted in repo 1 and noted in repo 2 would shadow its own retired
-    # count in the cumulative view and surface as a string.
+    # snapshot() merges both maps, so one name as count AND note ships a string; RETIRED too
     def bump(self, name: str, n: int = 1) -> None:
         with self._lock:
             if name in self._notes or name in self._retired_notes:
@@ -84,15 +59,7 @@ class _Counters:
             return {**self._ints, **self._notes}
 
     def snapshot_cumulative(self) -> dict:
-        """Every count since process start, across reset() calls.
-
-        `reset()` is called per repo in a batch run, while the run manifest wraps
-        the whole CLI invocation — so a manifest built from `snapshot()` reports
-        only the LAST repo's tallies while presenting itself as the run's totals.
-        An engineer reading `s0_files_dropped_scan_error: 0` would conclude no
-        file was dropped when earlier repos dropped dozens. Counts are summed;
-        notes keep last-writer-wins, matching `note()`'s own contract.
-        """
+        """Every count since process start, across reset() calls."""
         with self._lock:
             merged = dict(self._retired_ints)
             for k, v in self._ints.items():
@@ -100,12 +67,7 @@ class _Counters:
             return {**merged, **self._retired_notes, **self._notes}
 
     def reset(self) -> None:
-        """Clear the current tallies, retiring them into the cumulative totals.
-
-        This is the per-repo boundary in a batch run: `get()`/`snapshot()` start
-        from zero again for the next repo, while `snapshot_cumulative()` still
-        sees what the finished repos measured.
-        """
+        """Clear the current tallies, retiring them into the cumulative totals."""
         with self._lock:
             for k, v in self._ints.items():
                 self._retired_ints[k] = self._retired_ints.get(k, 0) + v
@@ -114,12 +76,8 @@ class _Counters:
             self._notes.clear()
 
     def reset_all(self) -> None:
-        """Forget everything, cumulative history included.
-
-        For tests that need a genuinely clean slate: plain `reset()` deliberately
-        keeps history, so using it between tests would let one test's counts show
-        up in another's cumulative assertions.
-        """
+        """Forget everything, cumulative history included."""
+        # Tests must use this, not `reset()`, which keeps history across calls by design.
         with self._lock:
             self._ints.clear()
             self._notes.clear()

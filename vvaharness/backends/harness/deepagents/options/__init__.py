@@ -26,10 +26,16 @@ from vvaharness.backends.harness.deepagents.options.model_building import (
     build_model_cached,
 )
 from vvaharness.backends.harness.deepagents.options.oneshot import build_oneshot_options
-from vvaharness.backends.harness.deepagents.options.streaming import build_streaming_agent
+from vvaharness.backends.harness.deepagents.options.streaming import (
+    build_streaming_agent,
+    release_session,
+    resumable,
+)
 from vvaharness.backends.harness.deepagents.options.subagents import get_subagent_specs
 
 # Mirrors build_model's default, so a bare-string model that skips resolution matches it.
+# MODEL_TIMEOUT_SECONDS stays unscaled here: a bare-string model resolves outside build_model,
+# where no effort tier is known at registration time to scale it by.
 register_provider_profile(
     "openai",
     ProviderProfile(
@@ -47,5 +53,7 @@ __all__ = [
     "build_model_cached",
     "build_oneshot_options",
     "build_streaming_agent",
+    "release_session",
+    "resumable",
     "get_subagent_specs",
 ]

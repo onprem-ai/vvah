@@ -16,7 +16,6 @@
 from __future__ import annotations
 
 import os
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -24,6 +23,7 @@ from vvaharness.remediation_agent.artifacts.diff import (
     _norm_path,
     capture_git_diff,
     changed_files_whole_tree,
+    changed_since_snapshot,
     synth_unified_diff,
 )
 from vvaharness.remediation_agent.models import RemediationVerdict
@@ -36,13 +36,11 @@ from vvaharness.remediation_agent.policy.workflow_refs import (
 from vvaharness.remediation_agent.policy_gate import cap_verdict, inspect_diff
 from vvaharness.remediation_agent.policy_gate.matching import _glob_match
 from vvaharness.remediation_agent.target import RemediationTarget
+from vvaharness.util import console
 
 # Cap the worktree glob (non-git fallback) so a huge target can't pin the post-gate.
 _WORKTREE_SCAN_MAX = 20000
-# Cap directories visited too. os.walk(followlinks=False) never descends into a
-# symlinked directory — closing off a symlink loop by construction — but this
-# bounds a merely huge (non-cyclic) tree the same way _WORKTREE_SCAN_MAX bounds
-# the file count.
+# os.walk(followlinks=False) already closes off symlink loops; this only bounds a huge acyclic tree.
 _WORKTREE_DIR_MAX = 20000
 
 
@@ -117,9 +115,20 @@ def enforce_post(ctx: PolicyContext, target: RemediationTarget,
         worktree_forbidden = worktree_forbidden_matches(
             repo, [*ctx.gate.forbid_patch_paths, *ctx.gate.deny_paths])
 
+    # A path present and unchanged in before_snapshot pre-dates this attempt; drop it so a
+    # pre-existing file never reads as an agent edit (a path absent stays a candidate).
+    if before_snapshot:
+        unchanged_baseline = (
+            set(before_snapshot) - set(changed_since_snapshot(repo, before_snapshot)))
+        unchanged_norm = {_norm_path(f) for f in unchanged_baseline}
+        whole_tree = [f for f in whole_tree if _norm_path(f) not in unchanged_norm]
+        worktree_forbidden = [f for f in worktree_forbidden
+                              if _norm_path(f) not in unchanged_norm]
+
     # Scope the diff to reported + whole-tree paths so omitted files still render into the synthesized (non-git) baseline.
     diff_scope = list(dict.fromkeys([*changed, *whole_tree]))
-    diff = capture_git_diff(repo, diff_scope)
+    # before_snapshot as baseline keeps diff (and patch_applied below) scoped to this case.
+    diff = capture_git_diff(repo, diff_scope, baseline=before_snapshot)
     if not diff and before_snapshot is not None:
         diff = synth_unified_diff(repo, before_snapshot, extra_files=diff_scope)
     diff_files = inspect_diff(diff)
@@ -139,10 +148,7 @@ def enforce_post(ctx: PolicyContext, target: RemediationTarget,
 
     ceiling = pre.decision.action
     if not bad:
-        # Derive the gate status from the agent's OWN verdict.gates rather than trusting the caller's default-True flag.
-        # A policy allow-list is only permission to apply a patch, not evidence
-        # that remediation happened.  A no-op (including an explicit Not Fixed
-        # verdict) must never receive an ACCEPT audit label.
+        # Gates come from verdict.gates, not the default-True flag: a no-op must never read ACCEPT
         patch_applied = bool(diff and diff.strip())
         gates_passed = (all_gates_passed and _gates_ok(verdict)
                         and patch_applied
@@ -178,8 +184,8 @@ def enforce_post(ctx: PolicyContext, target: RemediationTarget,
     elif verdict.verdict in ("Fixed", "Partially Fixed"):
         verdict.verdict = "Needs Review"
     verdict.summary = (verdict.summary + " " if verdict.summary else "") + note
-    print(f"    [policy] post-gate rejected and reverted {len(reverted)} "
-          f"unsafe edit(s): {', '.join(reverted)}", file=sys.stderr)
+    console.write(f"    [policy] post-gate rejected and reverted {len(reverted)} "
+                  f"unsafe edit(s): {', '.join(reverted)}")
     return PostResult(reverted=reverted, matched_globs=sorted(set(matched)),
                       downgraded=True, final_verdict="REJECT",
                       reason="unsafe_workflow_reference" if unsafe_refs else None)

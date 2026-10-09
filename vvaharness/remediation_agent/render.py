@@ -15,7 +15,14 @@
 """Renders one typed :class:`vvaharness.models.Finding` as the prose markdown block the remediation prompt embeds."""
 from __future__ import annotations
 
-from vvaharness.models import Finding, _demote_md_headings, _md_cell
+from vvaharness.models import (
+    Finding,
+    _demote_md_headings,
+    _md_cell,
+    _snippet_fence,
+    _vector_span,
+)
+from vvaharness.models.scan._render import _confidence_label
 from vvaharness.report.cwe import cwe_for, cwe_name
 
 __all__ = ["render_finding_md"]
@@ -44,9 +51,10 @@ def _cwe_label(finding: Finding) -> tuple[str, str]:
 def _cvss_text(finding: Finding) -> str:
     """The CVSS cell, matching the report's three renderings (scored / vector-only / none)."""
     if finding.cvss_score is not None:
-        return f"**{finding.cvss_score:.1f}** ({finding.cvss_rating}) — `{finding.cvss_vector}`"
+        return (f"**{finding.cvss_score:.1f}** ({finding.cvss_rating}) — "
+                f"{_vector_span(finding.cvss_vector)}")
     if finding.cvss_vector:
-        return f"`{finding.cvss_vector}`"
+        return _vector_span(finding.cvss_vector)
     return "_not computed_"
 
 
@@ -60,9 +68,6 @@ def _metadata_lines(finding: Finding) -> list[str]:
                      f"https://cwe.mitre.org/data/definitions/{number}.html")
     lines.append(f"**File:** `{finding.file}:{finding.line_start}-{finding.line_end}`")
     lines.append(f"**CVSS 3.1:** {_cvss_text(finding)}")
-    vote_word = "run" if finding.votes == 1 else "runs"
-    lines.append(f"**Confidence:** {finding.confidence:.2f} "
-                 f"({finding.votes} {vote_word} agreed)")
     # Taint refs are the s4 evidence gate; kept with metadata so the gate assessment can cite them.
     if finding.source_ref:
         lines.append(f"**Source:** `{finding.source_ref}`")
@@ -96,7 +101,9 @@ def _narrative_lines(finding: Finding) -> list[str]:
         lines.extend(f"- {_md_cell(p)}" for p in finding.preconditions)
         lines.append("")
     if finding.code_snippet:
-        lines.extend(["```", finding.code_snippet, "```", ""])
+        # Repo bytes: a backtick line would close a bare fence and forge prompt structure
+        fence = _snippet_fence(finding.code_snippet)
+        lines.extend([fence, finding.code_snippet, fence, ""])
     if finding.recommendation:
         lines.extend(["#### How to fix",
                       _demote_md_headings(finding.recommendation), ""])
@@ -122,7 +129,7 @@ def _verification_lines(finding: Finding) -> list[str]:
     return [
         "#### Adversarial verification",
         f"**Verdict:** {finding.verdict} (confidence: "
-        f"{finding.verdict_confidence}/10) — "
+        f"{_confidence_label(finding.verdict_confidence)}) — "
         f"{_demote_md_headings(finding.verdict_reason)}",
         "",
     ]

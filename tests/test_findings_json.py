@@ -13,7 +13,7 @@
 # limitations under the License.
 
 # START GENAI
-"""Tests for the typed scan result on disk and the SARIF ids stamped beside it.
+"""Tests for the typed scan result on disk (and the case ids the emitter stamps from it).
 
 The point of ``findings.json`` is that a second process no longer has to re-parse the rendered
 Markdown to learn what the scan found. So the assertions are about the fields that regex path
@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from vvaharness.models import (
     DupLocation,
     FinalReport,
@@ -31,12 +33,13 @@ from vvaharness.models import (
     RankedFinding,
     Severity,
 )
+from vvaharness.orchestrator.artifacts import UnsafeArtifactDir
 from vvaharness.orchestrator.findings_json import (
+    InvalidFindingsJSON,
     findings_json_path,
     read_findings_json,
     write_findings_json,
 )
-from vvaharness.orchestrator.sarif_ids import FINGERPRINT_KEY, stamp_case_ids
 
 
 def _report(**over) -> FinalReport:
@@ -77,19 +80,6 @@ def test_roundtrip_keeps_what_the_markdown_parse_lost(tmp_path):
     assert finding.severity is Severity.CRITICAL
 
 
-def test_unscored_confidence_round_trips_as_the_neutral_value(tmp_path):
-    """A caller with no confidence signal gets 0.5, and it survives the round-trip.
-
-    ``confidence`` is a plain float, not ``float | None``: nine sites across s4/s5/s8 and
-    report/enrich compare or format it arithmetically, so 0.5 -- which this codebase has
-    always used for "no opinion" -- is the value for absent rather than None.
-    """
-    write_findings_json(_report(confidence=None), tmp_path)
-    loaded = read_findings_json(tmp_path)
-    assert loaded is not None
-    assert loaded.findings[0].finding.confidence == 0.5
-
-
 def test_secrets_in_a_snippet_are_masked(tmp_path):
     """Same redaction gate as the Markdown and the SARIF — this artefact carries the same code."""
     path = write_findings_json(
@@ -104,59 +94,62 @@ def test_missing_file_reads_as_none(tmp_path):
     assert read_findings_json(tmp_path) is None
 
 
-def test_unreadable_file_degrades_with_a_notice(tmp_path, capsys):
-    """A document this build cannot understand is discarded loudly, never half-trusted."""
+def test_unreadable_file_raises_instead_of_degrading(tmp_path):
+    """A PRESENT-but-corrupt contract file is an error, never a silent None —
+    a consumer must not paper over it by re-parsing the Markdown instead
+    (absence stays the routine None answer, tested above)."""
     path = findings_json_path(tmp_path)
     path.parent.mkdir(parents=True)
     path.write_text("{not json", encoding="utf-8")
-    assert read_findings_json(tmp_path) is None
-    assert "not a readable scan result" in capsys.readouterr().err
+    with pytest.raises(InvalidFindingsJSON, match="not a readable scan result"):
+        read_findings_json(tmp_path)
 
 
-def _sarif(uri: str, line: int) -> dict:
-    return {"runs": [{"results": [{
-        "ruleId": "injection",
-        "locations": [{"physicalLocation": {
-            "artifactLocation": {"uri": uri},
-            "region": {"startLine": line},
-        }}],
-    }]}]}
+def test_planted_security_scan_symlink_is_refused_not_followed(tmp_path):
+    """A committed ``security-scan`` symlink in the scanned repo must not
+    redirect the artefact write outside the checkout.
+
+    git materialises committed symlinks by default and
+    ``mkdir(parents=True, exist_ok=True)`` follows a symlink-to-directory
+    without complaint, so the write side needs the containment the read side
+    (``scope.walk``) already has."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    (repo / "security-scan").symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(UnsafeArtifactDir, match="symbolic link"):
+        write_findings_json(_report(), repo)
+    assert list(outside.iterdir()) == []       # nothing landed at the far end
+    assert (repo / "security-scan").is_symlink()   # and we did not clobber it
 
 
-def test_case_id_is_stamped_into_partial_fingerprints(tmp_path):
-    """SARIF's own place for a producer identity, so a consumer can correlate two scans."""
-    path = tmp_path / "r.sarif"
-    path.write_text(json.dumps(_sarif("app/db.py", 42)), encoding="utf-8")
-    assert stamp_case_ids(path, _report()) == 1
-    result = json.loads(path.read_text(encoding="utf-8"))["runs"][0]["results"][0]
-    assert result["partialFingerprints"] == {FINGERPRINT_KEY: "vvaf1_abc"}
+def test_security_scan_as_a_regular_file_is_refused(tmp_path):
+    """The other shape of the same trap: an entry that exists but is not a
+    directory. Refused loudly rather than raising an opaque OSError deep in a
+    stage."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "security-scan").write_text("not a dir", encoding="utf-8")
+    with pytest.raises(UnsafeArtifactDir, match="not a directory"):
+        write_findings_json(_report(), repo)
 
 
-def test_a_mismatched_location_is_skipped_not_mislabelled(tmp_path, capsys):
-    """Attaching the wrong id is worse than attaching none, so a divergence warns and skips."""
-    path = tmp_path / "r.sarif"
-    path.write_text(json.dumps(_sarif("app/db.py", 999)), encoding="utf-8")
-    assert stamp_case_ids(path, _report()) == 0
-    assert "did not match a SARIF result location" in capsys.readouterr().err
-    result = json.loads(path.read_text(encoding="utf-8"))["runs"][0]["results"][0]
-    assert "partialFingerprints" not in result
-
-
-def test_stamping_survives_the_real_markdown_to_sarif_round_trip(tmp_path):
-    """The load-bearing assumption, exercised end to end.
-
-    Matching is positional because the SARIF is built by re-parsing the Markdown the report
-    just rendered. If either side's ordering ever diverges, the ids land on the wrong results —
-    so this walks the actual render → parse → stamp path rather than a hand-built document,
-    including a same-bucket collision (two CWE-89 findings in app/db.py, ten lines apart).
-    """
+def test_case_ids_are_stamped_inline_by_the_typed_emitter(tmp_path):
+    """The stamping guarantee is structural since WS3b: build_sarif reads
+    case_id off the same Finding object each result is built from, so an id
+    can never land on the wrong result. Exercised end to end with a
+    same-bucket mint collision (two CWE-89 findings in app/db.py)."""
     from vvaharness.orchestrator.case_ids import mint_case_ids
-    from vvaharness.report import enrich
+    from vvaharness.pipeline.stages.s9.typed_sarif import (
+        FINGERPRINT_KEY,
+        build_sarif,
+    )
 
     def _finding(title: str, file: str, line: int, cwe: str) -> Finding:
         return Finding(title=title, file=file, line_start=line, vuln_class="injection",
-                       cwe=cwe, description="desc", confidence=0.9,
-                       cvss_vector="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+                       cwe=cwe, description="desc", cvss_vector="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
                        cvss_score=9.8, cvss_rating="Critical")
 
     report = FinalReport(
@@ -169,21 +162,7 @@ def test_stamping_survives_the_real_markdown_to_sarif_round_trip(tmp_path):
     )
     assert mint_case_ids(report)["collisions"] == 1
 
-    md = tmp_path / "r.md"
-    md.write_text(report.to_markdown(), encoding="utf-8")
-    sarif = tmp_path / "r.sarif"
-    enrich.md_to_sarif(str(md), None, None, str(sarif))
-
-    assert stamp_case_ids(sarif, report) == 3
-    results = json.loads(sarif.read_text(encoding="utf-8"))["runs"][0]["results"]
+    results = build_sarif(report, None, None)["runs"][0]["results"]
     stamped = [r["partialFingerprints"][FINGERPRINT_KEY] for r in results]
     assert stamped == [rf.finding.case_id for rf in report.findings]
-    assert len(set(stamped)) == 3
-
-
-def test_a_malformed_sarif_does_not_fail_the_scan(tmp_path, capsys):
-    """The SARIF is already complete by the time this runs; stamping is additive."""
-    path = tmp_path / "r.sarif"
-    path.write_text("{oops", encoding="utf-8")
-    assert stamp_case_ids(path, _report()) == 0
-    assert "could not stamp case ids" in capsys.readouterr().err
+    assert len(set(stamped)) == 3          # the collision was disambiguated

@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import json
-import logging
 from pathlib import Path
 from typing import Final, Literal
 
@@ -39,8 +38,9 @@ from vvaharness.models import (
     Verdict,
 )
 from vvaharness.report.redact import redact
+from vvaharness.util import logs
 
-log = logging.getLogger(__name__)
+log = logs.get_logger(__name__)
 
 __all__ = [
     "FIX_STATUS_LABELS",
@@ -62,9 +62,7 @@ _FIX_STATUS_UNVERIFIABLE: Final = "UNVERIFIABLE"
 # Retired readiness label the model emits; readiness itself is a host policy call, never read back.
 _MERGE_READINESS_NOT_READY: Final = "Not Ready"
 
-# These two fields hold comma-separated paths, not narrative. Four KiB leaves room for
-# hundreds of normal paths while preventing a malformed structured response from
-# ballooning every downstream JSON, Markdown, and SARIF artifact.
+# 4 KiB fits hundreds of CSV paths and stops a malformed response ballooning JSON/Markdown/SARIF
 _CSV_MAX_CHARS: Final = 4096
 _TRUNCATION_MARKER: Final = "...[truncated]"
 
@@ -86,8 +84,7 @@ class GateEntry(BaseModel):
     # skip is legal: narrowing forces the model to invent pass/fail for gates nobody assessed.
     status: Literal["pass", "partial", "fail", "skip"]
     summary: str = ""
-    # Structured (file/line/snippet), matching PersonaGateEntry.evidence -- both feed the
-    # same synthesized_gates.json shape the scoring engine parses.
+    # Matches PersonaGateEntry.evidence: both feed synthesized_gates.json, parsed by the scorer
     evidence: list[EvidenceAnchor] = Field(default_factory=list)
     details: str = ""
 
@@ -129,9 +126,7 @@ class OutputFinding(BaseModel):
         if not isinstance(v, str):
             return v
 
-        # Redact the complete value before truncating.  Reversing this order can
-        # bisect a credential at the boundary and make the surviving fragment
-        # unrecognisable to the redactor.
+        # Redact before truncating: reversing bisects a credential the redactor then misses
         safe = redact(v)
         if len(safe) <= _CSV_MAX_CHARS:
             return safe
@@ -151,8 +146,7 @@ class OutputFinding(BaseModel):
         score = float(v)
         clamped = min(1.0, max(0.0, score))
         if clamped != score:
-            # Log only the normalized numeric value: agent-controlled prose never
-            # reaches the log, while persistent scoring malfunctions become visible.
+            # Log only the normalized number: agent-controlled prose must never reach the log
             log.warning(
                 "validation output raw_score=%r is outside [0.0, 1.0]; "
                 "clamped to %.1f",

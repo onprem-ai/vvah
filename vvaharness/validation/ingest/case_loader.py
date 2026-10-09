@@ -16,13 +16,13 @@
 
 from __future__ import annotations
 
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 from pydantic import ValidationError
 
 from vvaharness.models import CaseState, Disposition, FindingCase
+from vvaharness.util import console
 from vvaharness.validation.constants.artifacts import FINDING_CASE_GLOB, VALIDATABLE_STATES
 from vvaharness.validation.ingest.errors import IngestError
 
@@ -63,10 +63,9 @@ def _load_case_safe(path: Path) -> LoadedCase | None:
     try:
         return load_case(path)
     except (OSError, ValueError, ValidationError) as exc:
-        print(
+        console.write(
             f"validate: skipping finding '{path.parent.name}' — "
-            f"unreadable finding case ({path}): {exc}",
-            file=sys.stderr,
+            f"unreadable finding case ({path}): {exc}"
         )
         return None
 
@@ -112,9 +111,8 @@ def _top_by_cvss(cases: list[LoadedCase], limit: int) -> list[LoadedCase]:
 def _log_selection(cases: list[LoadedCase]) -> None:
     """Emit one stderr line per selected case so the ``--all`` route is never silent."""
     for loaded in cases:
-        print(
-            f"validate: selected {loaded.case_id} (state={loaded.case.state.value})",
-            file=sys.stderr,
+        console.write(
+            f"validate: selected {loaded.case_id} (state={loaded.case.state.value})"
         )
 
 
@@ -123,10 +121,9 @@ def _capped(cases: list[LoadedCase], max_findings: int | None) -> list[LoadedCas
     if max_findings is None or max_findings <= 0 or len(cases) <= max_findings:
         return cases
     total = len(cases)
-    print(
+    console.write(
         f"validate: capping to top {max_findings} of {total} validatable findings by CVSS "
-        f"(use --all to validate every finding)",
-        file=sys.stderr,
+        f"(use --all to validate every finding)"
     )
     return _top_by_cvss(cases, max_findings)
 

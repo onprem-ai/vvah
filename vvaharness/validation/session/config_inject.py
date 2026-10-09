@@ -16,10 +16,10 @@
 
 from __future__ import annotations
 
-import logging
 import shutil
 from pathlib import Path
 
+from vvaharness.util import logs
 from vvaharness.validation.constants.artifacts import (
     CLAUDE_DIRNAME,
     LOGGING_DIRNAME,
@@ -27,7 +27,7 @@ from vvaharness.validation.constants.artifacts import (
     SUBAGENTS_LOG_DIRNAME,
 )
 
-log = logging.getLogger(__name__)
+log = logs.get_logger(__name__)
 
 _PKG_ROOT = Path(__file__).resolve().parent.parent
 CLAUDE_CONFIG_SOURCE = _PKG_ROOT / "claude_config"
@@ -44,19 +44,9 @@ def _inject_hooks(dest_claude: Path) -> None:
         dest_transcript.chmod(0o755)
 
 
-def _inject_tools(dest_claude: Path) -> None:
-    """Copy bundled in-sandbox tools into dest_claude/tools/."""
-    tools_src = CLAUDE_CONFIG_SOURCE / "tools"
-    if tools_src.exists():
-        shutil.copytree(tools_src, dest_claude / "tools")
-
-
 def inject_claude_config(workspace_dir: Path) -> None:
-    """Inject the .claude/ config subtree into the workspace.
-
-    Scoring is computed host-side (the agent has no shell and never runs the scoring CLI),
-    so the scoring package is deliberately NOT copied into the workspace.
-    """
+    """Inject the .claude/ config subtree into the workspace."""
+    # Scoring package is deliberately NOT copied: scoring is host-side, the agent has no shell
     try:
         dest_claude = workspace_dir / CLAUDE_DIRNAME
         if dest_claude.exists():
@@ -75,7 +65,6 @@ def inject_claude_config(workspace_dir: Path) -> None:
             CLAUDE_CONFIG_SOURCE / "settings.json",
             dest_claude / "settings.json",
         )
-        _inject_tools(dest_claude)
         log_dir = workspace_dir / LOGGING_DIRNAME
         (log_dir / ORCHESTRATOR_LOG_DIRNAME).mkdir(parents=True, exist_ok=True)
         (log_dir / SUBAGENTS_LOG_DIRNAME).mkdir(parents=True, exist_ok=True)

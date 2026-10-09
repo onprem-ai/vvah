@@ -297,3 +297,33 @@ def test_spend_delta_is_per_window():
 
     assert reported_between(a0, a1) == (0.25, 3)
     assert reported_between(a1, a2) == (0.75, 4)               # not the cumulative 1.00 / 7
+
+
+def test_bucket_usd_and_turns_are_unset_not_zero_when_never_reported():
+    """A phase whose only calls were on a no-cost-channel route (deepagents) must
+    read as UNSET, matching the top-level snapshot's own usd/turns semantics —
+    not a real $0.0 that is indistinguishable from a backend that billed nothing."""
+    c = _TokenCounter()
+    c.add({"input_tokens": 10, "output_tokens": 5})   # no usd=/turns= kwarg at all
+    bucket = c.snapshot()["by_phase"][DEFAULT_PHASE]
+    assert bucket["usd"] is None
+    assert bucket["turns"] is None
+
+
+def test_bucket_usd_and_turns_accumulate_once_reported():
+    c = _TokenCounter()
+    c.add({"input_tokens": 1}, usd=0.25, turns=3)
+    c.add({"input_tokens": 1}, usd=0.75, turns=4)
+    bucket = c.snapshot()["by_phase"][DEFAULT_PHASE]
+    assert bucket["usd"] == pytest.approx(1.0)
+    assert bucket["turns"] == 7
+
+
+def test_bucket_usd_reports_a_genuine_zero_distinctly_from_unset():
+    """A backend that reports exactly $0 must still read as a real 0.0, not None —
+    only *never reporting* reads as unset."""
+    c = _TokenCounter()
+    c.add({"input_tokens": 1}, usd=0.0, turns=0)
+    bucket = c.snapshot()["by_phase"][DEFAULT_PHASE]
+    assert bucket["usd"] == 0.0
+    assert bucket["turns"] == 0

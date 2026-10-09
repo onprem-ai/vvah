@@ -12,10 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The names of the directories a scan leaves inside a target checkout, kept here so what a stage writes and what ``cleanup._purge_clone`` refuses to delete never drift apart."""
+"""Directory names a scan leaves in a target checkout, so stage writes and ``_purge_clone`` cannot drift."""
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Final
 
 __all__ = [
@@ -23,6 +24,8 @@ __all__ = [
     "CASE_FILE_NAME",
     "FINDINGS_JSON_NAME",
     "SCAN_DIR_NAME",
+    "UnsafeArtifactDir",
+    "artifact_dir",
 ]
 
 #: Detection output: the Markdown report, the SARIF, the error log, and findings.json.
@@ -31,8 +34,49 @@ SCAN_DIR_NAME: Final = "security-scan"
 #: Remediation output: one subdirectory per finding, each holding that case's record.
 CASE_DIR_NAME: Final = "security-remediation"
 
-#: The per-case record inside each ``<CASE_DIR_NAME>/<dir>/``; the subdirectory is named by the remediation agent's own slug, not by ``case_id``.
+#: The per-case record; the subdirectory is named by the remediation agent's slug, not by ``case_id``.
 CASE_FILE_NAME: Final = "finding_case.json"
 
 #: The typed scan result, so a later process reads findings instead of re-parsing Markdown.
 FINDINGS_JSON_NAME: Final = "findings.json"
+
+
+class UnsafeArtifactDir(RuntimeError):
+    """The place a scan was about to write its artifacts is not a real directory inside the target checkout."""
+    # Raised, not worked around: artifacts would land outside the tree the operator pointed at
+
+
+def _link_target(path: Path) -> str:
+    """The link target, for the error message only; never raises."""
+    try:
+        return str(path.readlink())
+    except OSError:
+        return "?"
+
+
+def artifact_dir(repo: Path | str, name: str) -> Path:
+    """``<repo>/<name>``, verified to be a real directory inside *repo*."""
+    # Committed symlink redirects writes (mkdir(exist_ok=True) follows); cf scope/walk.py; no mkdir
+    root = Path(repo)
+    out = root / name
+    if out.is_symlink():
+        raise UnsafeArtifactDir(
+            f"refusing to write scan artifacts through a symlink: "
+            f"'{out}' is a symbolic link (-> {_link_target(out)}). Remove or "
+            f"rename it in the target checkout and re-run.")
+    if out.exists() and not out.is_dir():
+        raise UnsafeArtifactDir(
+            f"refusing to write scan artifacts: '{out}' exists and is not a "
+            f"directory. Remove or rename it in the target checkout and re-run.")
+    try:
+        inside = out.resolve().is_relative_to(root.resolve())
+    except OSError as exc:  # unresolvable component (dangling link, permissions)
+        raise UnsafeArtifactDir(
+            f"refusing to write scan artifacts: '{out}' cannot be "
+            f"resolved ({exc}).") from exc
+    if not inside:
+        raise UnsafeArtifactDir(
+            f"refusing to write scan artifacts outside the target: '{out}' "
+            f"resolves to '{out.resolve()}', which is not inside "
+            f"'{root.resolve()}'.")
+    return out

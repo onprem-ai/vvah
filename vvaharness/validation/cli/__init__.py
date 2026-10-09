@@ -16,20 +16,25 @@
 
 from __future__ import annotations
 
-import sys
 from collections.abc import MutableMapping
 from pathlib import Path
 
 import yaml
 from pydantic import ValidationError
 
-from vvaharness.config import is_network_path
-from vvaharness.orchestrator import _default_config
-from vvaharness.validation.cli._model import _apply_model_env, _check_persona_vendors
+from vvaharness.config import ConfigPolicyError, is_network_path
+from vvaharness.orchestrator import _default_config, trusted_config
+from vvaharness.util import console
+from vvaharness.validation.cli._model import (
+    ModelEnvResult,
+    _apply_model_env,
+    _check_persona_vendors,
+)
 from vvaharness.validation.cli._parser import _build_parser
 from vvaharness.validation.cli._run import Selection, ValidationRunResult, run_validation
 from vvaharness.validation.cli.args import ValidateArgs
 from vvaharness.validation.config import Config, load_config
+from vvaharness.validation.config.overrides import ValidateOverrides
 from vvaharness.validation.constants.artifacts import REMEDIATION_DIRNAME, WORKSPACE_DIRNAME
 from vvaharness.validation.ingest.errors import IngestError
 from vvaharness.validation.session.errors import ValidationSessionError
@@ -60,7 +65,7 @@ def _resolve_config_path(args: ValidateArgs) -> str:
     if args.config:
         return str(args.config)
     default = str(_default_config())
-    print(f"validate: no --config given; using default profile {default}", file=sys.stderr)
+    console.write(f"validate: no --config given; using default profile {default}")
     return default
 
 
@@ -85,6 +90,17 @@ def _check_path_guards(args: ValidateArgs) -> str | None:
     return None
 
 
+def _trusted_model_env(args: ValidateArgs) -> ModelEnvResult:
+    """Apply the --config trust gate, then resolve the validate model from that profile."""
+    try:
+        cfg_path = trusted_config(_resolve_config_path(args), args.repo,
+                                  explicit=args.config is not None)
+    except ConfigPolicyError as e:
+        console.write(f"validate: {e}")
+        return ModelEnvResult(2, ValidateOverrides())
+    return _apply_model_env(cfg_path)
+
+
 def _dispatch(
     argv: list[str] | None,
     *,
@@ -92,13 +108,13 @@ def _dispatch(
 ) -> int:
     """Parse args, resolve model, build config, and run validation; return exit code."""
     args = ValidateArgs.of(_build_parser().parse_args(argv))
-    rc, overrides = _apply_model_env(_resolve_config_path(args))
+    rc, overrides = _trusted_model_env(args)
     if rc != 0:
         return rc
     # Both refusals run before load_config, so nothing is staged and nothing spent.
     for code, err in ((2, _check_persona_vendors(overrides)), (1, _check_path_guards(args))):
         if err:
-            print(err, file=sys.stderr)
+            console.write(err)
             return code
     config = load_config(overrides=overrides)
     # Resolve to absolute so the Write gate and report reader agree on one path.
@@ -115,9 +131,7 @@ def _dispatch(
     )
     if progress is not None:
         _record_progress(result, progress)
-    # Only the exit code crosses the ordinary CLI boundary; the optional progress
-    # sink lets the in-process scan wrapper report aggregate counts without rereading
-    # potentially stale case artifacts.
+    # Progress sink lets the in-process scan wrapper avoid rereading stale case artifacts
     return result.exit_code
 
 
@@ -133,9 +147,7 @@ def _record_progress(
         verdict_state(verdict) is CaseState.VALIDATED
         for verdict in result.verdicts
     )
-    # A selected case that did not produce a validated state did not pass
-    # validation, whether the cause was a negative verdict, a refusal, or a
-    # session failure.  This makes validated == passed + failed.
+    # Anything short of a VALIDATED state counts as failed, so validated == passed + failed.
     validated = result.metadata.total_findings
     progress.update(
         validated=validated,
@@ -154,10 +166,10 @@ def main(
         return (_dispatch(argv, progress=progress)
                 if progress is not None else _dispatch(argv))
     except _KNOWN_ERRORS as e:
-        print(f"validate: {e}", file=sys.stderr)
+        console.write(f"validate: {e}")
         return 1
     except Exception as e:  # CLI boundary must not surface a bare traceback
-        print(f"validate: unexpected error ({type(e).__name__}): {e}", file=sys.stderr)
+        console.write(f"validate: unexpected error ({type(e).__name__}): {e}")
         return 1
 
 

@@ -16,11 +16,17 @@
 
 from __future__ import annotations
 
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from vvaharness.models import FinalReport
+from vvaharness.models.case import FindingCase
+from vvaharness.models.vocab import CaseState
 from vvaharness.orchestrator.checkpoints import run_id_for
+from vvaharness.orchestrator.findings_json import (
+    findings_json_path,
+    read_findings_json,
+)
 from vvaharness.remediation_agent.report_parser import (
     REMEDIATION_DIR_NAME,
     SCAN_DIR_NAME,
@@ -28,27 +34,39 @@ from vvaharness.remediation_agent.report_parser import (
     latest_report,
     parse_findings,
 )
-from vvaharness.remediation_agent.select import select_top_logged
+from vvaharness.remediation_agent.select import (
+    drop_non_main_channel,
+    select_top_logged,
+)
 from vvaharness.remediation_agent.target import RemediationTarget
+from vvaharness.util import console
 
-__all__ = ["Findings", "Layout", "cvss_score_of", "load_findings", "locate_report",
-           "prepare_layout"]
+__all__ = ["Findings", "Layout", "completed_case_ids", "cvss_score_of",
+           "load_findings", "locate_report", "prepare_layout"]
 
 CHECKPOINTS_DIR_NAME = "checkpoints"
+
+
+def _mtime(path: Path) -> float | None:
+    """The artifact's mtime, or None (no cutoff) when it cannot be read."""
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return None
 
 
 def locate_report(repo_path: Path) -> tuple[Path | None, int]:
     """Find the newest scan report under ``<repo>/security-scan/``, returning ``(None, exit_code)`` with the error already printed on failure."""
     scan_dir = find_scan_dir(repo_path)
     if scan_dir is None:
-        print(f"  ✗ no '{SCAN_DIR_NAME}' folder found under {repo_path} — run "
-              f"`vvaharness scan --repo {repo_path}` first.", file=sys.stderr)
+        console.mark("fail", f"no '{SCAN_DIR_NAME}' folder found under {repo_path} — run "
+              f"`vvaharness scan --repo {repo_path}` first.", indent=2)
         return None, 1
 
     report = latest_report(scan_dir)
     if report is None:
-        print(f"  ✗ no scan report (*_report.md) found in {scan_dir} — run "
-              f"`vvaharness scan --repo {repo_path}` first.", file=sys.stderr)
+        console.mark("fail", f"no scan report (*_report.md) found in {scan_dir} — run "
+              f"`vvaharness scan --repo {repo_path}` first.", indent=2)
         return None, 1
     return report, 0
 
@@ -66,9 +84,56 @@ class Findings:
     discovered: list[RemediationTarget]
 
 
-def load_findings(report: Path, top: int | None) -> Findings:
-    """Parse findings from *report* and, when ``top`` is set, narrow to the N highest-CVSS findings via the shared :func:`select_top_logged` helper."""
-    discovered = parse_findings(report.read_text(encoding="utf-8"))
+def completed_case_ids(repo_path: Path, *,
+                       since: float | None = None) -> set[str]:
+    """Case ids under ``<repo>/security-remediation/`` whose fix currently stands (remediated/validated)."""
+    done: set[str] = set()
+    for case_path in sorted(
+            (repo_path / REMEDIATION_DIR_NAME).glob("*/finding_case.json")):
+        try:
+            if since is not None and case_path.stat().st_mtime < since:
+                continue
+            case = FindingCase.model_validate_json(
+                case_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if case.state in (CaseState.REMEDIATED, CaseState.VALIDATED):
+            done.add(case.case_id)
+    done.discard("")
+    return done
+
+
+def _targets_from_typed(report: FinalReport,
+                        done: set[str]) -> list[RemediationTarget]:
+    """Adapter: the typed report's findings as remediation targets."""
+    # Ordinals precede the posture drop, matching to_markdown ### N.; posture leaves discovered too
+    targets = []
+    for i, rf in enumerate(report.findings, 1):
+        f = rf.finding
+        f.severity = rf.severity
+        t = RemediationTarget(finding=f, index=i)
+        t.done = t.case_id in done
+        targets.append(t)
+    return drop_non_main_channel(targets, log_prefix="[Remediation Agent]")
+
+
+def load_findings(repo_path: Path, report: Path, top: int | None) -> Findings:
+    """Targets for *repo_path*, narrowed to the N highest-CVSS when ``top`` is set."""
+    # Invalid findings.json raises InvalidFindingsJSON, no silent MD fallback; mtime gates done
+    typed = read_findings_json(repo_path)
+    done = completed_case_ids(
+        repo_path,
+        since=_mtime(findings_json_path(repo_path) if typed is not None
+                     else report))
+    if typed is not None:
+        console.write("  [Remediation Agent] source: findings.json (typed scan result)")
+        discovered = _targets_from_typed(typed, done)
+    else:
+        console.write("  [Remediation Agent] source: legacy Markdown parse "
+                      "(this checkout has no findings.json — older scan)")
+        discovered = parse_findings(report.read_text(encoding="utf-8"))
+        for t in discovered:
+            t.done = t.done or t.case_id in done
     selected = select_top_logged(discovered, top, score_of=cvss_score_of,
                                  log_prefix="[Remediation Agent]")
     return Findings(selected=selected, discovered=discovered)

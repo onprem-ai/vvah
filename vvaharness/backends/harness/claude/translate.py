@@ -27,6 +27,7 @@ from claude_agent_sdk import (
     ToolUseBlock,
     UserMessage,
 )
+from pydantic import BaseModel
 
 from vvaharness.backends.harness.models import (
     HarnessAssistantText,
@@ -37,6 +38,17 @@ from vvaharness.backends.harness.models import (
     HarnessToolUse,
 )
 from vvaharness.util.tokens import TOKENS, TokenUsage
+
+
+def validate_structured(
+    raw: object, response_model: type | None
+) -> BaseModel | None:
+    """Validate a raw structured-output payload against the requested schema."""
+    if response_model is None:
+        return None
+    if isinstance(raw, Mapping):
+        return cast(BaseModel, response_model.model_validate(raw))
+    return cast(BaseModel, raw) if isinstance(raw, response_model) else None
 
 
 def translate_init(message: SystemMessage) -> list[HarnessMessage]:
@@ -75,16 +87,18 @@ def translate_tool_result(message: UserMessage) -> list[HarnessMessage]:
     return out
 
 
-def translate_result(message: ResultMessage) -> list[HarnessMessage]:
+def translate_result(
+    message: ResultMessage, response_model: type | None = None
+) -> list[HarnessMessage]:
     """Translate a terminal ResultMessage and feed the process-wide token counter."""
-    # Cumulative per session; added once here, using the SDK's own measured cost.
+    # Added exactly once per session here, using the SDK's own measured cost.
     TOKENS.add(cast("TokenUsage | None", message.usage), usd=message.total_cost_usd)
     return [HarnessResult(
         subtype=message.subtype,
         is_error=bool(message.is_error),
         session_id=message.session_id,
         result_text=message.result,
-        structured=message.structured_output,
+        structured=validate_structured(message.structured_output, response_model),
         errors=message.errors,
         usage=cast("TokenUsage | None", message.usage),
         total_cost_usd=message.total_cost_usd,
@@ -105,11 +119,14 @@ _TRANSLATORS: dict[type, Callable[[object], list[HarnessMessage]]] = {
     SystemMessage: _translate_system,
     AssistantMessage: lambda m: translate_assistant(cast(AssistantMessage, m)),
     UserMessage: _translate_user,
-    ResultMessage: lambda m: translate_result(cast(ResultMessage, m)),
 }
 
 
-def translate(message: object) -> list[HarnessMessage]:
+def translate(
+    message: object, response_model: type | None = None
+) -> list[HarnessMessage]:
     """Dispatch a raw SDK message to the appropriate HarnessMessage translation."""
+    if isinstance(message, ResultMessage):
+        return translate_result(message, response_model)
     handler = _TRANSLATORS.get(type(message))
     return handler(message) if handler is not None else []

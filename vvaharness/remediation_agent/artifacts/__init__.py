@@ -15,7 +15,7 @@
 """Renders and persists one remediation attempt to disk, re-exporting the focused layout/summary/diff/report/writer submodules."""
 from __future__ import annotations
 
-from vvaharness.remediation_agent.artifacts.diff import (  # noqa: F401
+from vvaharness.remediation_agent.artifacts.diff import (
     _safe_repo_path,
     capture_git_diff,
     changed_files_whole_tree,
@@ -24,21 +24,31 @@ from vvaharness.remediation_agent.artifacts.diff import (  # noqa: F401
     snapshot_files,
     synth_unified_diff,
 )
-from vvaharness.remediation_agent.artifacts.layout import (  # noqa: F401
+from vvaharness.remediation_agent.artifacts.layout import (
     DIFF_PATCH,
     EVIDENCE_DIR,
     FINDING_CASE_JSON,
     SUMMARY_MD,
     TRIAGE_JSON,
 )
-from vvaharness.remediation_agent.artifacts.report import build_report  # noqa: F401
-from vvaharness.remediation_agent.artifacts.summary import render_summary  # noqa: F401
-from vvaharness.remediation_agent.artifacts.writer import write_case  # noqa: F401
+from vvaharness.remediation_agent.artifacts.report import build_report
+from vvaharness.remediation_agent.artifacts.summary import render_summary
+from vvaharness.remediation_agent.artifacts.writer import write_case
 
 __all__ = [
-    "EVIDENCE_DIR", "TRIAGE_JSON", "SUMMARY_MD", "DIFF_PATCH",
+    "DIFF_PATCH",
+    "EVIDENCE_DIR",
     "FINDING_CASE_JSON",
-    "render_summary", "capture_git_diff", "synth_unified_diff",
-    "snapshot_files", "derive_diff", "changed_files_whole_tree", "changed_since_snapshot", "_safe_repo_path",
-    "build_report", "write_case",
+    "SUMMARY_MD",
+    "TRIAGE_JSON",
+    "_safe_repo_path",
+    "build_report",
+    "capture_git_diff",
+    "changed_files_whole_tree",
+    "changed_since_snapshot",
+    "derive_diff",
+    "render_summary",
+    "snapshot_files",
+    "synth_unified_diff",
+    "write_case",
 ]

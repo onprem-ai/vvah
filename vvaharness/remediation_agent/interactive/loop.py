@@ -14,12 +14,15 @@
 
 """The interactive remediation loops: :func:`run_interactive` picks the arrow-key TUI or numbered-prompt fallback, both funneling through :func:`_remediate_one`."""
 from __future__ import annotations
+from vvaharness.util import logs
 
 import sys
 
+from vvaharness.models.case import Attempt
+from vvaharness.models.derive import state_of
+from vvaharness.models.vocab import CaseState
 from vvaharness.orchestrator.checkpoints import save_ckpt
 from vvaharness.remediation_agent import policy as _policy
-from vvaharness.remediation_agent import report_parser
 from vvaharness.remediation_agent.interactive.keys import (
     DOWN,
     ENTER,
@@ -36,6 +39,10 @@ from vvaharness.remediation_agent.plugin_runner import apply_plugin, checkpoint_
 from vvaharness.remediation_agent.runner import step_key_of
 from vvaharness.report.redact import redact
 from vvaharness.util.status import stage
+from vvaharness.util import console
+from vvaharness.util.events import Event
+
+log = logs.get_logger(__name__)
 
 
 def _remediate_one(target, *, report_path, rem_dir, ckpt_dir, run_id,
@@ -45,8 +52,7 @@ def _remediate_one(target, *, report_path, rem_dir, ckpt_dir, run_id,
     step = step_key_of(target, cfg)
     label = redact(target.label)
     try:
-        # Verbose output must stay plain; otherwise defer to stage()'s TTY gate so
-        # the numbered non-TTY fallback never emits spinner frames or cursor escapes.
+        # Verbose stays plain; else stage()'s TTY gate keeps spinners out of non-TTY output
         animate = False if verbose else None
         with stage(label, n=target.index, total=None, animate=animate):
             remediation = apply_plugin(target, out_dir, cfg=cfg, repo=rem_dir.parent,
@@ -55,13 +61,13 @@ def _remediate_one(target, *, report_path, rem_dir, ckpt_dir, run_id,
             save_ckpt(ckpt_dir, run_id, step,
                       checkpoint_record(target, out_dir, remediation))
 
-        report_parser.mark_done(report_path, target)
-        target.done = True
-        print(f"    → {out_dir}", file=sys.stderr)
+        # Mirror discovery.completed_case_ids so a declined attempt shows no done mark next session
+        state = state_of([Attempt(ordinal=1, remediation=remediation)])
+        target.done = state in (CaseState.REMEDIATED, CaseState.VALIDATED)
+        console.write(f"    → {out_dir}")
         return True
     except Exception as e:  # noqa: BLE001
-        print(f"    WARN: remediation failed for finding {target.index} "
-              f"({redact(str(e))}); continuing.", file=sys.stderr)
+        log.warning(Event.REMEDIATION_FINDING_FAILED, finding=target.index, detail=redact(str(e)))
         return False
 
 
@@ -73,8 +79,8 @@ def run_interactive(findings, *, report_path, rem_dir, ckpt_dir, run_id,
     # Build the policy context once (no-op unless step_remediate.enforce_policy).
     policy_ctx = _policy.build_context(cfg, rem_dir.parent)
     if policy_ctx.enabled:
-        print("  [Remediation Agent] policy gate ENABLED "
-              "(deny-list + playbook + diff post-gate)", file=sys.stderr)
+        console.write("  [Remediation Agent] policy gate ENABLED "
+                      "(deny-list + playbook + diff post-gate)")
     try:
         interactive_tty = sys.stdin.isatty() and out.isatty()
     except Exception:  # noqa: BLE001
@@ -90,8 +96,8 @@ def run_interactive(findings, *, report_path, rem_dir, ckpt_dir, run_id,
                                verbose=verbose, policy_ctx=policy_ctx)
 
     total_done = sum(1 for f in findings if f.done)
-    print(f"\n  ✓ exited — {session} remediated this session "
-          f"({total_done}/{len(findings)} total complete)", file=sys.stderr)
+    console.mark("ok", f"exited — {session} remediated this session "
+          f"({total_done}/{len(findings)} total complete)", indent=2, lead="\n")
     return 0
 
 
@@ -130,7 +136,7 @@ def _loop_prompt(findings, *, report_path, rem_dir, ckpt_dir, run_id, cfg,
     session = 0
     while True:
         for row in render_rows(findings):
-            print(row, file=sys.stderr)
+            console.write(row)
         try:
             raw = input("  Select issues (e.g. 1,3-5 | all | pending | q): ")
         except (EOFError, KeyboardInterrupt):

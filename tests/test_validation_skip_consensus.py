@@ -125,6 +125,22 @@ def test_duplicate_gate_from_one_persona_keeps_the_conservative_vote() -> None:
     assert confidence == "FLAGGED"
 
 
+def test_duplicate_gate_from_one_persona_logs_a_warning(caplog) -> None:
+    """The merge is safe, but a duplicate is still a signal of agent instability
+    and must not pass silently."""
+    reports = [
+        _report("penetration-tester", "no_new_vulnerabilities", ["fail", "pass"]),
+        _report("security-architect", "no_new_vulnerabilities", ["pass"]),
+    ]
+    with caplog.at_level("WARNING", logger="vvaharness.validation.synthesis._consensus"):
+        _status_of(reports, "no_new_vulnerabilities")
+
+    assert any(
+        "duplicate gate vote" in record.message and "penetration-tester" in record.message
+        for record in caplog.records
+    )
+
+
 def test_lone_fail_with_skip_majority_is_inconclusive() -> None:
     """A conservative lone vote stays visible but still lacks consensus."""
     reports = [
@@ -150,3 +166,63 @@ def test_skipping_the_security_gate_cannot_pass() -> None:
     gates = [{"gate_name": "no_new_vulnerabilities", "status": "skip"}]
     gates += [{"gate_name": g, "status": "pass"} for g in GATES if g != "no_new_vulnerabilities"]
     assert score_fix(gates).decision is Decision.INCONCLUSIVE
+
+
+def test_required_gate_no_persona_mentions_is_synthesized_invalid() -> None:
+    """A required gate absent from every persona report must not simply vanish from the
+    output -- a reader of synthesized_gates.json must see an explicit failure, not a gap
+    it could mistake for "nothing to report here"."""
+    reports = [
+        _report("security-architect", "root_cause", ["pass"]),
+        _report("penetration-tester", "root_cause", ["pass"]),
+    ]
+    # Drop security_best_practices entirely from every report, as if that persona never ran it.
+    for report in reports:
+        report.gates = [g for g in report.gates if g.gate_name != "security_best_practices"]
+
+    gates = synthesize_gates_for_finding(reports, TRACKING_ID)
+    names = {gate.gate_name for gate in gates}
+    assert "security_best_practices" in names
+
+    missing = next(g for g in gates if g.gate_name == "security_best_practices")
+    assert missing.status == GateStatus.INVALID
+    assert missing.confidence == "FLAGGED"
+    assert missing.persona_votes == {}
+
+
+def test_missing_required_gate_fails_closed_downstream_too() -> None:
+    """The synthesized INVALID entry must still drive the score to INCONCLUSIVE, not just
+    be cosmetically present."""
+    reports = [
+        _report(p, "root_cause", ["pass"])
+        for p in ("security-architect", "penetration-tester")
+    ]
+    for report in reports:
+        report.gates = [g for g in report.gates if g.gate_name != "no_new_vulnerabilities"]
+
+    gates = synthesize_gates_for_finding(reports, TRACKING_ID)
+    result = score_fix([g.model_dump() for g in gates])
+    assert result.decision is Decision.INCONCLUSIVE
+
+
+def test_custom_required_gates_narrows_what_is_enforced() -> None:
+    """The required-gate set is a parameter, not a hardcoded assumption -- callers that
+    score a different panel must be able to say so."""
+    reports = [_report("security-architect", "root_cause", ["pass"])]
+    for report in reports:
+        report.gates = [g for g in report.gates if g.gate_name == "root_cause"]
+
+    gates = synthesize_gates_for_finding(reports, TRACKING_ID, required_gates=("root_cause",))
+    assert {g.gate_name for g in gates} == {"root_cause"}
+
+
+def test_all_required_gates_present_synthesizes_no_invalid_entries() -> None:
+    """The happy path is unaffected: nothing extra is fabricated when every persona
+    answers every required gate."""
+    reports = [
+        _report("security-architect", "root_cause", ["pass"]),
+        _report("penetration-tester", "root_cause", ["pass"]),
+    ]
+    gates = synthesize_gates_for_finding(reports, TRACKING_ID)
+    assert {g.gate_name for g in gates} == set(GATES)
+    assert all(g.status != GateStatus.INVALID for g in gates)

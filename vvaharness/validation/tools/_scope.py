@@ -12,11 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared in-scope file iteration for validation fact tools.
+"""Shared in-scope file iteration for validation fact tools."""
 
-Applies the production ``s1_preprocess`` exclusions and refuses symlinks whose target
-escapes the workspace (host-file-disclosure guard); one walk feeds scanner and inventory.
-"""
+# Refuses symlinks whose target escapes the workspace: a host-file-disclosure guard.
 
 from __future__ import annotations
 
@@ -24,10 +22,11 @@ import os
 from collections.abc import Iterator
 from pathlib import Path
 
-from vvaharness.pipeline.stages.s1_preprocess import (
+from vvaharness.scope import (
     _DEFAULT_EXCLUDE_DIRS,
     _DEFAULT_EXCLUDE_EXTS,
     _DEFAULT_EXCLUDE_GLOBS,
+    _has_target_build_marker,
     glob_hit,
 )
 
@@ -73,19 +72,18 @@ def _escapes_workspace(path: Path, root: Path) -> bool:
 
 
 def iter_in_scope_files(workspace: Path, *, include_tests: bool) -> Iterator[Path]:
-    """Yield workspace files within the production scan scope.
-
-    Always skips infra/vendor dirs, binary/media extensions, and symlinks that
-    escape *workspace*. When tests are excluded, the authoritative S1 test-file
-    and repository-metadata globs are applied as well as its test directories.
-    """
+    """Yield workspace files within the production scan scope."""
+    # Mirrors s1_preprocess: ``target`` is skipped only when a build marker sits alongside it
     root = workspace.resolve()
     excluded_dirs = _INFRA_DIRS if include_tests else (_INFRA_DIRS | _TEST_DIRS)
     for current, dir_names, file_names in os.walk(workspace, followlinks=False):
-        dir_names[:] = sorted(
-            name for name in dir_names if name.lower() not in excluded_dirs
-        )
         current_path = Path(current)
+        dir_names[:] = sorted(
+            name for name in dir_names
+            if name.lower() not in excluded_dirs
+            or (name.lower() == "target"
+                and not _has_target_build_marker(current_path, []))
+        )
         for name in sorted(file_names):
             path = current_path / name
             rel_path = path.relative_to(workspace)

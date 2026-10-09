@@ -12,10 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The DeepAgents backend's own data contract: env keys, cache key, subagent/graph shapes.
-
-Separate from harness.models since nothing here is backend-neutral; the options package uses it.
-"""
+"""The DeepAgents backend's own data contract: env keys, cache key, subagent/graph shapes."""
 
 from __future__ import annotations
 
@@ -43,11 +40,7 @@ SSL_CERT_DIR_VAR = "SSL_CERT_DIR"
 TLS_CLIENT_CERT_VAR = "VVAHARNESS_TLS_CLIENT_CERT"
 #: Optional private-key path when the client certificate above is split, not combined.
 TLS_CLIENT_KEY_VAR = "VVAHARNESS_TLS_CLIENT_KEY"
-#: INTERNAL carrier for the config-level ``verify_ssl`` tri-state — populated from
-#: config by the harness itself, NOT a user-facing knob: disabling TLS verification
-#: must stay a deliberate config edit, never a convenient environment variable.
-#: Enforced by value-stamping: ``tls_carriers_for`` prefixes what it emits, and the
-#: reader ignores (with a warning) any unstamped — i.e. ambient — value.
+#: INTERNAL verify_ssl carrier, never a user knob: value-stamped, so ambient values are ignored
 TLS_VERIFY_VAR = "VVAHARNESS_TLS_VERIFY"
 
 
@@ -73,10 +66,7 @@ def openai_base(env: dict[str, str]) -> str | None:
 
 @dataclass(frozen=True, slots=True)
 class ModelKey:
-    """Hashable key for a resolved model that avoids keeping the env dict alive.
-
-    Frozen so equality/hashing derive from the fields rather than hand-written dunders.
-    """
+    """Hashable key for a resolved model that avoids keeping the env dict alive."""
 
     model_id: str
     provider: str
@@ -122,12 +112,7 @@ READ_ONLY_PERMISSIONS: list[FilesystemPermission] = [
     ),
 ]
 
-#: A write-mode session still must never reach .git internals: the harness itself
-#: shells out to git in this tree, so a write to e.g. .git/config (core.fsmonitor,
-#: core.sshCommand, a [url] rewrite) is remote code execution, not a scoped file
-#: edit. Applied even when the session is otherwise fully write-enabled, so fix
-#: mode keeps write_file/edit_file live for ordinary files while still refusing
-#: this one directory. Nested (submodule) .git dirs are covered too.
+#: A .git/config write is RCE (core.fsmonitor/sshCommand), so deny even a write-enabled session
 GIT_INTERNALS_DENY: list[FilesystemPermission] = [
     FilesystemPermission(
         operations=["write"],
@@ -139,10 +124,7 @@ GIT_INTERNALS_DENY: list[FilesystemPermission] = [
 #: deepagents 0.7 registers this unconditionally; write sessions withhold it explicitly.
 DELETE_TOOL_NAME: Final = "delete"
 
-#: The sub-agent dispatch tool deepagents' SubAgentMiddleware registers. NOT in
-#: ALL_NATIVE_TOOLS: it is added whenever the graph has any sub-agent — including
-#: the ungated ``general-purpose`` one deepagents auto-adds when no ``subagents=``
-#: specs are supplied — so a path that grants no tools must still withhold it by name.
+#: Sub-agent dispatch tool, NOT in ALL_NATIVE_TOOLS: auto-added, so withhold it BY NAME
 SUBAGENT_DISPATCH_TOOL: Final = "task"
 
 #: Every native tool deepagents' FilesystemMiddleware/backend can register on a graph.
@@ -161,6 +143,7 @@ class SubagentSpec(TypedDict):
     tools: list[BaseTool]
     middleware: NotRequired[list[AgentMiddleware]]
     response_format: NotRequired[ToolStrategy | type]
+    skills: NotRequired[list[str]]
 
 
 class GraphConfigurable(TypedDict):

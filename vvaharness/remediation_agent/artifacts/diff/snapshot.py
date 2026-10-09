@@ -15,15 +15,15 @@
 """Captures a finding's file contents before the agent edits them, for later diff synthesis and post-gate restoration."""
 from __future__ import annotations
 
-import logging
 from pathlib import Path
 
 from vvaharness.remediation_agent.artifacts.diff.paths import (
     _norm_path,
     _safe_repo_path,
 )
+from vvaharness.util import logs
 
-log = logging.getLogger(__name__)
+log = logs.get_logger(__name__)
 
 
 def changed_since_snapshot(repo: Path, before: dict[str, str | None] | None) -> list[str]:

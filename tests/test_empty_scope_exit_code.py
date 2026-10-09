@@ -17,7 +17,7 @@ import ast
 import inspect
 
 from vvaharness.orchestrator import entry
-from vvaharness.pipeline.stages.s1_preprocess import EmptyScopeError
+from vvaharness.scope import EmptyScopeError
 
 
 def _handlers():

@@ -12,11 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""remediation_agent.policy_gate.action — the gate decision value types.
-
-The binary :class:`Action` (PATCH vs GUIDANCE_ONLY) and the immutable
-:class:`Decision` the gate returns. There is no "auto" vs "suggest" autonomy
-mode: a finding is either patched or routed to guidance-only output."""
+"""The gate decision value types: the binary :class:`Action` and the immutable :class:`Decision`."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -24,6 +20,7 @@ from enum import Enum
 
 
 class Action(str, Enum):
+    # Binary by design: there is no "auto" vs "suggest" autonomy mode to add here.
     PATCH = "patch"                  # generate patch and apply (no human gate)
     GUIDANCE_ONLY = "guidance_only"  # NEVER call patch LLM; emit prose advice
 

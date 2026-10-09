@@ -14,6 +14,7 @@
 
 """Unit tests for vvaharness.backends.llm dispatcher (resolve/prompt/agentic)
 and for the shared detection-stage tool guard (validate_detection_tools)."""
+import random
 import types
 
 import pytest
@@ -21,6 +22,10 @@ import pytest
 from vvaharness.backends.llm import registry as llm
 from vvaharness.backends.llm.models import (
     DEFAULT_READ_TOOLS,
+    is_param_rejection,
+    jittered_delay,
+    proxy_detail,
+    rejection_text,
     validate_detection_tools,
 )
 
@@ -127,6 +132,94 @@ def test_resolve_missing_id_raises():
     cfg = _Cfg(via="sdk")  # no .id
     with pytest.raises(ValueError):
         llm.resolve(cfg)
+
+
+# A1: per-model output-token cap
+
+def test_output_cap_of_reads_the_declared_key():
+    cfg = _Cfg(id="m", max_tokens=32768)
+    assert llm.output_cap_of(cfg) == 32768
+
+
+@pytest.mark.parametrize("value", [None, 0, -1, "not-a-number"])
+def test_output_cap_of_none_for_absent_or_invalid(value):
+    cfg = _Cfg(id="m", max_tokens=value)
+    assert llm.output_cap_of(cfg) is None
+
+
+def test_max_tokens_is_a_known_model_node_key():
+    assert "max_tokens" in llm.KNOWN_MODEL_NODE_KEYS
+
+
+def test_clamp_output_tokens_lowers_to_the_cap():
+    cfg = _Cfg(id="m", max_tokens=32768)
+    assert llm.clamp_output_tokens(64000, cfg) == 32768
+
+
+def test_clamp_output_tokens_never_raises_a_smaller_request():
+    cfg = _Cfg(id="m", max_tokens=32768)
+    assert llm.clamp_output_tokens(16000, cfg) == 16000
+
+
+def test_clamp_output_tokens_passthrough_with_no_declared_cap():
+    cfg = _Cfg(id="m")
+    assert llm.clamp_output_tokens(64000, cfg) == 64000
+
+
+def test_clamp_output_tokens_logs_one_record_per_call_naming_the_stage(capsys):
+    cfg = _Cfg(id="clamp-warn-model", max_tokens=32768)
+    llm.clamp_output_tokens(64000, cfg, tag="s2 threatmodel")
+    llm.clamp_output_tokens(64000, cfg, tag="s4 batch[3] threat-t10")
+    err = capsys.readouterr().err
+    assert err.count("(OUTPUT_TOKENS_CLAMPED)") == 2
+    assert "stage=s2" in err
+    assert "stage=s4" in err
+
+
+def test_prompt_clamps_max_tokens_to_the_declared_cap(patched_backends):
+    cfg = _Cfg(id="m", via="sdk", max_tokens=32768)
+    llm.prompt("x", model=cfg, max_tokens=64000)
+    _, sdk_calls = patched_backends["sdk"]
+    assert sdk_calls[0][3]["max_tokens"] == 32768
+
+
+def test_prompt_forwards_output_cap_to_openai_only(patched_backends):
+    cfg = _Cfg(id="m", via="openai", max_tokens=32768)
+    llm.prompt("x", model=cfg, max_tokens=64000)
+    _, oai_calls = patched_backends["openai"]
+    assert oai_calls[0][3]["output_cap"] == 32768
+
+    cfg_sdk = _Cfg(id="m", via="sdk", max_tokens=32768)
+    llm.prompt("x", model=cfg_sdk, max_tokens=64000)
+    _, sdk_calls = patched_backends["sdk"]
+    assert "output_cap" not in sdk_calls[0][3]
+
+
+def test_agentic_clamps_max_output_tokens_to_the_declared_cap(patched_backends):
+    cfg = _Cfg(id="m", via="sdk", max_tokens=32768)
+    llm.agentic("x", model=cfg, max_output_tokens=64000)
+    _, sdk_calls = patched_backends["sdk"]
+    assert sdk_calls[0][3]["max_output_tokens"] == 32768
+
+
+def test_agentic_forwards_output_cap_to_openai_only(patched_backends):
+    cfg = _Cfg(id="m", via="openai", max_tokens=32768)
+    llm.agentic("x", model=cfg, max_output_tokens=64000)
+    _, oai_calls = patched_backends["openai"]
+    assert oai_calls[0][3]["output_cap"] == 32768
+
+
+@pytest.mark.parametrize("override", [True, False, None])
+def test_agentic_forwards_use_responses_api_to_openai_only(patched_backends, override):
+    """registry.agentic() reads the models-entry override and passes it to openai.agentic()
+    next to output_cap, so the preflight probe exercises the SAME transport by construction."""
+    cfg = _Cfg(id="m", via="openai", use_responses_api=override)
+    llm.agentic("x", model=cfg)
+    _, oai_calls = patched_backends["openai"]
+    assert oai_calls[0][3]["use_responses_api"] == override
+    _, sdk_calls = patched_backends["sdk"]
+    llm.agentic("x", model=_Cfg(id="m", via="sdk", use_responses_api=override))
+    assert "use_responses_api" not in sdk_calls[0][3]
 
 
 # prompt() dispatch
@@ -284,13 +377,42 @@ def test_agentic_sdk_dispatch(patched_backends):
 
 
 def test_agentic_passes_kwargs_through_unmodified(patched_backends):
-    # agentic() does NOT strip sdk-only kwargs nor apply extras.
+    # agentic() does NOT strip sdk-only kwargs nor apply extras. The only kwarg it
+    # consumes is `cache_prefix` (folded into the user turn — see the fold tests below).
     cfg = _Cfg(id="m", via="sdk", temperature=0.5)
     llm.agentic("go", model=cfg, temperature=0.7, extra="z")
     _, sdk_calls = patched_backends["sdk"]
     kw = sdk_calls[0][3]
     assert kw["temperature"] == 0.7
     assert kw["extra"] == "z"
+    assert "cache_prefix" not in kw
+
+
+@pytest.mark.parametrize("via", ["cli", "sdk", "openai"])
+def test_agentic_folds_cache_prefix_for_every_via(patched_backends, via):
+    """cache_prefix is folded into the user turn, never forwarded as a kwarg.
+
+    No backend's agentic() accepts it (nor **kwargs), so forwarding raised TypeError
+    before any request was built — which surfaced as a blanket per-batch S6
+    VERIFY_ERROR on via:cli and a latent identical crash on the S4 agentic path.
+    """
+    cfg = _Cfg(id="m", via=via)
+    out = llm.agentic("BODY", model=cfg, cache_prefix="PREFIX\n\n")
+    assert out == "AGENTIC_RESULT"
+    _, calls = patched_backends[via]
+    kind, user_prompt, _, kw = calls[0]
+    assert kind == "agentic"
+    assert user_prompt == "PREFIX\n\nBODY"
+    assert "cache_prefix" not in kw
+
+
+@pytest.mark.parametrize("prefix", [None, ""])
+def test_agentic_empty_cache_prefix_leaves_prompt_untouched(patched_backends, prefix):
+    llm.agentic("BODY", model="bare-model", cache_prefix=prefix)
+    _, cli_calls = patched_backends["cli"]
+    _, user_prompt, _, kw = cli_calls[0]
+    assert user_prompt == "BODY"
+    assert "cache_prefix" not in kw
 
 
 def test_agentic_unknown_via_raises(patched_backends):
@@ -414,3 +536,446 @@ def test_detection_guard_rejects_non_string_elements_on_every_via(via):
         validate_detection_tools(["Read", 3],
                                  config_key="step1.allowed_tools", via=via)
     assert "step1.allowed_tools" in str(exc.value)
+
+
+# ── the silently-dropped cli knobs (G9 honest fallback) ──────────────────────
+#
+# `temperature`/`thinking_budget`/`betas` on a via:cli model node were popped with
+# no trace, so a profile pinning `temperature: 0.4` looked applied and was not —
+# and `doctor --cache-probe`'s thinking-on and thinking-off arms are byte-identical
+# requests on that route for exactly this reason, which no doc said. No mechanism
+# is claimed here (the binary has no such flag); naming the drop IS the fix.
+
+@pytest.fixture(autouse=True)
+def _fresh_cli_knob_warnings():
+    llm._WARNED_CLI_DROPPED.clear()
+    yield
+    llm._WARNED_CLI_DROPPED.clear()
+
+
+@pytest.mark.parametrize("key,value", [
+    ("temperature", 0.4),
+    ("thinking_budget", 2048),
+    ("betas", ["some-beta"]),
+])
+def test_cli_route_warns_once_about_a_knob_it_cannot_send(patched_backends, capsys,
+                                                          key, value):
+    cfg = _Cfg(id="claude-x", via="cli", **{key: value})
+    llm.prompt("hi", model=cfg)
+    err = capsys.readouterr().err
+    assert "WARN [cli]" in err
+    assert key in err
+    assert "cache-probe" in err, "the byte-identical thinking arms must be named"
+
+    llm.prompt("hi", model=cfg)
+    assert "WARN [cli]" not in capsys.readouterr().err, "must fire once per process"
+
+
+def test_the_agentic_path_discloses_it_too(patched_backends, capsys):
+    """agentic() never merged extras either, so the pin was doubly invisible there."""
+    llm.agentic("go", model=_Cfg(id="claude-x", via="cli", temperature=0.4))
+    assert "WARN [cli]" in capsys.readouterr().err
+
+
+def test_a_cli_role_with_no_such_knobs_is_silent(patched_backends, capsys):
+    llm.prompt("hi", model=_Cfg(id="claude-x", via="cli"))
+    assert "WARN [cli]" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("via", ["sdk", "openai"])
+def test_routes_that_honour_the_knobs_say_nothing(patched_backends, capsys, via):
+    llm.prompt("hi", model=_Cfg(id="m", via=via, temperature=0.4))
+    assert "WARN [cli]" not in capsys.readouterr().err
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# QP-5: ONE VVAH-E003 gate on the agentic seam.
+#
+# deepagents.agentic and the cli MCP bridge each gate their own final text, but
+# cli/sdk/openai agentic() gated nowhere — so an empty or one-word agentic reply
+# shipped as success on the three routes this dispatcher owns while the same reply
+# was caught on the fourth. One call here covers all three.
+# ─────────────────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("via", ["cli", "sdk", "openai"])
+def test_agentic_runs_the_quality_gate_on_every_dispatched_route(monkeypatch,
+                                                                patched_backends, via):
+    seen = []
+    monkeypatch.setattr(
+        llm, "check_response_quality",
+        lambda text, stage="", **kw: seen.append((text, stage)))
+    cfg = _Cfg(id="m", via=via)
+    llm.agentic("go", model=cfg, tag="s6 verify[1] f0")
+    assert seen == [("AGENTIC_RESULT", "s6 verify[1] f0")]
+
+
+def test_agentic_gate_reports_the_stage_tag_even_when_absent(monkeypatch,
+                                                            patched_backends):
+    seen = []
+    monkeypatch.setattr(
+        llm, "check_response_quality",
+        lambda text, stage="", **kw: seen.append(stage))
+    llm.agentic("go", model=_Cfg(id="m", via="sdk"))
+    assert seen == [""]
+
+
+def test_agentic_gate_raises_on_a_persistently_degenerate_reply(monkeypatch,
+                                                               patched_backends):
+    """The real gate, not a stub: three consecutive thin replies for one tag raise."""
+    from vvaharness.backends.harness.models import DegenerateResponseError
+    from vvaharness.util import response_quality
+
+    response_quality.reset_counters()
+    for _, calls in patched_backends.values():
+        calls.clear()
+    monkeypatch.setitem(patched_backends, "sdk", patched_backends["sdk"])
+    backend, _ = patched_backends["sdk"]
+    monkeypatch.setattr(backend, "agentic",
+                        lambda up, *, model, **kw: "ok", raising=False)
+    cfg = _Cfg(id="m", via="sdk")
+    llm.agentic("go", model=cfg, tag="gate-probe")
+    llm.agentic("go", model=cfg, tag="gate-probe")
+    with pytest.raises(DegenerateResponseError):
+        llm.agentic("go", model=cfg, tag="gate-probe")
+    response_quality.reset_counters()
+
+
+def test_agentic_gate_does_not_double_gate_the_two_self_gating_routes():
+    """The gate is safe HERE precisely because neither self-gating route is reachable:
+    `deepagents` is deliberately absent from _BACKENDS, and cli_mcp.agentic_with_tools is
+    reached from the dispatch_agentic cli branch, which returns before this function."""
+    import inspect
+
+    assert "deepagents" not in llm.targets()
+    src = inspect.getsource(llm.agentic)
+    assert "check_response_quality" in src
+    from vvaharness.backends.llm import cli_mcp
+    assert "registry" not in inspect.getsource(cli_mcp.agentic_with_tools)
+
+
+# ── jittered_delay: the outer retry ladder's anti-lockstep jitter ───────────
+
+
+def test_jittered_delay_stays_within_the_configured_spread():
+    """Every draw lands in [seconds*(1-spread), seconds*(1+spread)], never negative."""
+    rng = random.Random(1234)
+    lo, hi = 60 * 0.8, 60 * 1.2
+    for _ in range(200):
+        wait = jittered_delay(60.0, rng=rng)
+        assert lo <= wait <= hi
+
+
+def test_jittered_delay_actually_varies_the_delay():
+    """A deterministic seed makes this reproducible: successive draws from the SAME
+    call site are not all the same flat number, which is the failure mode this fixes
+    -- parallel workers computing an identical backoff and retrying in lockstep."""
+    rng = random.Random(42)
+    waits = [jittered_delay(60.0, rng=rng) for _ in range(20)]
+    assert len(set(waits)) > 1
+    assert not any(w == 60.0 for w in waits)
+
+
+def test_jittered_delay_is_reproducible_for_a_given_seed():
+    """Same seed, same sequence -- so a flaky-looking retry test can pin one down."""
+    first = [jittered_delay(60.0, rng=random.Random(7)) for _ in range(5)]
+    second = [jittered_delay(60.0, rng=random.Random(7)) for _ in range(5)]
+    assert first == second
+
+
+def test_jittered_delay_defaults_to_the_module_global_random(monkeypatch):
+    """No ``rng`` kwarg still jitters, via the shared ``random`` instance."""
+    monkeypatch.setattr(random, "uniform", lambda a, b: 0.2)
+    assert jittered_delay(60.0) == pytest.approx(72.0)
+
+
+def test_jittered_delay_never_goes_negative_at_full_negative_spread():
+    rng = random.Random(0)
+    for _ in range(50):
+        assert jittered_delay(1.0, spread=1.5, rng=rng) >= 0.0
+
+
+def test_model_max_retries_matches_the_sdk_openai_literal():
+    """The retry-cap constant: MODEL_MAX_RETRIES must equal sdk.py's/openai.py's own
+    literal ``max_retries=2`` client kwarg, or the three routes' documented
+    9-sends-worst-case parity (docs/USER_GUIDE.md) silently drifts apart -- see
+    limits.py's own reasoning for why this is 2, not 4."""
+    from vvaharness.backends.harness.deepagents.limits import MODEL_MAX_RETRIES
+
+    assert MODEL_MAX_RETRIES == 2
+
+
+# F1: the shared parameter-rejection predicate every SDK-backed route delegates to.
+
+class _Status(Exception):
+    """SDK-shaped status error: `status_code`, `message`, optional parsed `body`."""
+
+    def __init__(self, message, status_code, body=None):
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
+        self.body = body
+
+
+@pytest.mark.parametrize("status, expected", [
+    (400, True), (422, True), (401, False), (403, False), (404, False), (429, False),
+    (500, False),
+])
+def test_is_param_rejection_accepts_only_the_param_rejection_statuses(status, expected):
+    exc = _Status("reasoning_effort rejected", status)
+    assert is_param_rejection(exc, "reasoning_effort") is expected
+
+
+def test_is_param_rejection_walks_the_cause_chain():
+    wrapped = RuntimeError("wrapped")
+    wrapped.__cause__ = _Status("Error code: 400 - {'param': 'reasoning.effort'}", 400)
+    assert is_param_rejection(wrapped, "reasoning.effort") is True
+    assert is_param_rejection(RuntimeError("no chain"), "reasoning.effort") is False
+
+
+def test_rejection_text_strips_the_request_echoed_by_a_validation_error():
+    """Only the pydantic `input` echo is removed; every other body shape renders as the SDK's
+    own `.message` does, so nothing that matched before stops matching."""
+    echo = _Status("Error code: 422 - ...", 422, body={"detail": [{
+        "loc": ["body", "messages"], "msg": "Field required",
+        "input": {"reasoning_effort": "high", "temperature": 0}}]})
+    text = rejection_text(echo)
+    assert "body.messages" in text and "Field required" in text
+    assert "reasoning_effort" not in text and "temperature" not in text
+    assert is_param_rejection(echo, "reasoning_effort", "temperature") is False
+    field = _Status("Error code: 422 - ...", 422, body={"detail": [{
+        "loc": ["body", "reasoning", "effort"], "msg": "Input should be 'low'", "input": "max"}]})
+    assert is_param_rejection(field, "reasoning.effort") is True
+    strings = _Status("Error code: 422 - ...", 422,
+                      body={"detail": ["reasoning_effort must be one of low, medium, high"]})
+    assert rejection_text(strings) == "reasoning_effort must be one of low, medium, high"
+    assert is_param_rejection(strings, "reasoning_effort") is True
+    bare = _Status("Error code: 422 - ...", 422,
+                   body={"detail": [{"message": "reasoning_effort unsupported"}]})
+    assert is_param_rejection(bare, "reasoning_effort") is True
+    plain = _Status("Error code: 422 - {'detail': 'bad reasoning_effort'}", 422,
+                    body={"detail": "bad reasoning_effort"})
+    assert rejection_text(plain) == plain.message
+
+
+def test_is_param_rejection_renders_each_link_once(monkeypatch):
+    """LF7: the body is rendered once per 400/422 link, not once per candidate name."""
+    from vvaharness.backends.llm import models
+
+    calls: list[BaseException] = []
+    real = models.rejection_text
+    monkeypatch.setattr(models, "rejection_text", lambda e: (calls.append(e), real(e))[1])
+    exc = _Status("Error code: 422 - ...", 422,
+                  body={"detail": [{"loc": ["body", "zzz"], "msg": "nope", "input": {}}]})
+    assert models.is_param_rejection(exc, "reasoning_effort", "reasoning.effort") is False
+    assert len(calls) == 1
+
+
+# reply_finish / finish_truncated: the one cross-route reading of a reply's end marker (F11)
+
+@pytest.mark.parametrize("meta, finish", [
+    ({"stop_reason": "max_tokens"}, "max_tokens"),
+    ({"finish_reason": "length"}, "length"),
+    ({"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}},
+     "max_output_tokens"),
+    ({"stop_reason": "end_turn"}, "end_turn"),
+    ({}, None),
+], ids=["anthropic", "openai-chat", "openai-responses", "clean", "empty"])
+def test_reply_finish_reads_every_provider_shape(meta, finish):
+    from vvaharness.backends.llm.models import reply_finish
+
+    assert reply_finish(meta) == finish
+
+
+@pytest.mark.parametrize("finish, truncated", [
+    ("max_tokens", True), ("length", True), ("max_output_tokens", True),
+    ("model_context_window_exceeded", True),   # R8: a 4.5+ cutoff, not a 400
+    ("end_turn", False), ("content_filter", False), ("refusal", False), (None, False),
+])
+def test_finish_truncated_marks_only_the_output_cutoffs(finish, truncated):
+    from vvaharness.backends.llm.models import finish_truncated
+
+    assert finish_truncated(finish) is truncated
+
+
+@pytest.mark.parametrize("finish", [{"type": "stop"}, ["length"], {"reason": "max_tokens"}])
+def test_finish_truncated_tolerates_non_string_markers(finish):
+    """LG2: neither SDK validates the field (construct_type), so a structured value must not raise."""
+    from vvaharness.backends.llm.models import finish_truncated
+
+    assert finish_truncated(finish) is False
+
+
+def test_reply_truncated_tolerates_structured_finish_reason():
+    from langchain_core.messages import AIMessage
+
+    from vvaharness.backends.harness.deepagents.translate import reply_truncated
+
+    msg = AIMessage(content="x", response_metadata={"finish_reason": {"type": "stop"}})
+    assert reply_truncated([msg]) is False
+
+
+def test_effort_rejections_probe_once_claims_a_key_exactly_once():
+    """The check-and-add is atomic: a second probe_once() on the same key must not re-claim it."""
+    from vvaharness.backends.llm.models import EFFORT_REJECTIONS
+
+    EFFORT_REJECTIONS.clear()
+    try:
+        assert EFFORT_REJECTIONS.probe_once(("m", "max")) is True
+        assert ("m", "max") in EFFORT_REJECTIONS.server_error_probed
+        assert EFFORT_REJECTIONS.probe_once(("m", "max")) is False
+    finally:
+        EFFORT_REJECTIONS.clear()
+
+
+class _FakeTierRejection(Exception):
+    def __init__(self, message, status_code=400):
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
+
+
+def test_step_down_takes_the_highest_listed_value_below_sent():
+    """Owner decision: step to the HIGHEST listed value below `sent`, not the blunt max->high rung."""
+    from vvaharness.backends.llm.models import EFFORT_REJECTIONS, step_down
+
+    EFFORT_REJECTIONS.clear()
+    exc = _FakeTierRejection(
+        "Unsupported value: 'reasoning_effort' does not support 'max' with this model. "
+        "Supported values are: 'none', 'low', 'medium', 'high', and 'xhigh'.")
+    try:
+        assert step_down("m", "max", exc) == "xhigh"
+    finally:
+        EFFORT_REJECTIONS.clear()
+
+
+def test_step_down_classifies_a_pydantic_truncated_literal_error_body_as_a_tier():
+    """pydantic's truncated enum message ("'me...") must still be read as a value list, not a
+    field-wide drop -- 'me' resolves unambiguously to 'medium' among the known tier names."""
+    from vvaharness.backends.llm.models import EFFORT_REJECTIONS, step_down
+
+    EFFORT_REJECTIONS.clear()
+    exc = _FakeTierRejection(
+        "1 validation error for ChatCompletion\nbody -> reasoning_effort\n  literal_error, "
+        "Input should be 'none', 'low', 'me... (type=literal_error)", status_code=422)
+    try:
+        assert step_down("m", "medium", exc) == "low"
+    finally:
+        EFFORT_REJECTIONS.clear()
+
+
+def test_step_down_does_not_treat_an_unrelated_quoted_token_as_a_listed_value():
+    """A quoted token that happens to uniquely prefix a tier name, but was never offered as a
+    gateway value (the body names no value list at all), must not be read as one."""
+    from vvaharness.backends.llm.models import EFFORT_REJECTIONS, step_down
+
+    EFFORT_REJECTIONS.clear()
+    exc = _FakeTierRejection(
+        "reasoning_effort rejected: parameter 'mini_batch_size' is not configurable")
+    try:
+        assert step_down("m", "high", exc) == "low"
+    finally:
+        EFFORT_REJECTIONS.clear()
+
+
+def test_step_down_excludes_none_from_the_candidates_on_responses():
+    """Owner invariant: 'none' must never be sent on the Responses transport, including as a
+    gateway-listed value step_down would otherwise pick as the highest one below `sent`."""
+    from vvaharness.backends.llm.models import (
+        EFFORT_REJECTIONS,
+        TRANSPORT_RESPONSES,
+        step_down,
+    )
+
+    EFFORT_REJECTIONS.clear()
+    exc = _FakeTierRejection(
+        "Unsupported value: 'reasoning_effort' does not support 'low' with this model. "
+        "Supported values are: 'none', 'low', 'medium', and 'high'.")
+    try:
+        assert step_down("m", "low", exc, TRANSPORT_RESPONSES) is None
+    finally:
+        EFFORT_REJECTIONS.clear()
+
+
+def test_step_down_falls_back_to_the_blunt_ladder_with_no_value_list():
+    """A body naming no values at all keeps today's max -> high ladder rung."""
+    from vvaharness.backends.llm.models import EFFORT_REJECTIONS, step_down
+
+    EFFORT_REJECTIONS.clear()
+    exc = _FakeTierRejection("invalid value for reasoning_effort")
+    try:
+        assert step_down("m", "max", exc) == "high"
+    finally:
+        EFFORT_REJECTIONS.clear()
+
+
+def test_effort_after_rejections_remembers_a_tier_per_transport():
+    """A tier rejected on Responses must not retire it on Chat: the two legs' value lists
+    differ, so a rejection learned on one must never silently retire that tier on the other."""
+    from vvaharness.backends.llm.models import (
+        EFFORT_REJECTIONS,
+        TRANSPORT_CHAT,
+        TRANSPORT_RESPONSES,
+        effort_after_rejections,
+        step_down,
+    )
+
+    EFFORT_REJECTIONS.clear()
+    exc = _FakeTierRejection("invalid value for reasoning_effort")
+    try:
+        step_down("m", "max", exc, TRANSPORT_RESPONSES)
+        assert effort_after_rejections("m", "max", TRANSPORT_RESPONSES) == "high"
+        assert effort_after_rejections("m", "max", TRANSPORT_CHAT) == "max"
+        assert effort_after_rejections("m", "max") == "max"  # default stays Chat
+    finally:
+        EFFORT_REJECTIONS.clear()
+
+
+def test_is_responses_shape_rejection_excludes_an_effort_subject():
+    """A reasoning_effort-field rejection must not ALSO read as a transport-shape rejection."""
+    from vvaharness.backends.llm.models import is_responses_shape_rejection
+
+    not_found = _FakeTierRejection("no such route", status_code=404)
+    assert is_responses_shape_rejection(not_found) is True
+
+    unsupported_param = _FakeTierRejection("Unsupported parameter: 'include' is not supported")
+    assert is_responses_shape_rejection(unsupported_param) is True
+
+    effort_field = _FakeTierRejection("Unknown parameter: 'reasoning_effort'")
+    assert is_responses_shape_rejection(effort_field) is False
+
+
+def test_turn_timeout_bounds_to_the_remaining_session_budget(monkeypatch):
+    """F17-1: the per-send timeout never exceeds what the session clock has left, floored at 1s."""
+    import vvaharness.backends.llm.models as models_mod
+    from vvaharness.backends.llm.models import turn_timeout
+
+    assert turn_timeout(0.0, None, 900.0) == 900.0  # no session budget: unchanged (today's path)
+    # session_t0=100, budget=150s: 40s elapsed by t=140 leaves 110s, under request_timeout.
+    monkeypatch.setattr(models_mod.time, "monotonic", lambda: 140.0)
+    assert turn_timeout(100.0, 150.0, 900.0) == 110.0
+    # 300s elapsed by t=400 is past the 150s budget: floored at 1.0s, not <=0.
+    monkeypatch.setattr(models_mod.time, "monotonic", lambda: 400.0)
+    assert turn_timeout(100.0, 150.0, 900.0) == 1.0
+
+
+def test_turn_timeout_treats_a_zero_session_budget_as_configured_not_absent():
+    """A session budget of exactly 0.0 is a real, already-exhausted budget: it must floor at
+    1.0s like any other past-deadline budget, not read as `None` and skip enforcement."""
+    from vvaharness.backends.llm.models import turn_timeout
+
+    assert turn_timeout(0.0, 0.0, 900.0) == 1.0
+
+
+def test_transport_memory_chat_only_is_the_deepagents_alias():
+    """One shared memory: the openai route and the deepagents client's own-named set are the
+    SAME object, so a model learned Chat-only on either route is Chat-only on both."""
+    from vvaharness.backends.harness.deepagents.options import model_building
+    from vvaharness.backends.llm.models import TRANSPORT_MEMORY
+
+    assert model_building._CHAT_COMPLETIONS_ONLY_MODELS is TRANSPORT_MEMORY.chat_only
+
+
+def test_plain_http_connection_failure_is_not_a_proxy_failure():
+    """TLS and proxies are optional: a refused plain-HTTP connect must stay retryable."""
+    assert proxy_detail(ConnectionError("All connection attempts failed")) is None
+    assert proxy_detail(ConnectionError("Tunnel connection failed: 403 Forbidden")) is not None

@@ -152,3 +152,151 @@ def test_scan_orchestrator_closes_s10_and_s11_progress_records():
     assert src.count('_sp_done("s10"') == 3  # completed + two disabled paths
     assert src.count('_sp_start("s11"') == 1
     assert src.count('_sp_done("s11"') == 3  # completed + two disabled paths
+
+
+def _mk_unit(unit_id: str, files: list[str]):
+    return SimpleNamespace(id=unit_id, files=files, risk_rank=1,
+                           languages=["python"], threat="t")
+
+
+def test_print_summary_elapsed_uses_s4_stage_start_not_tracker_start(monkeypatch, capsys):
+    """The tracker itself starts at construction (folding in s0-s3 wall time);
+    the summary's own elapsed figure must instead reflect only s4's own
+    wall time, read from the same stage-start timestamp stage_done() uses."""
+    import time as _time
+
+    ticks = iter([0.0, 100.0, 140.0])  # tracker start, s4 start, summary print
+    monkeypatch.setattr(_time, "monotonic", lambda: next(ticks))
+    tracker = ScanProgress(enabled=True, style="compact", repo_name="demo")
+    tracker.stage_started("s4")
+    tracker.print_summary()
+    err = capsys.readouterr().err
+    assert "elapsed=40.0s" in err
+    assert "elapsed=140.0s" not in err
+
+
+def test_print_summary_scanned_files_is_a_union_not_a_sum(capsys):
+    """A file revisited by more than one unit must be counted once, not once
+    per unit that touched it."""
+    tracker = ScanProgress(enabled=True, style="compact", repo_name="demo")
+    tracker.stage_started("s4")
+    u1 = _mk_unit("threat-t01", ["a.py", "b.py"])
+    u2 = _mk_unit("threat-t02", ["b.py", "c.py"])
+    u3 = _mk_unit("threat-t03", ["d.py"])
+    for u in (u1, u2, u3):
+        tracker.queued(u)
+    tracker.scanning(u1)
+    tracker.scanned(u1, outcome="completed")
+    tracker.scanning(u2)
+    tracker.scanned(u2, outcome="completed")
+    tracker.scanning(u3)  # left mid-scan, never "scanned"
+    tracker.print_summary()
+    err = capsys.readouterr().err
+    assert "scanned=3 files" in err  # a, b, c — not 5, and not d (u3 unscanned)
+
+
+def test_print_summary_tags_each_unit_with_its_outcome(capsys):
+    tracker = ScanProgress(enabled=True, style="compact", repo_name="demo")
+    tracker.stage_started("s4")
+    u1 = _mk_unit("threat-t01", ["a.py"])
+    u2 = _mk_unit("threat-t02", ["b.py"])
+    for u in (u1, u2):
+        tracker.queued(u)
+        tracker.scanning(u)
+        tracker.scanned(u, outcome="completed")
+    tracker.print_summary()
+    err = capsys.readouterr().err
+    assert "unit=threat-t01" in err
+    assert "unit=threat-t02" in err
+
+
+def test_print_summary_omits_unit_tags_for_a_single_unit(capsys):
+    tracker = ScanProgress(enabled=True, style="compact", repo_name="demo")
+    tracker.stage_started("s4")
+    u1 = _mk_unit("threat-t01", ["a.py"])
+    tracker.queued(u1)
+    tracker.scanning(u1)
+    tracker.scanned(u1, outcome="completed")
+    tracker.print_summary()
+    err = capsys.readouterr().err
+    assert "unit=" not in err
+
+
+def test_invalid_llm_max_chars_env_falls_back_to_default(monkeypatch):
+    monkeypatch.setenv("VVAHARNESS_SCAN_PROGRESS_LLM_MAX_CHARS", "abc")
+    tracker = ScanProgress(enabled=True, style="llm_debug")
+    assert tracker._llm_max_chars == 12000
+
+
+class _Tty:
+    """A stderr stand-in that claims to be a terminal, without owning one."""
+
+    encoding = "utf-8"
+
+    def isatty(self) -> bool:
+        return True
+
+    def write(self, _text: str) -> int:
+        return 0
+
+    def flush(self) -> None:
+        return None
+
+
+def test_live_style_survives_from_cfg_on_a_terminal(monkeypatch):
+    """The live table is selectable, so a terminal must keep the style it asked for."""
+    import sys
+
+    monkeypatch.setattr(sys, "stderr", _Tty())
+    cfg = SimpleNamespace(scan_progress=SimpleNamespace(enabled=True, style="live"))
+    assert ScanProgress.from_cfg(cfg, repo_name="demo").style == "live"
+
+
+def test_live_style_degrades_to_compact_when_stderr_is_a_pipe(monkeypatch):
+    """Cursor escapes in a captured log are worse than no animation, so a pipe must downgrade."""
+    import io
+    import sys
+
+    monkeypatch.setattr(sys, "stderr", io.StringIO())
+    cfg = SimpleNamespace(scan_progress=SimpleNamespace(enabled=True, style="live"))
+    assert ScanProgress.from_cfg(cfg, repo_name="demo").style == "compact"
+
+
+def test_start_live_refuses_a_pipe_even_when_the_style_was_set_directly(monkeypatch):
+    """from_cfg is not the only constructor, so the guard has to sit on the start path too."""
+    import io
+    import sys
+
+    monkeypatch.setattr(sys, "stderr", io.StringIO())
+    tracker = ScanProgress(enabled=True, style="live", repo_name="demo")
+    tracker.start_live()
+    assert tracker._live is None
+    assert tracker.style == "compact"
+
+
+def test_progress_lines_are_suppressed_only_while_the_live_display_owns_the_terminal():
+    """A live table plus scrolling duplicates of the same events would fight for the screen."""
+    tracker = ScanProgress(enabled=True, style="live", repo_name="demo")
+    emitted: list[str] = []
+    tracker._live = object()
+    tracker._emit("swallowed")
+    tracker._live = None
+    import vvaharness.util.scan_progress as sp
+
+    original = sp.console.write
+    sp.console.write = lambda line, **_kw: emitted.append(line)
+    try:
+        tracker._emit("printed")
+    finally:
+        sp.console.write = original
+    assert emitted == ["printed"]
+
+
+def test_the_clock_reads_as_seconds_then_minutes():
+    """An operator watching a 17-minute scan should not have to divide 1040 by 60."""
+    from vvaharness.util.scan_progress import _clock
+
+    assert _clock(0.4) == "0.4s"
+    assert _clock(59.9) == "59.9s"
+    assert _clock(60) == "1m00s"
+    assert _clock(1040) == "17m20s"

@@ -21,9 +21,9 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, computed_field, model_validator
 
-from vvaharness.models._scan import Finding
 from vvaharness.models.derive import state_of
 from vvaharness.models.remediation import Remediation
+from vvaharness.models.scan import Finding
 from vvaharness.models.verdict import Verdict
 from vvaharness.models.vocab import CaseState
 

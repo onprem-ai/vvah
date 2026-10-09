@@ -52,7 +52,8 @@ policy:
     - CWE-284   # Improper Access Control
     - CWE-285   # Improper Authorization
     - CWE-287   # Improper Authentication
-    - CWE-840   # Business Logic
+    - CWE-840   # Business Logic Errors (category; kept in case a model emits it directly)
+    - CWE-841   # Improper Enforcement of Behavioral Workflow — the real fallback CWE for logic-flaw findings
     - CWE-327   # Broken/Risky Crypto (needs architectural decision)
 
 # ----------------------------------------------------------------------------

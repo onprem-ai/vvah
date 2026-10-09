@@ -58,13 +58,7 @@ _CLOSING: Final[frozenset[Disposition]] = frozenset(
 
 
 def verdict_state(verdict: Verdict) -> CaseState:
-    """Map one verdict to a case state.
-
-    Public because a caller holding verdicts in memory -- the validation run, which has
-    them before any case file is rewritten -- must reach the same answer ``state_of``
-    reaches from disk. Two implementations of "did this verdict validate the fix?" is
-    exactly the contradiction this module exists to prevent.
-    """
+    """Map one verdict to a case state."""
     if verdict.ticket is not None:
         return CaseState.PENDING
     if verdict.disposition in _CLOSING:

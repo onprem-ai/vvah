@@ -36,10 +36,14 @@ from vvaharness.exploit_verification._util import json_objects
 from vvaharness.exploit_verification.classify.llm import (
     CONFIRMABLE,
     TELL_DOC,
+    _UNRESOLVED_REASON,
     ClassificationUnavailable,
     finding_id,
     refine,
 )
+
+#: What a finding from a refused / failed / unparseable chunk resolves to: static, and saying why
+_UNRESOLVED = Classification(VerifyClass.STATIC, None, reason=_UNRESOLVED_REASON)
 
 
 # ════ deterministic tables ════
@@ -615,8 +619,9 @@ def test_a_raising_model_refuses_rather_than_using_the_tables():
     attacking a live target on their say-so is worse than not attacking. The router
     turns this into "EV stands down, everything to the static verifier".
 
-    Not retried either — the SDK already retries transport failures four times
-    inside one call, so an exception here is a real outage.
+    Not retried either — the backend already retries transport failures twice
+    inside one call. With one chunk, its failure leaves nothing classified, so the
+    all-chunks-failed rule stands EV down.
     """
     f, table, fid = _live_one()
     calls = []
@@ -770,7 +775,7 @@ def test_one_bad_batch_costs_only_its_own_findings():
 
     out = refine(findings, table, model="m", call=_call, batch=10, attempts=3)
     verdicts = [out[finding_id(f, i)] for i, f in enumerate(findings)]
-    assert all(v == Classification(VerifyClass.STATIC, None) for v in verdicts[:10])
+    assert all(v == _UNRESOLVED for v in verdicts[:10])
     assert all(v == Classification(VerifyClass.ACTIVE, "sqli") for v in verdicts[10:])
     assert len(bad) == 3                  # the failing chunk retried, alone
 
@@ -801,22 +806,66 @@ def test_chunks_are_sent_concurrently():
     assert all(v == Classification(VerifyClass.ACTIVE, "sqli") for v in out.values())
 
 
-def test_a_raising_chunk_stands_ev_down_even_with_siblings_in_flight():
-    """`_ask` raises only after the SDK's own four retries, i.e. a real outage — and
-    an outage is global, not per-chunk. So one raising chunk abandons its siblings
-    and stands EV down, rather than letting their verdicts through."""
-    findings = _many(25)
-    table = _table(findings)
+def _one_chunk_raises(exc):
+    """A triage call where only the chunk holding ``m0.py`` raises *exc*."""
+    calls = []
 
     def _call(system, user, *, model):
         got = json.loads(user.split("Findings to triage:\n", 1)[1])
         if any(g["id"].startswith("m0.py:") for g in got):
-            raise RuntimeError("connection reset by peer")
+            calls.append(1)
+            raise exc
+        return json.dumps([{"id": g["id"], "action": "attack", "subtype": "sqli"}
+                           for g in got])
+    return _call, calls
+
+
+def test_a_raising_chunk_costs_only_its_own_findings():
+    """A failure that is not deterministic (context length, guardrail, a reset after the
+    backend's own retries) says nothing about the other chunks: only the failing chunk's
+    findings go static, sent once, and its siblings keep their verdicts."""
+    findings = _many(25)
+    table = _table(findings)
+    call, calls = _one_chunk_raises(RuntimeError("connection reset by peer"))
+
+    out = refine(findings, table, model="m", call=call, batch=10, attempts=3)
+    verdicts = [out[finding_id(f, i)] for i, f in enumerate(findings)]
+    assert all(v == _UNRESOLVED for v in verdicts[:10])
+    assert all(v == Classification(VerifyClass.ACTIVE, "sqli") for v in verdicts[10:])
+    assert calls == [1]                       # not re-sent
+
+
+def test_a_deterministic_failure_stands_ev_down_even_with_siblings_in_flight():
+    """Auth, proxy or a missing CLI fails every chunk the same way, so one such chunk
+    abandons its siblings and stands EV down, rather than letting their verdicts through."""
+    from vvaharness.backends.harness.models import AuthenticationError
+
+    findings = _many(25)
+    call, _ = _one_chunk_raises(AuthenticationError("expired token", status_code=401))
+    with pytest.raises(ClassificationUnavailable):
+        refine(findings, _table(findings), model="m", call=call, batch=10, attempts=3)
+
+
+def test_a_refused_chunk_is_sent_once_and_costs_only_its_own_findings():
+    """A refused chunk is not re-asked; only its findings go static."""
+    from vvaharness.backends.llm.models import ModelRefusal
+
+    findings = _many(20)
+    refused = []
+
+    def _call(system, user, *, model):
+        got = json.loads(user.split("Findings to triage:\n", 1)[1])
+        if any(g["id"].startswith("m0.py:") for g in got):
+            refused.append(1)
+            raise ModelRefusal("model refused the request", route="sdk", category="cyber")
         return json.dumps([{"id": g["id"], "action": "attack", "subtype": "sqli"}
                            for g in got])
 
-    with pytest.raises(ClassificationUnavailable):
-        refine(findings, table, model="m", call=_call, batch=10, attempts=3)
+    out = refine(findings, _table(findings), model="m", call=_call, batch=10, attempts=3)
+    verdicts = [out[finding_id(f, i)] for i, f in enumerate(findings)]
+    assert all(v == _UNRESOLVED for v in verdicts[:10])
+    assert all(v == Classification(VerifyClass.ACTIVE, "sqli") for v in verdicts[10:])
+    assert len(refused) == 1
 
 
 # ── the fields we spend tokens on ─────────────────────────────────────────────

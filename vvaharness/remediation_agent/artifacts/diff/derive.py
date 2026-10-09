@@ -27,7 +27,8 @@ __all__ = ["derive_diff"]
 def derive_diff(repo: Path, snapshot: dict[str, str | None] | None,
                 changed: Sequence[str]) -> str:
     """Return the unified diff for *changed* under *repo* (real ``git diff`` preferred, else synthesized from *snapshot*), or "" when nothing changed."""
-    diff = capture_git_diff(Path(repo), list(changed))
+    # snapshot as baseline scopes the diff to this case's own edits, not an earlier case's.
+    diff = capture_git_diff(Path(repo), list(changed), baseline=snapshot)
     if not diff and snapshot is not None:
         diff = synth_unified_diff(Path(repo), snapshot, extra_files=list(changed))
     return diff or ""

@@ -419,7 +419,6 @@ def test_interactive_remediation_preserves_the_shared_tty_gate(
     monkeypatch.setattr(loop, "step_key_of", lambda *_a, **_k: "step")
     monkeypatch.setattr(loop, "apply_plugin", lambda *_a, **_k: _remediated())
     monkeypatch.setattr(loop, "save_ckpt", lambda *_a, **_k: None)
-    monkeypatch.setattr(loop.report_parser, "mark_done", lambda *_a, **_k: None)
 
     ok = loop._remediate_one(
         _target(), report_path=tmp_path / "report.md",

@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 from typing import NamedTuple
 
@@ -25,6 +24,7 @@ from vvaharness.backends.harness.provider_routing import routes_to_anthropic
 from vvaharness.backends.llm import registry as llm
 from vvaharness.backends.llm.deepagents import markers_on
 from vvaharness.config import Config as HarnessConfig
+from vvaharness.util import console
 from vvaharness.validation.cli._parser import _tunable_overrides
 from vvaharness.validation.config.overrides import ValidateOverrides
 from vvaharness.validation.config.validate_role import (
@@ -61,11 +61,7 @@ class ModelEnvResult(NamedTuple):
 
 
 def _check_persona_vendors(overrides: ValidateOverrides) -> str | None:
-    """Return an error when a persona model routes elsewhere than the panel does.
-
-    The orchestrator's provider applies to the whole panel — a persona's own via/provider
-    is not honoured — so a mismatch would stage a workspace and fail mid-run untraceably.
-    """
+    """Return an error when a persona model routes elsewhere than the panel does."""
     provider = overrides.get("provider")
     panel_anthropic = routes_to_anthropic(
         str(overrides.get("model") or ""),
@@ -96,16 +92,16 @@ def _check_persona_vendors(overrides: ValidateOverrides) -> str | None:
 def _load_validated_spec(config_path: str) -> LoadedValidateSpec | None:
     """Load config and its spec, or None on missing path or absent models.validate."""
     if not Path(config_path).exists():
-        print(f"validate: config not found: {config_path}", file=sys.stderr)
+        console.write(f"validate: config not found: {config_path}")
         return None
     try:
         cfg = harness_config.load(config_path)
     except harness_config.ConfigPolicyError as e:
-        print(f"validate: {e}", file=sys.stderr)
+        console.write(f"validate: {e}")
         return None
     spec = validate_model_spec(cfg)
     if spec is None:
-        print("validate: config defines no models.validate role", file=sys.stderr)
+        console.write("validate: config defines no models.validate role")
         return None
     return LoadedValidateSpec(cfg, spec)
 
@@ -120,11 +116,10 @@ def _warn_ignored_persona_routes(declared: list[str], via: str, provider: str | 
     if not declared:
         return
     route = f"{via}/{provider}" if provider else via
-    print(
+    console.write(
         f"validate: models.validate.{{{', '.join(declared)}}} declare "
         f"via/provider — ignored; the panel runs on the orchestrator's "
-        f"route ({route})",
-        file=sys.stderr,
+        f"route ({route})"
     )
 
 
@@ -140,11 +135,7 @@ def _persona_spec_resolved(spec: object) -> PersonaModelResolution | None:
 
 
 def _apply_model_env(config_path: str) -> ModelEnvResult:
-    """Read the profile and return a fully-populated overrides dict for load_config().
-
-    Returns exit code 0 with overrides on success, 2 with empty overrides if the profile is
-    missing or defines no models.validate role; all YAML-sourced, no os.environ involved.
-    """
+    """Read the profile and return a fully-populated overrides dict for load_config()."""
     loaded = _load_validated_spec(config_path)
     if loaded is None:
         return ModelEnvResult(2, ValidateOverrides())

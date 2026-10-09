@@ -18,8 +18,6 @@ from __future__ import annotations
 
 import re
 
-DIFF_PATCH_FILENAME: str = "diff.patch"
-
 TRUST_BOUNDARY_RE: re.Pattern[str] = re.compile(
     r"(?i)(auth|session|login|logout|password|crypto|cipher|tls|ssl|token|"
     r"secret|credential|permission|role|config|settings)\b"
@@ -31,7 +29,6 @@ HUNK_HEADER_RE: re.Pattern[str] = re.compile(
 # The regex group that holds the hunk's new-side start line number.
 HUNK_NEW_START_GROUP: int = 1
 
-# Unified-diff line markers.
 GIT_HEADER_PREFIX: str = "diff --git "
 # A well-formed "diff --git" header splits into 4+ tokens; fewer means it is truncated.
 GIT_HEADER_MIN_TOKENS: int = 4

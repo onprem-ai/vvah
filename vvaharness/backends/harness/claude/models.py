@@ -12,15 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The Claude backend's own data contract: the SDK-to-harness error mapping.
+"""The Claude backend's own data contract: the SDK-to-harness error mapping."""
 
-Separate from ``harness.models`` because this table names Claude Agent SDK exception
-classes, and the neutral contract must not import an SDK. ``client.py`` translates by
-consulting this table; the table itself declares nothing else.
-
-Deliberately thin. It exists as the seam for Claude-specific contract values, so the
-next one has an obvious home rather than accreting at the top of ``client.py``.
-"""
+# Lives here, not harness.models: it names SDK exception classes and that contract imports no SDK
 
 from __future__ import annotations
 
@@ -38,9 +32,7 @@ from vvaharness.backends.harness.models import (
     HarnessMessageParseError,
 )
 
-#: SDK exception to harness exception, for failures that need no payload translation.
-#: ``ProcessError`` is absent on purpose: it carries an exit code and stderr tail that
-#: ``client._wrap_sdk_error`` has to copy across, so it cannot be a plain pair.
+#: SDK->harness exception pairs; ProcessError is absent by design (exit code/stderr tail to copy)
 SDK_ERROR_MAP: tuple[tuple[type[Exception], type[Exception]], ...] = (
     (CLINotFoundError, HarnessCLINotFoundError),
     (CLIConnectionError, HarnessConnectionError),

@@ -12,11 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Assemble the validation-specific values injected into the shared harness.
-
-The shared harness is domain-neutral; this is the single place validation's semantics live —
-tool policy, write gate, structured-output model, fact-tool builder, and skill package root.
-"""
+"""Assemble the validation-specific values injected into the shared harness."""
 
 from __future__ import annotations
 
@@ -36,11 +32,7 @@ VALIDATION_GRAPH_NAME = "validation"
 
 
 def validation_skill_root(workspace: Path) -> Path:
-    """Return the skill-package root for validation agents, inside *workspace*.
-
-    The injected copy, not the packaged source: harness backends resolve skill paths
-    relative to the session cwd, so ``inject_claude_config`` copies ``skills/`` here first.
-    """
+    """Return the skill-package root for validation agents, inside *workspace*."""
     # Imported lazily: the session package pulls in the launcher, which imports this module.
     from vvaharness.validation.constants.artifacts import CLAUDE_DIRNAME
 

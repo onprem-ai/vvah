@@ -12,12 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""remediation_agent.interactive.render — menu rendering + selection parsing.
-
-:func:`render_rows` builds the one-line-per-finding table (pure, so tests assert
-it without a terminal); :func:`_clear_and_draw` paints the arrow-key TUI frame;
-:func:`parse_selection` parses a numbered-prompt selection (the non-TTY
-fallback) into 0-based positions."""
+"""Menu rendering plus numbered-prompt selection parsing for the interactive picker."""
 from __future__ import annotations
 
 import re
@@ -27,9 +22,7 @@ _GREEN, _CYAN, _DIM, _INV, _RST = (
 
 
 def render_rows(findings, *, cursor: int | None = None) -> list[str]:
-    """Return the menu rows (one string per finding). *cursor* highlights a row
-    for the arrow-key UI; pass None for the plain numbered list. Pure function
-    so tests can assert the table without a terminal."""
+    """Return the menu rows (one string per finding)."""
     rows = []
     for i, f in enumerate(findings):
         mark = f"{_GREEN}✅{_RST}" if f.done else "  "
@@ -56,9 +49,7 @@ def _clear_and_draw(findings, cursor: int, out) -> None:
 
 
 def parse_selection(text: str, findings) -> list[int] | None:
-    """Parse a numbered-prompt selection into a list of 0-based positions in
-    *findings*. Returns None to signal quit. Accepts ``all``, ``pending`` (only
-    not-done), comma/space lists and ``a-b`` ranges referencing finding INDEX."""
+    """Parse a numbered-prompt selection into a list of 0-based positions in *findings*."""
     t = (text or "").strip().lower()
     if t in ("q", "quit", "exit", ""):
         return None

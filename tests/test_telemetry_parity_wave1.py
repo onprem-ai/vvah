@@ -110,6 +110,41 @@ def test_stage_rows_plus_unattributed_reconcile_to_totals_for_every_key():
     assert unattributed["cache_read"] == 128
 
 
+def test_reconciliation_identity_holds_with_a_cached_stage_carrying_provenance():
+    """E4: a stage loaded from a checkpoint's provenance envelope (tokens this
+    run's own TOKENS singleton never saw) must still fold into `totals`, or
+    the identity above breaks the moment ANY stage is a resume-time cache
+    hit — the exact regression a Fable review caught in the first cut of E4
+    (totals.cost_usd included the envelope's cost while totals.*_tokens did
+    not)."""
+    by_phase = {
+        "s4-deepdive": _bucket(prompt=4_000, completion=800,
+                               cache_read=1_200, cache_write=1_000, calls=7),
+    }
+    token_snap = st.TokenSnapshot(prompt=4_000, completion=800, total=4_800,
+                                  calls=7, calls_with_usage=7, by_phase=by_phase)
+    cached_provenance = {"s2": {
+        "model": "claude-opus-4-7", "via": "deepagents",
+        "config_sha256": "abc123",
+        "tokens": {"prompt": 500, "completion": 50, "cache_read": 10,
+                   "cache_write": 5, "calls": 1},
+    }}
+
+    section = st.compose_stage_section(
+        {"s2": st.StageRecord(label="", outcome="cached", duration_sec=None)},
+        token_snap, {}, None, cached_provenance)
+    stages, totals = section["stages"], section["totals"]
+    unattributed = totals["unattributed"]
+
+    for key, total_key in _KEY_TO_TOTAL.items():
+        stage_sum = sum(entry["tokens"].get(key, 0) for entry in stages.values())
+        assert stage_sum + unattributed[key] == totals[total_key], (
+            f"Σ stages + unattributed != totals for {key!r}")
+
+    assert totals["cached_carryover"]["prompt"] == 500
+    assert totals["prompt_tokens"] == 4_500
+
+
 # ponytail: the zero-case shape pin (unattributed carries the full five-key
 # set even when every phase maps) lives in the module's home suite —
 # tests/test_stage_telemetry.py::test_unattributed_is_zero_when_every_phase_maps

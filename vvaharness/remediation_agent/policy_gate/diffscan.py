@@ -12,31 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""remediation_agent.policy_gate.diffscan — diff inspection + verdict capping.
-
-:func:`inspect_diff` extracts the changed-file set from a unified diff (git or
-the harness's synthesized non-git diffs) so the post-gate can enforce path
-policy on what actually changed. :func:`cap_verdict` maps the binary policy
-decision + gate status to a clean ACCEPT/REJECT verdict."""
+"""Changed-file extraction from a unified diff, plus the ACCEPT/REJECT verdict cap."""
 from __future__ import annotations
 
 import re
 
 from vvaharness.remediation_agent.policy_gate.action import Action
 
-# Match both git diffs (``diff --git a/x b/x`` / ``+++ b/x``) and the
-# synthesized non-git diffs the artifacts writer emits (same headers).
+# Matches git diffs and the synthesized non-git diffs the artifacts writer emits (same headers).
 _DIFF_GIT_RE = re.compile(r"^diff --git a/(.+?) b/(.+?)\s*$")
 _PLUS_RE = re.compile(r"^\+\+\+ (?:b/)?(.+?)\s*$")
 _MINUS_RE = re.compile(r"^--- (?:a/)?(.+?)\s*$")
 
 
 def inspect_diff(diff_text: str | None) -> list[str]:
-    """Extract the changed-file set (repo-relative paths) from a unified diff.
-
-    Works for git diffs and the harness's synthesized non-git diffs. ``/dev/null``
-    (added/deleted side) is ignored. Returns a de-duplicated, order-preserving
-    list."""
+    """Extract the changed-file set (repo-relative paths) from a unified diff."""
     if not diff_text:
         return []
     out: list[str] = []
@@ -66,10 +56,7 @@ def inspect_diff(diff_text: str | None) -> list[str]:
 
 
 def cap_verdict(action: Action, all_gates_passed: bool) -> str:
-    """Map the binary policy decision + gate status to a clean ACCEPT/REJECT
-    verdict. PATCH with all gates passed → ACCEPT; anything else (a denied
-    finding routed to guidance, or a patch with a failed/skipped gate) →
-    REJECT."""
+    """Map the binary policy decision + gate status to a clean ACCEPT/REJECT verdict."""
     if action == Action.GUIDANCE_ONLY:
         return "REJECT"
     return "ACCEPT" if all_gates_passed else "REJECT"

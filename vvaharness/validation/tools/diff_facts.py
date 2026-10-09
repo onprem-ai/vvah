@@ -19,10 +19,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from vvaharness.validation.constants.artifacts import DIFF_FILENAME
 from vvaharness.validation.constants.diff import (
     ADDED_LINE,
     DEV_NULL_PATH,
-    DIFF_PATCH_FILENAME,
     GIT_HEADER_MIN_TOKENS,
     GIT_HEADER_PREFIX,
     GIT_PATH_PREFIXES,
@@ -119,12 +119,12 @@ class _DiffParser:
 
 
 def parse_diff_patch(workspace: Path) -> list[FileChange]:
-    """Parse ``diff.patch`` into per-file changes (added line ranges + deletion flag)."""
-    diff_file = workspace / DIFF_PATCH_FILENAME
+    """Parse ``diff.patch`` into per-file changes (added line ranges + deletion flag); ``errors="replace"`` so a non-UTF-8 byte can't kill the session over line-oriented markup."""
+    diff_file = workspace / DIFF_FILENAME
     if not diff_file.exists():
         return []
     parser = _DiffParser()
-    for line in diff_file.read_text().splitlines():
+    for line in diff_file.read_text(errors="replace").splitlines():
         parser.feed(line)
     return parser.finish()
 

@@ -142,13 +142,14 @@ def test_batch_repo_loop_actually_clears_counters_between_repos():
 def test_metrics_build_reflects_a_reset_between_repos():
     """End-to-end through the consumer: after a reset, the metrics builder must
     not report the previous repository's numbers."""
-    from vvaharness.models import ContextPackage, TaskManifest, Chunk
+    from vvaharness.models import ContextPackage, TaskManifest, InvestigationUnit
     from vvaharness.util import metrics as metrics_mod
     from vvaharness.util.counters import COUNTERS as GLOBAL
 
     ctx = ContextPackage(repo_root="/r", language="python", all_files=["a.py"])
-    manifest = TaskManifest(chunks=[Chunk(id="chunk-01", files=["a.py"])],
-                            rationale="x")
+    manifest = TaskManifest(units=[InvestigationUnit(
+        id="unit-01", threat="x", surface="x", actor="external",
+        asset="x", impact="low", likelihood="low", file_ids=["a.py"])])
 
     GLOBAL.reset()
     GLOBAL.bump("s3_dropped_paths", 5)

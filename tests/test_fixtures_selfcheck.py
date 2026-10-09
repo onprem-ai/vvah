@@ -75,25 +75,6 @@ def test_repo_symlink_escape_blocks_the_escape_but_not_the_in_repo_link(
     assert in_repo_real.is_relative_to(fx.root.resolve())
     assert fx.in_repo_link.read_text(encoding="utf-8").strip() == fx.in_repo_marker
 
-
-def test_repo_extensionless_has_three_non_source_files(repo_extensionless):
-    from vvaharness.pipeline.stages.s3_decompose import _is_source
-
-    candidates = [
-        repo_extensionless / "Makefile",
-        repo_extensionless / "config" / "service.conf",
-        repo_extensionless / "bin" / "deploy",
-    ]
-    for p in candidates:
-        assert p.is_file(), p
-        rel = str(p.relative_to(repo_extensionless))
-        assert _is_source(rel) is False, f"{rel} must classify as non-source"
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# In-memory ContextPackage builder fixtures.
-# ─────────────────────────────────────────────────────────────────────────────
-
 def test_ctx_framework_eps_is_300_unauth_reachable_framework_entries(ctx_framework_eps):
     assert len(ctx_framework_eps.entry_points) == 300
     assert all(e.kind == "framework" for e in ctx_framework_eps.entry_points)
@@ -109,8 +90,6 @@ def test_ctx_taint_multi_has_one_file_and_three_seeded_functions(ctx_taint_multi
     assert len(ctx_taint_multi.entry_points) == 3
     functions = {e.function for e in ctx_taint_multi.entry_points}
     assert len(functions) == 3
-    assert len(ctx_taint_multi.seed_taint_evidence) == 3
-    assert {e.source_ref.rsplit("::", 1)[1] for e in ctx_taint_multi.seed_taint_evidence} == functions
 
 
 def test_ctx_frontier_ne_full_diverges_from_the_full_sorted_list(ctx_frontier_ne_full):
@@ -134,12 +113,12 @@ def test_ctx_frontier_ne_full_diverges_from_the_full_sorted_list(ctx_frontier_ne
 
 def test_stub_prompt_returns_canned_json_per_stage_and_records_calls(stub_prompt):
     from vvaharness.backends.llm import registry
-    from vvaharness.pipeline.stages import s2_threatmodel, s3_decompose, s4_deepdive
+    from vvaharness.pipeline.stages import s2, s3_decompose, s4_deepdive
 
     # s2/s3/s4 no longer bind the name `prompt`: they call
     # `_deepagents.dispatch_prompt`, whose legacy branch resolves
     # `registry.prompt` at call time — the origin patch below covers them.
-    assert not hasattr(s2_threatmodel, "prompt")
+    assert not hasattr(s2, "prompt")
     assert not hasattr(s3_decompose, "prompt")
     assert not hasattr(s4_deepdive, "prompt")
     # The dispatcher lives in `llm.registry`, not on `llm` itself.  The
@@ -189,34 +168,43 @@ def test_a_real_socket_connection_is_blocked():
 def test_decompose_stage_runs_end_to_end_with_no_network_access(
     stub_prompt, ctx_taint_multi
 ):
+    from vvaharness.models import Threat, ThreatModel
     from vvaharness.pipeline.stages import s3_decompose
 
+    ctx_taint_multi.threat_model = ThreatModel(threats=[Threat(
+        id="T1", threat="sql injection via handlers", actor="remote_unauth",
+        surface="func_a", surface_files=ctx_taint_multi.all_files,
+        asset="user-data", impact="high", likelihood="likely",
+    )])
     cfg = SimpleNamespace(
         step3=SimpleNamespace(),
         models=SimpleNamespace(decompose="stub-model"),
     )
     manifest = s3_decompose.run(ctx_taint_multi, cfg)
 
-    assert manifest.chunks
-    assert stub_prompt.calls
-    assert stub_prompt.calls[0]["stage"] == "s3"
-    assert stub_prompt.calls[0]["kw"]["timeout"] == 1800
+    assert manifest.units
+    # s3 is fully deterministic now — no model call, so the prompt stub
+    # (which would raise on a real network attempt) is never invoked.
+    assert not stub_prompt.calls
 
 
 def test_threatmodel_stage_runs_end_to_end_with_no_network_access(
-    stub_prompt, ctx_framework_eps, repo_nested_manifests
+    stub_agentic, ctx_framework_eps, repo_nested_manifests
 ):
-    from vvaharness.pipeline.stages import s2_threatmodel
+    from vvaharness.pipeline.stages import s2
 
     cfg = SimpleNamespace(
-        step2=SimpleNamespace(),
+        # skills=False: repo_nested_manifests is a shared, git-tracked fixture
+        # read by other tests too; inject_skills() would otherwise write
+        # .vvaharness/skills/ into it as a side effect of this one test.
+        step2=SimpleNamespace(skills=False),
         models=SimpleNamespace(threatmodel="stub-model"),
     )
-    tm = s2_threatmodel.run(
+    tm = s2.run(
         str(repo_nested_manifests), "fixture-repo", cfg,
         known_cves=[], controls=[], ctx=ctx_framework_eps,
     )
 
     assert tm is not None
-    assert stub_prompt.calls
-    assert stub_prompt.calls[0]["stage"] == "s2"
+    assert stub_agentic.calls
+    assert stub_agentic.calls[0]["stage"] == "s2"

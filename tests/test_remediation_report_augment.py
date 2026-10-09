@@ -69,6 +69,12 @@ Confirmed.
 """
 
 
+def _props(result: dict) -> dict:
+    """The result's ``properties`` bag — where every augmented block lives
+    (SARIF 2.1.0 forbids extra top-level result keys)."""
+    return result.get("properties") or {}
+
+
 def _scan_repo(tmp_path: Path) -> Path:
     scan = tmp_path / "security-scan"
     scan.mkdir(parents=True)
@@ -133,7 +139,7 @@ def test_sarif_gains_remediation_block(tmp_path: Path) -> None:
     _write_case(repo)
     augment_reports(repo)
     doc = json.loads((repo / "security-remediation" / "demo_report.sarif").read_text())
-    block = doc["runs"][0]["results"][0]["remediation"]
+    block = _props(doc["runs"][0]["results"][0])["remediation"]
     assert block["remediationStatus"] == "remediated"
     assert "parameterized JQL" in block["remediationReason"]
 
@@ -143,7 +149,7 @@ def test_scan_original_untouched(tmp_path: Path) -> None:
     _write_case(repo)
     augment_reports(repo)
     scan = json.loads((repo / "security-scan" / "demo_report.sarif").read_text())
-    assert "remediation" not in scan["runs"][0]["results"][0]
+    assert "remediation" not in _props(scan["runs"][0]["results"][0])
 
 
 def test_md_gains_remediation_section(tmp_path: Path) -> None:
@@ -177,7 +183,7 @@ def test_idempotent_no_duplicate_section(tmp_path: Path) -> None:
     md = (repo / "security-remediation" / "demo_report.md").read_text()
     assert md.count("### Remediation") == 1
     doc = json.loads((repo / "security-remediation" / "demo_report.sarif").read_text())
-    assert isinstance(doc["runs"][0]["results"][0]["remediation"], dict)
+    assert isinstance(_props(doc["runs"][0]["results"][0])["remediation"], dict)
 
 
 def test_policy_denied_maps_to_deny(tmp_path: Path) -> None:
@@ -186,7 +192,7 @@ def test_policy_denied_maps_to_deny(tmp_path: Path) -> None:
                                 "policy_reason": "CWE-89 denied by policy"})
     augment_reports(repo)
     doc = json.loads((repo / "security-remediation" / "demo_report.sarif").read_text())
-    block = doc["runs"][0]["results"][0]["remediation"]
+    block = _props(doc["runs"][0]["results"][0])["remediation"]
     assert block["remediationStatus"] == "deny"
     assert "denied by policy" in block["remediationReason"]
     md = (repo / "security-remediation" / "demo_report.md").read_text()
@@ -200,7 +206,7 @@ def test_policy_denied_without_sidecar_still_reads_deny(tmp_path: Path) -> None:
     _write_denied(repo)
     augment_reports(repo)
     doc = json.loads((repo / "security-remediation" / "demo_report.sarif").read_text())
-    block = doc["runs"][0]["results"][0]["remediation"]
+    block = _props(doc["runs"][0]["results"][0])["remediation"]
     assert block["remediationStatus"] == "deny"
     assert block["remediationReason"] == "policy gate denied automated remediation"
 
@@ -210,7 +216,7 @@ def test_false_positive_maps_to_skipped(tmp_path: Path) -> None:
     _write_false_positive(repo)
     augment_reports(repo)
     doc = json.loads((repo / "security-remediation" / "demo_report.sarif").read_text())
-    block = doc["runs"][0]["results"][0]["remediation"]
+    block = _props(doc["runs"][0]["results"][0])["remediation"]
     assert block["remediationStatus"] == "skipped"
     assert block["remediationReason"] == "finding rejected as a false positive"
 
@@ -223,7 +229,7 @@ def test_validated_verdict_maps_to_remediated(tmp_path: Path) -> None:
     _write_case(repo, decision=Decision.FIXED, summary="confirmed fixed by s11")
     augment_reports(repo)
     doc = json.loads((repo / "security-remediation" / "demo_report.sarif").read_text())
-    block = doc["runs"][0]["results"][0]["remediation"]
+    block = _props(doc["runs"][0]["results"][0])["remediation"]
     assert block["remediationStatus"] == "remediated"
     assert "confirmed fixed by s11" in block["remediationReason"]
     md = (repo / "security-remediation" / "demo_report.md").read_text()
@@ -236,10 +242,25 @@ def test_failed_validation_maps_to_skipped_with_rework_reason(tmp_path: Path) ->
     _write_case(repo, decision=Decision.NOT_FIXED, summary="")
     augment_reports(repo)
     doc = json.loads((repo / "security-remediation" / "demo_report.sarif").read_text())
-    block = doc["runs"][0]["results"][0]["remediation"]
+    block = _props(doc["runs"][0]["results"][0])["remediation"]
     assert block["remediationStatus"] == "skipped"
     assert block["remediationReason"] == (
         "fix applied but failed validation; needs rework")
+
+
+def test_inconclusive_validation_does_not_claim_no_fix_was_applied(tmp_path: Path) -> None:
+    """A fix that landed and whose validation came back INCONCLUSIVE (CaseState.OPEN,
+    the re-validatable path) must not be reported with "remediation not applied" --
+    a fix WAS applied; only the validation verdict is still pending."""
+    repo = _scan_repo(tmp_path)
+    _write_case(repo, decision=Decision.INCONCLUSIVE, summary="")
+    augment_reports(repo)
+    doc = json.loads((repo / "security-remediation" / "demo_report.sarif").read_text())
+    block = _props(doc["runs"][0]["results"][0])["remediation"]
+    assert block["remediationStatus"] == "skipped"
+    assert block["remediationReason"] == (
+        "fix applied; validation inconclusive, pending re-validation")
+    assert "not applied" not in block["remediationReason"]
 
 
 def test_unprocessed_finding_gets_skipped_block_and_section(tmp_path: Path) -> None:
@@ -268,8 +289,8 @@ def test_unprocessed_finding_gets_skipped_block_and_section(tmp_path: Path) -> N
     doc = json.loads((repo / "security-remediation" / "demo_report.sarif").read_text())
     results = doc["runs"][0]["results"]
     # both results carry a remediation block
-    assert all("remediation" in r for r in results)
-    by_rule = {r["ruleId"]: r["remediation"]["remediationStatus"] for r in results}
+    assert all("remediation" in _props(r) for r in results)
+    by_rule = {r["ruleId"]: _props(r)["remediation"]["remediationStatus"] for r in results}
     assert by_rule["CWE-862"] == "remediated"
     assert by_rule["CWE-89"] == "skipped"
     # MD has a skipped section for the unprocessed finding
@@ -308,8 +329,9 @@ def test_summary_in_scope_is_case_count(tmp_path: Path) -> None:
     assert "- Total findings (true positive): 2" in md
     assert "- Findings in scope for remediation: 3" in md
     assert "- Remediated: 1" in md
-    # success rate = remediated / in-scope = 1 / 3 = 33%.
-    assert "- Success Rate(remediated/true positive): 33%" in md
+    # The label says "/true positive", so the rate must divide by true
+    # positives (2), not in-scope (3): 1 / 2 = 50%, not 1 / 3 = 33%.
+    assert "- Success Rate(remediated/true positive): 50%" in md
 
 
 def test_summary_idempotent(tmp_path: Path) -> None:
@@ -472,9 +494,13 @@ def test_md_overlapping_titles_match_correct_section(tmp_path: Path) -> None:
     assert "fix for short title" not in seg2
 
 
-def test_md_duplicate_exact_titles_are_not_misattributed(tmp_path: Path) -> None:
-    """When two findings share the SAME exact title, the augmenter must refuse to
-    guess and render them skipped rather than attaching the wrong DTO."""
+def test_md_duplicate_titles_at_different_locations_each_get_own_block(
+        tmp_path: Path) -> None:
+    """Two findings can share the SAME exact title (same root cause, different
+    file/line) without being ambiguous: the SARIF side already disambiguates them
+    by location, and the Markdown augmenter must reuse that match (by report
+    ordinal) rather than falling back to its own title-only comparison, which
+    cannot tell the two apart and used to render both as skipped."""
     t = "Hardcoded credential"
     repo = _scan_repo_two_findings(tmp_path, t, t)
     _write_case(repo, slug="01_a", title=t, file="app/a.py", line_start=10,
@@ -483,8 +509,61 @@ def test_md_duplicate_exact_titles_are_not_misattributed(tmp_path: Path) -> None
                summary="unique-summary-B")
     augment_reports(repo)
     md = (repo / "security-remediation" / "demo_report.md").read_text()
-    # Ambiguous → neither finding is mis-attributed a specific summary; both fall
-    # back to the "not processed" skipped section.
+    seg1 = _remediation_section_for(md, t)
+    # two segments share the same heading text, so bound the second from where the first ends
+    seg2 = md[md.index(seg1) + len(seg1):]
+    assert "unique-summary-A" in seg1 and "unique-summary-B" not in seg1
+    assert "unique-summary-B" in seg2 and "unique-summary-A" not in seg2
+    assert "finding not processed for remediation" not in md
+
+
+def test_md_ordinal_collision_falls_back_instead_of_misattributing(
+        tmp_path: Path) -> None:
+    """Two DIFFERENT cases resolving (via the no-fingerprint loc/title fallback)
+    to the SAME SARIF row is not a safe ordinal match for either — the ordinal
+    map must drop that row rather than hand one case's heading the other case's
+    summary (last-write-wins would do exactly that)."""
+    t = "Hardcoded credential"
+    repo = _scan_repo_two_findings(tmp_path, t, t)
+    # Collapse the second SARIF result onto the first result's exact location, so
+    # BOTH cases resolve (by location fallback, no fingerprint) to results[0];
+    # results[1] then matches neither case.
+    sarif_path = repo / "security-scan" / "demo_report.sarif"
+    doc = json.loads(sarif_path.read_text())
+    doc["runs"][0]["results"][1]["locations"] = doc["runs"][0]["results"][0]["locations"]
+    sarif_path.write_text(json.dumps(doc, indent=2))
+    _write_case(repo, slug="01_a", title=t, file="app/a.py", line_start=10,
+               summary="unique-summary-A")
+    _write_case(repo, slug="02_b", title=t, file="app/b.py", line_start=20,
+               summary="unique-summary-B")
+    augment_reports(repo)
+    md = (repo / "security-remediation" / "demo_report.md").read_text()
+    # The collision drops the shared ordinal; both headings fall back to the
+    # (also ambiguous, since the titles collide too) title match and skip —
+    # neither one is handed the OTHER case's summary.
+    assert "unique-summary-A" not in md
+    assert "unique-summary-B" not in md
+
+
+def test_md_duplicate_titles_fail_closed_without_sarif_signal(
+        tmp_path: Path) -> None:
+    """When the SARIF side has nothing to offer (e.g. no results at all) the
+    Markdown augmenter has no ordinal match to fall back on, and its own
+    title-only comparison still correctly refuses to guess between two cases
+    that share an exact title — the original CWE-345 fail-closed path is
+    unchanged for the case it was actually meant for."""
+    t = "Hardcoded credential"
+    repo = _scan_repo_two_findings(tmp_path, t, t)
+    sarif_path = repo / "security-scan" / "demo_report.sarif"
+    doc = json.loads(sarif_path.read_text())
+    doc["runs"][0]["results"] = []
+    sarif_path.write_text(json.dumps(doc, indent=2))
+    _write_case(repo, slug="01_a", title=t, file="app/a.py", line_start=10,
+               summary="unique-summary-A")
+    _write_case(repo, slug="02_b", title=t, file="app/b.py", line_start=20,
+               summary="unique-summary-B")
+    augment_reports(repo)
+    md = (repo / "security-remediation" / "demo_report.md").read_text()
     assert "unique-summary-A" not in md
     assert "unique-summary-B" not in md
     assert md.count("finding not processed for remediation") == 2
@@ -552,3 +631,165 @@ def test_glob_fallback_single_report_still_works(tmp_path: Path) -> None:
     assert (repo / "security-remediation" / "demo_report.sarif").exists()
 
 
+
+
+# ── fingerprint-first matching (Phase 2 of the reporting simplification) ─────
+
+def _fingerprinted_sarif() -> dict:
+    """Two results at the SAME (file, line) — the multi-CWE pileup — each
+    with its inline vvaFindingId/v1 fingerprint."""
+    def _res(cwe: str, case_id: str, title: str) -> dict:
+        return {
+            "ruleId": cwe, "level": "error",
+            "message": {"text": f"{title}  [CVSS 9.8]"},
+            "locations": [{"physicalLocation": {
+                "artifactLocation": {"uri": "app/svc.py"},
+                "region": {"startLine": 134}}}],
+            "partialFingerprints": {"vvaFindingId/v1": case_id},
+        }
+    return {"version": "2.1.0", "runs": [{
+        "tool": {"driver": {"name": "Agentic SAST"}},
+        "results": [_res("CWE-862", "vvaf1_" + "a" * 32, "Missing authz"),
+                    _res("CWE-352", "vvaf1_" + "b" * 32, "CSRF on mutations")]}]}
+
+
+def _write_minted_case(repo: Path, *, case_id: str, slug: str, title: str):
+    d = repo / "security-remediation" / slug
+    d.mkdir(parents=True, exist_ok=True)
+    case = FindingCase(
+        case_id=case_id,
+        finding=Finding(title=title, file="app/svc.py", line_start=134,
+                        vuln_class="injection", case_id=case_id),
+    ).with_attempt(Remediation(
+        kind=RemediationKind.EDITS_APPLIED, summary="fixed",
+        files_touched=("app/svc.py",),
+        produced_by=Provenance(engine="test")))
+    case.write(d / "finding_case.json")
+
+
+def test_fingerprint_disambiguates_same_line_multi_cwe(tmp_path: Path) -> None:
+    """The loc tuple piles same-line cases onto result #1 (the other result
+    reads falsely 'skipped'); the fingerprint routes each block home."""
+    repo = tmp_path
+    scan = repo / "security-scan"
+    scan.mkdir(parents=True)
+    (scan / "demo_report.sarif").write_text(json.dumps(_fingerprinted_sarif(), indent=2))
+    (scan / "demo_report.md").write_text(_MD)
+    _write_minted_case(repo, case_id="vvaf1_" + "b" * 32,
+                       slug="01_csrf", title="CSRF on mutations")
+    _write_minted_case(repo, case_id="vvaf1_" + "a" * 32,
+                       slug="02_authz", title="Missing authz")
+    augment_reports(repo)
+    sarif = repo / "security-remediation" / "demo_report.sarif"
+    results = json.loads(sarif.read_text())["runs"][0]["results"]
+    statuses = [_props(r)["remediation"]["remediationStatus"] for r in results]
+    assert "skipped" not in statuses          # both matched, neither falsely skipped
+
+
+def test_foreign_fingerprint_result_excluded_from_fallback(tmp_path: Path) -> None:
+    doc = _fingerprinted_sarif()
+    doc["runs"][0]["results"] = doc["runs"][0]["results"][:1]
+    repo = tmp_path
+    scan = repo / "security-scan"
+    scan.mkdir(parents=True)
+    (scan / "demo_report.sarif").write_text(json.dumps(doc, indent=2))
+    (scan / "demo_report.md").write_text(_MD)
+    # a case whose id appears in NO SARIF (e.g. stale artifacts): the lone
+    # result carries a different fingerprint, so it must not absorb the block
+    _write_minted_case(repo, case_id="vvaf1_" + "c" * 32,
+                       slug="01_stranger", title="Missing authz")
+    augment_reports(repo)
+    sarif = repo / "security-remediation" / "demo_report.sarif"
+    result = json.loads(sarif.read_text())["runs"][0]["results"][0]
+    assert _props(result)["remediation"]["remediationStatus"] == "skipped"
+
+
+# ── one row, N cases: the S9 duplicate-emit guard's alias list ───────────────
+
+
+def _write_minted_denied_case(repo: Path, *, case_id: str, slug: str, title: str):
+    """A policy-denied case carrying an explicit minted id, so it can be the twin."""
+    d = repo / "security-remediation" / slug
+    d.mkdir(parents=True, exist_ok=True)
+    FindingCase(
+        case_id=case_id,
+        finding=Finding(title=title, file="app/svc.py", line_start=134,
+                        vuln_class="injection", case_id=case_id),
+    ).with_attempt(Remediation(
+        kind=RemediationKind.NO_ACTION, summary="",
+        disposition=Disposition.POLICY_DENIED,
+        produced_by=Provenance(engine="test"))).write(d / "finding_case.json")
+
+
+# (the aliased-SARIF shape comes from the shared `aliased_sarif` conftest fixture)
+
+
+def test_alias_case_never_overwrites_the_survivors_block(
+        tmp_path: Path, aliased_sarif) -> None:
+    """Both cases match the one row; the row keeps the block its OWN fingerprint
+    promises and the alias's status is recorded beside it.
+
+    The defect: a blind ``match["remediation"] = …`` let the twin's block land
+    on the survivor's row, so the row whose fingerprint says case-A shipped
+    case-B's "deny" — a consumer read "policy-denied" for a fixed finding."""
+    survivor = "vvaf1_" + "a" * 32
+    twin = "vvaf1_" + "b" * 32
+    repo = tmp_path
+    scan = repo / "security-scan"
+    scan.mkdir(parents=True)
+    (scan / "demo_report.sarif").write_text(
+        json.dumps(aliased_sarif(survivor, twin), indent=2))
+    (scan / "demo_report.md").write_text(_MD)
+    _write_minted_case(repo, case_id=survivor, slug="01_authz",
+                       title="Missing authz")
+    # processed second, so the pre-fix overwrite always cost the survivor
+    _write_minted_denied_case(repo, case_id=twin, slug="02_denied",
+                              title="Missing authz")
+    augment_reports(repo)
+    result = json.loads(
+        (repo / "security-remediation" / "demo_report.sarif").read_text()
+    )["runs"][0]["results"][0]
+    assert _props(result)["remediation"]["remediationStatus"] == "remediated"
+    assert _props(result)["remediationAliases"][twin]["remediationStatus"] == "deny"
+
+
+# ── segmentation across ``## ``-level headings between finding sections ──────
+
+
+_MD_WITH_POSTURE = """# Agentic SAST — demo
+
+## Findings (1)
+
+### 1. [HIGH] Missing authz on mutations
+
+#### Description
+Unauthenticated mutation endpoints.
+
+## Posture Findings (1)
+
+_Build, deploy, and dependency-posture findings._
+
+### 2. [LOW] Unmaintained base image
+
+#### Description
+Old base image.
+"""
+
+
+def test_md_block_stays_above_an_interleaved_posture_heading(tmp_path: Path) -> None:
+    """`## Posture Findings` sits BETWEEN finding sections; segmenting on
+    `### ` alone attached finding #1's Remediation block below the posture
+    heading and its intro text."""
+    repo = _scan_repo(tmp_path)
+    (repo / "security-scan" / "demo_report.md").write_text(_MD_WITH_POSTURE)
+    _write_case(repo, summary="MAIN-BLOCK")
+    augment_reports(repo)
+    md = (repo / "security-remediation" / "demo_report.md").read_text()
+    # one real section + one skipped section for the unprocessed posture finding
+    assert md.count("### Remediation") == 2
+    # finding #1's block sits ABOVE the posture heading, not under it
+    assert md.index("MAIN-BLOCK") < md.index("## Posture Findings")
+    # the posture intro text is preserved verbatim below the heading
+    assert "_Build, deploy, and dependency-posture findings._" in md
+    # the report-level summary still lands at the very end
+    assert md.rindex("## Remediation Summary") > md.rindex("### 2. [LOW]")

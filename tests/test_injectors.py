@@ -105,7 +105,7 @@ def test_load_cves_dict_without_cves_key_degrades(tmp_path, capsys):
 
     assert out == []
     err = capsys.readouterr().err
-    assert "could not load CVE feed" in err
+    assert "could not load the CVE feed" in err
 
 
 def test_load_cves_invalid_json_degrades(tmp_path, capsys):
@@ -115,7 +115,7 @@ def test_load_cves_invalid_json_degrades(tmp_path, capsys):
     out = cve_feed.load_cves(feed)
 
     assert out == []
-    assert "could not load CVE feed" in capsys.readouterr().err
+    assert "could not load the CVE feed" in capsys.readouterr().err
 
 
 def test_load_cves_item_failing_validation_skipped(tmp_path, capsys):
@@ -128,7 +128,7 @@ def test_load_cves_item_failing_validation_skipped(tmp_path, capsys):
     out = cve_feed.load_cves(feed)
 
     assert out == []
-    assert "skipped 1 malformed CVE record" in capsys.readouterr().err
+    assert "skipped=1" in capsys.readouterr().err
 
 
 def test_load_cves_partial_accept_keeps_valid_drops_bad(tmp_path, capsys):
@@ -144,7 +144,7 @@ def test_load_cves_partial_accept_keeps_valid_drops_bad(tmp_path, capsys):
     out = cve_feed.load_cves(feed)
 
     assert [c.id for c in out] == ["CVE-2024-1111", "CVE-2024-2222"]
-    assert "skipped 1 malformed CVE record" in capsys.readouterr().err
+    assert "skipped=1" in capsys.readouterr().err
 
 
 def test_load_cves_non_list_payload_degrades(tmp_path, capsys):
@@ -156,7 +156,7 @@ def test_load_cves_non_list_payload_degrades(tmp_path, capsys):
     out = cve_feed.load_cves(feed)
 
     assert out == []
-    assert "could not load CVE feed" in capsys.readouterr().err
+    assert "could not load the CVE feed" in capsys.readouterr().err
 
 
 def test_load_cves_skipped_item_writes_errlog(tmp_path):
@@ -297,7 +297,7 @@ def test_load_controls_mapping_without_controls_key_degrades(tmp_path, capsys):
     out = design_controls.load_controls(cfg)
 
     assert out == []
-    assert "could not load controls file" in capsys.readouterr().err
+    assert "could not load the controls file" in capsys.readouterr().err
 
 
 def test_load_controls_invalid_yaml_degrades(tmp_path, capsys):
@@ -307,7 +307,7 @@ def test_load_controls_invalid_yaml_degrades(tmp_path, capsys):
     out = design_controls.load_controls(cfg)
 
     assert out == []
-    assert "could not load controls file" in capsys.readouterr().err
+    assert "could not load the controls file" in capsys.readouterr().err
 
 
 def test_load_controls_item_failing_validation_degrades(tmp_path, capsys):
@@ -318,7 +318,7 @@ def test_load_controls_item_failing_validation_degrades(tmp_path, capsys):
     out = design_controls.load_controls(cfg)
 
     assert out == []
-    assert "could not load controls file" in capsys.readouterr().err
+    assert "could not load the controls file" in capsys.readouterr().err
 
 
 def test_load_controls_degrade_writes_errlog(tmp_path):

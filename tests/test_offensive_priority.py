@@ -12,14 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for OffensivePriority tagging (report.enrich.offensive_priority_for).
+"""Unit tests for OffensivePriority tagging (report.appcontext.offensive_priority_for).
 
 Focus: the priority tier must not contradict the finding's own CVSS Privileges
 Required. A stray "unauthenticated"/"public" keyword in prose must NOT promote a
 finding whose vector explicitly says PR:L/PR:H into the top unauthenticated tier.
 Pure function, no network.
 """
-from vvaharness.report.enrich import AppInfo, offensive_priority_for
+from vvaharness.report.appcontext import AppInfo, offensive_priority_for
 
 _EXTERNAL = AppInfo(externally_facing=True)
 _PRL_VEC = "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H"

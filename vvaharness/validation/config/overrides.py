@@ -28,7 +28,7 @@ class ValidateOverrides(TypedDict, total=False):
 
     ``total=False`` because a profile sets only what it declares; every absent key falls back
     directly to the shipped default — the ``VVAHARNESS_*`` environment is never consulted for
-    these (``_EnvScalars`` reads only its four credential/host-local scalars).
+    these (``_EnvScalars`` reads only its three credential/host-local scalars).
     """
 
     model: str

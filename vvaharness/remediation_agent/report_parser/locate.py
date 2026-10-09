@@ -12,19 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""remediation_agent.report_parser.locate — artefact folder names and scan-report discovery.
-
-Owns the single source of truth for the scan/remediation folder names (kept in
-lock-step with ``orchestrator.scan``) and the helpers that find the scan dir and
-its newest report under a target repo."""
+"""Artefact folder names (lock-step with ``orchestrator.scan``) and scan-report discovery."""
 from __future__ import annotations
 
 from pathlib import Path
 
-# ``out_dir = repo / "security-scan"`` in orchestrator.scan.scan_repo — keep the
-# single source of truth for the folder name here so the two stay in lock-step.
+# Must stay in lock-step with ``out_dir = repo / "security-scan"`` in orchestrator.scan.scan_repo.
 SCAN_DIR_NAME = "security-scan"
-# Sibling of the scan output: remediation artefacts land here, one folder/finding.
 REMEDIATION_DIR_NAME = "security-remediation"
 REPORT_GLOB = "*_report.md"
 
@@ -36,10 +30,7 @@ def find_scan_dir(repo: Path) -> Path | None:
 
 
 def latest_report(scan_dir: Path) -> Path | None:
-    """Return the newest ``*_report.md`` in *scan_dir*, or None if there are
-    none. Report names embed a sortable UTC timestamp
-    (``<module>_<YYYYMMDDTHHMMSSZ>_report.md``) so a lexical max picks the most
-    recent; mtime is the tie-breaker for safety."""
+    """Return the newest ``*_report.md`` in *scan_dir*, or None if there are none."""
     reports = sorted(
         Path(scan_dir).glob(REPORT_GLOB),
         key=lambda p: (p.name, p.stat().st_mtime),

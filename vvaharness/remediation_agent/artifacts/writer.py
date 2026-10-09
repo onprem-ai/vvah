@@ -109,7 +109,6 @@ def write_case(out_dir: Path, verdict: RemediationVerdict,
     # Redact string leaves BEFORE serialising, so a secret match can't corrupt JSON quotes/escapes in an already-serialised string.
     (evidence_dir / TRIAGE_JSON).write_text(
         json.dumps(redact_tree(payload), indent=2), encoding="utf-8")
-    # summary.md is prose, so the rendered string is masked directly.
     (evidence_dir / SUMMARY_MD).write_text(
         redact(render_summary(verdict, meta=meta)), encoding="utf-8")
     if remediation.diff:
@@ -271,9 +270,7 @@ def _redact_diff(diff: str) -> str:
                 old_pending = new_pending = None
                 redacted.append(physical_line)
             else:
-                # Unknown in-hunk input is content, not proof that the hunk ended.
-                # Keep the parser in its safe state so later payload lines cannot
-                # fall back to raw passthrough.
+                # Unknown in-hunk input is content: stay in safe state, no raw passthrough
                 redacted.append(
                     _redact_unstructured_diff_text(
                         line, continuation=old_private_key or new_private_key

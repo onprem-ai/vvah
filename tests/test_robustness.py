@@ -37,23 +37,21 @@ def _write(tmp_path, text):
 def test_partial_config_fills_step_defaults(tmp_path):
     cfg = config_mod.load(_write(tmp_path, "models:\n  deepdive: {id: x, via: cli}\n"))
     # Keys the deep-dive stage reads directly must resolve, not raise.
-    assert cfg.step4.vote_threshold == 1
     assert cfg.step4.line_bucket == 10
     assert cfg.step4.max_findings_per_run == 10
     assert cfg.step6_verify.min_confidence == 7
-    assert cfg.step3.taint_max_hops == 10
 
 
 def test_user_values_win_over_defaults(tmp_path):
-    cfg = config_mod.load(_write(tmp_path, "step4:\n  parallel: 9\n  vote_threshold: 2\n"))
+    cfg = config_mod.load(_write(tmp_path, "step4:\n  parallel: 9\n  max_turns: 22\n"))
     assert cfg.step4.parallel == 9          # explicit user value
-    assert cfg.step4.vote_threshold == 2    # explicit user value (differs from default)
+    assert cfg.step4.max_turns == 22        # explicit user value (differs from default)
     assert cfg.step4.line_bucket == 10      # gap filled from defaults
 
 
 def test_empty_config_still_has_all_steps(tmp_path):
     cfg = config_mod.load(_write(tmp_path, "# just a comment\n"))
-    assert cfg.step4.runs == 1
+    assert cfg.step4.parallel == 12
     assert cfg.step1.max_file_kb == 1024
 
 
@@ -75,23 +73,51 @@ def test_mask_unset():
 @pytest.fixture
 def fake_caps(monkeypatch):
     def _set(effort, modes):
-        monkeypatch.setattr(cc, "_caps_cache",
+        monkeypatch.setattr(cc.discovery, "_caps_cache",
                             {"effort": effort, "permission_modes": set(modes),
                              "probed": True})
     return _set
 
 
-def test_permission_mode_prefers_acceptedits_over_bypass(fake_caps):
+def test_permission_mode_falls_back_most_restrictive_first(fake_caps):
+    """'auto' is gone in CLI 2.0.x → must fall back, and DOWNWARD in permissiveness.
+
+    This ladder is consulted exactly when the requested mode is not among the ones the
+    installed binary advertises — i.e. when we are least sure what we are getting — so
+    escalating there is backwards. `default` never auto-approves anything;
+    `acceptEdits` auto-approves file edits, so it comes after.
+    """
     fake_caps(False, {"acceptEdits", "bypassPermissions", "default", "plan"})
-    # 'auto' is gone in CLI 2.0.x → must fall back; acceptEdits is the safe
-    # default (Bash NOT auto-approved) and is preferred over bypassPermissions.
+    assert cc._safe_permission_mode("auto") == "default"
+
+
+def test_permission_mode_prefers_dont_ask_when_offered(fake_caps):
+    """The most restrictive advertised mode wins the fallback."""
+    fake_caps(False, {"dontAsk", "acceptEdits", "default", "bypassPermissions"})
+    assert cc._safe_permission_mode("auto") == "dontAsk"
+
+
+def test_permission_mode_falls_back_to_acceptedits_as_a_last_resort(fake_caps):
+    fake_caps(False, {"acceptEdits", "bypassPermissions", "plan"})
     assert cc._safe_permission_mode("auto") == "acceptEdits"
 
 
-def test_permission_mode_falls_back_when_acceptedits_absent(fake_caps):
-    fake_caps(False, {"bypassPermissions", "default", "plan"})
-    # acceptEdits not advertised → next preference is `default`.
-    assert cc._safe_permission_mode("auto") == "default"
+def test_permission_mode_never_falls_back_to_bypass(fake_caps, capsys):
+    """A scanned repository must never get an unrestricted session on the scan host.
+
+    bypassPermissions was the last entry of this ladder, so a build advertising none of
+    the working modes silently unlocked the session. It is not on the ladder at all now,
+    and an unfamiliar mode is taken in preference to it.
+    """
+    fake_caps(False, {"bypassPermissions", "plan"})
+    assert cc._safe_permission_mode("auto") == "plan"
+    assert "WARN" in capsys.readouterr().err
+
+
+def test_permission_mode_refuses_a_bypass_only_build(fake_caps):
+    fake_caps(False, {"bypassPermissions"})
+    with pytest.raises(RuntimeError, match="refusing to run"):
+        cc._safe_permission_mode("auto")
 
 
 def test_permission_mode_honoured_when_supported(fake_caps):
@@ -106,9 +132,9 @@ def test_permission_mode_unknown_probe_trusts_request(fake_caps):
 
 def test_effort_capability_flag(fake_caps):
     fake_caps(False, {"default"})
-    assert cc._cli_capabilities()["effort"] is False
+    assert cc.discovery._cli_capabilities()["effort"] is False
     fake_caps(True, {"default"})
-    assert cc._cli_capabilities()["effort"] is True
+    assert cc.discovery._cli_capabilities()["effort"] is True
 
 
 def test_bare_command_prints_help_no_manifest(monkeypatch, tmp_path, capsys):
@@ -130,9 +156,7 @@ def test_help_flags_route_to_top_level_help(flag, monkeypatch, tmp_path, capsys)
 
 def test_scan_help_includes_subcommand_no_manifest(monkeypatch, tmp_path, capsys):
     monkeypatch.chdir(tmp_path)
-    with pytest.raises(SystemExit) as exc:
-        cli.main(["scan", "--help"])
-    assert exc.value.code == 0
+    assert cli.main(["scan", "--help"]) == 0
     out = capsys.readouterr().out
     assert out.startswith("usage: vvaharness scan ")
     normalized = " ".join(out.split())
@@ -195,17 +219,12 @@ def test_stage_failure_also_emits_blank_separator(capsys):
     assert lines[failed + 1] == ""
 
 
-def test_scan_without_repo_propagates_systemexit_no_manifest(monkeypatch, tmp_path):
-    """`vvaharness scan` with no --repo must surface argparse's SystemExit(2)
-    and write NO manifest. Regression: a `return` inside manifest.capture's
-    finally previously swallowed the SystemExit, causing an UnboundLocalError
-    and a junk run_manifest.json."""
-    import pytest as _pytest
+def test_scan_without_repo_returns_2_no_manifest(monkeypatch, tmp_path):
+    """`vvaharness scan` with no --repo exits 2 from argument parsing, before
+    manifest capture, so no manifest is written."""
     monkeypatch.chdir(tmp_path)
-    with _pytest.raises(SystemExit) as ei:
-        cli.main(["scan"])               # missing required --repo/--repo-file
-    assert ei.value.code == 2
-    assert not (tmp_path / "run_manifest.json").exists()
+    assert cli.main(["scan"]) == 2       # missing required --repo/--repo-file
+    assert not list(tmp_path.glob("run_manifest*.json"))
 
 
 def test_main_passes_argv_explicitly_without_mutating_sys_argv(monkeypatch,

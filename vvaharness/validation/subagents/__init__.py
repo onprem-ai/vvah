@@ -14,9 +14,6 @@
 
 """Bundled subagent definitions loaded at import time from .md authoring files."""
 
-from vvaharness.validation.subagents._loader import (
-    FIX_PATH_AGENTS,
-    load_agents,
-)
+from vvaharness.validation.subagents._loader import load_agents
 
-__all__ = ["FIX_PATH_AGENTS", "load_agents"]
+__all__ = ["load_agents"]

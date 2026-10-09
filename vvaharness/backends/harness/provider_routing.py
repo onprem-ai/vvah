@@ -12,14 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Which vendor a (model, provider) pair resolves to.
+"""Which vendor a (model, provider) pair resolves to."""
 
-Not stdlib-only — importing it executes the harness package ``__init__`` and pulls
-``harness.models`` and ``util.tokens`` — but its transitive import closure contains no
-langchain, deepagents, anthropic or openai module. That is the guarantee preflight,
-``manifest._models()`` and the detection llm adapter rely on; ``deepagents.options``
-would drag in langchain.
-"""
+# NEVER import deepagents.options/langchain/anthropic/openai here: preflight + manifest._models rely
 
 from __future__ import annotations
 
@@ -40,11 +35,8 @@ TRANSPORT_CHAT_COMPLETIONS: Final = "chat_completions"
 
 
 def routes_to_anthropic(model_id: str, provider: str | None) -> bool:
-    """True for the Anthropic route, else OpenAI-compatible.
-
-    An explicit *provider* decides, otherwise the model name does; anything not
-    ``Provider.ANTHROPIC`` is OpenAI-compatible, including an unrecognised value.
-    """
+    """True for the Anthropic route, else OpenAI-compatible."""
+    # Anything not Provider.ANTHROPIC is OpenAI-compatible, including an unrecognised value.
     if provider:
         return provider == Provider.ANTHROPIC
     return "claude" in model_id.lower()
@@ -61,7 +53,8 @@ def credential_env_overrides(
     api_key = getattr(block, "api_key", None)
     base_url = getattr(block, "base_url", None)
     if api_key:
-        overrides[f"{prefix}_API_KEY"] = api_key
+        # Must strip: a file-read key's trailing newline is an illegal HTTP header value
+        overrides[f"{prefix}_API_KEY"] = api_key.strip()
     if base_url:
-        overrides[f"{prefix}_BASE_URL"] = base_url
+        overrides[f"{prefix}_BASE_URL"] = base_url.strip()
     return overrides

@@ -12,26 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Middleware that refuses execution of any tool call outside a permitted set.
+"""Middleware that refuses execution of any tool call outside a permitted set."""
 
-The executor-seam counterpart of :mod:`exclude_tools`. ``ExcludeTools`` acts at
-``wrap_model_call`` and only UN-ADVERTISES tools: the LangGraph tool node keeps
-every tool object deepagents registered (natives from ``FilesystemMiddleware``,
-``task`` from ``SubAgentMiddleware``), so a forged/hallucinated tool_call the
-model was never offered still executes. ``PermitTools`` acts at
-``wrap_tool_call`` and FAILS CLOSED: a call whose name is not in the permitted
-set is answered with a synthetic ``status="error"`` ToolMessage and is never
-handed to the tool node. Only the tool NAME is logged — never arguments or
-file content.
-"""
+# ExcludeTools only un-advertises (a forged call still runs); this FAILS CLOSED and logs names only
 
 from __future__ import annotations
 
-import sys
 from typing import TYPE_CHECKING, Any
 
 from langchain.agents.middleware.types import AgentMiddleware
 from langchain_core.messages import ToolMessage
+
+from vvaharness.util import logs
+from vvaharness.util.events import Event
+
+log = logs.get_logger(__name__)
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -54,12 +49,7 @@ class PermitTools(AgentMiddleware):
         name = tool_call.get("name") or ""
         if name in self._permitted:
             return None
-        print(
-            f"WARN [deepagents]: refused tool call {name!r} — not in this "
-            f"session's permitted tool set; returned an error ToolMessage "
-            f"instead of executing",
-            file=sys.stderr,
-        )
+        log.warning(Event.TOOL_CALL_REFUSED, tool=name)
         return ToolMessage(
             content=(
                 f"Error: tool {name!r} is not permitted in this session "

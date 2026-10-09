@@ -12,12 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The deny-by-default permission gate for a harness session.
+"""The deny-by-default permission gate for a harness session."""
 
-Separate from ``models`` because a policy is behaviour, not a data contract: it decides.
-The tool names it decides over come from the single vocabulary in ``models`` rather than
-literals restated here, so a tool added to that table is gated everywhere at once.
-"""
+# Tool names come from the one vocabulary in ``models``, never restated, so new tools gate at once
 
 from __future__ import annotations
 
@@ -39,13 +36,8 @@ if TYPE_CHECKING:
 
 @dataclass
 class PermissionsPolicy:
-    """Declarative deny-by-default permission gate for a validation session.
-
-    Everything not explicitly permitted is denied: Edit/NotebookEdit always; Write only to
-    the permitted output files under the target dir; Bash always denied (no shell execution);
-    the read/orchestration tools in ``READ_ONLY_TOOLS`` (and ``mcp__*``); every other tool
-    denied.
-    """
+    """Declarative deny-by-default permission gate for a validation session."""
+    # TRAP: SDK skips can_use_tool for bare-listed tools -- "Write" there voids evaluate_write
 
     target_dir: Path
     # Deny-all writes by default; a consumer opts specific output filenames in.

@@ -16,7 +16,6 @@
 from __future__ import annotations
 
 import re
-from pathlib import Path
 
 from vvaharness.remediation_agent.report_parser.fields import to_scan_finding
 from vvaharness.remediation_agent.report_parser.finding import Finding
@@ -25,8 +24,7 @@ from vvaharness.remediation_agent.target import RemediationTarget
 # Invisible marker appended to a finding header once remediated, so "done" survives across runs in the report itself.
 DONE_MARKER = "<!-- remediation-agent:done -->"
 
-# Finding header, e.g. ``### 1. [CRITICAL] Stored JQL injection via …``.
-# The trailing group optionally captures the done marker so parsing strips it from the title and records ``done``.
+# Finding header ``### 1. [CRITICAL] title``; the trailing group captures the done marker
 _HEADER_RE = re.compile(
     r"^###\s+(\d+)\.\s*\[(CRITICAL|HIGH|MEDIUM|LOW|INFO)\]\s*(.+?)\s*"
     r"(<!--\s*remediation-agent:done\s*-->)?\s*$",
@@ -77,22 +75,3 @@ def _parse_blocks(md_text: str) -> list[Finding]:
     _flush()
     return findings
 
-
-def mark_done(report_path: Path, target: RemediationTarget) -> bool:
-    """Append :data:`DONE_MARKER` to *target*'s header line in *report_path*, in place; idempotent, matched by index + severity."""
-    report_path = Path(report_path)
-    text = report_path.read_text(encoding="utf-8")
-    out: list[str] = []
-    changed = False
-    for line in text.splitlines():
-        m = _HEADER_RE.match(line)
-        if (m and int(m.group(1)) == target.index
-                and m.group(2).upper() == target.severity
-                and not m.group(4)):
-            line = f"{line.rstrip()}  {DONE_MARKER}"
-            changed = True
-        out.append(line)
-    if changed:
-        trailing = "\n" if text.endswith("\n") else ""
-        report_path.write_text("\n".join(out) + trailing, encoding="utf-8")
-    return changed

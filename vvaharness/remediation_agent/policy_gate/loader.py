@@ -12,23 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""remediation_agent.policy_gate.loader — parse the shipped remediation_policy.yaml.
-
-Reads + normalises the policy document into the structured fields the gate
-holds (deny/allow CWE maps, deny/forbid path globs, kill-switch, default
-action). Fail-closed: any load/parse error returns ``None`` so the gate denies
-everything."""
+"""Parse + normalise the shipped ``remediation_policy.yaml``; fail-closed, returning ``None`` on error."""
 from __future__ import annotations
 
-import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import yaml
 
 from vvaharness.remediation_agent.policy_gate.action import Action
+from vvaharness.util import logs
 
-log = logging.getLogger(__name__)
+log = logs.get_logger(__name__)
 
 
 def _norm_cwe(raw) -> str | None:
@@ -36,8 +31,7 @@ def _norm_cwe(raw) -> str | None:
     if raw is None:
         return None
     s = str(raw).strip().upper()
-    if s.startswith("CWE-"):
-        s = s[4:]
+    s = s.removeprefix("CWE-")
     return f"CWE-{s}" if s.isdigit() else None
 
 
@@ -54,8 +48,7 @@ class PolicyData:
 
 
 def parse_policy(path: Path) -> PolicyData | None:
-    """Parse ``remediation_policy.yaml`` into a :class:`PolicyData`, or ``None``
-    on any load/parse error (the caller fails closed and denies everything)."""
+    """Parse ``remediation_policy.yaml`` into a :class:`PolicyData`, or ``None`` on any load/parse error."""
     try:
         doc = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     except Exception as exc:                       # noqa: BLE001
@@ -63,8 +56,7 @@ def parse_policy(path: Path) -> PolicyData | None:
         return None
 
     data = PolicyData()
-    # default_action is binary: ``allow`` → patch everything not denied;
-    # ``deny`` (the safe default) → patch only what the allow-list lists.
+    # default_action: allow → patch all but denied; deny (the safe default) → allow-list only
     default = str(doc.get("default_action", "deny")).lower()
     data.default = Action.PATCH if default == "allow" else Action.GUIDANCE_ONLY
 

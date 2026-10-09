@@ -39,6 +39,9 @@ from vvaharness.backends.harness.models import (
     HarnessToolUse,
     OneShotResult,
 )
+
+# Cross-route stop-reason literals live with the other backends so all four routes agree
+from vvaharness.backends.llm.models import ai_message_refused, finish_truncated, reply_finish
 from vvaharness.util.tokens import TOKENS
 
 
@@ -67,30 +70,54 @@ def _last_ai_text(messages: Sequence[BaseMessage]) -> str | None:
     return None
 
 
+def _last_ai_message(messages: Sequence[BaseMessage]) -> AIMessage | None:
+    """The final assistant turn, or None when the state carries none."""
+    for message in reversed(messages):
+        if isinstance(message, AIMessage):
+            return message
+    return None
+
+
+def reply_truncated(messages: Sequence[BaseMessage]) -> bool:
+    """Whether the final assistant turn was clipped by its output-token budget."""
+    message = _last_ai_message(messages)
+    return message is not None and finish_truncated(reply_finish(message.response_metadata or {}))
+
+
+def reply_refusal(messages: Sequence[BaseMessage]) -> tuple[bool, str | None]:
+    """``(refused, category)`` over every assistant turn, the first refused one winning."""
+    # A refusal can cut a tool_use whose tool still runs, so the refused turn need not be last.
+    # Subagent refusals are invisible here; the parent's own next turn decides.
+    for message in messages:
+        if isinstance(message, AIMessage):
+            refused, category = ai_message_refused(message)
+            if refused:
+                return True, category
+    return False, None
+
+
 def translate_final_state(state: DeepAgentsGraphState, *, oneshot: bool = False) -> OneShotResult:
     """Convert a terminal LangGraph state into a OneShotResult."""
     messages = state.get("messages", [])
-    # state["usage"] is never populated on this route; recover per-call usage
-    # from the messages so one-shot invocations count toward stage telemetry.
+    # state["usage"] is never populated here, so recover from messages or one-shots lose telemetry
     usage = aggregate_usage_metadata(messages)
     if usage is not None:
-        TOKENS.add(usage)
+        TOKENS.add(usage, turns=usage.get("turns"))
+    truncated = reply_truncated(messages)
     structured = state.get("structured_response")
-    if structured is not None:
-        dump_as_json = getattr(structured, "model_dump_json", None)
-        dump_as_dict = getattr(structured, "model_dump", None)
-        if callable(dump_as_json):
-            result_text = dump_as_json()
-        elif callable(dump_as_dict):
-            result_text = dump_as_dict()
-        else:
-            result_text = str(structured)
+    if isinstance(structured, BaseModel):
+        # A valid structured answer wins over an earlier refused turn
         return OneShotResult(
-            result_text=None,
-            structured=result_text,
+            result_text=structured.model_dump_json(),
+            structured=structured,
             usage=usage,
+            truncated=truncated,
         )
-    return OneShotResult(result_text=_last_ai_text(messages), usage=usage)
+    refused, category = reply_refusal(messages)
+    return OneShotResult(
+        result_text=_last_ai_text(messages), usage=usage, truncated=truncated,
+        refused=refused, refusal_category=category,
+    )
 
 
 def _messages_from_event(payload: Mapping[str, DeepAgentsGraphState]) -> list[BaseMessage]:
@@ -110,10 +137,7 @@ async def translate_stream_events(
     seen_tool_call_ids: set[str],
     ns_to_agent: dict[tuple[str, ...], str] | None = None,
 ) -> AsyncIterator[HarnessMessage]:
-    """Yield HarnessMessage variants for one LangGraph stream event.
-
-    Messages are tagged by persona from AIMessage.name; tool results inherit it via ns_to_agent.
-    """
+    """Yield HarnessMessage variants for one LangGraph stream event."""
     if ns_to_agent is None:
         ns_to_agent = {}
     namespace, payload = event if isinstance(event, tuple) else ((), event)
@@ -155,26 +179,24 @@ def make_terminal_result(
     session_id: str | None = None,
     stream_usage: SessionUsage | None = None,
 ) -> HarnessResult:
-    """Synthesize a terminal HarnessResult from the final LangGraph state.
-
-    ``stream_usage`` is a UsageAccumulator snapshot collected while streaming;
-    it is preferred over final-state aggregation because it includes persona
-    subagent turns, which never reach the parent graph state.
-    """
+    """Synthesize a terminal HarnessResult from the final LangGraph state."""
+    # stream_usage wins over final-state aggregation: it alone includes persona subagent turns
     messages = state.get("messages", [])
     final_text = _last_ai_text(messages)
     structured = state.get("structured_response")
+    refused, category = False, None
     if isinstance(structured, BaseModel):
-        structured = structured.model_dump()
-    # Mirror the Claude backend token counter hook. state["usage"] is never
-    # populated on this route, so fall back to stream accumulation, then to
-    # aggregating the final state's messages.
+        final_text = structured.model_dump_json()
+    else:
+        structured = None
+        refused, category = reply_refusal(messages)
+    # state["usage"] is never populated on this route, hence the fallback ladder.
     raw_usage = state.get("usage")
     usage = raw_usage if isinstance(raw_usage, dict) else None
     if usage is None:
         usage = stream_usage if stream_usage is not None else aggregate_usage_metadata(messages)
     if usage is not None:
-        TOKENS.add(usage)
+        TOKENS.add(usage, turns=usage.get("turns"))
 
     return HarnessResult(
         subtype="success",
@@ -184,7 +206,16 @@ def make_terminal_result(
         usage=usage,
         total_cost_usd=None,
         state=state,
+        truncated=reply_truncated(messages),
+        refused=refused,
+        refusal_category=category,
     )
 
 
-__all__ = ["make_terminal_result", "translate_final_state", "translate_stream_events"]
+__all__ = [
+    "make_terminal_result",
+    "reply_refusal",
+    "reply_truncated",
+    "translate_final_state",
+    "translate_stream_events",
+]

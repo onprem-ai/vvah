@@ -60,6 +60,10 @@ class Severity(str, Enum):  # noqa: UP042  # StrEnum would change report render 
         return next((m for m in cls if m.value == folded), None)
 
 
+#: The one severity ranking (0 = most severe); three hand-written copies drifted apart once
+SEV_RANK: Final[dict[Severity, int]] = {s: i for i, s in enumerate(Severity)}
+
+
 #: Offensive-priority bands, kept beside the severity vocabulary they qualify.
 OFFENSIVE_LABELS: Final[dict[str, str]] = {
     "P1": "Externally Exploitable, No Auth",

@@ -12,12 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Read-only session middleware: redact file content, remove the write tools.
+"""Read-only session middleware: redact file content, remove the write tools."""
 
-DeepAgents' native ``read_file``/``grep`` have no redaction hook, so results are masked here
-before they re-enter model context; write tools are withheld too since the filesystem deny
-rules fail open on unmatched paths and cannot be relied on alone.
-"""
+# No redaction hook on read_file/grep, so mask text AND non-text content here; deny rules
+# FAIL OPEN, so also withhold writes
 
 from __future__ import annotations
 
@@ -29,6 +27,7 @@ from langchain_core.messages import ToolMessage
 from vvaharness.backends.harness.deepagents.exclude_tools import ExcludeTools
 from vvaharness.backends.harness.deepagents.models import DELETE_TOOL_NAME
 from vvaharness.backends.harness.models import NATIVE_CONTENT_TOOLS, NATIVE_WRITE_TOOLS
+from vvaharness.backends.llm.tools import sanitize_packed_text
 from vvaharness.report.redact import redact_counts
 
 if TYPE_CHECKING:
@@ -38,10 +37,28 @@ if TYPE_CHECKING:
     from langgraph.types import Command
 
 
+def _redact_block(block: Any, rel: str) -> Any:
+    """A str or {"type": "text"} block, masked; any other block becomes the binary marker."""
+    is_text_dict = isinstance(block, dict) and block.get("type") == "text"
+    if isinstance(block, str) or is_text_dict:
+        text = block if isinstance(block, str) else block.get("text", "")
+        masked = redact_counts(sanitize_packed_text(text, rel))[0]
+        return masked if isinstance(block, str) else {**block, "text": masked}
+    if not isinstance(block, dict):
+        return block
+    return {"type": "text", "text": f"[binary content elided: {rel or 'file'} is not text]"}
+
+
 def _redact_message(message: ToolMessage | Command[Any]) -> ToolMessage | Command[Any]:
-    """Mask credential material in a ToolMessage's string content, in place."""
-    if isinstance(message, ToolMessage) and isinstance(message.content, str) and message.content:
-        message.content = redact_counts(message.content)[0]
+    """Mask credential material in a ToolMessage's content, in place; elide any non-text block."""
+    if not isinstance(message, ToolMessage):
+        return message
+    rel = message.additional_kwargs.get("read_file_path", "")
+    content = message.content
+    if isinstance(content, str) and content:
+        message.content = redact_counts(sanitize_packed_text(content, rel))[0]
+    elif isinstance(content, list):
+        message.content = [_redact_block(block, rel) for block in content]
     return message
 
 
@@ -77,19 +94,8 @@ class RedactToolResults(AgentMiddleware):
 def read_only_middleware(
     extra_excluded: frozenset[str] = frozenset(),
 ) -> list[AgentMiddleware]:
-    """Middleware every read-only agent needs, parent and subagents alike.
-
-    DeepAgents applies ``create_deep_agent(middleware=...)`` to the parent stack
-    only, so subagents must be given their own copy or they read unredacted and
-    keep the write tools.
-
-    ``delete`` is not in ``NATIVE_WRITE_TOOLS`` (write sessions keep edit tools
-    but still withhold it), so a read-only agent must exclude it explicitly.
-
-    ``extra_excluded`` is merged into the single ExcludeTools entry — the
-    middleware stack rejects duplicate instances of one class, so callers must
-    never append a second ExcludeTools.
-    """
+    """Middleware every read-only agent needs, parent and subagents alike."""
+    # Parent stack ONLY: subagents need their own copy; delete is separate; never a 2nd ExcludeTools
     excluded = NATIVE_WRITE_TOOLS | frozenset({DELETE_TOOL_NAME}) | extra_excluded
     return [RedactToolResults(), ExcludeTools(excluded)]
 

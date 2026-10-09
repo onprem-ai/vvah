@@ -24,6 +24,8 @@ from pydantic import ValidationError
 
 from vvaharness.validation.models.persona_report import HarnessTerminalState, PersonaReport
 
+MAX_TOOL_MESSAGE_CHARS = 1_048_576
+
 
 def _validate_candidates(
     candidates: list[Any],
@@ -50,11 +52,7 @@ def _validate_candidates(
 def extract_subagent_reports(
     final_state: HarnessTerminalState,
 ) -> list[PersonaReport]:
-    """Pull persona reports from either a DeepAgents or SDK/CLI terminal state.
-
-    DeepAgents: LangChain ``ToolMessage`` content in ``state["messages"]``; SDK/CLI:
-    ``state["sdk_persona_reports"]``. Callers must fail closed to UNVERIFIABLE on empty.
-    """
+    """Pull persona reports from either a DeepAgents or SDK/CLI terminal state."""
     # SDK/CLI: ClaudeHarness pre-parsed the persona reports from transcript files.
     if "sdk_persona_reports" in final_state:
         return _validate_candidates(final_state["sdk_persona_reports"])
@@ -67,7 +65,11 @@ def extract_subagent_reports(
         content = msg.content
         if isinstance(content, (list, tuple)):
             content = content[0] if content else ""
-        if not isinstance(content, str) or not content.strip():
+        if (
+            not isinstance(content, str)
+            or len(content) > MAX_TOOL_MESSAGE_CHARS
+            or not content.strip()
+        ):
             continue
         try:
             data = json.loads(content.strip())

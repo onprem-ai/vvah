@@ -20,9 +20,11 @@ VVAHARNESS_PRICING_FILE environment variable is set via monkeypatch only.
 from __future__ import annotations
 
 import hashlib
+from types import SimpleNamespace
 
 import pytest
 
+from vvaharness.orchestrator.entry import _pricing_note
 from vvaharness.util import pricing as pr
 
 _TABLE = """
@@ -342,3 +344,90 @@ models:
     assert "reads x0.1" in err and "writes x1.25" in err
     # The operator must be told the assumption is provider-shaped, not neutral.
     assert "Anthropic-shaped" in err
+
+
+# ---------------------------------------------------------------------------
+# load_pricing_cached — one disk read per distinct config value
+# ---------------------------------------------------------------------------
+
+def test_cached_load_does_not_reread_the_file_on_a_second_call(
+        tmp_path, monkeypatch):
+    """A batch run's manifest write and ScanMetrics's own priced-cost field both
+    call this for the same pricing.file; the second call must be served from the
+    cache, not re-read+re-hashed off disk — proven by mutating the file in
+    between and confirming the cached (stale) table still comes back."""
+    monkeypatch.setattr(pr, "_PRICING_CACHE", {})
+    monkeypatch.delenv(pr.PRICING_FILE_ENV, raising=False)
+    path = str(_write(tmp_path))
+    first = pr.load_pricing_cached(path)
+    assert first is not None and "model-a" in first.models
+
+    # Mutate the file on disk; an uncached load_pricing() would see this.
+    _write(tmp_path, body="""
+models:
+  model-c:
+    input_per_mtok: 99.0
+    output_per_mtok: 99.0
+""")
+    second = pr.load_pricing_cached(path)
+    assert second is first          # same cached object, not re-parsed
+    assert "model-a" in second.models and "model-c" not in second.models
+
+
+def test_cached_load_still_reflects_the_file_for_a_new_distinct_value(
+        tmp_path, monkeypatch):
+    """Caching is per-value, not global — a genuinely different pricing.file
+    (a second repo in a batch run with its own profile) is not starved by the
+    first one's cache entry."""
+    monkeypatch.setattr(pr, "_PRICING_CACHE", {})
+    monkeypatch.delenv(pr.PRICING_FILE_ENV, raising=False)
+    path_a = str(_write(tmp_path, name="a.yaml"))
+    path_b = str(_write(tmp_path, name="b.yaml", body="""
+models:
+  model-c:
+    input_per_mtok: 99.0
+    output_per_mtok: 99.0
+"""))
+    table_a = pr.load_pricing_cached(path_a)
+    table_b = pr.load_pricing_cached(path_b)
+    assert "model-a" in table_a.models
+    assert "model-c" in table_b.models
+
+
+# ---------------------------------------------------------------------------
+# entry._pricing_note — one [pricing] WARNING line, only when
+# pricing.file is set and loaded, and only for role models missing a rate.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("file_state", ["unset", "missing", "loaded"])
+def test_pricing_note_warns_only_when_file_is_set_and_a_rate_is_missing(
+        tmp_path, monkeypatch, capsys, file_state):
+    monkeypatch.delenv(pr.PRICING_FILE_ENV, raising=False)
+    monkeypatch.setattr(pr, "_PRICING_CACHE", {})
+
+    if file_state == "unset":
+        # Role ids are never resolved either: a bare pricing.file-unset cfg has no .models.
+        cfg = SimpleNamespace(pricing=None)
+        assert _pricing_note(cfg) is None
+        assert capsys.readouterr().err == ""
+        return
+
+    if file_state == "missing":
+        cfg = SimpleNamespace(pricing=SimpleNamespace(file=str(tmp_path / "absent.yaml")))
+        assert _pricing_note(cfg) is None
+        # Only the loader's own WARNING may appear; the helper writes no second line.
+        assert capsys.readouterr().err.count("[pricing] WARNING") <= 1
+        return
+
+    path = _write(tmp_path, name="two-model.yaml")
+    cfg = SimpleNamespace(
+        pricing=SimpleNamespace(file=str(path)),
+        models=SimpleNamespace(
+            deepdive="model-a", verify="model-missing-1", dedup="model-missing-2"),
+    )
+    note = _pricing_note(cfg)
+    assert note is not None
+    assert "[pricing] WARNING" in note
+    assert "model-missing-1" in note and "model-missing-2" in note
+    assert "model-a" not in note  # the rated id is not named as missing
+    assert str(path) in note

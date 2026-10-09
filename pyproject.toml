@@ -18,7 +18,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vvaharness"
-version = "1.4.0"
+version = "1.5.0"
 description = "Visa's open-source harness for autonomous vulnerability discovery and validation, using large language models"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -27,44 +27,80 @@ dependencies = [
     "pydantic>=2.13.5,<3",
     "pydantic-settings>=2.15.0,<3",
     "PyYAML>=6.0.3,<7",
-    # anthropic 1.0 removed temperature/top_p/top_k from the Messages methods,
-    # so passing one is a client-side TypeError that backends/llm/sdk.py's
-    # 400-handler cannot catch. langchain-anthropic used to cap this for us
-    # transitively; 1.7.0 relaxed its bound to <2.0.0, so a fresh resolve can
-    # now select the breaking major. Lift this cap only together with a backend
-    # change that stops sending temperature as a top-level kwarg.
-    "anthropic>=0.125.0,<1.0",
-    "openai>=3.7.0,<4",
+    # anthropic 1.0 removed temperature/top_p/top_k from messages.create/stream's
+    # typed kwargs (client-side TypeError if passed top-level) -- the HTTP API
+    # itself still honours them via extra_body, which is the officially
+    # documented path. backends/llm/sdk.py routes temperature through
+    # extra_body for this reason; its reactive 400-handler (a model rejecting
+    # the value server-side) only ever saw a live request once that fix landed.
+    "anthropic>=1.11.0,<2.0",
+    "openai>=3.22.1,<4",
     "httpx>=0.28.1,<1",
-    # backends/llm/openai.py imports httpx2 directly; openai >=3 is backed by it.
-    "httpx2>=2.12.0,<3",
-    "urllib3>=2.7.0,<3",
-    "python-dotenv>=1.2.3,<2",
+    # Declared explicitly because anthropic>=1 and openai>=3 are backed by
+    # httpx2; also imported directly by backends/llm/sdk.py and
+    # deepagents/options/model_building.py for create_ssl_context.
+    "httpx2>=2.13.1,<3",
+    "urllib3>=2.8.0,<3",
+    "python-dotenv>=1.2.4,<2",
+    # util/logs.py: one processor chain, key-value to a terminal and JSON to --log-file.
+    "structlog>=25.1.0,<27",
+    # cli/_app.py: command dispatch and help; handlers keep their own parsers.
+    "typer>=0.15.0,<1",
+    # util/console.py: the product's status tables and banners.
+    "rich>=13.9.0,<15",
     "typing_extensions>=4.16.0,<5",
-    "claude-agent-sdk>=0.2.151,<0.3",
-    "tree-sitter>=0.26.0,<0.27",
-    "tree-sitter-language-pack>=1.16.1,<2",
+    "claude-agent-sdk>=0.2.163,<0.3",
+    # Pinned to what context-graph-sdk conformance-tested its bundled queries
+    # against. The vendored SDK (vendor/context_graph_sdk) is packaged into
+    # this wheel rather than installed as a separate distribution, so its
+    # runtime dependencies -- including these two grammar packages -- are
+    # restated here; tests/test_packaging.py keeps every restated pin equal
+    # to vendor/context_graph_sdk/pyproject.toml, one source of truth.
+    "tree-sitter==0.25.2",
+    "tree-sitter-language-pack==1.15.8",
+    "arcadedb-embedded==26.10.1",
+    "tree-sitter-go==0.25.0",
+    "tree-sitter-python==0.25.0",
+    "tree-sitter-javascript==0.25.0",
+    "tree-sitter-typescript==0.23.2",
+    "tree-sitter-java==0.23.5",
+    "tree-sitter-c-sharp==0.23.5",
+    "tree-sitter-scala==0.26.2",
+    "tree-sitter-c==0.24.2",
+    "tree-sitter-cpp==0.23.4",
+    "tree-sitter-rust==0.24.2",
+    "tree-sitter-ruby==0.23.1",
+    "tree-sitter-php==0.24.1",
+    "tree-sitter-swift==0.7.3",
+    "tree-sitter-dart==0.1.0",
+    "tree-sitter-solidity==1.2.13",
     # Keep the marker aligned with DeepAgents' own floor. The project-level
     # requires-python >=3.11 means supported installs always include it.
-    "deepagents>=0.7.13,<0.8; python_version >= '3.11'",
-    "langchain>=1.3.18,<2",
-    "langchain-anthropic>=1.7.0,<2",
-    "langchain-openai>=1.6.0,<2",
-    "langgraph>=1.2.11,<2",
+    "deepagents>=0.7.21,<0.8; python_version >= '3.11'",
+    "langchain>=1.4.3,<2",
+    # Floor is load-bearing twice: pre-1.7.0 releases conflict with the anthropic
+    # pin above, and every allowed version has the tool_result cache_control hoist
+    # (upstream since 1.3.4) that our deepagents tool-result markers depend on.
+    "langchain-anthropic>=1.7.5,<2",
+    "langchain-openai>=1.6.7,<2",
+    "langgraph>=1.2.12,<2",
 ]
 
 [project.optional-dependencies]
 # Dev tooling: `pip install '.[dev]'` to run the test suite + the static
 # undefined-name gate (pyflakes).
-dev = ["pytest>=9.1.1,<10", "pyflakes>=3.4.0,<4", "ruff>=0.16.5,<0.17", "pyright>=1.1.411,<2"]
+dev = ["pytest>=9.1.1,<10", "pyflakes>=4.0.1,<5", "ruff>=0.16.9,<0.17", "pyright>=1.1.414,<2",
+       "jsonschema>=4.26.0,<5"]  # SARIF 2.1.0 schema-compliance test
 
 [project.scripts]
 vvaharness = "vvaharness.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["vvaharness*"]
+where = [".", "vendor/context_graph_sdk/src"]
+include = ["vvaharness*", "context_graph_sdk*"]
 
 [tool.setuptools.package-data]
+context_graph_sdk = ["py.typed", "extractors/queries/*.scm"]
 vvaharness = [
     "py.typed",
     "config/profiles/*.yaml",
@@ -73,14 +109,23 @@ vvaharness = [
     # overlays (e.g. *.kb.yaml harvested from internal reviews) must live
     # OUTSIDE the package and be referenced by path, never packaged. See
     # vvaharness/rules/__init__.py and rules/README.md.
-    "rules/sources.generated.yaml",
-    "rules/sinks.generated.yaml",
     "rules/generic.kb.yaml",
     "rules/README.md",
+    "sdk/README.md",
     "validation/hints/*.yaml",
     "validation/prompts/*.md",
     "validation/subagents/*.md",
     "validation/claude_config/**/*",
+    # The detection lenses. Absent from this allowlist, EVERY installed build
+    # shipped an empty `skills/` holding only its `__init__.py`, so
+    # `skills.skill_names()` returned `()` and skill injection was a silent
+    # no-op -- while `s4/prompts.py` still told the model all 17 lenses were
+    # readable at `.vvaharness/skills/<name>/SKILL.md`. Only a run from a source
+    # checkout had them. Enumerated by file rather than as `skills/**/*` so
+    # `__pycache__` stays out; `test_packaging.py` fails if a new skill asset
+    # extension appears without a pattern here.
+    "skills/*/SKILL.md",
+    "skills/*/probe.sh",
 ]
 
 # These files intentionally remain canonical under the repository-level
@@ -109,14 +154,11 @@ testpaths = ["tests"]
 # reportMissingImports for packages that are in fact installed.
 [tool.pyright]
 include = ["vvaharness/validation", "vvaharness/backends/harness", "vvaharness/models",
-           "vvaharness/remediation_agent",
-           "vvaharness/api.py", "vvaharness/report/rows.py",
+           "vvaharness/remediation_agent", "vvaharness/detect", "vvaharness/codegraph",
+           "vvaharness/api.py",
            "vvaharness/orchestrator/artifacts.py", "vvaharness/orchestrator/case_ids.py",
-           "vvaharness/orchestrator/findings_json.py", "vvaharness/orchestrator/sarif_ids.py",
+           "vvaharness/orchestrator/findings_json.py",
            "vvaharness/util/pricing.py", "vvaharness/util/stage_telemetry.py"]
-# _scan.py holds the detection contracts, moved verbatim into the models package. It predates
-# this gate and reports ~40 findings that no single change should be sweeping.
-exclude = ["vvaharness/models/_scan.py"]
 venvPath = "."
 venv = ".venv"
 pythonVersion = "3.11"

@@ -32,20 +32,31 @@ from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 
 import pytest
+from fixtures import repo_builders
+from fixtures.ctx_builders import make_ctx
 
+from vvaharness.evidence import (
+    ThreatEvidence,
+    _apply_manifest_total_cap,
+    _contained,
+    _find_manifests,
+    _read_capped,
+    _select_config_reps,
+    _structural_truncate,
+    gather,
+)
 from vvaharness.models import (
-    Asset,
     AppProfile,
+    Asset,
     Threat,
     ThreatModel,
     TrustBoundary,
 )
-from vvaharness.pipeline.stages import s2_threatmodel
+from vvaharness.models.scan.threat import _id_ordinal
+from vvaharness.pipeline.stages import s2
+from vvaharness.rules.repo_kinds import BASELINES, STRIDE_BY_KIND, repo_kind
 from vvaharness.util import errlog
 from vvaharness.util.counters import COUNTERS
-from fixtures import repo_builders
-from fixtures.ctx_builders import make_ctx
-
 
 # COUNTERS isolation is provided by the autouse _reset_stage_counters fixture
 # in tests/conftest.py (reset before and after every test).
@@ -55,22 +66,21 @@ def _threat(tid: str, *, surface: str, threat: str = "threat",
            actor: str = "remote_unauth", asset: str = "primary-asset",
            impact: str = "medium", likelihood: str = "possible",
            controls: str = "", evidence: str = "") -> Threat:
-    return Threat(id=tid, threat=threat, actor=actor, surface=surface,
+    return Threat(surface_files=[], id=tid, threat=threat, actor=actor, surface=surface,
                  asset=asset, impact=impact, likelihood=likelihood,
                  controls=controls, evidence=evidence)
 
 
-def _minimal_ev(**overrides) -> dict:
-    ev = {
-        "file_count": 0, "original_file_count": 0, "ast_frontier_stats": {},
-        "primary_language": "",
-        "languages": [], "top_dirs": [], "modules": [], "modules_truncated": False,
-        "entry_points": [], "entry_points_truncated": False, "function_sites": [],
-        "call_edges": [], "config_reps": [], "api_artefacts": [], "docs": [],
-        "manifests": [], "s1_notes": "",
+def _minimal_ev(**overrides) -> ThreatEvidence:
+    fields = {
+        "file_count": 0, "original_file_count": 0, "primary_language": "",
+        "languages": (), "top_dirs": (), "modules": (), "modules_truncated": False,
+        "entry_points": (), "entry_points_truncated": False,
+        "config_reps": (), "api_artefacts": (), "docs": (), "manifests": (),
+        "s1_notes": "",
     }
-    ev.update(overrides)
-    return ev
+    fields.update(overrides)
+    return ThreatEvidence(**fields)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -84,7 +94,7 @@ def test_ascending_severity_input_keeps_the_most_severe_threats():
         _threat("T3", surface="ep3", impact="critical", likelihood="almost_certain"),
         _threat("T4", surface="ep4", impact="existential", likelihood="likely"),
     ])
-    capped = s2_threatmodel._cap_threats(tm, 2)
+    capped = s2._cap_threats(tm, 2)
     assert {t.id for t in capped.threats} == {"T3", "T4"}
 
 
@@ -99,7 +109,7 @@ def test_asset_sensitivity_breaks_ties_between_otherwise_identical_threats():
                    likelihood="likely", actor="remote_unauth"),
         ],
     )
-    capped = s2_threatmodel._cap_threats(tm, 1)
+    capped = s2._cap_threats(tm, 1)
     assert capped.threats[0].id == "T2"
 
 
@@ -108,7 +118,7 @@ def test_non_numeric_threat_id_does_not_raise():
         _threat("THREAT-A", surface="ep1"),
         _threat("T2", surface="ep2"),
     ])
-    capped = s2_threatmodel._cap_threats(tm, 2)
+    capped = s2._cap_threats(tm, 2)
     assert {t.id for t in capped.threats} == {"THREAT-A", "T2"}
 
 
@@ -128,7 +138,7 @@ def test_truncation_to_one_with_two_sole_covered_boundaries_declines_promotion()
             _threat("T2", surface="ep-b", impact="medium", likelihood="possible"),
         ],
     )
-    capped = s2_threatmodel._cap_threats(tm, 1)
+    capped = s2._cap_threats(tm, 1)
     assert [t.id for t in capped.threats] == ["T1"]
     assert COUNTERS.get("s2_threats_promoted") == 0
 
@@ -142,7 +152,7 @@ def test_output_length_and_id_membership_invariant(n_threats, n_boundaries, cap)
     boundaries = [TrustBoundary(entry_point=f"ep{i}", crossing="x")
                  for i in range(n_boundaries)]
     tm = ThreatModel(threats=threats, trust_boundaries=boundaries)
-    capped = s2_threatmodel._cap_threats(tm, cap)
+    capped = s2._cap_threats(tm, cap)
     assert len(capped.threats) == min(n_threats, cap)
     input_ids = {t.id for t in threats}
     assert {t.id for t in capped.threats} <= input_ids
@@ -168,7 +178,7 @@ def test_near_duplicate_threats_on_different_surfaces_both_survive():
             _threat("T2", surface="ep-b", threat="attacker steals the session token"),
         ],
     )
-    capped = s2_threatmodel._cap_threats(tm, 50)
+    capped = s2._cap_threats(tm, 50)
     assert {t.id for t in capped.threats} == {"T1", "T2"}
 
 
@@ -180,7 +190,7 @@ def test_asset_cap_keeps_highest_sensitivity_first():
     assets = [Asset(name=f"low{i}", sensitivity="low") for i in range(90)] + \
              [Asset(name=f"crit{i}", sensitivity="critical") for i in range(10)]
     tm = ThreatModel(assets=assets)
-    capped = s2_threatmodel._cap_assets(tm, 40)
+    capped = s2._cap_assets(tm, 40)
     assert len(capped.assets) == 40
     assert all(a.sensitivity == "critical" for a in capped.assets[:10])
 
@@ -191,7 +201,7 @@ def test_trust_boundary_cap_keeps_highest_reachable_asset_count_first():
     boundaries[35] = TrustBoundary(entry_point="big", crossing="x",
                                    reachable_assets=["a", "b", "c"])
     tm = ThreatModel(trust_boundaries=boundaries)
-    capped = s2_threatmodel._cap_boundaries(tm, 60)
+    capped = s2._cap_boundaries(tm, 60)
     assert len(capped.trust_boundaries) == 60
     assert capped.trust_boundaries[0].entry_point == "big"
 
@@ -201,7 +211,7 @@ def test_trust_boundary_cap_keeps_highest_reachable_asset_count_first():
 # ─────────────────────────────────────────────────────────────────────────────
 
 def test_omit_silently_language_is_absent_from_the_module():
-    src = Path(s2_threatmodel.__file__).read_text(encoding="utf-8")
+    src = Path(s2.__file__).read_text(encoding="utf-8")
     assert "omit silently" not in src
 
 
@@ -211,21 +221,21 @@ def test_baseline_audit_flags_items_with_neither_disposition():
         threats=[_threat("T1", surface="ep", evidence="baseline: BL-LIB-INJ")],
         open_questions=["BL-LIB-PATH: no matching surface in this snapshot"],
     )
-    undisposed = s2_threatmodel._baseline_audit(tm, kinds)
+    undisposed = s2._baseline_audit(tm, kinds)
     assert undisposed == {"BL-LIB-DESER", "BL-LIB-REDOS"}
 
 
 def test_baseline_audit_reports_nothing_undisposed_once_every_item_has_a_trace():
     kinds = {"iac"}
-    ids = [bid for bid, _ in s2_threatmodel._BASELINES["iac"]]
+    ids = [bid for bid, _ in BASELINES["iac"]]
     tm = ThreatModel(threats=[_threat(f"T{i}", surface="ep", evidence=f"baseline: {bid}")
                               for i, bid in enumerate(ids)])
-    assert s2_threatmodel._baseline_audit(tm, kinds) == set()
+    assert s2._baseline_audit(tm, kinds) == set()
 
 
 def test_baseline_block_compiles_and_renders_kind_set_and_evidence_prefix():
     ev = _minimal_ev()
-    kinds, text = s2_threatmodel._baseline_block(ev, None, "owasp")
+    kinds, text = s2._baseline_block(ev, None, "owasp")
     assert kinds == {"web-api"}
     assert "{web-api}" in text
     assert '"baseline: <ID>"' in text
@@ -234,7 +244,7 @@ def test_baseline_block_compiles_and_renders_kind_set_and_evidence_prefix():
 
 
 def test_baseline_block_mode_none_yields_no_text():
-    kinds, text = s2_threatmodel._baseline_block(_minimal_ev(), None, "none")
+    kinds, text = s2._baseline_block(_minimal_ev(), None, "none")
     assert kinds == set()
     assert text == ""
 
@@ -251,7 +261,7 @@ def test_baseline_ids_match_the_documented_set():
         "library": {"BL-LIB-INJ", "BL-LIB-DESER", "BL-LIB-PATH", "BL-LIB-REDOS"},
     }
     for kind, ids in expected.items():
-        assert {bid for bid, _ in s2_threatmodel._BASELINES[kind]} == ids
+        assert {bid for bid, _ in BASELINES[kind]} == ids
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -259,22 +269,22 @@ def test_baseline_ids_match_the_documented_set():
 # ─────────────────────────────────────────────────────────────────────────────
 
 def test_system_prompt_no_longer_asks_the_model_to_sort():
-    assert "Sort by (impact,likelihood)" not in s2_threatmodel.SYSTEM
+    assert "Sort by (impact,likelihood)" not in s2.SYSTEM
 
 
 def test_system_prompt_states_the_caller_ranks_and_recall_posture():
-    assert "the caller ranks" in s2_threatmodel.SYSTEM
-    assert "Do NOT drop a threat because you are unsure" in s2_threatmodel.SYSTEM
+    assert "the caller ranks" in s2.SYSTEM
+    assert "Do NOT drop a threat because you are unsure" in s2.SYSTEM
 
 
 def test_system_prompt_requires_baseline_disposition():
-    assert "Every MINIMUM BASELINE item" in s2_threatmodel.SYSTEM
-    assert '"evidence" starting "baseline: <ID>"' in s2_threatmodel.SYSTEM
-    assert "Never drop a baseline item without a" in s2_threatmodel.SYSTEM
+    assert "Every MINIMUM BASELINE item" in s2.SYSTEM
+    assert '"evidence" starting "baseline: <ID>"' in s2.SYSTEM
+    assert "Never drop a baseline item without a" in s2.SYSTEM
 
 
 def test_system_prompt_has_no_stride_output_field():
-    assert '"stride"' not in s2_threatmodel.SYSTEM
+    assert '"stride"' not in s2.SYSTEM
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -288,7 +298,29 @@ def _cfg(**step2_kwargs):
     )
 
 
-def test_provider_failure_is_recorded_and_propagated(stub_prompt):
+class _AgenticStub:
+    """Callable stand-in for the primary agentic dispatch seam
+    (`_deepagents.dispatch_agentic`), recording every call's kwargs."""
+
+    def __init__(self, response: str | None = None) -> None:
+        self.response = response
+        self.calls: list[dict] = []
+        self.exc: BaseException | None = None
+
+    def __call__(self, user_prompt, **kw):
+        self.calls.append({"prompt": user_prompt, "kw": dict(kw)})
+        if self.exc is not None:
+            raise self.exc
+        return self.response
+
+
+def _agentic(monkeypatch, response: str | None = None) -> _AgenticStub:
+    stub = _AgenticStub(response)
+    monkeypatch.setattr(s2._deepagents, "dispatch_agentic", stub)
+    return stub
+
+
+def test_provider_failure_is_recorded_and_propagated(monkeypatch):
     """A failed provider call must not be reported as a successful stage.
 
     The caller already wraps this stage, marks it failed and continues without a
@@ -297,53 +329,66 @@ def test_provider_failure_is_recorded_and_propagated(stub_prompt):
     and would hand downstream an empty-but-present model, which renders as a
     hollow threat-model block in later prompts instead of being skipped.
     """
-    stub_prompt.set_raise("s2", TimeoutError("simulated provider timeout"))
+    stub = _agentic(monkeypatch)
+    stub.exc = TimeoutError("simulated provider timeout")
     with pytest.raises(TimeoutError):
-        s2_threatmodel.run("/nonexistent-repo", "repo", _cfg(), [], [])
+        s2.run("/nonexistent-repo", "repo", _cfg(), [], [])
     assert errlog.counts_by_stage().get("s2", 0) >= 1
 
 
-def test_unparseable_response_is_recorded_and_propagated(stub_prompt):
+def test_unparseable_response_is_recorded_and_propagated(monkeypatch):
     """An unparseable response means there is no threat model, which is not the
     same thing as a threat model that found nothing."""
-    stub_prompt.set_response("s2", "this is not json at all")
+    _agentic(monkeypatch, "this is not json at all")
     with pytest.raises(Exception):
-        s2_threatmodel.run("/nonexistent-repo", "repo", _cfg(), [], [])
+        s2.run("/nonexistent-repo", "repo", _cfg(), [], [])
     assert errlog.counts_by_stage().get("s2", 0) >= 1
 
 
-def test_empty_json_response_yields_empty_model_and_zero_threat_record(stub_prompt):
-    stub_prompt.set_response("s2", "{}")
-    tm = s2_threatmodel.run("/nonexistent-repo", "repo", _cfg(), [], [])
+def test_empty_json_response_yields_empty_model_and_zero_threat_record(monkeypatch):
+    _agentic(monkeypatch, "{}")
+    tm = s2.run("/nonexistent-repo", "repo", _cfg(), [], [])
     assert tm.threats == []
     assert errlog.counts_by_stage().get("s2", 0) >= 1
 
 
-def test_timeout_kwarg_is_forwarded_to_prompt(stub_prompt):
-    s2_threatmodel.run("/nonexistent-repo", "repo", _cfg(timeout=42), [], [])
-    assert stub_prompt.calls[-1]["kw"]["timeout"] == 42
+def test_timeout_kwarg_is_forwarded_to_prompt(monkeypatch):
+    stub = _agentic(monkeypatch, _valid_tm_json())
+    s2.run("/nonexistent-repo", "repo", _cfg(timeout=42), [], [])
+    assert stub.calls[-1]["kw"]["timeout"] == 42
 
 
-def test_default_timeout_matches_the_registered_default(stub_prompt):
-    s2_threatmodel.run("/nonexistent-repo", "repo", _cfg(), [], [])
-    assert stub_prompt.calls[-1]["kw"]["timeout"] == 1800
+def test_default_timeout_matches_the_registered_default(monkeypatch):
+    stub = _agentic(monkeypatch, _valid_tm_json())
+    s2.run("/nonexistent-repo", "repo", _cfg(), [], [])
+    assert stub.calls[-1]["kw"]["timeout"] == 1800
 
 
-def test_legitimately_empty_result_does_not_raise(stub_prompt):
+def test_ctx_present_prints_no_stray_console_line(monkeypatch, capsys):
+    """E6: an unconditional `[s2] ctx: ...` print used to duplicate the
+    log.debug call right after it on every run with a ctx — pure console
+    noise with no opt-out. Only the gated log.debug form remains."""
+    _agentic(monkeypatch, _valid_tm_json())
+    s2.run("/nonexistent-repo", "repo", _cfg(), [], [], ctx=make_ctx())
+    err = capsys.readouterr().err
+    assert "[s2] ctx:" not in err
+
+
+def test_legitimately_empty_result_does_not_raise(monkeypatch):
     """Regression pin: a prior draft placed the zero-threat check inside the
     except handler, so a well-formed, legitimately empty response crashed
     instead of degrading gracefully."""
-    stub_prompt.set_response("s2", json.dumps({
+    _agentic(monkeypatch, json.dumps({
         "system_context": "nothing plausible here",
         "assets": [], "trust_boundaries": [], "threats": [], "open_questions": [],
     }))
-    tm = s2_threatmodel.run("/nonexistent-repo", "repo", _cfg(), [], [])
+    tm = s2.run("/nonexistent-repo", "repo", _cfg(), [], [])
     assert tm.threats == []
     assert errlog.counts_by_stage().get("s2", 0) >= 1
 
 
 def test_errlog_module_is_imported_and_used_as_a_module_not_called_directly():
-    src = Path(s2_threatmodel.__file__).read_text(encoding="utf-8")
+    src = Path(s2.__file__).read_text(encoding="utf-8")
     assert "from vvaharness.util import errlog as _errlog" in src
     assert "_errlog.log(" in src
 
@@ -357,17 +402,17 @@ def test_framework_kind_entry_points_alone_classify_as_web_api(ctx_framework_eps
     other web-api signal (no API artefacts, no framework-name manifest text)
     must still be classified web-api, not the 4-item library default."""
     cfg = SimpleNamespace(step2=SimpleNamespace())
-    ev = s2_threatmodel._gather_evidence("/nonexistent-repo", cfg, ctx_framework_eps)
-    assert "web-api" in s2_threatmodel._repo_kind(ev, ctx_framework_eps)
+    ev = gather("/nonexistent-repo", cfg, ctx_framework_eps)
+    assert "web-api" in repo_kind(ev, ctx_framework_eps)
 
 
 def test_stride_by_kind_covers_framework_like_network():
-    assert s2_threatmodel._STRIDE_BY_KIND["framework"] == "S T R I D E"
+    assert STRIDE_BY_KIND["framework"] == "S T R I D E"
 
 
 def test_nested_manifest_is_found_and_node_modules_manifest_is_not(repo_nested_manifests):
-    hits = s2_threatmodel._find_manifests(repo_nested_manifests, max_depth=3,
-                                          max_total=12, max_per_kind=2)
+    hits = _find_manifests(repo_nested_manifests, max_depth=3,
+                           max_total=12, max_per_kind=2)
     rels = {(kind, str(p.relative_to(repo_nested_manifests))) for kind, p in hits}
     assert ("pom.xml", "services/api/pom.xml") in rels
     assert not any(kind == "package.json" for kind, _ in hits)
@@ -379,10 +424,54 @@ def test_csproj_under_excluded_dir_is_not_selected(tmp_path):
     (root / "node_modules" / "pkg" / "fake.csproj").write_text("<Project/>", encoding="utf-8")
     (root / "src").mkdir()
     (root / "src" / "Real.csproj").write_text("<Project/>", encoding="utf-8")
-    hits = s2_threatmodel._find_manifests(root, max_depth=3, max_total=12, max_per_kind=2)
+    hits = _find_manifests(root, max_depth=3, max_total=12, max_per_kind=2)
     rels = {str(p.relative_to(root)) for _, p in hits}
     assert "src/Real.csproj" in rels
     assert not any("node_modules" in r for r in rels)
+
+
+def test_symlinked_manifest_to_in_root_secret_is_not_read(tmp_path):
+    from vvaharness.evidence.manifests import gather_manifests
+    root = tmp_path / "repo"
+    for d in (".git", "secrets", "sub"):
+        (root / d).mkdir(parents=True)
+    (root / ".git" / "config").write_text("url = https://u:ghp_SENTINEL@x.invalid\n")
+    (root / "secrets" / "deploy.pem").write_text("-----BEGIN RSA PRIVATE KEY-----\nK\n")
+    try:
+        (root / "requirements.txt").symlink_to(".git/config")
+        (root / "sub" / "Dockerfile").symlink_to("../secrets/deploy.pem")
+        (root / "sub" / "evil.csproj").symlink_to("../secrets/deploy.pem")
+    except OSError:
+        pytest.skip("symlinks not supported")
+    (root / "pom.xml").write_text("<project/>", encoding="utf-8")
+    out = gather_manifests(root, (3, 12, 2), 4000, 24000)
+    assert [rel for rel, _ in out] == ["pom.xml"]
+    assert not any("SENTINEL" in t or "PRIVATE KEY" in t for _, t in out)
+
+def test_manifest_under_target_dir_is_found_without_build_marker(tmp_path):
+    """Mirrors s1_preprocess's target/ carve-out
+    (tests/test_s1_preprocess.py::test_walk_repo_scans_target_dir_without_build_marker):
+    a directory literally named target/ with NO Maven/Gradle/Cargo/sbt/Leiningen
+    marker beside it is ordinary app code, so a manifest inside it is found."""
+    root = tmp_path / "repo"
+    (root / "target").mkdir(parents=True)
+    (root / "target" / "package.json").write_text("{}", encoding="utf-8")
+    hits = _find_manifests(root, max_depth=3, max_total=12, max_per_kind=2)
+    rels = {(kind, str(p.relative_to(root))) for kind, p in hits}
+    assert rels == {("package.json", "target/package.json")}
+
+
+def test_manifest_under_target_dir_next_to_pom_xml_is_not_selected(tmp_path):
+    """Mirrors tests/test_s1_preprocess.py::test_walk_repo_excludes_target_dir_next_to_pom_xml:
+    a target/ dir beside a pom.xml is Maven build output, so the walk must not
+    descend into it -- the pom.xml itself is still selected."""
+    root = tmp_path / "repo"
+    (root / "target").mkdir(parents=True)
+    (root / "pom.xml").write_text("<project/>", encoding="utf-8")
+    (root / "target" / "package.json").write_text("{}", encoding="utf-8")
+    hits = _find_manifests(root, max_depth=3, max_total=12, max_per_kind=2)
+    rels = {(kind, str(p.relative_to(root))) for kind, p in hits}
+    assert rels == {("pom.xml", "pom.xml")}
 
 
 def test_twelve_package_json_do_not_crowd_out_the_one_pom_xml(tmp_path):
@@ -392,7 +481,7 @@ def test_twelve_package_json_do_not_crowd_out_the_one_pom_xml(tmp_path):
         d.mkdir(parents=True)
         (d / "package.json").write_text("{}", encoding="utf-8")
     (root / "pom.xml").write_text("<project/>", encoding="utf-8")
-    hits = s2_threatmodel._find_manifests(root, max_depth=3, max_total=12, max_per_kind=2)
+    hits = _find_manifests(root, max_depth=3, max_total=12, max_per_kind=2)
     kinds = [kind for kind, _ in hits]
     assert "pom.xml" in kinds
     assert kinds.count("package.json") <= 2
@@ -403,50 +492,50 @@ def test_twelve_package_json_do_not_crowd_out_the_one_pom_xml(tmp_path):
 # ─────────────────────────────────────────────────────────────────────────────
 
 def test_cap_int_zero_means_emit_none():
-    assert s2_threatmodel._cap_int(SimpleNamespace(max_assets=0), "max_assets", 40) == 0
+    assert s2._cap_int(SimpleNamespace(max_assets=0), "max_assets", 40) == 0
 
 
 def test_cap_int_negative_falls_back_to_default():
-    assert s2_threatmodel._cap_int(SimpleNamespace(max_assets=-5), "max_assets", 40) == 40
+    assert s2._cap_int(SimpleNamespace(max_assets=-5), "max_assets", 40) == 40
 
 
 def test_cap_int_non_numeric_falls_back_to_default():
-    assert s2_threatmodel._cap_int(SimpleNamespace(max_assets="abc"), "max_assets", 40) == 40
+    assert s2._cap_int(SimpleNamespace(max_assets="abc"), "max_assets", 40) == 40
 
 
-def test_negative_max_threats_falls_back_to_default_not_len_minus_one(stub_prompt):
-    threats = [{"id": f"T{i}", "threat": "x", "actor": "remote_unauth",
+def test_negative_max_threats_falls_back_to_default_not_len_minus_one(monkeypatch):
+    threats = [{"id": f"T{i}", "threat": "x", "surface_files": [], "actor": "remote_unauth",
                "surface": f"ep{i}", "asset": "a", "impact": "high",
                "likelihood": "likely"} for i in range(3)]
-    stub_prompt.set_response("s2", json.dumps({
+    _agentic(monkeypatch, json.dumps({
         "system_context": "c", "assets": [{"name": "a", "sensitivity": "high"}],
         "trust_boundaries": [{"entry_point": f"ep{i}", "crossing": "x"} for i in range(3)],
         "threats": threats, "open_questions": [],
     }))
-    tm = s2_threatmodel.run("/nonexistent-repo", "repo", _cfg(max_threats=-1), [], [])
+    tm = s2.run("/nonexistent-repo", "repo", _cfg(max_threats=-1), [], [])
     assert len(tm.threats) == 3
 
 
-def test_non_numeric_max_threats_falls_back_to_default_without_raising(stub_prompt):
-    threats = [{"id": f"T{i}", "threat": "x", "actor": "remote_unauth",
+def test_non_numeric_max_threats_falls_back_to_default_without_raising(monkeypatch):
+    threats = [{"id": f"T{i}", "threat": "x", "surface_files": [], "actor": "remote_unauth",
                "surface": f"ep{i}", "asset": "a", "impact": "high",
                "likelihood": "likely"} for i in range(3)]
-    stub_prompt.set_response("s2", json.dumps({
+    _agentic(monkeypatch, json.dumps({
         "system_context": "c", "assets": [], "trust_boundaries": [],
         "threats": threats, "open_questions": [],
     }))
-    tm = s2_threatmodel.run("/nonexistent-repo", "repo", _cfg(max_threats="abc"), [], [])
+    tm = s2.run("/nonexistent-repo", "repo", _cfg(max_threats="abc"), [], [])
     assert len(tm.threats) == 3
 
 
-def test_max_threats_zero_yields_zero_threats(stub_prompt):
-    threats = [{"id": "T1", "threat": "x", "actor": "remote_unauth", "surface": "ep",
+def test_max_threats_zero_yields_zero_threats(monkeypatch):
+    threats = [{"id": "T1", "threat": "x", "surface_files": [], "actor": "remote_unauth", "surface": "ep",
                "asset": "a", "impact": "high", "likelihood": "likely"}]
-    stub_prompt.set_response("s2", json.dumps({
+    _agentic(monkeypatch, json.dumps({
         "system_context": "c", "assets": [], "trust_boundaries": [],
         "threats": threats, "open_questions": [],
     }))
-    tm = s2_threatmodel.run("/nonexistent-repo", "repo", _cfg(max_threats=0), [], [])
+    tm = s2.run("/nonexistent-repo", "repo", _cfg(max_threats=0), [], [])
     assert tm.threats == []
 
 
@@ -463,27 +552,27 @@ def test_shape_blocks_see_every_top_level_directory_not_just_the_frontier(repo_d
     all_files = repo_builders.all_files_of(repo_deep)
     ctx = make_ctx(repo_root=str(repo_deep), all_files=all_files)
     cfg = SimpleNamespace(step2=SimpleNamespace())
-    ev = s2_threatmodel._gather_evidence(str(repo_deep), cfg, ctx)
-    assert len(ev["top_dirs"]) == repo_builders.N_SERVICES
-    assert len(ev["config_reps"]) == repo_builders.N_SERVICES
+    ev = gather(str(repo_deep), cfg, ctx)
+    assert len(ev.top_dirs) == repo_builders.N_SERVICES
+    assert len(ev.config_reps) == repo_builders.N_SERVICES
 
 
 def test_config_reps_dedup_by_immediate_parent_not_top_level_directory():
     full_files = [f"services/svc_{i:02d}/config.yml" for i in range(12)]
-    reps = s2_threatmodel._select_config_reps(full_files, max_reps=80)
+    reps = _select_config_reps(full_files, max_reps=80)
     assert len(reps) == 12
 
 
 def test_config_reps_prefer_breadth_before_a_second_rep_in_one_directory():
     full_files = ["a/one.yml", "a/two.yml", "b/three.yml"]
-    reps = s2_threatmodel._select_config_reps(full_files, max_reps=2)
+    reps = _select_config_reps(full_files, max_reps=2)
     dirs = {str(PurePosixPath(r).parent) for r in reps}
     assert dirs == {"a", "b"}
 
 
 def test_config_reps_prefer_security_named_basenames_within_a_directory():
     full_files = ["svc/random.yml", "svc/application.yml"]
-    reps = s2_threatmodel._select_config_reps(full_files, max_reps=1)
+    reps = _select_config_reps(full_files, max_reps=1)
     assert reps == ["svc/application.yml"]
 
 
@@ -500,8 +589,8 @@ def test_threat_model_doc_is_not_starved_by_readme_and_security(tmp_path):
     for name in ("README.md", "SECURITY.md", "THREAT_MODEL.md", "ARCHITECTURE.md"):
         (tmp_path / name).write_text("x" * 15000, encoding="utf-8")
     cfg = SimpleNamespace(step2=SimpleNamespace())
-    ev = s2_threatmodel._gather_evidence(str(tmp_path), cfg, None)
-    names = {n for n, _ in ev["docs"]}
+    ev = gather(str(tmp_path), cfg, None)
+    names = {n for n, _ in ev.docs}
     assert "THREAT_MODEL.md" in names
 
 
@@ -509,8 +598,8 @@ def test_large_readme_is_truncated_while_small_threat_model_doc_survives_whole(t
     (tmp_path / "README.md").write_text("R" * 60000, encoding="utf-8")
     (tmp_path / "THREAT_MODEL.md").write_text("T" * 2000, encoding="utf-8")
     cfg = SimpleNamespace(step2=SimpleNamespace())
-    ev = s2_threatmodel._gather_evidence(str(tmp_path), cfg, None)
-    docs = dict(ev["docs"])
+    ev = gather(str(tmp_path), cfg, None)
+    docs = dict(ev.docs)
     assert docs["THREAT_MODEL.md"] == "T" * 2000
     assert docs["README.md"].startswith("R" * 100)
     assert "…(truncated" in docs["README.md"]
@@ -518,13 +607,13 @@ def test_large_readme_is_truncated_while_small_threat_model_doc_survives_whole(t
 
 def test_manifest_aggregate_cap_bounds_the_whole_block():
     manifests = [(f"m{i}.json", "x" * 4000) for i in range(17)]
-    capped = s2_threatmodel._apply_manifest_total_cap(manifests, 24000)
+    capped = _apply_manifest_total_cap(manifests, 24000)
     assert sum(len(t) for _, t in capped) <= 24000
 
 
 def test_package_json_structural_truncation_preserves_the_framework_signal():
     raw = json.dumps({"_comment": "m" * 5000, "dependencies": {"express": "^4.18.0"}})
-    text = s2_threatmodel._structural_truncate("package.json", raw, 4000)
+    text = _structural_truncate("package.json", raw, 4000)
     assert "express" in text
     assert len(text) <= 4000 + 40
 
@@ -532,13 +621,13 @@ def test_package_json_structural_truncation_preserves_the_framework_signal():
 def test_pyproject_toml_uses_tomllib_and_preserves_the_framework_signal():
     padding = "# padding line\n" * 800
     raw = padding + '[project]\nname = "x"\ndependencies = ["fastapi"]\n'
-    text = s2_threatmodel._structural_truncate("pyproject.toml", raw, 4000)
+    text = _structural_truncate("pyproject.toml", raw, 4000)
     assert "fastapi" in text
 
 
 def test_malformed_manifest_of_each_format_falls_back_without_raising():
     for kind in ("package.json", "composer.json", "pyproject.toml", "pom.xml"):
-        text = s2_threatmodel._structural_truncate(kind, "{not valid at all!!", 100)
+        text = _structural_truncate(kind, "{not valid at all!!", 100)
         assert isinstance(text, str)
 
 
@@ -546,8 +635,8 @@ def test_web_framework_signal_survives_manifest_truncation_package_json(tmp_path
     payload = {"_comment": "m" * 5000, "dependencies": {"express": "^4.18.0"}}
     (tmp_path / "package.json").write_text(json.dumps(payload), encoding="utf-8")
     cfg = SimpleNamespace(step2=SimpleNamespace(max_manifest_chars=4000))
-    ev = s2_threatmodel._gather_evidence(str(tmp_path), cfg, None)
-    assert "web-api" in s2_threatmodel._repo_kind(ev, None)
+    ev = gather(str(tmp_path), cfg, None)
+    assert "web-api" in repo_kind(ev, None)
 
 
 def test_web_framework_signal_survives_manifest_truncation_pyproject_toml(tmp_path):
@@ -555,8 +644,8 @@ def test_web_framework_signal_survives_manifest_truncation_pyproject_toml(tmp_pa
     (tmp_path / "pyproject.toml").write_text(
         padding + '[project]\nname = "x"\ndependencies = ["fastapi"]\n', encoding="utf-8")
     cfg = SimpleNamespace(step2=SimpleNamespace(max_manifest_chars=4000))
-    ev = s2_threatmodel._gather_evidence(str(tmp_path), cfg, None)
-    assert "web-api" in s2_threatmodel._repo_kind(ev, None)
+    ev = gather(str(tmp_path), cfg, None)
+    assert "web-api" in repo_kind(ev, None)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -566,16 +655,16 @@ def test_web_framework_signal_survives_manifest_truncation_pyproject_toml(tmp_pa
 def test_symlink_escaping_the_repo_root_is_not_read(repo_symlink_escape):
     ns = repo_symlink_escape
     cfg = SimpleNamespace(step2=SimpleNamespace())
-    ev = s2_threatmodel._gather_evidence(str(ns.root), cfg, None)
-    bodies = " ".join(body for _, body in ev["docs"])
+    ev = gather(str(ns.root), cfg, None)
+    bodies = " ".join(body for _, body in ev.docs)
     assert ns.escape_marker not in bodies
 
 
 def test_in_repo_symlink_is_still_read(repo_symlink_escape):
     ns = repo_symlink_escape
     cfg = SimpleNamespace(step2=SimpleNamespace())
-    ev = s2_threatmodel._gather_evidence(str(ns.root), cfg, None)
-    bodies = " ".join(body for _, body in ev["docs"])
+    ev = gather(str(ns.root), cfg, None)
+    bodies = " ".join(body for _, body in ev.docs)
     assert ns.in_repo_marker in bodies
 
 
@@ -586,21 +675,21 @@ def test_repo_root_itself_as_a_symlink_still_works(tmp_path):
     link_root = tmp_path / "link_repo"
     link_root.symlink_to(real_root)
     cfg = SimpleNamespace(step2=SimpleNamespace())
-    ev = s2_threatmodel._gather_evidence(str(link_root), cfg, None)
-    assert dict(ev["docs"]).get("README.md") == "hello from the real root"
+    ev = gather(str(link_root), cfg, None)
+    assert dict(ev.docs).get("README.md") == "hello from the real root"
 
 
 def test_symlink_escape_is_logged_once_via_errlog(repo_symlink_escape):
     ns = repo_symlink_escape
     cfg = SimpleNamespace(step2=SimpleNamespace())
-    s2_threatmodel._gather_evidence(str(ns.root), cfg, None)
+    gather(str(ns.root), cfg, None)
     assert errlog.counts_by_stage().get("s2", 0) >= 1
 
 
 def test_dangling_symlink_returns_empty_without_raising(tmp_path):
     link = tmp_path / "README.md"
     link.symlink_to(tmp_path / "does-not-exist.txt")
-    assert s2_threatmodel._read_capped(tmp_path, link, 100) == ""
+    assert _read_capped(tmp_path, link, 100) == ""
 
 
 def test_contained_rejects_a_path_that_merely_shares_a_string_prefix(tmp_path):
@@ -609,7 +698,7 @@ def test_contained_rejects_a_path_that_merely_shares_a_string_prefix(tmp_path):
     evil = tmp_path / "repo-evil"
     evil.mkdir()
     (evil / "secret.txt").write_text("nope", encoding="utf-8")
-    assert s2_threatmodel._contained(root, evil / "secret.txt") is None
+    assert _contained(root, evil / "secret.txt") is None
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -618,22 +707,22 @@ def test_contained_rejects_a_path_that_merely_shares_a_string_prefix(tmp_path):
 
 def test_repo_root_is_not_a_parameter_of_the_user_prompt_builder():
     import inspect
-    params = inspect.signature(s2_threatmodel._build_user_prompt).parameters
+    params = inspect.signature(s2._build_user_prompt).parameters
     assert "repo_root" not in params
 
 
 def test_repo_root_does_not_appear_anywhere_in_the_rendered_prompt(tmp_path):
     host_marker = str(tmp_path)
     cfg = SimpleNamespace(step2=SimpleNamespace())
-    ev = s2_threatmodel._gather_evidence(str(tmp_path), cfg, None)
-    text = s2_threatmodel._build_user_prompt("fixture-repo", ev, [], [])
+    ev = gather(str(tmp_path), cfg, None)
+    text = s2._build_user_prompt("fixture-repo", ev, [], [])
     assert host_marker not in text
 
 
 def test_prompt_block_header_sequence_matches_the_layout_law(tmp_path):
     cfg = SimpleNamespace(step2=SimpleNamespace())
-    ev = s2_threatmodel._gather_evidence(str(tmp_path), cfg, None)
-    text = s2_threatmodel._build_user_prompt("fixture-repo", ev, [], [])
+    ev = gather(str(tmp_path), cfg, None)
+    text = s2._build_user_prompt("fixture-repo", ev, [], [])
     headers = [
         "LANGUAGE BREAKDOWN:",
         "COMPONENTS (top-level directories):",
@@ -646,8 +735,6 @@ def test_prompt_block_header_sequence_matches_the_layout_law(tmp_path):
         "TARGET:",
         "MODULES (",
         "ENTRY POINTS (",
-        "AST FUNCTION SITES",
-        "AST CALL EDGES",
     ]
     positions = [text.index(h) for h in headers]
     assert positions == sorted(positions)
@@ -655,24 +742,24 @@ def test_prompt_block_header_sequence_matches_the_layout_law(tmp_path):
 
 def test_cmdb_block_omitted_when_app_profile_is_absent(tmp_path):
     cfg = SimpleNamespace(step2=SimpleNamespace())
-    ev = s2_threatmodel._gather_evidence(str(tmp_path), cfg, None)
-    text = s2_threatmodel._build_user_prompt("fixture-repo", ev, [], [], app_profile=None)
+    ev = gather(str(tmp_path), cfg, None)
+    text = s2._build_user_prompt("fixture-repo", ev, [], [], app_profile=None)
     assert "CMDB APPLICATION PROFILE" not in text
 
 
 def test_cmdb_block_present_and_ordered_before_language_breakdown(tmp_path):
     cfg = SimpleNamespace(step2=SimpleNamespace())
-    ev = s2_threatmodel._gather_evidence(str(tmp_path), cfg, None)
+    ev = gather(str(tmp_path), cfg, None)
     profile = AppProfile(application_id="APP1", externally_facing=True)
-    text = s2_threatmodel._build_user_prompt("fixture-repo", ev, [], [], app_profile=profile)
+    text = s2._build_user_prompt("fixture-repo", ev, [], [], app_profile=profile)
     assert text.index("CMDB APPLICATION PROFILE") < text.index("LANGUAGE BREAKDOWN:")
 
 
 def test_minimum_baseline_block_is_ordered_first(tmp_path):
     cfg = SimpleNamespace(step2=SimpleNamespace())
-    ev = s2_threatmodel._gather_evidence(str(tmp_path), cfg, None)
-    _, baseline = s2_threatmodel._baseline_block(ev, None, "owasp")
-    text = s2_threatmodel._build_user_prompt("fixture-repo", ev, [], [],
+    ev = gather(str(tmp_path), cfg, None)
+    _, baseline = s2._baseline_block(ev, None, "owasp")
+    text = s2._build_user_prompt("fixture-repo", ev, [], [],
                                              baseline_block=baseline)
     assert text.index("MINIMUM BASELINE") < text.index("LANGUAGE BREAKDOWN:")
 
@@ -685,40 +772,11 @@ def test_reorder_preserves_every_block_header(tmp_path):
     so the test could not fail on any length change at all.
     """
     cfg = SimpleNamespace(step2=SimpleNamespace())
-    ev = s2_threatmodel._gather_evidence(str(tmp_path), cfg, None)
-    text = s2_threatmodel._build_user_prompt("fixture-repo", ev, [], [])
+    ev = gather(str(tmp_path), cfg, None)
+    text = s2._build_user_prompt("fixture-repo", ev, [], [])
     for header in ("LANGUAGE BREAKDOWN:", "COMPONENTS (top-level directories):",
                   "DOCUMENTATION:", "BUILD / DEPENDENCY MANIFESTS:"):
         assert header in text
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Docstring
-# ─────────────────────────────────────────────────────────────────────────────
-
-def test_docstring_does_not_claim_the_verify_stage_reads_the_threat_model():
-    """The docstring must not reassert a consumer that does not exist.
-
-    The previous form was `assert X not in ... or "does NOT" in doc`, whose
-    second branch is always true — so it passed even if the false claim were
-    reinstated. This checks the actual claim shape instead: any line naming the
-    verify stage must be one that denies it reads the model.
-    """
-    doc = s2_threatmodel.__doc__ or ""
-    naming = [ln.strip() for ln in doc.splitlines() if "s6" in ln.lower()]
-    assert naming, "expected the docstring to say something about the verify stage"
-    for line in naming:
-        assert ("does NOT" in line or "not read" in line), (
-            f"docstring line implies the verify stage consumes the model: {line!r}"
-        )
-
-def test_docstring_names_the_verified_consumers():
-    doc = s2_threatmodel.__doc__
-    assert "_threat_for" in doc
-    assert "_has_authz_surface" in doc
-    assert "_trust_context_block" in doc
-    assert "to_compact_prompt_block" in doc
-    assert "ctx.to_prompt_block" not in doc
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -746,7 +804,7 @@ def _run_scan_through_s2(tmp_path, monkeypatch, *, tm: ThreatModel):
                         lambda *a, **k: SimpleNamespace(entry_points=[], unsafe_sinks=[]))
     monkeypatch.setattr(scan_mod.s1_preprocess, "run",
                         lambda *a, **k: SimpleNamespace(all_files=[]))
-    monkeypatch.setattr(scan_mod.s2_threatmodel, "run", lambda *a, **k: tm)
+    monkeypatch.setattr(scan_mod.s2, "run", lambda *a, **k: tm)
 
     saved: list[tuple[str, object]] = []
     monkeypatch.setattr(scan_mod, "save_ckpt",
@@ -760,6 +818,43 @@ def _run_scan_through_s2(tmp_path, monkeypatch, *, tm: ThreatModel):
                            config=str(tmp_path / "config.yaml"), auto_step1=False)
     scan_mod.scan_repo(repo, "fixture-repo", None, args, cfg)
     return saved
+
+
+def test_scan_repo_does_not_double_log_a_call_failure_s2_already_recorded(
+    tmp_path, monkeypatch,
+):
+    """s2 logs its own call/parse failures with `reason=` context
+    on the SAME exception object before re-raising it; scan_repo's own outer
+    except must not log that exact exception a second time under the same
+    stage label, or one underlying s2 loss reads as two records in
+    errors_by_stage. This exercises scan_repo's real except block end to
+    end (not just the already_logged() primitive in isolation)."""
+    from vvaharness.orchestrator import scan as scan_mod
+
+    def _raise_already_logged(*a, **k):
+        exc = RuntimeError("threat-model call failed")
+        errlog.log("s2", "fixture-repo", exc, reason="threat_model_call_failed")
+        raise exc
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    cfg = _minimal_scan_cfg(tmp_path)
+    monkeypatch.setattr(scan_mod.s0_seed, "run",
+                        lambda *a, **k: SimpleNamespace(entry_points=[], unsafe_sinks=[]))
+    monkeypatch.setattr(scan_mod.s1_preprocess, "run",
+                        lambda *a, **k: SimpleNamespace(all_files=[]))
+    monkeypatch.setattr(scan_mod.s2, "run", _raise_already_logged)
+    monkeypatch.setattr(scan_mod, "save_ckpt", lambda *a, **k: None)
+    monkeypatch.setattr(scan_mod._store, "register_run", lambda *a, **k: None)
+    monkeypatch.setattr(scan_mod._store, "reset_run", lambda *a, **k: 0)
+    monkeypatch.setattr(scan_mod._store, "save_callgraph", lambda *a, **k: None)
+    monkeypatch.setattr(scan_mod._store, "load_callgraph", lambda *a, **k: None)
+
+    args = SimpleNamespace(resume=False, stop_after="s2",
+                           config=str(tmp_path / "config.yaml"), auto_step1=False)
+    scan_mod.scan_repo(repo, "fixture-repo", None, args, cfg)
+
+    assert errlog.count_for_stage("s2") == 1
 
 
 def test_empty_threat_model_is_not_checkpointed(tmp_path, monkeypatch):
@@ -796,13 +891,13 @@ def test_duplicate_ids_do_not_collapse_the_threat_list():
     meant to survive.
     """
     threats = [
-        Threat(id="T1", threat=f"distinct threat {i}", actor="remote_unauth",
+        Threat(surface_files=[], id="T1", threat=f"distinct threat {i}", actor="remote_unauth",
                surface=f"endpoint {i}", asset="data", impact="high",
                likelihood="possible")
         for i in range(30)
     ]
     tm = ThreatModel(threats=threats)
-    out = s2_threatmodel._cap_threats(tm, 20)
+    out = s2._cap_threats(tm, 20)
     assert len(out.threats) == 20, (
         f"expected the cap to be filled, got {len(out.threats)}"
     )
@@ -811,11 +906,11 @@ def test_duplicate_ids_do_not_collapse_the_threat_list():
 
 def test_duplicate_ids_below_the_cap_are_all_retained():
     threats = [
-        Threat(id="T1", threat=f"t{i}", actor="remote_unauth", surface=f"s{i}",
+        Threat(surface_files=[], id="T1", threat=f"t{i}", actor="remote_unauth", surface=f"s{i}",
                asset="a", impact="high", likelihood="possible")
         for i in range(3)
     ]
-    out = s2_threatmodel._cap_threats(ThreatModel(threats=threats), 10)
+    out = s2._cap_threats(ThreatModel(threats=threats), 10)
     assert len(out.threats) == 3
 
 
@@ -824,23 +919,23 @@ def test_an_unparseable_id_does_not_take_down_the_stage():
     runs on every call whether or not truncation is needed — so one odd
     character in one id would otherwise discard a fully parsed threat model."""
     threats = [
-        Threat(id="T²", threat="superscript id", actor="remote_unauth",
+        Threat(surface_files=[], id="T²", threat="superscript id", actor="remote_unauth",
                surface="s", asset="a", impact="high", likelihood="possible"),
-        Threat(id="T2", threat="ordinary id", actor="remote_unauth",
+        Threat(surface_files=[], id="T2", threat="ordinary id", actor="remote_unauth",
                surface="s2", asset="a", impact="high", likelihood="possible"),
     ]
-    out = s2_threatmodel._cap_threats(ThreatModel(threats=threats), 10)
+    out = s2._cap_threats(ThreatModel(threats=threats), 10)
     assert len(out.threats) == 2
-    assert s2_threatmodel._id_ordinal("T²") == 1_000_000
-    assert s2_threatmodel._id_ordinal("T7") == 7
-    assert s2_threatmodel._id_ordinal("THREAT-A") == 1_000_000
+    assert _id_ordinal("T²") == 1_000_000
+    assert _id_ordinal("T7") == 7
+    assert _id_ordinal("THREAT-A") == 1_000_000
 
 
 def test_an_infinite_cap_falls_back_to_the_default():
     """`max_threats: .inf` is a valid YAML scalar; `int(float("inf"))` raises
     OverflowError, which must fall back like any other unusable value."""
-    s2 = SimpleNamespace(max_threats=float("inf"))
-    assert s2_threatmodel._cap_int(s2, "max_threats", 50) == 50
+    step2 = SimpleNamespace(max_threats=float("inf"))
+    assert s2._cap_int(step2, "max_threats", 50) == 50
 
 
 # ── The baseline audit must judge the model, not the harness's own cap ────────
@@ -850,13 +945,13 @@ def test_baseline_audit_is_not_confounded_by_truncation(stub_prompt):
     and truncation removes them first. Auditing after the cap would report a
     fully compliant model as being in breach."""
     disposed = [
-        Threat(id=f"B{i}", threat=f"baseline item {i}", actor="remote_unauth",
+        Threat(surface_files=[], id=f"B{i}", threat=f"baseline item {i}", actor="remote_unauth",
                surface=f"surface {i}", asset="data", impact="low",
                likelihood="rare", evidence=f"baseline: BL-WEB-A0{i}")
         for i in range(1, 4)
     ]
     strong = [
-        Threat(id=f"T{i}", threat=f"strong finding {i}", actor="remote_unauth",
+        Threat(surface_files=[], id=f"T{i}", threat=f"strong finding {i}", actor="remote_unauth",
                surface=f"ep {i}", asset="data", impact="existential",
                likelihood="almost_certain")
         for i in range(1, 6)
@@ -864,12 +959,12 @@ def test_baseline_audit_is_not_confounded_by_truncation(stub_prompt):
     tm = ThreatModel(threats=strong + disposed)
 
     # The cap keeps only the strong threats; every baseline disposition is cut.
-    capped = s2_threatmodel._cap_threats(tm, 5)
+    capped = s2._cap_threats(tm, 5)
     assert all(not (t.evidence or "").startswith("baseline:") for t in capped.threats)
 
     required = {"BL-WEB-A01", "BL-WEB-A02", "BL-WEB-A03"}
-    pre_cap = s2_threatmodel._baseline_audit(tm, {"web-api"})
-    post_cap = s2_threatmodel._baseline_audit(capped, {"web-api"})
+    pre_cap = s2._baseline_audit(tm, {"web-api"})
+    post_cap = s2._baseline_audit(capped, {"web-api"})
 
     assert not (required & pre_cap), (
         "a compliant model was reported as undisposed before any truncation"
@@ -907,7 +1002,7 @@ def test_a_sole_covering_threat_is_promoted_back_over_the_cap():
             _threat("T3", surface="ep-b", impact="low", likelihood="very_rare"),
         ],
     )
-    capped = s2_threatmodel._cap_threats(tm, 2)
+    capped = s2._cap_threats(tm, 2)
     surfaces = {t.surface for t in capped.threats}
     assert surfaces == {"ep-a", "ep-b"}, (
         f"every boundary must keep a cover; got {surfaces}"
@@ -931,13 +1026,13 @@ def test_boundary_matching_ignores_case_and_surrounding_whitespace():
             _threat("T3", surface="eP-a", impact="low", likelihood="very_rare"),
         ],
     )
-    capped = s2_threatmodel._cap_threats(tm, 2)
+    capped = s2._cap_threats(tm, 2)
     assert "T3" in {t.id for t in capped.threats}, (
         "case/whitespace difference defeated boundary matching"
     )
 
 
-def test_run_audits_the_baseline_before_applying_the_cap(stub_prompt, tmp_path):
+def test_run_audits_the_baseline_before_applying_the_cap(monkeypatch, tmp_path):
     """Drive the stage, not just the audit helper.
 
     The helper's pre/post-cap semantics were already covered, but nothing
@@ -951,25 +1046,25 @@ def test_run_audits_the_baseline_before_applying_the_cap(stub_prompt, tmp_path):
         '{"dependencies": {"express": "^4.18.0"}}', encoding="utf-8")
 
     strong = [
-        {"id": f"T{i}", "threat": f"strong finding {i}", "actor": "remote_unauth",
+        {"id": f"T{i}", "threat": f"strong finding {i}", "surface_files": [], "actor": "remote_unauth",
          "surface": f"ep {i}", "asset": "data", "impact": "existential",
          "likelihood": "almost_certain"}
         for i in range(1, 6)
     ]
     # Compliant dispositions for the web-api checklist, ranked last by design.
     disposed = [
-        {"id": f"B{n}", "threat": f"baseline {bid}", "actor": "remote_unauth",
+        {"id": f"B{n}", "threat": f"baseline {bid}", "surface_files": [], "actor": "remote_unauth",
          "surface": f"surface {n}", "asset": "data", "impact": "low",
          "likelihood": "rare", "evidence": f"baseline: {bid}"}
         for n, bid in enumerate(
-            [b for b, _ in s2_threatmodel._BASELINES["web-api"]], start=1)
+            [b for b, _ in BASELINES["web-api"]], start=1)
     ]
-    stub_prompt.set_response("s2", json.dumps({"threats": strong + disposed}))
+    _agentic(monkeypatch, json.dumps({"threats": strong + disposed}))
 
     # A cap that keeps only the strong threats, cutting every disposition.
     cfg = _cfg(max_threats=5)
     cfg.step2.baseline = "auto"      # _cfg pins it to "none"; the audit needs a kind
-    s2_threatmodel.run(str(tmp_path), "repo", cfg, [], [],
+    s2.run(str(tmp_path), "repo", cfg, [], [],
                        ctx=make_ctx(repo_root=str(tmp_path),
                                     all_files=["package.json"]))
 
@@ -991,7 +1086,8 @@ def _valid_tm_json() -> str:
         "assets": [{"name": "a", "sensitivity": "high"}],
         "trust_boundaries": [{"entry_point": "ep", "crossing": "x",
                               "reachable_assets": ["a"]}],
-        "threats": [{"id": "T1", "threat": "t", "actor": "remote_unauth",
+        "threats": [{"id": "T1", "threat": "t", "surface_files": ["app.py"],
+                     "actor": "remote_unauth",
                      "surface": "ep", "asset": "a", "impact": "high",
                      "likelihood": "possible"}],
         "open_questions": [],
@@ -1008,46 +1104,105 @@ def _deepagents_cfg(**step2_kwargs):
 
 def test_deepagents_via_reaches_the_harness_oneshot_rooted_at_the_repo(
         stub_prompt, monkeypatch):
-    """Fakes ONE LEVEL BELOW the dispatcher — the harness one-shot — so the
-    REAL `dispatch_prompt` and the real deepagents `prompt()` run, proving the
-    stage uses the shared helper's deepagents branch (options built with the
-    scanned repo as cwd), not merely that it called something."""
+    """Fakes the dispatch seam itself, proving the stage's PRIMARY call goes
+    through `dispatch_agentic` with the scanned repo as cwd and the resolved
+    model node, not merely that it called something."""
     seen = {}
 
-    def fake_run_oneshot(user_prompt, options):
-        seen["prompt"] = user_prompt
-        seen["options"] = options
-        return SimpleNamespace(result_text=_valid_tm_json())
+    def fake_dispatch_agentic(_user_prompt, **kw):
+        seen.update(kw)
+        return _valid_tm_json()
 
-    monkeypatch.setattr(s2_threatmodel._deepagents, "run_oneshot",
-                        fake_run_oneshot)
-    tm = s2_threatmodel.run("/nonexistent-repo", "repo",
-                            _deepagents_cfg(), [], [])
+    monkeypatch.setattr(s2._deepagents, "dispatch_agentic",
+                        fake_dispatch_agentic)
+    cfg = _deepagents_cfg()
+    tm = s2.run("/nonexistent-repo", "repo", cfg, [], [])
     assert tm.threats and tm.threats[0].id == "T1"
-    assert seen["options"].cwd == Path("/nonexistent-repo")
-    assert seen["options"].model == "harness-model"
+    assert seen["cwd"] == "/nonexistent-repo"
+    assert seen["model"] is cfg.models.threatmodel
     assert stub_prompt.calls == [], \
-        "a deepagents role must never reach registry.prompt"
+        "a deepagents role must never reach registry.prompt for the primary call"
 
 
 def test_repair_retry_stays_on_the_deepagents_route(stub_prompt, monkeypatch):
-    """The one-shot repair retry goes through the same dispatch seam as the
-    primary call: the registry has no deepagents backend any more, so a retry
-    falling back to `registry.prompt` would raise `Unknown backend` instead of
-    repairing the response."""
-    responses = ['{"assets": ["bare-string-breaks-schema"]}', _valid_tm_json()]
+    """The primary call is agentic (`dispatch_agentic`); its json-repair retry
+    is a one-shot completion through `dispatch_prompt`, which still branches
+    on via — a deepagents role's repair must reach the harness's
+    `run_oneshot` too, since the registry has no deepagents backend and would
+    raise `Unknown backend` instead of repairing."""
     prompts = []
 
-    def fake_run_oneshot(user_prompt, options):
+    def fake_dispatch_agentic(user_prompt, **_kw):
         prompts.append(user_prompt)
-        return SimpleNamespace(result_text=responses[len(prompts) - 1])
+        return '{"assets": ["bare-string-breaks-schema"]}'
 
-    monkeypatch.setattr(s2_threatmodel._deepagents, "run_oneshot",
+    def fake_run_oneshot(user_prompt, options, **_kw):
+        prompts.append(user_prompt)
+        return SimpleNamespace(result_text=_valid_tm_json())
+
+    monkeypatch.setattr(s2._deepagents, "dispatch_agentic",
+                        fake_dispatch_agentic)
+    monkeypatch.setattr(s2._deepagents, "run_oneshot",
                         fake_run_oneshot)
-    tm = s2_threatmodel.run("/nonexistent-repo", "repo",
+    tm = s2.run("/nonexistent-repo", "repo",
                             _deepagents_cfg(), [], [])
     assert tm.threats, "the repair retry must recover the threat model"
     assert len(prompts) == 2, "original call plus exactly one repair"
     assert prompts[1].startswith("REPAIR TASK:")
     assert stub_prompt.calls == [], \
         "neither the original call nor the retry may reach registry.prompt"
+
+
+def _hollow_tm_json() -> str:
+    return json.dumps({
+        "system_context": "ctx", "assets": [], "trust_boundaries": [],
+        "threats": [], "open_questions": [],
+    })
+
+
+@pytest.mark.parametrize("error_name", ["AuthenticationError", "ProxyError"])
+def test_hollow_retry_propagates_halt_errors(stub_prompt, monkeypatch, error_name):
+    from vvaharness.backends.harness import models
+
+    error_type = getattr(models, error_name)
+    error = error_type("invalid credentials", status_code=401)
+    monkeypatch.setattr(s2._deepagents, "dispatch_agentic",
+                        lambda *args, **kwargs: _hollow_tm_json())
+
+    def fail(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(s2._deepagents, "dispatch_prompt", fail)
+    with pytest.raises(error_type) as caught:
+        s2.run("/nonexistent-repo", "repo", _deepagents_cfg(), [], [],
+               ctx=make_ctx(all_files=["app.py"]))
+    assert caught.value is error
+
+
+def test_hollow_retry_stays_on_the_deepagents_route(stub_prompt, monkeypatch):
+    """The hollow retry's snapshot ask is a one-shot completion through
+    `dispatch_prompt`, which still branches on via — a deepagents role's
+    snapshot ask must reach the harness's `run_oneshot` too (`registry.prompt`
+    has no deepagents backend), with an EMPTY tool policy: the forced choice
+    that produced the hollow reply (schema or a tool, every turn) does not
+    exist on this leg."""
+    captured: dict = {}
+
+    def fake_dispatch_agentic(user_prompt, **_kw):
+        return _hollow_tm_json()
+
+    def fake_run_oneshot(user_prompt, options, **_kw):
+        captured["prompt"] = user_prompt
+        captured["options"] = options
+        return SimpleNamespace(result_text=_valid_tm_json())
+
+    monkeypatch.setattr(s2._deepagents, "dispatch_agentic", fake_dispatch_agentic)
+    monkeypatch.setattr(s2._deepagents, "run_oneshot", fake_run_oneshot)
+    ctx = make_ctx(all_files=["app.py"])
+    tm = s2.run("/nonexistent-repo", "repo", _deepagents_cfg(), [], [], ctx=ctx)
+
+    assert tm.threats, "the snapshot ask must recover the threat model"
+    assert captured["options"].response_model is ThreatModel
+    assert captured["options"].tool_policy.allowed_tools == ()
+    assert stub_prompt.calls == [], \
+        "the snapshot ask must never reach registry.prompt on this route"

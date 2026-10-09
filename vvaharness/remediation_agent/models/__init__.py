@@ -15,19 +15,27 @@
 """remediation_agent.models — the structured-output contract for one remediation."""
 from __future__ import annotations
 
-from vvaharness.remediation_agent.models.change import Change  # noqa: F401
+from vvaharness.remediation_agent.models.change import Change
 from vvaharness.remediation_agent.models.fixer import FixerResult, FixerStatus
-from vvaharness.remediation_agent.models.gates import (  # noqa: F401
+from vvaharness.remediation_agent.models.gates import (
     EvidenceGateStatus,
     Gates,
     GateStatus,
 )
-from vvaharness.remediation_agent.models.verdict import (  # noqa: F401
+from vvaharness.remediation_agent.models.verdict import (
     RemediationVerdict,
     Verdict,
     to_evidence,
 )
 
-__all__ = ["Gates", "GateStatus", "EvidenceGateStatus", "Change",
-           "FixerResult", "FixerStatus", "RemediationVerdict", "Verdict",
-           "to_evidence"]
+__all__ = [
+    "Change",
+    "EvidenceGateStatus",
+    "FixerResult",
+    "FixerStatus",
+    "GateStatus",
+    "Gates",
+    "RemediationVerdict",
+    "Verdict",
+    "to_evidence",
+]

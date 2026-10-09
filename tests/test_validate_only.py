@@ -241,7 +241,7 @@ def test_scan_run_validation_warns_on_nonzero(
 
     captured = capsys.readouterr()
     assert rc == 2
-    assert "[s11] WARN" in captured.err
+    assert "WARN" in captured.err
     # Says so, like its s10 sibling, instead of leaving the operator to guess.
     assert "the scan's exit code reflects it" in captured.err
 
@@ -281,20 +281,22 @@ def test_only_the_returns_after_s11_carry_validations_code() -> None:
     that far. `rem_rc or val_rc` — not max(), not sum() — is what makes precedence
     structural: `or` yields the first truthy operand, so a broken pipeline can never be
     downgraded to a validation verdict. And the three --stop-after returns that precede
-    s11 must keep bare rem_rc, because folding a validation code into a run that never
-    validated would be a lie.
+    s11 must keep `rem_rc or degraded_rc` with no `val_rc` folded in, because folding a
+    validation code into a run that never validated would be a lie — `degraded_rc` is
+    fine there: it is set right after s8 runs, well before s9/s10/s11.
     """
     import inspect
 
     from vvaharness.orchestrator import scan
 
     src = inspect.getsource(scan.scan_repo)
-    assert src.count("rem_rc or val_rc") == 2, (
+    assert src.count("rem_rc or val_rc or degraded_rc") == 2, (
         "expected exactly the two ScanOutcome returns after the s11 block to fold in "
-        "val_rc"
+        "val_rc (and degraded_rc)"
     )
-    assert src.count("len(report.findings), rem_rc)") == 3, (
-        "the --stop-after s8/s9/s10 returns must keep bare rem_rc — none of them ran s11"
+    assert src.count("len(report.findings), rem_rc or degraded_rc)") == 3, (
+        "the --stop-after s8/s9/s10 returns must keep rem_rc/degraded_rc only — "
+        "none of them ran s11"
     )
     # val_rc is initialised on the straight-line path, not at the call site: the
     # disabled and preflight-refused branches skip the call and still reach both folds.

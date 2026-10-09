@@ -29,13 +29,31 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 import vvaharness.backends.harness.deepagents.client as da_client
+import vvaharness.backends.harness.deepagents.evidence_gate as evidence_gate
+import vvaharness.backends.harness.deepagents.options.model_building as model_building
+import vvaharness.backends.harness.deepagents.options.response_format as response_format
+import vvaharness.backends.harness.deepagents.tool_budget as tool_budget
 import vvaharness.backends.harness.deepagents.tools as da_tools
 import vvaharness.backends.harness.deepagents.usage as da_usage
+import vvaharness.backends.llm.cli as llm_cli
+import vvaharness.backends.llm.cli_mcp as cli_mcp
 import vvaharness.backends.llm.deepagents as da
+import vvaharness.backends.llm.openai as llm_openai
+import vvaharness.backends.llm.registry as llm_registry
 import vvaharness.backends.llm.sdk as sdk
+import vvaharness.backends.llm.tool_adapter as tool_adapter
+import vvaharness.pipeline.stages.s2 as s2
+import vvaharness.pipeline.stages.s4.session as s4_session
+import vvaharness.pipeline.stages.s4_deepdive as s4_deepdive
+import vvaharness.pipeline.stages.s6.session as s6_session
+from vvaharness.pipeline.stages import s6_verify
+import vvaharness.remediation_agent.plugin_runner as plugin_runner
 import vvaharness.util.warn_once as warn_once_mod
 import vvaharness.orchestrator.store as store
+import vvaharness.validation.config.validate_role as validate_role
 from vvaharness.orchestrator import batch
 from vvaharness.orchestrator.scan import ScanOutcome
 from vvaharness.util.warn_once import reset_warn_once_registries, warn_once
@@ -55,6 +73,29 @@ _SCOPES = (
     (da_usage._EXCLUSIVE_USAGE_WARNED, "WARNONCE-TEST exclusive-usage"),
     (da_client._EFFORT_UNSUPPORTED_WARNED, "WARNONCE-TEST effort"),
     (da_client._TRANSPORT_FALLBACK_WARNED, "WARNONCE-TEST transport-fallback"),
+    # Same gap, closed for the batch of sites added to _REGISTRY_SITES
+    # alongside them — each was a real one-shot registry with no reset
+    # coverage, so repo N>1 in a batch run silently lost these diagnostics.
+    (llm_openai._WARNED_DROPS, "WARNONCE-TEST openai-drops"),
+    (sdk._WARNED_DROPS, "WARNONCE-TEST sdk-drops"),
+    (tool_adapter._WARNED, "WARNONCE-TEST tool-adapter"),
+    (cli_mcp._WARNED, "WARNONCE-TEST cli-mcp"),
+    (da._WARNED_DROPPED_KNOBS, "WARNONCE-TEST dropped-knobs"),
+    (llm_registry._WARNED_CLI_DROPPED, "WARNONCE-TEST cli-dropped"),
+    (llm_cli._WARNED_CAPS, "WARNONCE-TEST caps"),
+    (s2._WARNED_NO_GRAPH_TOOLS, "WARNONCE-TEST s2-no-graph-tools"),
+    (s2._WARNED_DEGENERATE_GRAPH, "WARNONCE-TEST s2-degenerate-graph"),
+    (s4_session._WARNED_DEGENERATE_GRAPH, "WARNONCE-TEST s4-degenerate-graph"),
+    (s6_session._WARNED_NO_GRAPH, "WARNONCE-TEST s6-no-graph"),
+    (s6_session._WARNED_DEGENERATE_GRAPH, "WARNONCE-TEST s6-degenerate-graph"),
+    (model_building._INFERRED_VENDOR_WARNED, "WARNONCE-TEST inferred-vendor"),
+    (plugin_runner._WARNED_CLI_REDACTION, "WARNONCE-TEST cli-redaction"),
+    (s4_deepdive._WARNED_REDACTED_SOURCE, "WARNONCE-TEST s4-redacted-source"),
+    (s6_verify._WARNED_REPLAYED_DISCOVERIES, "WARNONCE-TEST s6-replayed-discoveries"),
+    (validate_role._WARNED_VIA_REWRITE, "WARNONCE-TEST validate-via-rewrite"),
+    (tool_budget._WARNED_EXHAUSTED, "WARNONCE-TEST tool-budget-exhausted"),
+    (evidence_gate._WARNED_RELENTED, "WARNONCE-TEST evidence-gate-relented"),
+    (response_format._WARNED_DROPS, "WARNONCE-TEST response-format-drops"),
 )
 
 
@@ -104,6 +145,28 @@ def _args(tmp_path, **over):
                 stop_after=None, keep_clones=True, resume=False)
     base.update(over)
     return SimpleNamespace(**base)
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_batch_auth_failure_stops_remaining_repositories(tmp_path, monkeypatch, grouped):
+    from vvaharness.backends.harness.models import AuthenticationError
+
+    monkeypatch.setenv("VVAHARNESS_STATE_DIR", str(tmp_path / "state"))
+    refs = _mk_repos(tmp_path)
+    list_file = tmp_path / "repos.txt"
+    list_file.write_text("".join(f"app{index},repo{index},{repo}\n"
+                                 for index, repo in enumerate(refs)))
+    calls = []
+
+    def fail(repo, module, app_id, args, cfg, path_prefix=None):
+        calls.append(module)
+        raise AuthenticationError("expired token", status_code=401)
+
+    monkeypatch.setattr(batch, "scan_repo", fail)
+    with pytest.raises(AuthenticationError):
+        batch.run_batch(list_file, _args(tmp_path, group_by_app=grouped),
+                        SimpleNamespace())
+    assert len(calls) == 1
 
 
 def test_reset_warn_once_registries_clears_in_place():
@@ -166,3 +229,50 @@ def test_batch_grouped_rearms_warn_once_between_app_groups(
         assert err.count(msg) == 2, (
             f"one-shot diagnostic {msg!r} must fire once per app-group "
             f"(saw {err.count(msg)})")
+
+
+@pytest.mark.skipif(not store._POSIX, reason="symlink refusal is POSIX-only")
+@pytest.mark.parametrize("grouped", [False, True], ids=["per-repo", "grouped"])
+def test_batch_symlinked_state_dir_exits_2_once(tmp_path, monkeypatch, capsys,
+                                                grouped):
+    """A refused state store is environment-wide: --repo-file exits 2 with one
+    line on the first repo, rather than recording every repo as FAILED."""
+    from unittest.mock import MagicMock
+
+    import vvaharness.config as cfg_mod
+    from vvaharness.orchestrator import entry
+
+    real = tmp_path / "real-state"
+    real.mkdir(mode=0o700)
+    link = tmp_path / "state"
+    link.symlink_to(real)
+    monkeypatch.setenv("VVAHARNESS_STATE_DIR", str(link))
+    refs = _mk_repos(tmp_path)
+    list_file = tmp_path / "repos.txt"
+    list_file.write_text(
+        "".join(f"app{i},repo{i},{d}\n" for i, d in enumerate(refs)),
+        encoding="utf-8")
+
+    scanned = []
+
+    def fake_scan(repo, module, app_id, args, cfg, path_prefix=None):
+        scanned.append(module)
+        store.connect()
+        return ScanOutcome(report_path=None, finding_count=0, exit_code=0)
+
+    cfg = MagicMock()
+    cfg._data = {}
+    monkeypatch.setattr(cfg_mod, "load", MagicMock(return_value=cfg))
+    monkeypatch.setattr(entry, "configure_backends", MagicMock())
+    monkeypatch.setattr(entry, "_set_cmdb_path", MagicMock())
+    monkeypatch.setattr(entry, "_cmdb_path", MagicMock(return_value=None))
+    monkeypatch.setattr(batch, "scan_repo", fake_scan)
+    argv = ["--repo-file", str(list_file), "--workspace", str(tmp_path / "ws"),
+            "--keep-clones", "--skip-preflight"]
+    if grouped:
+        argv.append("--group-by-app")
+    assert entry.main(argv) == 2
+    err = capsys.readouterr().err
+    assert "symlink" in err and "Traceback" not in err
+    assert "FAILED" not in err and "scan failed" not in err
+    assert len(scanned) <= 1  # the second repo/app is never attempted

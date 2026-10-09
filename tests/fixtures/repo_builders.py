@@ -43,7 +43,7 @@ def build_repo_deep(root: Path) -> Path:
     and (FILES_PER_SERVICE - 1) source files — TOTAL_FILES (240) > 220.
 
     The threat-model stage's evidence gathering
-    (``s2_threatmodel._gather_evidence``) reads TWO views of the repository:
+    (``s2._gather_evidence``) reads TWO views of the repository:
     graph-derived blocks (modules, entry points, function sites, call edges)
     come from the AST frontier — ``ctx.ast_context_view(max_files=...)``,
     capped at 220 by default — while the repo-"shape" blocks (top-level

@@ -45,8 +45,9 @@ from types import SimpleNamespace
 
 import anthropic
 import certifi
-import httpx
+import httpx2
 import pytest
+from fixtures.tls_helpers import spy_load_cert_chain
 from langchain_anthropic import ChatAnthropic
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
@@ -61,9 +62,16 @@ from vvaharness.backends.harness.deepagents.models import (
     CompiledGraph,
 )
 from vvaharness.backends.harness.deepagents.options import model_building
-from vvaharness.backends.harness.models import OneShotOptions, StreamingOptions
+from vvaharness.backends.harness.models import (
+    HarnessProcessError,
+    OneShotOptions,
+    StreamingOptions,
+)
+from vvaharness.backends.harness.provider_routing import TRANSPORT_CHAT_COMPLETIONS
 from vvaharness.backends.llm import tls
+from vvaharness.backends.llm.models import EFFORT_REJECTIONS, REASONING_OFF, _tiers_key
 from vvaharness.backends.llm.tls import coerce_verify
+from vvaharness.util.counters import COUNTERS
 
 #: Derived from the module under test so the clean-env fixture can never drift
 #: behind a new name added to the TLS lookup set.
@@ -98,24 +106,15 @@ def _write_pem(tmp_path: Path, name: str) -> str:
 def _capture_ssl_context(
     monkeypatch: pytest.MonkeyPatch, captured: dict[str, object]
 ) -> ssl.SSLContext:
-    """Stub ``httpx.create_ssl_context`` to record kwargs and return a real context."""
+    """Stub ``httpx2.create_ssl_context`` to record kwargs and return a real context."""
     context = ssl.create_default_context()
 
     def fake_create(**kwargs: object) -> ssl.SSLContext:
         captured.update(kwargs)
         return context
 
-    monkeypatch.setattr(model_building.httpx, "create_ssl_context", fake_create)
+    monkeypatch.setattr(model_building.httpx2, "create_ssl_context", fake_create)
     return context
-
-
-def _spy_load_cert_chain(monkeypatch: pytest.MonkeyPatch) -> list[tuple]:
-    """Record ``SSLContext.load_cert_chain`` calls (placeholder PEMs cannot parse)."""
-    calls: list[tuple] = []
-    monkeypatch.setattr(
-        ssl.SSLContext, "load_cert_chain", lambda self, *args: calls.append(args)
-    )
-    return calls
 
 
 def _stamped(raw: str) -> str:
@@ -131,7 +130,7 @@ def test_client_cert_reaches_openai_http_client(
 ) -> None:
     """A combined-PEM client cert is loaded onto the context behind the httpx clients."""
     cert = _write_pem(tmp_path, "client.pem")
-    calls = _spy_load_cert_chain(monkeypatch)
+    calls = spy_load_cert_chain(monkeypatch)
     env = {"OPENAI_API_KEY": "sk-test", TLS_CLIENT_CERT_VAR: cert}
     model = model_building.build_model("gpt-4o", env, provider="openai")
     assert calls == [(cert,)]
@@ -144,15 +143,16 @@ def test_ca_bundle_plus_client_cert_loads_the_client_chain(
 ) -> None:
     """REGRESSION: a CA bundle must not silently drop the client certificate.
 
-    Real httpx 0.28 ``create_ssl_context(verify=<str CA path>, cert=...)``
-    returns before its ``cert=`` handling, so passing ``cert=`` as a kwarg never
-    loads the chain — the private-CA-gateway-plus-mTLS deployment would proceed
-    with silently downgraded authentication. The builder must therefore call
-    ``load_cert_chain`` itself. Runs against REAL ``httpx.create_ssl_context``.
+    Real httpx2 ``create_ssl_context(verify=<str CA path>, cert=...)`` now
+    RAISES ``TypeError`` outright (httpx 0.28 instead returned silently before
+    its ``cert=`` handling) — either way, passing ``cert=`` as a kwarg never
+    loads the chain, so the builder must call ``load_cert_chain`` itself rather
+    than rely on ``create_ssl_context``'s own ``cert=`` support. Runs against
+    REAL ``httpx2.create_ssl_context``.
     """
     cert = _write_pem(tmp_path, "client.pem")
     key = _write_pem(tmp_path, "client.key")
-    calls = _spy_load_cert_chain(monkeypatch)
+    calls = spy_load_cert_chain(monkeypatch)
     env = {
         SSL_CERT_FILE_VAR: _REAL_CA,
         TLS_CLIENT_CERT_VAR: cert,
@@ -172,7 +172,7 @@ def test_client_cert_injects_anthropic_clients(
     """A split cert/key pair is loaded onto the context of the pre-seeded clients."""
     cert = _write_pem(tmp_path, "client.pem")
     key = _write_pem(tmp_path, "client.key")
-    calls = _spy_load_cert_chain(monkeypatch)
+    calls = spy_load_cert_chain(monkeypatch)
     env = {
         "ANTHROPIC_API_KEY": "sk-ant",
         TLS_CLIENT_CERT_VAR: cert,
@@ -185,6 +185,8 @@ def test_client_cert_injects_anthropic_clients(
     # The injection actually took: the anthropic SDK wraps OUR httpx clients.
     assert isinstance(chat._client._client, anthropic.DefaultHttpxClient)
     assert isinstance(chat._async_client._client, anthropic.DefaultAsyncHttpxClient)
+    # Injected clients rebuild from _client_params, so they inherit max_retries.
+    assert chat._client.max_retries == chat.max_retries
 
 
 def test_injected_clients_keep_stock_httpx_defaults() -> None:
@@ -224,7 +226,7 @@ def test_anthropic_injection_fails_closed(
     un-injected client anyway) while defeating pinning where it does not.
     """
     cert = _write_pem(tmp_path, "client.pem")
-    _spy_load_cert_chain(monkeypatch)
+    spy_load_cert_chain(monkeypatch)
 
     def boom(*args: object, **kwargs: object) -> None:
         raise RuntimeError("no clients today")
@@ -233,6 +235,26 @@ def test_anthropic_injection_fails_closed(
     env = {"ANTHROPIC_API_KEY": "sk-ant", TLS_CLIENT_CERT_VAR: cert}
     with pytest.raises(RuntimeError, match="Refusing to continue on SYSTEM TRUST"):
         model_building.build_model("claude-sonnet-4-6", env, provider="anthropic")
+
+
+def test_injection_keeps_explicit_api_key_when_token_is_blank() -> None:
+    """A blank injection token must not drop an already-resolved explicit api_key.
+
+    Red before: ``api_key`` was popped from ``_client_params`` unconditionally,
+    so a blank token left NO explicit credential in the merged client kwargs —
+    anthropic>=1's own client falls back to ``ANTHROPIC_API_KEY``/an on-disk
+    profile when that happens, silently authenticating a TLS-pinned role on
+    whatever ambient credential exists instead of using the one it already had.
+    """
+    chat = ChatAnthropic(
+        model_name="claude-canary",
+        api_key="sk-ant-explicit",  # type: ignore[arg-type]
+        timeout=5,
+        max_tokens_to_sample=64,
+    )
+    model_building._inject_anthropic_clients(chat, None, "")
+    assert chat._client.api_key == "sk-ant-explicit"
+    assert chat._async_client.api_key == "sk-ant-explicit"
 
 
 def test_partial_injection_closes_sync_client(
@@ -247,8 +269,8 @@ def test_partial_injection_closes_sync_client(
     is no excuse for leaking a live pool.
     """
     cert = _write_pem(tmp_path, "client.pem")
-    _spy_load_cert_chain(monkeypatch)
-    built: list[httpx.Client] = []
+    spy_load_cert_chain(monkeypatch)
+    built: list[httpx2.Client] = []
     real = anthropic.DefaultHttpxClient
 
     class Recording(real):  # type: ignore[misc,valid-type]
@@ -402,7 +424,7 @@ def test_ambient_tls_verify_export_does_not_disable_verification(
     assert model_building._ssl_context(env, allow_ambient_ca=False) is None
     err = capsys.readouterr().err
     assert "TLS verification DISABLED" not in err
-    assert "ignoring ambient" in err
+    assert "ignoring an ambient env carrier" in err
     chat = model_building.build_model("claude-sonnet-4-6", env, provider="anthropic")
     assert "_client" not in chat.__dict__  # construction stays stock
 
@@ -449,7 +471,7 @@ def test_tls_configured_role_reuses_one_cached_model(
 ) -> None:
     """Identical TLS material pools through the cache — no per-call client leak."""
     cert = _write_pem(tmp_path, "client.pem")
-    _spy_load_cert_chain(monkeypatch)
+    spy_load_cert_chain(monkeypatch)
     env = {"ANTHROPIC_API_KEY": "sk-ant", TLS_CLIENT_CERT_VAR: cert}
     first = model_building.build_model_cached("claude-sonnet-4-6", env, "anthropic")
     second = model_building.build_model_cached("claude-sonnet-4-6", env, "anthropic")
@@ -508,6 +530,7 @@ def test_concurrent_first_calls_build_exactly_one_model(
         _provider: str | None = None,
         _effort: str | None = None,
         _use_responses_api: bool | None = None,
+        think_in_prompt: bool = False,
     ) -> object:
         builds.append(model_id)
         return sentinel
@@ -530,6 +553,90 @@ def test_concurrent_first_calls_build_exactly_one_model(
     assert builds == ["claude-sonnet-4-6"]
     assert results == [sentinel] * n_threads
     assert len(model_building._model_cache) == 1
+
+
+@pytest.mark.usefixtures("_fresh_cache")
+def test_different_event_loops_never_share_a_cached_model() -> None:
+    """Two separate ``asyncio.run()`` calls must never reuse the same cached model.
+
+    Regression: ``plugin_runner._run_sync`` (S10) and
+    ``validation.session.launcher`` (S11) each give every finding/session its
+    own ``asyncio.run()``, closing that loop when it returns. Before this fix,
+    the cache key had no notion of which loop built a model, so the second
+    loop's call reused the first loop's model -- and the OpenAI-compatible arm's
+    bound ``http_async_client`` raises ``RuntimeError: Event loop is closed`` the
+    moment that stale, now-orphaned client touches I/O under the new loop.
+    Reproduced identically across GLM-5.2, Kimi K2.7-code and GPT-5.5 on exactly
+    every other S10/S11 call (docs/investigations/glm-kimi-s10-s11-benchmark.md).
+    """
+    env = {"OPENAI_API_KEY": "sk-test"}
+    results: list[object] = []
+
+    async def _build() -> object:
+        return model_building.build_model_cached("gpt-5.5", env, "openai")
+
+    results.append(asyncio.run(_build()))
+    results.append(asyncio.run(_build()))
+    assert results[0] is not results[1]
+    assert len(model_building._model_cache) == 2
+
+
+@pytest.mark.usefixtures("_fresh_cache")
+def test_same_running_loop_still_shares_one_cached_model() -> None:
+    """Two calls from WITHIN one running loop still dedupe to a single build.
+
+    The loop-scoped cache key must not regress the documented intent of
+    ``_model_cache`` -- concurrent callers sharing one long-lived loop (e.g.
+    S4's thread pool) still get exactly one build, not one per call.
+    """
+    env = {"OPENAI_API_KEY": "sk-test"}
+
+    async def _build_twice() -> tuple[object, object]:
+        first = model_building.build_model_cached("gpt-5.5", env, "openai")
+        second = model_building.build_model_cached("gpt-5.5", env, "openai")
+        return first, second
+
+    first, second = asyncio.run(_build_twice())
+    assert first is second
+    assert len(model_building._model_cache) == 1
+
+
+@pytest.mark.usefixtures("_fresh_cache")
+def test_no_running_loop_keeps_prior_cache_semantics() -> None:
+    """A plain synchronous caller (no event loop at all) is unaffected by the loop-scoped key.
+
+    Every existing cache test calls ``build_model_cached`` with no running loop;
+    this pins that ``_loop_token()`` resolves to the same value (``None``) for
+    every such caller, so none of that coverage silently started asserting a
+    narrower cache-hit condition than before.
+    """
+    assert model_building._loop_token() is None
+    env = {"ANTHROPIC_API_KEY": "sk-ant"}
+    first = model_building.build_model_cached("claude-sonnet-4-6", env, "anthropic")
+    second = model_building.build_model_cached("claude-sonnet-4-6", env, "anthropic")
+    assert first is second
+    assert len(model_building._model_cache) == 1
+
+
+def test_loop_token_does_not_leak_past_a_closed_loop() -> None:
+    """A loop's token entry is dropped once the loop is garbage collected.
+
+    Guards the id()-reuse hazard the loop-scoped cache key is designed around:
+    if a closed loop's WeakKeyDictionary entry outlived the loop object itself,
+    nothing would prove a *different* later loop can't collide on a reused id().
+    This only proves the weak entry is reclaimed; the id-reuse avoidance itself
+    is structural (a live dict key keeps its referent alive, so CPython cannot
+    hand the same address to an unrelated object while the entry exists).
+    """
+    import gc
+
+    async def _register() -> int | None:
+        return model_building._loop_token()
+
+    token = asyncio.run(_register())
+    assert token is not None
+    gc.collect()
+    assert len(model_building._loop_tokens) == 0
 
 
 # Shared TLS carriers — merged by the DETECTION seams only (detection adapter,
@@ -721,7 +828,7 @@ def test_ambient_no_proxy_export_is_ignored(
     model = model_building.build_model("gpt-4o", env, provider="openai")
     assert model.http_client is None  # construction stays stock
     assert model.http_socket_options is None
-    assert "ignoring ambient" in capsys.readouterr().err
+    assert "ignoring an ambient env carrier" in capsys.readouterr().err
 
 
 @pytest.mark.usefixtures("_fresh_cache")
@@ -765,10 +872,12 @@ def test_s10_plugin_runner_env_is_credentials_only(
     from vvaharness.backends.harness.provider_routing import credential_env_overrides
     from vvaharness.remediation_agent import plugin_runner as pr
 
-    monkeypatch.setattr(pr, "_run_sync", lambda coro: coro)
-    monkeypatch.setattr(
-        pr, "_consume_deepagents", lambda user, options, *, verbose: options
-    )
+    async def _echo_options(user, options, *, verbose):
+        return options
+
+    # Real coroutine plumbing: the S10 invoker now bounds the session inside a coroutine.
+    monkeypatch.setattr(pr, "_run_sync", asyncio.run)
+    monkeypatch.setattr(pr, "_consume_deepagents", _echo_options)
     # FULL TLS material ON the block (CA bundle, split client pair, verify
     # override), so a future carrier merge into the invoker would visibly
     # perturb options.env. Without configured material this test is vacuous:
@@ -836,9 +945,11 @@ def test_frozen_shape_openai_kwargs_are_byte_identical(
     — never the detection carriers (pinned above). On that shape ``build_model``
     must call ``ChatOpenAI`` with EXACTLY the frozen kwarg set — which includes
     the Responses-transport trio (``use_responses_api``/``store``/
-    ``include``) — with no injected clients and no ``http_socket_options`` key
-    at all (not even an explicit default), so the library's own default shape —
-    including its keepalive transport and its proxy-env bypass — is untouched.
+    ``include``) and an explicit ``max_retries`` (parity with the Anthropic
+    arm's own explicit retry count) — with no injected clients and no
+    ``http_socket_options`` key at all (not even an explicit default), so the
+    library's own default shape — including its keepalive transport and its
+    proxy-env bypass — is untouched.
     Asserted on the literal kwargs, not the resulting fields, so an
     always-passed default cannot pass. Runs with a proxy env var set, the exact
     condition under which the detection opt-ins engage elsewhere.
@@ -859,9 +970,10 @@ def test_frozen_shape_openai_kwargs_are_byte_identical(
     env = {**os.environ, "OPENAI_API_KEY": "sk-test"}
     model = model_building.build_model("gpt-4o", env, provider="openai")
     assert set(captured) == {
-        "model", "api_key", "base_url", "timeout", "use_responses_api",
+        "model", "api_key", "base_url", "timeout", "max_retries", "use_responses_api",
         "store", "include", "http_client", "http_async_client",
     }
+    assert captured["max_retries"] == model_building.MODEL_MAX_RETRIES
     assert captured["use_responses_api"] is True
     assert captured["store"] is False
     assert captured["include"] == ["reasoning.encrypted_content"]
@@ -877,8 +989,8 @@ def test_frozen_shape_openai_kwargs_pinned_off_chat_completions(
 
     The Chat Completions shape is the operator escape hatch for models that
     need opaque per-turn state, so it must stay byte-identical to the
-    historical constructor call: no ``store``/``include`` keys at all, not
-    even explicit defaults.
+    historical constructor call plus the explicit ``max_retries`` parity
+    kwarg: no ``store``/``include`` keys at all, not even explicit defaults.
     """
     captured: dict[str, object] = {}
     real = model_building.ChatOpenAI
@@ -897,9 +1009,10 @@ def test_frozen_shape_openai_kwargs_pinned_off_chat_completions(
         "gpt-4o", env, provider="openai", use_responses_api=False
     )
     assert set(captured) == {
-        "model", "api_key", "base_url", "timeout", "use_responses_api",
+        "model", "api_key", "base_url", "timeout", "max_retries", "use_responses_api",
         "http_client", "http_async_client",
     }
+    assert captured["max_retries"] == model_building.MODEL_MAX_RETRIES
     assert captured["use_responses_api"] is False
 
 
@@ -944,8 +1057,11 @@ def test_chatanthropic_private_surface_canary() -> None:
     assert "api_key" in params
     assert "timeout" in params
     # The injection also relies on the SDK's exported default-client pair.
-    assert issubclass(anthropic.DefaultHttpxClient, httpx.Client)
-    assert issubclass(anthropic.DefaultAsyncHttpxClient, httpx.AsyncClient)
+    # anthropic>=1.0 moved its transport from httpx to httpx2 (same move openai>=3
+    # already made) -- DefaultHttpxClient is no longer an httpx.Client subclass,
+    # so this canary now pins the SDK's CURRENT transport instead.
+    assert issubclass(anthropic.DefaultHttpxClient, httpx2.Client)
+    assert issubclass(anthropic.DefaultAsyncHttpxClient, httpx2.AsyncClient)
 
 
 # Missing/malformed CA paths fail closed; missing client chains degrade with a warning.
@@ -1097,7 +1213,7 @@ def test_injection_failure_leaves_the_instance_coherent(
 
 
 class _FakeRejection(Exception):
-    """A synthetic gateway 400 naming reasoning_effort."""
+    """A synthetic gateway rejection carrying an SDK-shaped status_code."""
 
     def __init__(self, message: str, status_code: int = 400) -> None:
         """Carry the message and an OpenAI-SDK-shaped status_code."""
@@ -1107,12 +1223,22 @@ class _FakeRejection(Exception):
 
 @pytest.fixture(autouse=True)
 def _clear_learned_effort_state() -> None:
-    """Reset the runtime-learned unsupported-value sets around each test."""
-    model_building._NO_REASONING_EFFORT.clear()
-    da_client._EFFORT_UNSUPPORTED_WARNED.clear()
+    """Reset the runtime-learned effort and transport memos around each test."""
+    registries = (
+        da_client._EFFORT_UNSUPPORTED_WARNED,
+        model_building._CHAT_COMPLETIONS_ONLY_MODELS,
+        da_client._RESPONSES_PROVEN_MODELS,
+        da_client._TRANSPORT_FALLBACK_WARNED,
+    )
+    # EFFORT_REJECTIONS.clear() in place: model_building._NO_REASONING_EFFORT IS its .tiers set,
+    # so a re-bind here would detach that alias for the rest of the test.
+    EFFORT_REJECTIONS.clear()
+    for registry in registries:
+        registry.clear()
     yield
-    model_building._NO_REASONING_EFFORT.clear()
-    da_client._EFFORT_UNSUPPORTED_WARNED.clear()
+    EFFORT_REJECTIONS.clear()
+    for registry in registries:
+        registry.clear()
 
 
 def test_build_model_applies_reasoning_effort_on_openai(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1137,11 +1263,15 @@ def test_build_model_passes_max_through_on_openai(monkeypatch: pytest.MonkeyPatc
 
 
 def test_build_model_omits_reasoning_effort_for_a_learned_unsupported_value() -> None:
-    """A (model, value) pair already recorded as rejected gets no kwarg."""
-    model_building._NO_REASONING_EFFORT.add(("gpt-5.5", "high"))
+    """A (model, value) pair already recorded as rejected steps down the ladder, not to None.
+
+    Keyed on the "responses" transport: build_model resolves this model there by default
+    (unpinned, not broken, not learned Chat-only) -- a rejection is remembered per transport.
+    """
+    model_building._NO_REASONING_EFFORT.add(("model-a", "high", "responses"))
     env = {"OPENAI_API_KEY": "sk-test"}
-    chat = model_building.build_model("gpt-5.5", env, "openai", "high")
-    assert chat.reasoning_effort is None
+    chat = model_building.build_model("model-a", env, "openai", "high")
+    assert chat.reasoning_effort == "low"
 
 
 def test_build_model_learned_rejection_is_scoped_to_the_rejected_value() -> None:
@@ -1166,6 +1296,23 @@ def test_build_model_effort_is_noop_on_anthropic_route() -> None:
     assert getattr(chat, "reasoning_effort", None) is None
 
 
+@pytest.mark.parametrize("effort, mapped", [
+    ("low", "low"), ("medium", "medium"), ("high", "high"),
+    ("xhigh", "xhigh"), ("max", "max"),
+])
+def test_anthropic_thinking_kwargs_passes_every_tier_through_literally(effort, mapped) -> None:
+    """xhigh/max are literal, first-class values on Anthropic's own output_config.effort
+    enum (anthropic.types.output_config_param.OutputConfigParam) -- there is no API
+    limitation to clamp around. Regression test for the anti-pattern already
+    fixed once on _OPENAI_EFFORT_MAP but that fix never reached this table."""
+    kwargs = model_building._anthropic_thinking_kwargs(effort)
+    assert kwargs == {"thinking": {"type": "adaptive"}, "output_config": {"effort": mapped}}
+
+
+def test_anthropic_thinking_kwargs_is_empty_for_no_effort() -> None:
+    assert model_building._anthropic_thinking_kwargs(None) == {}
+
+
 def test_build_model_cached_keys_on_effort() -> None:
     """Two different effort values must not share a cached model instance."""
     env = {"OPENAI_API_KEY": "sk-test"}
@@ -1174,6 +1321,60 @@ def test_build_model_cached_keys_on_effort() -> None:
     assert low is not high
     assert low.reasoning_effort == "low"
     assert high.reasoning_effort == "high"
+
+
+def test_think_in_prompt_drops_the_reasoning_tier_on_an_openai_compatible_model() -> None:
+    """REASON_IN_PROMPT asks for the reasoning in writing, so no native TIER is also requested."""
+    env = {"OPENAI_API_KEY": "sk-test"}
+    on = model_building.build_model("gpt-5.6-sol", env, "openai", "high", think_in_prompt=True)
+    off = model_building.build_model("gpt-5.6-sol", env, "openai", "high", think_in_prompt=False)
+    # The field is declared on ChatOpenAI, so absence has to be read off the request payload
+    assert "reasoning_effort" not in on._default_params
+    assert off._default_params["reasoning_effort"] == "high"
+
+
+def test_a_reasoning_off_model_is_sent_none_not_an_absent_field() -> None:
+    """Omitting the field leaves the model at its own default, which is what starved s2."""
+    # Assert the VALUE: an earlier test asserted absence and so passed while the bug was live.
+    env = {"OPENAI_API_KEY": "sk-test"}
+    for model_id in sorted(model_building._REASONING_OFF_MODELS):
+        built = model_building.build_model(model_id, env, "openai", "high", think_in_prompt=True)
+        assert built._default_params.get("reasoning_effort") == "none", model_id
+    # A model off the list keeps today's behaviour: no tier requested, its default untouched.
+    sibling = model_building.build_model("gpt-5.6-sol", env, "openai", "high", think_in_prompt=True)
+    assert "reasoning_effort" not in sibling._default_params
+
+
+def test_a_rejected_reasoning_off_is_retired_and_misses_the_cache() -> None:
+    """A 400 on `none` must drop the field for that model and not be served from the cache."""
+    env = {"OPENAI_API_KEY": "sk-test"}
+    model_id = next(iter(sorted(model_building._REASONING_OFF_MODELS)))
+    before = model_building.build_model(model_id, env, "openai", "high", think_in_prompt=True)
+    assert before._default_params.get("reasoning_effort") == "none"
+    model_building._NO_REASONING_EFFORT.add((model_id, "none"))
+    try:
+        after = model_building.build_model(model_id, env, "openai", "high", think_in_prompt=True)
+        # The cached instance would still carry the rejected field, so grok-4.5 would 400 forever.
+        assert after is not before
+        assert "reasoning_effort" not in after._default_params
+    finally:
+        model_building._NO_REASONING_EFFORT.discard((model_id, "none"))
+
+
+def test_think_in_prompt_still_disables_thinking_on_anthropic() -> None:
+    """The Anthropic arm already honoured the flag; keep its tier so depth is preserved."""
+    kw = model_building._anthropic_thinking_kwargs("high", in_prompt=True)
+    assert kw["thinking"] == {"type": "disabled"}
+    assert kw["output_config"] == {"effort": "high"}
+
+
+@pytest.mark.parametrize("model_id", ["claude-sonnet-5-5", "claude-opus-5-5"])
+def test_think_in_prompt_is_a_no_op_on_anthropic_models_that_refuse_it(model_id) -> None:
+    """Models that refuse REASON_IN_PROMPT keep adaptive thinking and the effort tier."""
+    env = {"ANTHROPIC_API_KEY": "sk-ant"}
+    on = model_building.build_model(model_id, env, "anthropic", "high", think_in_prompt=True)
+    assert on.thinking == {"type": "adaptive"}
+    assert on.output_config == {"effort": "high"}
 
 
 def test_is_reasoning_effort_rejection_matches_a_400_naming_the_param() -> None:
@@ -1188,13 +1389,61 @@ def test_is_reasoning_effort_rejection_ignores_unrelated_errors() -> None:
     assert da_client._is_reasoning_effort_rejection(_FakeRejection("reasoning_effort", 500)) is False
 
 
+def test_is_reasoning_effort_rejection_matches_the_responses_api_spelling() -> None:
+    """F1 variant B: langchain nests the field as `reasoning.effort` on the Responses API."""
+    exc = _FakeRejection(
+        "Error code: 400 - {'error': {'message': \"Invalid value: 'max'. Supported values are: "
+        "'low', 'medium', 'high'.\", 'param': 'reasoning.effort'}}"
+    )
+    assert da_client._is_reasoning_effort_rejection(exc) is True
+
+
+def test_is_reasoning_effort_rejection_matches_the_bare_container_name() -> None:
+    """kimi-k2.6's real 400: the Responses container rejected by name, not as reasoning.effort."""
+    # Unmatched, this left s2 with zero threats -> zero findings on a repo holding 27 real ones
+    exc = _FakeRejection(
+        "Error code: 400 - {'error': {'message': \"Unsupported parameter: 'reasoning' is not "
+        "supported with this model.\", 'type': 'invalid_request_error'}}"
+    )
+    assert da_client._is_reasoning_effort_rejection(exc) is True
+
+
+def test_a_rejected_reasoning_schema_property_is_not_an_effort_rejection() -> None:
+    """Our response schema carries its own `reasoning` field; naming it must not drop the tier."""
+    # is_param_rejection needs only a 400 plus a substring, so a bare "reasoning" would match here
+    exc = _FakeRejection(
+        "Error code: 400 - {'error': {'message': \"Invalid schema for response_format: "
+        "'reasoning' is required to be in 'properties'.\", 'type': 'invalid_request_error'}}"
+    )
+    assert da_client._is_reasoning_effort_rejection(exc) is False
+
+
+def test_is_reasoning_effort_rejection_matches_a_422() -> None:
+    """F1 variant A: a gateway may answer the same rejection with HTTP 422."""
+    exc = _FakeRejection("Error code: 422 - {'detail': 'invalid enum value for reasoning_effort'}", 422)
+    assert da_client._is_reasoning_effort_rejection(exc) is True
+
+
+@pytest.mark.parametrize("status", [401, 403, 404, 429, 500])
+def test_is_reasoning_effort_rejection_ignores_auth_not_found_and_rate_limit_statuses(
+    status: int,
+) -> None:
+    """Widening past 400 must never swallow an auth, not-found or transient failure."""
+    assert da_client._is_reasoning_effort_rejection(_FakeRejection("reasoning_effort", status)) is False
+
+
 def test_drop_reasoning_effort_remembers_value_and_warns_once(capsys: pytest.CaptureFixture[str]) -> None:
-    """Dropping a (model, value) pair records it and warns exactly once per pair."""
-    da_client._drop_reasoning_effort("gpt-5.5", "high")
-    da_client._drop_reasoning_effort("gpt-5.5", "high")
-    assert ("gpt-5.5", "high") in model_building._NO_REASONING_EFFORT
+    """Stepping down a (model, tier) pair records it and warns once, naming the next tier."""
+    exc = _FakeRejection(_FLAT_400)
+    da_client._step_down_reasoning_effort(
+        "model-b", "high", "tier", exc, transport=TRANSPORT_CHAT_COMPLETIONS)
+    da_client._step_down_reasoning_effort(
+        "model-b", "high", "tier", exc, transport=TRANSPORT_CHAT_COMPLETIONS)
+    assert (_tiers_key("model-b", "high", TRANSPORT_CHAT_COMPLETIONS)
+            in model_building._NO_REASONING_EFFORT)
     err = capsys.readouterr().err
-    assert err.count("gpt-5.5") == 1
+    assert err.count("model-b") == 1
+    assert "'low'" in err
 
 
 def _oneshot_options(tmp_path: Path) -> OneShotOptions:
@@ -1205,50 +1454,272 @@ def _streaming_options(tmp_path: Path) -> StreamingOptions:
     return StreamingOptions(model="gpt-5.5", cwd=tmp_path, model_provider="openai", effort="high")
 
 
-class _FakeOneshotGraph:
-    """Fake CompiledStateGraph whose first ainvoke rejects reasoning_effort."""
+#: Names no value and no value list: the field itself is rejected outright.
+_FLAT_400 = "Error code: 400 - reasoning_effort is not supported"
 
-    def __init__(self) -> None:
+#: The three wire shapes one effort rejection takes: Chat Completions 400, Responses API 400
+#: with the nested field name, and a gateway answering 422. The first rejects the field outright;
+#: the other two are ambiguous (no value list, no named value) and default to the tier ladder.
+_EFFORT_REJECTIONS = [
+    pytest.param(_FakeRejection(_FLAT_400), "field", id="flat-400"),
+    pytest.param(
+        _FakeRejection("Error code: 400 - {'error': {'param': 'reasoning.effort'}}"),
+        "tier", id="dotted-400",
+    ),
+    pytest.param(
+        _FakeRejection("Error code: 422 - {'detail': 'invalid enum value for reasoning_effort'}", 422),
+        "tier", id="flat-422",
+    ),
+]
+
+
+class _FakeOneshotGraph:
+    """Fake CompiledStateGraph whose first ainvoke raises *rejection*."""
+
+    def __init__(self, rejection: Exception | None = None) -> None:
         """Track how many times ainvoke was called."""
         self.calls = 0
+        self.rejection = rejection or _FakeRejection(_FLAT_400)
 
     async def ainvoke(self, *args: object, **kwargs: object) -> dict[str, object]:
         """Reject once, then succeed with an empty terminal state."""
         self.calls += 1
         if self.calls == 1:
-            raise _FakeRejection("Error code: 400 - reasoning_effort is not supported")
+            raise self.rejection
         return {"messages": []}
 
 
-def test_run_oneshot_retries_without_effort_after_rejection(
+def test_run_oneshot_steps_the_tier_down_on_a_tier_rejection(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """A reasoning_effort rejection is retried once, without raising to the caller."""
-    fake_graph = _FakeOneshotGraph()
+    """A tier rejection (a value list) steps the ladder: max -> high, not a field-wide drop."""
+    rejection = _FakeRejection(
+        "Error code: 400 - {'error': {'message': \"Invalid value: 'max'. Supported values are: "
+        "'low', 'medium', 'high'.\", 'param': 'reasoning_effort'}}"
+    )
+    fake_graph = _FakeOneshotGraph(rejection)
     monkeypatch.setattr(
         da_client,
         "build_oneshot_options",
         lambda options: CompiledGraph(graph=fake_graph, config={}),
     )
     harness = da_client.DeepAgentHarness()
+    options = OneShotOptions(model="m", cwd=tmp_path, model_provider="openai", effort="max")
+
+    asyncio.run(harness.run_oneshot("hi", options))
+    assert fake_graph.calls == 2
+    # Keyed on "responses": run_oneshot resolves "m" there by default (unpinned, not broken,
+    # not learned Chat-only) -- a rejection is remembered per transport.
+    assert ("m", "max", "responses") in model_building._NO_REASONING_EFFORT
+    # The rebuilt model sends the next ladder rung, not a dropped field.
+    assert (model_building._effort_kwargs("m", "max", "responses")
+            == {"reasoning_effort": "high"})
+
+
+class _ServerErrorGraph:
+    """Fake CompiledStateGraph that answers a server error, then *second* (or success)."""
+
+    def __init__(self, second: Exception | None, *, status: int = 500) -> None:
+        """Track calls; *second* is raised on the probe resend, or None for success."""
+        self.calls = 0
+        self.second = second
+        self.status = status
+
+    async def ainvoke(self, *args: object, **kwargs: object) -> dict[str, object]:
+        """Raise a server error once, then *second* or succeed."""
+        self.calls += 1
+        if self.calls == 1:
+            raise _FakeRejection("server error", status_code=self.status)
+        if self.second is not None:
+            raise self.second
+        return {"messages": []}
+
+
+@pytest.mark.parametrize("expect_success", [True, False])
+def test_run_oneshot_resends_at_a_lower_tier_on_a_persistent_server_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, expect_success: bool
+) -> None:
+    """A generic server error (no 400 body to classify) resends once at the lower tier for
+    this session; only a second recovery at the same tier learns it for the run."""
+    second = None if expect_success else _FakeRejection("server error", status_code=500)
+    fake_graph = _ServerErrorGraph(second)
+    monkeypatch.setattr(
+        da_client, "build_oneshot_options",
+        lambda options: CompiledGraph(graph=fake_graph, config={}),
+    )
+    harness = da_client.DeepAgentHarness()
+    options = OneShotOptions(model="m", cwd=tmp_path, model_provider="openai", effort="max")
+
+    key = _tiers_key("m", "max", da_client._effort_transport(options))
+    if expect_success:
+        asyncio.run(harness.run_oneshot("hi", options))
+        assert key not in model_building._NO_REASONING_EFFORT
+        fake_graph.calls = 0
+        asyncio.run(harness.run_oneshot("hi", options))
+        assert key in model_building._NO_REASONING_EFFORT
+        assert COUNTERS.get("llm_effort_tier_stepped_down_on_server_error") == 2
+    else:
+        with pytest.raises(_FakeRejection) as ei:
+            asyncio.run(harness.run_oneshot("hi", options))
+        assert ei.value.status_code == 500
+        assert key not in model_building._NO_REASONING_EFFORT
+        assert COUNTERS.get("llm_effort_tier_stepped_down_on_server_error") == 0
+    assert fake_graph.calls == 2
+
+
+def test_run_oneshot_does_not_probe_a_persistent_rate_limit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """429 is a rate limit, not a server fault: it must not trigger the probe resend."""
+    fake_graph = _ServerErrorGraph(None, status=429)
+    monkeypatch.setattr(
+        da_client, "build_oneshot_options",
+        lambda options: CompiledGraph(graph=fake_graph, config={}),
+    )
+    harness = da_client.DeepAgentHarness()
+    # use_responses_api=False: isolates the server-error probe from the UNRELATED Responses
+    # API -> Chat Completions fallback, which would otherwise retry an unproven model on ANY
+    # error (including this 429) and mask what this test pins.
+    options = OneShotOptions(model="m", cwd=tmp_path, model_provider="openai", effort="max",
+                             use_responses_api=False)
+
+    with pytest.raises(_FakeRejection) as ei:
+        asyncio.run(harness.run_oneshot("hi", options))
+    assert ei.value.status_code == 429
+    assert ("m", "max") not in model_building._NO_REASONING_EFFORT
+    assert COUNTERS.get("llm_effort_tier_stepped_down_on_server_error") == 0
+    assert fake_graph.calls == 1
+
+
+def test_run_oneshot_tools_off_exhausted_records_the_transport_aware_key(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A model already in a tools conflict that is rejected on tools again fails fast, and the
+    fail-fast write must go through the transport-aware key, not a bespoke bare pair."""
+    EFFORT_REJECTIONS.tools_off.add("m")
+    rejection = _FakeRejection("Error code: 400 - reasoning_effort is not supported alongside tools")
+    fake_graph = _FakeOneshotGraph(rejection)
+    monkeypatch.setattr(
+        da_client, "build_oneshot_options",
+        lambda options: CompiledGraph(graph=fake_graph, config={}),
+    )
+    harness = da_client.DeepAgentHarness()
+    # Unpinned, so this resolves to Responses by default -- the transport the bug mis-keyed.
+    options = OneShotOptions(model="m", cwd=tmp_path, model_provider="openai", effort="max")
+
+    with pytest.raises(RuntimeError, match="rejects reasoning_effort alongside tools"):
+        asyncio.run(harness.run_oneshot("hi", options))
+    key = _tiers_key("m", REASONING_OFF, da_client._effort_transport(options))
+    assert key in model_building._NO_REASONING_EFFORT
+
+
+def test_sent_effort_tier_is_none_on_an_anthropic_route(tmp_path: Path) -> None:
+    """A native-thinking route sends its own effort field, never reasoning_effort: a tier
+    learned here would be dead weight, so the probe/step-down machinery must not run for it."""
+    options = OneShotOptions(
+        model="native-thinking-model", model_provider="anthropic", cwd=tmp_path, effort="max")
+    assert da_client._sent_effort_tier(options) is None
+
+
+def test_probe_lower_tier_once_treats_reasoning_off_as_the_floor() -> None:
+    """'none' has no lower reasoning rung for the server-error probe.
+
+    _LADDER_NEXT['none'] = 'low' exists only for the 400 rejection ladder, where turning
+    native reasoning back on is the intended remedy -- not for a transient server error.
+    """
+    assert da_client._probe_lower_tier_once("m", REASONING_OFF) is None
+    assert ("m", REASONING_OFF) not in EFFORT_REJECTIONS.server_error_probed
+
+
+@pytest.mark.parametrize("rejection, expected_cls", _EFFORT_REJECTIONS)
+def test_run_oneshot_retries_without_effort_after_rejection(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, rejection: Exception, expected_cls: str,
+) -> None:
+    """A reasoning_effort rejection is retried once, without raising to the caller."""
+    fake_graph = _FakeOneshotGraph(rejection)
+    monkeypatch.setattr(
+        da_client,
+        "build_oneshot_options",
+        lambda options: CompiledGraph(graph=fake_graph, config={}),
+    )
+    harness = da_client.DeepAgentHarness()
+    options = _oneshot_options(tmp_path)
+
+    asyncio.run(harness.run_oneshot("hi", options))
+    assert fake_graph.calls == 2
+    if expected_cls == "field":
+        assert "gpt-5.5" in EFFORT_REJECTIONS.field
+        assert model_building._effort_kwargs("gpt-5.5", "high") == {}
+    else:
+        # Keyed on "responses": the harness resolves this model there by default.
+        assert (options.model, "high", "responses") in model_building._NO_REASONING_EFFORT
+    # Healed on the effort branch, never mislabelled as a transport rejection.
+    assert "gpt-5.5" not in model_building._CHAT_COMPLETIONS_ONLY_MODELS
+
+
+def test_run_oneshot_heals_when_another_worker_learned_the_pair_in_flight(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A sibling worker (S4/S6 thread) learning the pair between build and failure must not
+    turn this worker's rejection into a transport fallback."""
+    fake_graph = _FakeOneshotGraph()
+    builds = {"n": 0}
+
+    def _build(options: OneShotOptions) -> CompiledGraph:
+        builds["n"] += 1
+        if builds["n"] == 1:
+            model_building._NO_REASONING_EFFORT.add(("gpt-5.5", "high"))
+        return CompiledGraph(graph=fake_graph, config={})
+
+    monkeypatch.setattr(da_client, "build_oneshot_options", _build)
+    harness = da_client.DeepAgentHarness()
 
     asyncio.run(harness.run_oneshot("hi", _oneshot_options(tmp_path)))
     assert fake_graph.calls == 2
-    assert ("gpt-5.5", "high") in model_building._NO_REASONING_EFFORT
+    assert "gpt-5.5" not in model_building._CHAT_COMPLETIONS_ONLY_MODELS
+
+
+def test_run_oneshot_does_not_recurse_when_no_effort_was_sent(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A body naming reasoning_effort when the request carried none must raise, not re-enter."""
+
+    class _AlwaysRejects:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def ainvoke(self, *args: object, **kwargs: object) -> dict[str, object]:
+            self.calls += 1
+            raise _FakeRejection("Error code: 400 - Unknown parameter: 'reasoning_effort'")
+
+    fake_graph = _AlwaysRejects()
+    monkeypatch.setattr(
+        da_client,
+        "build_oneshot_options",
+        lambda options: CompiledGraph(graph=fake_graph, config={}),
+    )
+    # use_responses_api pinned so the transport fallback stays out of the picture.
+    options = OneShotOptions(
+        model="gpt-5.5", cwd=tmp_path, model_provider="openai", use_responses_api=False
+    )
+    with pytest.raises(_FakeRejection):
+        asyncio.run(da_client.DeepAgentHarness().run_oneshot("hi", options))
+    assert fake_graph.calls == 1
 
 
 class _FakeStreamingGraph:
-    """Fake CompiledStateGraph whose first astream rejects reasoning_effort."""
+    """Fake CompiledStateGraph whose first astream raises *rejection*."""
 
-    def __init__(self) -> None:
+    def __init__(self, rejection: Exception | None = None) -> None:
         """Track how many times astream was called."""
         self.calls = 0
+        self.rejection = rejection or _FakeRejection(_FLAT_400)
 
     async def astream(self, *args: object, **kwargs: object):
         """Reject once (before yielding), then complete with no events."""
         self.calls += 1
         if self.calls == 1:
-            raise _FakeRejection("Error code: 400 - reasoning_effort is not supported")
+            raise self.rejection
             yield  # pragma: no cover — makes this an async generator
         return
         yield  # pragma: no cover
@@ -1258,36 +1729,94 @@ class _FakeStreamingGraph:
         raise ValueError("no state")
 
 
+@pytest.mark.parametrize("rejection, expected_cls", _EFFORT_REJECTIONS)
 def test_run_streaming_retries_without_effort_after_rejection(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, rejection: Exception, expected_cls: str,
 ) -> None:
     """A reasoning_effort rejection mid-stream is retried once, transparently."""
-    fake_graph = _FakeStreamingGraph()
+    fake_graph = _FakeStreamingGraph(rejection)
     monkeypatch.setattr(
         da_client,
         "build_streaming_agent",
         lambda options: CompiledGraph(graph=fake_graph, config={}),
     )
     harness = da_client.DeepAgentHarness()
+    options = _streaming_options(tmp_path)
 
     async def _drain() -> list[object]:
-        return [msg async for msg in harness.run_streaming("hi", _streaming_options(tmp_path))]
+        return [msg async for msg in harness.run_streaming("hi", options)]
 
     messages = asyncio.run(_drain())
     assert fake_graph.calls == 2
-    assert ("gpt-5.5", "high") in model_building._NO_REASONING_EFFORT
+    if expected_cls == "field":
+        assert "gpt-5.5" in EFFORT_REJECTIONS.field
+        assert model_building._effort_kwargs("gpt-5.5", "high") == {}
+    else:
+        # Keyed on "responses": the harness resolves this model there by default.
+        assert (options.model, "high", "responses") in model_building._NO_REASONING_EFFORT
+    assert "gpt-5.5" not in model_building._CHAT_COMPLETIONS_ONLY_MODELS
     assert len(messages) >= 1
+
+
+def test_run_streaming_resends_at_a_lower_tier_on_a_persistent_server_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """The streaming server-error probe resends once at the lower tier for this session; a
+    single recovery never learns the lower tier for the run."""
+    fake_graph = _FakeStreamingGraph(_FakeRejection("server error", status_code=500))
+    monkeypatch.setattr(
+        da_client, "build_streaming_agent",
+        lambda options: CompiledGraph(graph=fake_graph, config={}),
+    )
+    harness = da_client.DeepAgentHarness()
+    options = _streaming_options(tmp_path)
+
+    async def _drain() -> list[object]:
+        return [msg async for msg in harness.run_streaming("hi", options)]
+
+    messages = asyncio.run(_drain())
+    assert fake_graph.calls == 2
+    key = _tiers_key(options.model, "high", da_client._effort_transport(options))
+    assert key not in model_building._NO_REASONING_EFFORT
+    assert (options.model, "high") not in model_building._NO_REASONING_EFFORT
+    assert COUNTERS.get("llm_effort_tier_stepped_down_on_server_error") == 1
+    assert len(messages) >= 1
+
+
+def test_run_streaming_tools_off_exhausted_records_the_transport_aware_key(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """The streaming tools-off fail-fast write must land under the transport-aware key too."""
+    # Unpinned, so this resolves to Responses by default -- the transport the bug mis-keyed.
+    options = StreamingOptions(model="m", cwd=tmp_path, model_provider="openai", effort="high")
+    EFFORT_REJECTIONS.tools_off.add(options.model)
+    rejection = _FakeRejection("Error code: 400 - reasoning_effort is not supported alongside tools")
+    fake_graph = _FakeStreamingGraph(rejection)
+    monkeypatch.setattr(
+        da_client, "build_streaming_agent",
+        lambda options: CompiledGraph(graph=fake_graph, config={}),
+    )
+    harness = da_client.DeepAgentHarness()
+
+    async def _drain() -> list[object]:
+        return [msg async for msg in harness.run_streaming("hi", options)]
+
+    with pytest.raises(HarnessProcessError, match="rejects reasoning_effort alongside tools"):
+        asyncio.run(_drain())
+    key = _tiers_key(options.model, REASONING_OFF, da_client._effort_transport(options))
+    assert key in model_building._NO_REASONING_EFFORT
 
 
 def test_effort_retry_rebuilds_through_the_real_model_cache(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """The effort retry must construct a SECOND model with the effort dropped.
+    """The ladder retry must construct a NEW model at each rung it steps down to.
 
     Runs the real option builders and ``build_model_cached`` — no graph stubs —
-    so a cache keyed on the RAW effort instead of the resolved value would
-    serve the stale reasoning_effort instance back to the retry and loop on
-    the same 400 until the recursion limit.
+    so a cache keyed on the RAW effort instead of the WALKED value would serve
+    the stale reasoning_effort instance back to the retry and loop on the same
+    400 until the recursion limit. A value-list body (tier, not field) exercises
+    the ladder itself: high -> low -> no field.
     """
     constructions: list[str | None] = []
     real = model_building.ChatOpenAI
@@ -1311,7 +1840,9 @@ def test_effort_retry_rebuilds_through_the_real_model_cache(
             del messages, stop, run_manager, kwargs
             if self.reasoning_effort is not None:
                 raise _FakeRejection(
-                    "Error code: 400 - Unknown parameter: 'reasoning_effort'"
+                    "Error code: 400 - {'error': {'message': \"Invalid value: "
+                    f"{self.reasoning_effort!r}. Supported values are: 'low', "
+                    "'medium', 'high'.\", 'param': 'reasoning_effort'}}"
                 )
             return ChatResult(
                 generations=[ChatGeneration(message=AIMessage(content="ok"))]
@@ -1327,8 +1858,84 @@ def test_effort_retry_rebuilds_through_the_real_model_cache(
     )
     result = asyncio.run(da_client.DeepAgentHarness().run_oneshot("hi", options))
     assert not result.is_error
-    # Exactly two shapes ever built: the effort-carrying original (parent) and
-    # the effort-less rebuild the retry must land on. A third construction or
-    # a RecursionError means the cache served or rebuilt the wrong instance.
-    assert len(constructions) == 2
-    assert set(constructions) == {"high", None}
+    # Four shapes built: high (parent), then medium and low -- the body always lists
+    # 'low'/'medium'/'high' as supported, so step_down takes the HIGHEST one below the
+    # sent tier each time (high -> medium -> low, not the blunt ladder's high -> low) --
+    # and finally the no-field rebuild the ladder bottoms out on. A fifth DISTINCT shape
+    # or a RecursionError means the cache served or rebuilt the wrong instance.
+    assert len(constructions) == 4
+    assert set(constructions) == {"high", "medium", "low", None}
+
+
+def test_tools_conflict_retry_rebuilds_through_the_real_model_cache(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A tools-conflict rejection must also construct a NEW model at the forced 'none' rung.
+
+    Before the fix: build_model_cached keyed on the walked TIER only; a tools-conflict step
+    adds the model to .tools_off, not .tiers, so the key never changes and the retry is served
+    the SAME stale (tier-carrying) instance back, resending the identical rejected request
+    until the recursion limit.
+    """
+    constructions: list[str | None] = []
+    real = model_building.ChatOpenAI
+
+    class Probe(real):  # type: ignore[misc,valid-type]
+        """ChatOpenAI that records efforts and rejects any tool-carrying call but 'none'."""
+
+        def __init__(self, **kwargs: object) -> None:
+            """Construct normally and record the effort this instance carries."""
+            super().__init__(**kwargs)  # type: ignore[arg-type]
+            constructions.append(self.reasoning_effort)
+
+        async def _agenerate(
+            self,
+            messages: list[BaseMessage],
+            stop: list[str] | None = None,
+            run_manager: object = None,
+            **kwargs: object,
+        ) -> ChatResult:
+            """Reject every effort but 'none' with a tools-conflict body; else answer."""
+            del messages, stop, run_manager, kwargs
+            if self.reasoning_effort not in (None, REASONING_OFF):
+                raise _FakeRejection(
+                    "Error code: 400 - {'error': {'message': \"Function tools with "
+                    "reasoning_effort are not supported for this model in "
+                    "/v1/chat/completions. To use function tools, use /v1/responses "
+                    "or set reasoning_effort to 'none'.\", 'param': "
+                    "'reasoning_effort'}}"
+                )
+            return ChatResult(
+                generations=[ChatGeneration(message=AIMessage(content="ok"))]
+            )
+
+    monkeypatch.setattr(model_building, "ChatOpenAI", Probe)
+    options = OneShotOptions(
+        model="gpt-tools-conflict-probe",
+        model_provider="openai",
+        cwd=tmp_path,
+        env={"OPENAI_API_KEY": "sk-test"},
+        effort="max",
+        use_responses_api=False,
+    )
+    result = asyncio.run(da_client.DeepAgentHarness().run_oneshot("hi", options))
+    assert not result.is_error
+    # Three shapes built: max (parent, rejected for tools), the general-purpose subagent's
+    # own effort-less build (shared, unaffected), and the forced 'none' the tools-off remedy
+    # sends. A fourth DISTINCT shape or a RecursionError means the cache served or rebuilt
+    # the stale 'max' instance back to the retry.
+    assert len(constructions) == 3
+    assert set(constructions) == {"max", None, REASONING_OFF}
+
+
+def test_only_the_measured_models_leave_the_responses_api() -> None:
+    """Their Responses leg answers 4096 with no tool call; every other model keeps that leg."""
+    resolve = model_building.resolve_use_responses_api
+    for model_id in ("kimi-k2.6", "kimi-k2.7-code", "glm-5.2", "openai/kimi-k2.6"):
+        assert resolve(model_id, "openai", None) is False, model_id
+    for model_id in ("glm-5.3-flash", "kimi-k3",
+                     "gpt-5.6-sol", "gpt-5.6-luna", "gpt-5.6-terra", "gpt-5.4-pro",
+                     "grok-4.5", "grok-4.3", "grok-4.6", "qwen-3-max", "o3-mini"):
+        assert resolve(model_id, "openai", None) is True, model_id
+    assert resolve("kimi-k2.6", "openai", True) is True
+    assert resolve("claude-sonnet-4-6", None, None) is None

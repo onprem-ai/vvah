@@ -16,6 +16,5 @@
 
 from __future__ import annotations
 
-# A status needs at least this many agreeing persona votes to win with HIGH
-# confidence; anything less (or a tie) is resolved conservatively and FLAGGED.
+# Below this many agreeing persona votes (or a tie) confidence drops from HIGH and status is FLAGGED
 MIN_CONSENSUS_VOTES: int = 2

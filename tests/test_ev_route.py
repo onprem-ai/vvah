@@ -126,3 +126,32 @@ def test_dispatch_agentic_legacy_matches_the_mapper_call_shape(spies):
     assert sent["allowed_tools"] == ["Read", "Glob", "Grep"]
     assert sent["cwd"] == "/repo" and sent["max_turns"] == 20 and sent["tag"] == "s6-ev map"
     assert "sdk_cfg" not in sent and "openai_cfg" not in sent
+
+
+# S23a: both wrappers forward `effort` on every route (they used to drop it even
+# where the underlying route accepts it); `None` adds nothing to a legacy call.
+
+_ALL_VIAS = ["cli", "sdk", "openai", "deepagents"]
+
+
+@pytest.mark.parametrize("via", _ALL_VIAS)
+def test_dispatch_prompt_forwards_effort_on_every_route(spies, via):
+    _route.dispatch_prompt("u", model=_node(via), cfg=_cfg(), effort="high")
+    sent = spies["da_prompt" if via == "deepagents" else "legacy_prompt"]
+    assert sent["effort"] == "high"
+
+
+@pytest.mark.parametrize("via", _ALL_VIAS)
+def test_dispatch_agentic_forwards_effort_on_every_route(spies, via):
+    _route.dispatch_agentic("u", model=_node(via), cfg=_cfg(), cwd="/repo",
+                            effort="medium")
+    sent = spies["da_agentic" if via == "deepagents" else "legacy_agentic"]
+    assert sent["effort"] == "medium"
+
+
+@pytest.mark.parametrize("via", ["cli", "sdk", "openai"])
+def test_legacy_wrappers_without_effort_send_no_effort_kwarg(spies, via):
+    _route.dispatch_prompt("u", model=_node(via), cfg=None)
+    _route.dispatch_agentic("u", model=_node(via), cfg=None, cwd="/repo")
+    assert "effort" not in spies["legacy_prompt"]
+    assert "effort" not in spies["legacy_agentic"]

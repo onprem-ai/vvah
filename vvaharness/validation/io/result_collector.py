@@ -17,12 +17,12 @@
 from __future__ import annotations
 
 import json
-import logging
 from collections.abc import Mapping
 from pathlib import Path
 from typing import NamedTuple
 
 from vvaharness.models import Provenance, ScoringPolicy, Severity, Verdict
+from vvaharness.util import logs
 from vvaharness.validation.constants.artifacts import (
     MANIFEST_FILENAME,
     VALIDATION_REPORT_FILENAME,
@@ -38,7 +38,7 @@ from vvaharness.validation.models import (
 )
 from vvaharness.validation.scoring import FIX_CONFIG
 
-log = logging.getLogger(__name__)
+log = logs.get_logger(__name__)
 
 __all__ = ["CollectedFinding", "collect_and_enrich"]
 

@@ -57,13 +57,20 @@ def remediate(finding: Finding, *, repo: Path, mode: str = "fix",
 
 def validate(finding: Finding, remediation: Remediation, *, repo: Path,
              config: Path | None = None) -> Verdict:
-    """Judge whether *remediation* actually fixes *finding* in *repo*."""
-    raise NotImplementedError(
-        "vvaharness.api.validate is not wired yet: validation ingests by globbing "
-        "security-remediation/*/finding_case.json and stages a workspace, so a public entry "
-        "point needs validate_case() promoted out of validation.cli._run first. "
-        "Use `vvaharness validate --repo <path>` meanwhile."
-    )
+    """Judge whether *remediation* fixes *finding* in *repo*; stages a copy, writes nothing back."""
+    from vvaharness.validation.case_api import validate_case
+
+    return validate_case(finding, remediation, repo=Path(repo),
+                         config=_validation_config(config))
+
+
+def _validation_config(config: Path | None) -> object:
+    """The validation config tree; `None` lets ``validate_case`` default it against the repo."""
+    if config is None:
+        return None
+    from vvaharness.validation.config import load_config
+
+    return load_config(project_root=Path(config).parent)
 
 
 def _config(config: Path | None) -> object:

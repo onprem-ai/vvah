@@ -15,7 +15,6 @@
 """remediation_agent.report_augment.markdown — add remediation sections to the MD copy."""
 from __future__ import annotations
 
-import logging
 import re
 from pathlib import Path
 
@@ -28,15 +27,20 @@ from vvaharness.remediation_agent.report_augment.dto import (
 )
 from vvaharness.remediation_agent.report_augment.mdsafe import _md_code_span, _md_escape
 from vvaharness.remediation_agent.report_augment.summary import _md_summary_section
+from vvaharness.util import logs
 
-log = logging.getLogger(__name__)
+log = logs.get_logger(__name__)
 
 # Finding heading in the markdown report, e.g. ``### 1. [HIGH] Some title``.
-_FINDING_RE = re.compile(r"(?m)^### \d+\. \[[^\]]*\]\s*(.+?)\s*$")
+# Group 1 is the report ordinal (shared with the SARIF results array — see ordinal_matches
+# below); group 2 is the title, used only when no ordinal match is available.
+_FINDING_RE = re.compile(r"(?m)^### (\d+)\. \[[^\]]*\]\s*(.+?)\s*$")
 # A previously-appended ``### Remediation`` block, anchored to the end of a finding segment.
 _EXISTING_REMEDIATION_RE = re.compile(r"(?s)\n+### Remediation\n.*\Z")
 # A previously-appended ``## Remediation Summary`` block, stripped before re-inserting for idempotent re-runs.
 _SUMMARY_RE = re.compile(r"(?s)## Remediation Summary\n.*?(?=\n#{1,6} |\Z)")
+# ``## `` ends a finding segment: ``### Remediation`` must stay above report-level sections
+_LEVEL2_HEADING_RE = re.compile(r"(?m)^## ")
 
 
 def _md_remediation_section(record: CaseRecord) -> str:
@@ -101,8 +105,9 @@ def _best_md_match(title: str, records: list[CaseRecord]) -> CaseRecord | None:
     return None
 
 
-def _augment_md(path: Path, records: list[CaseRecord]) -> None:
-    """Insert/replace per-finding ``### Remediation`` sections plus a report-level ``## Remediation Summary``."""
+def _augment_md(path: Path, records: list[CaseRecord], *,
+                ordinal_matches: dict[int, CaseRecord] | None = None) -> None:
+    """Insert/replace per-finding ``### Remediation`` sections plus a report-level ``## Remediation Summary``; *ordinal_matches* (the SARIF-side match) is tried before title matching, since two findings can share an identical title."""
     text = path.read_text(encoding="utf-8")
     # Drop any prior report-level summary so re-runs stay idempotent; it's re-appended from the freshly tallied DTOs.
     text = _SUMMARY_RE.sub("", text).rstrip() + "\n"
@@ -112,10 +117,15 @@ def _augment_md(path: Path, records: list[CaseRecord]) -> None:
     bounds = [m.start() for m in matches] + [len(text)]
     rebuilt = [text[: bounds[0]]]
     for i, m in enumerate(matches):
-        segment = text[bounds[i]: bounds[i + 1]]
-        # A finding with no matching case was never processed → skipped section.
-        record = _best_md_match(m.group(1), records) or _skipped_record()
-        rebuilt.append(_augment_segment(segment, record))
+        start, end = bounds[i], bounds[i + 1]
+        # Segment ends at the next ### or the first ``## ``: ### alone swallowed report sections
+        cut = _LEVEL2_HEADING_RE.search(text, m.end(), end)
+        seg_end = cut.start() if cut else end
+        ordinal = int(m.group(1))
+        record = ((ordinal_matches or {}).get(ordinal)
+                 or _best_md_match(m.group(2), records) or _skipped_record())
+        rebuilt.append(_augment_segment(text[start:seg_end], record))
+        rebuilt.append(text[seg_end:end])  # ``## `` material stays below the block
     rebuilt.append("\n" + _md_summary_section(records))
     path.write_text("".join(rebuilt), encoding="utf-8")
 

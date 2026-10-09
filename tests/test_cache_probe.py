@@ -34,6 +34,7 @@ import pytest
 from vvaharness import cli
 from vvaharness.backends.llm import registry as llm
 from vvaharness.orchestrator import preflight as pf
+from vvaharness.util import console
 from vvaharness.util.tokens import TOKENS, estimate_tokens
 
 
@@ -600,8 +601,8 @@ def test_openai_route_with_billed_cache_write_and_no_read_is_a_routing_gap(
     assert rows
     assert all(pf.V_ANTHROPIC_ROUTING_GAP in l for l in rows)
     # The row's own numbers agree with the verdict: the write it observed is
-    # printed, and the below-minimum operator text never accompanies it.
-    assert all("creation=8200" in l for l in rows)
+    # printed in the creation column, and the below-minimum text never accompanies it.
+    assert all(l.split()[-3] == "8200" for l in rows)
     assert pf._VERDICT_TEXT[pf.V_OPENAI_BELOW_MIN] not in out
     assert pf._VERDICT_TEXT[pf.V_ANTHROPIC_ROUTING_GAP] in out
 
@@ -694,11 +695,12 @@ def _stub_prompt_stone_cold():
     return fake_prompt
 
 
+_ROW_GLYPHS = tuple(console.ICON.values())
+
+
 def _result_rows(err: str) -> list[str]:
-    """The per-(model, filler, thinking-arm) result lines only — the closing
-    verdicts section repeats the codes and would double-count matches."""
-    return [line for line in err.splitlines()
-            if "creation=" in line and "->" in line]
+    """The measurement table's glyph-led rows; the indented verdicts section would double-count."""
+    return [line for line in err.splitlines() if line.startswith(_ROW_GLYPHS)]
 
 
 def test_probe_blames_the_gate_not_the_gateway_on_a_withheld_row(monkeypatch, capsys):

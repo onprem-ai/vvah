@@ -12,14 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Sandboxed Read/Glob/Grep for non-CLI backends (sdk.py, openai.py); skips shelling to `claude`.
-Jailed to `cwd` AND to the scan's exclusion-filtered file inventory once
-s1_preprocess registers it (set_scope); read-only; Bash NOT provided; fix mode
-mutates via agent_sdk.py's gate instead. Also the shared binary/data-URI
-prompt-packing guard (sanitize_packed_text).
-"""
+"""Sandboxed Read/Glob/Grep for non-CLI backends (sdk.py, openai.py); skips shelling to `claude`."""
+
+# Read-only by design (no Bash); jailed to cwd AND the inventory once s1 calls set_scope()
 from __future__ import annotations
 
+import fnmatch
 import os
 import re
 import threading
@@ -33,26 +31,23 @@ _MAX_GLOB = 500
 # Per-line ceiling for the Grep scan — a ReDoS bound, since the pattern is model-supplied.
 _MAX_GREP_LINE = 50_000
 
-# ── Read-surface scoping ────────────────────────────────────────────────────
-# The path jail below (root containment) is necessary but not sufficient: it
-# still lets a model Read .git/config, the pipeline's own security-scan/
-# output, or directories an operator excluded from the scan precisely to keep
-# them away from the model. s1_preprocess registers its exclusion-filtered
-# file inventory here (set_scope) before dispatching any agentic call; once
-# registered, Read/Glob/Grep are confined to that inventory. Until/unless a
-# scope is registered (e.g. a --resume that skipped s1), the confinement-
-# critical directory names below are refused unconditionally — they mirror the
-# VCS/scan-output entries of s1's _DEFAULT_EXCLUDE_DIRS, which cannot be
-# imported here without inverting the backends→pipeline layering.
+# Read-surface scoping: root containment alone allows .git/config; copies s1's excludes (layering)
 _ALWAYS_EXCLUDED_DIRS = frozenset({".git", ".hg", ".svn",
                                    "checkpoints", "security-scan"})
+
+_ALWAYS_ALLOWED_PREFIXES: tuple[str, ...] = (".vvaharness/",)
+
 _SCOPE: dict[str, frozenset[str]] = {}
 _SCOPE_LOCK = threading.Lock()
 
 
+def _always_allowed(rel: str) -> bool:
+    """True when *rel* is harness-injected content exempt from inventory scoping."""
+    return rel.startswith(_ALWAYS_ALLOWED_PREFIXES)
+
+
 def set_scope(root: str | Path, files) -> None:
-    """Register the scan's in-scope file inventory (repo-relative posix paths)
-    for *root*. Idempotent; the latest registration for a root wins."""
+    """Register the scan's in-scope file inventory (repo-relative posix paths) for *root*."""
     key = str(Path(root).resolve())
     inv = frozenset(str(f).replace("\\", "/") for f in files)
     with _SCOPE_LOCK:
@@ -68,9 +63,9 @@ def _scope_for(root: Path) -> frozenset[str] | None:
 
 
 def _excluded_rel(rel: str, scope: frozenset[str] | None) -> bool:
-    """True when the repo-relative posix path is outside the tool read
-    surface: under an always-excluded directory, or (when an inventory is
-    registered) absent from it."""
+    """True when the repo-relative posix path is outside the tool read surface: under an always-excluded directo..."""
+    if _always_allowed(rel):
+        return False
     parts = rel.split("/")
     if any(part.lower() in _ALWAYS_EXCLUDED_DIRS for part in parts[:-1]):
         return True
@@ -78,13 +73,9 @@ def _excluded_rel(rel: str, scope: frozenset[str] | None) -> bool:
 
 
 def _excluded_target(rel: str, scope: frozenset[str] | None) -> bool:
-    """_excluded_rel for an explicit Grep target, which unlike a Read target
-    may name a directory. Decides from the path string alone — no filesystem
-    access — so it can run BEFORE any existence check and the refusal cannot
-    act as an existence oracle. Refuses always-excluded names in every
-    component (including the final one: the directory itself); with an
-    inventory registered, the target must be an inventory file or an ancestor
-    directory of one."""
+    """_excluded_rel for an explicit Grep target, which unlike a Read target may name a directory."""
+    if _always_allowed(rel):
+        return False
     parts = rel.split("/")
     if any(part.lower() in _ALWAYS_EXCLUDED_DIRS for part in parts):
         return True
@@ -97,23 +88,20 @@ def _excluded_target(rel: str, scope: frozenset[str] | None) -> bool:
 _SCOPE_ERROR = ("ERROR: path '{path}' is excluded from the scan scope "
                 "(not in the scanned file inventory)")
 
-# ── Binary / data-URI guard ─────────────────────────────────────────────────
-# Shared choke-point guard for text bound for a model prompt. Two residual
-# exposures survive the walk-level extension filter: binary content inside
-# text-decoded files (extensionless/unlisted binaries read with
-# errors="replace"), and base64 data-URIs embedded in otherwise-text files —
-# the latter observed live to make a gateway reject whole requests. Used by
-# _read/_grep here; the s4 prompt-packing loaders are the other intended
-# caller.
+#: Agentic-loop reply to a tool the session never granted (never executed)
+UNGRANTED_TOOL_ERROR = "ERROR: tool '{name}' is not available in this session"
+
+# Binary / data-URI guard: both survive the extension filter; data-URIs made a gateway 400 live
 _BINARY_SNIFF_CHARS = 8192
 _DATA_URI_RX = re.compile(
     r"data:([\w.+-]+/[\w.+-]+);base64,([A-Za-z0-9+/=]*)")
+# The gateway also trips on the bare, case-sensitive text `data:image/` alone: a percent-encoded
+# SVG payload or no payload at all. The base64 pass above already removes every form it covers.
+_DATA_URI_IMAGE_RX = re.compile(r"data:image/([\w.+-]*)")
 
 
 def _is_binary_text(text: str) -> bool:
-    """Cheap binary sniff on the decoded head: a null byte is the
-    conventional test; a high U+FFFD density catches non-UTF-8 binaries that
-    errors="replace" already mangled."""
+    """Cheap binary sniff on the decoded head: a null byte is the conventional test; a high U+FFFD density catch..."""
     head = text[:_BINARY_SNIFF_CHARS]
     if "\x00" in head:
         return True
@@ -121,27 +109,36 @@ def _is_binary_text(text: str) -> bool:
 
 
 def _elide_data_uris(text: str) -> str:
-    # The `data:<type>;base64,` MARKER itself is neutralised, not just its
-    # payload: a gateway was observed 400-rejecting whole requests on sniffing
-    # that marker in prompt text even when the payload was an empty template
-    # placeholder (ISS-15), so preserving the prefix — or skipping short/empty
-    # payloads — reopens the defect. Do not "restore" the prefix. The media
-    # type stays legible, and the replacement is newline-free so line numbers
-    # never shift.
-    return _DATA_URI_RX.sub(
+    # Neutralise the MARKER, not just the payload (ISS-15): never restore it; replacement has no \n
+    text = _DATA_URI_RX.sub(
         lambda m: (f"[data-uri {m.group(1)} elided: {len(m.group(2))} chars]"
                    if m.group(2) else f"[data-uri {m.group(1)} elided]"),
+        text)
+    return _DATA_URI_IMAGE_RX.sub(
+        lambda m: (f"[data-uri image/{m.group(1)} elided]"
+                   if m.group(1) else "[data-uri image elided]"),
         text)
 
 
 def sanitize_packed_text(text: str, rel: str = "") -> str:
-    """Guard *text* before it is packed into a prompt: binary content becomes
-    a visible elision marker (never mojibake), and base64 data-URIs are
-    neutralised in place with a marker, so the model is told what was removed
-    instead of being shown (or billed for) the raw bytes."""
+    """Guard *text* before it is packed into a prompt: binary content becomes a visible elision marker (never mo..."""
     if _is_binary_text(text):
         return f"[binary content elided: {rel or 'file'} is not text]"
     return _elide_data_uris(text)
+
+
+#: ~12K-token ceiling so one Read cannot exhaust context; shared by openai/sdk/tool_adapter
+TOOL_RESULT_CAP = 48_000
+
+
+def cap_tool_result(result: str) -> str:
+    """Trim *result* to `TOOL_RESULT_CAP`, telling the model what was cut and how to re-read."""
+    if not result or len(result) <= TOOL_RESULT_CAP:
+        return result
+    extra = len(result) - TOOL_RESULT_CAP
+    return (result[:TOOL_RESULT_CAP]
+            + f"\n\n…[truncated {extra} chars to fit context — re-read a "
+              f"specific line range with Read offset/limit if you need more]")
 
 
 def _jail(root: Path, p: str) -> Path | None:
@@ -160,17 +157,14 @@ def _read(root: Path, path: str, offset: int = 0, limit: int = 2000) -> str:
     fp = _jail(root, path)
     if fp is None:
         return f"ERROR: path '{path}' is outside the repository root"
-    # Scope check BEFORE the existence check so an excluded path is refused
-    # without acting as an existence oracle for it.
+    # Scope check BEFORE the existence check, so an excluded path is not an existence oracle.
     rel = str(fp.relative_to(root)).replace("\\", "/")
     if _excluded_rel(rel, _scope_for(root)):
         return _SCOPE_ERROR.format(path=path)
     if not fp.is_file():
         return f"ERROR: file not found: {path}"
     try:
-        with open(fp, "r", encoding="utf-8", errors="replace") as f:
-            # Binary/data-URI guard at the choke point: elide rather than pack
-            # mojibake or a base64 blob into the conversation.
+        with open(fp, encoding="utf-8", errors="replace") as f:
             lines = sanitize_packed_text(f.read(_MAX_BYTES * 4), rel).splitlines()
     except OSError as e:
         return f"ERROR: cannot read {path}: {e}"
@@ -190,14 +184,16 @@ def _read(root: Path, path: str, offset: int = 0, limit: int = 2000) -> str:
 def _glob(root: Path, pattern: str) -> str:
     pat = pattern.lstrip("/").lstrip("\\")
     scope = _scope_for(root)
+    # Scope-check the RESOLVED target: an in-root symlink must not list an excluded file
     try:
         hits = sorted(
             rel
             for p in root.glob(pat)
             if p.is_file()
-            and _jail(root, rel := str(p.relative_to(root)).replace("\\", "/"))
+            and (fp := _jail(root, rel := str(p.relative_to(root)).replace("\\", "/")))
             is not None
-            and not _excluded_rel(rel, scope)
+            and not _excluded_rel(
+                str(fp.relative_to(root)).replace("\\", "/"), scope)
         )
     except (OSError, ValueError) as e:
         return f"ERROR: invalid glob '{pattern}': {e}"
@@ -206,6 +202,70 @@ def _glob(root: Path, pattern: str) -> str:
     if len(hits) > _MAX_GLOB:
         return "\n".join(hits[:_MAX_GLOB]) + f"\n... ({len(hits) - _MAX_GLOB} more)"
     return "\n".join(hits)
+
+
+def _grep_wanted(rel: str, glob: str | None) -> bool:
+    """True when *rel*, or its basename, matches *glob* — or no glob was given."""
+    if not glob:
+        return True
+    pat = glob.lstrip("/").lstrip("\\")
+    return fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(rel.rsplit("/", 1)[-1], pat)
+
+
+def _grep_skip_harness(rel: str, explicit_harness: bool) -> bool:
+    """True when *rel* is harness skill content a walk that did not name it must not surface."""
+    return not explicit_harness and (rel == ".vvaharness" or _always_allowed(rel))
+
+
+def _grep_in_surface(root: Path, p: Path, scope: frozenset[str] | None,
+                      glob: str | None, explicit_harness: bool) -> bool:
+    # Resolved target, not the link path (see _glob).
+    fp = _jail(root, str(p)) if p.is_file() else None
+    if fp is None:
+        return False
+    rel = str(fp.relative_to(root)).replace("\\", "/")
+    if _grep_skip_harness(rel, explicit_harness):
+        return False
+    return _grep_wanted(rel, glob) and not _excluded_rel(rel, scope)
+
+
+def _grep_files(root: Path, path: str | None, glob: str | None,
+                 scope: frozenset[str] | None) -> list[Path] | str:
+    """Resolve the Grep file list for *path*/*glob*, or an ERROR string on a bad/excluded path."""
+    if not path:
+        # No explicit path: one recursive walk, glob (if any) filters it — never a no-op.
+        return sorted(p for p in root.rglob("*")
+                      if _grep_in_surface(root, p, scope, glob, False))
+    target = _jail(root, path)
+    if target is None:
+        return f"ERROR: path '{path}' is outside the repository root"
+    # Scope check BEFORE the is_file/is_dir split: no existence oracle; "." is the root, allowed
+    rel = str(target.relative_to(root)).replace("\\", "/")
+    if rel != "." and _excluded_target(rel, scope):
+        return _SCOPE_ERROR.format(path=path)
+    if not target.is_dir():
+        return [target] if target.is_file() else []
+    explicit_harness = rel == ".vvaharness" or _always_allowed(rel)
+    return sorted(p for p in target.rglob("*")
+                  if _grep_in_surface(root, p, scope, glob, explicit_harness))
+
+
+def _clip_grep_line(s: str) -> str:
+    # Cap the bytes both searched and emitted per line; mark when cut.
+    return s if len(s) <= _MAX_GREP_LINE else s[:_MAX_GREP_LINE] + " …[line clipped]"
+
+
+def _emit_grep_match(out: list[str], rel: str, i: int, lines: list[str], ctx: int) -> int:
+    """Append one match (with its context window, if any) to *out*; return the lines it cost."""
+    if not ctx:
+        out.append(f"{rel}:{i + 1}:{_clip_grep_line(lines[i])}")
+        return 1
+    lo, hi = max(0, i - ctx), min(len(lines), i + ctx + 1)
+    for j in range(lo, hi):
+        mark = ":" if j == i else "-"
+        out.append(f"{rel}:{j + 1}{mark}{_clip_grep_line(lines[j])}")
+    out.append("--")
+    return (hi - lo) + 1
 
 
 def _grep(root: Path, pattern: str, path: str | None = None,
@@ -217,36 +277,12 @@ def _grep(root: Path, pattern: str, path: str | None = None,
     except re.error as e:
         return f"ERROR: invalid regex '{pattern}': {e}"
 
-    scope = _scope_for(root)
-
-    def _in_surface(p: Path) -> bool:
-        return (p.is_file() and _jail(root, str(p)) is not None
-                and not _excluded_rel(
-                    str(p.relative_to(root)).replace("\\", "/"), scope))
-
-    if path:
-        target = _jail(root, path)
-        if target is None:
-            return f"ERROR: path '{path}' is outside the repository root"
-        # Scope check BEFORE the is_file/is_dir branch split so an excluded
-        # path gets the same refusal whether or not it exists — no existence
-        # oracle over excluded paths (mirrors _read's ordering). "." is the
-        # root itself, never excluded.
-        rel = str(target.relative_to(root)).replace("\\", "/")
-        if rel != "." and _excluded_target(rel, scope):
-            return _SCOPE_ERROR.format(path=path)
-        if target.is_dir():
-            files = sorted(p for p in target.rglob("*") if _in_surface(p))
-        else:
-            files = [target] if target.is_file() else []
-    elif glob:
-        files = sorted(
-            p for p in root.glob(glob.lstrip("/")) if _in_surface(p))
-    else:
-        files = sorted(p for p in root.rglob("*") if _in_surface(p))
+    files = _grep_files(root, path, glob, _scope_for(root))
+    if isinstance(files, str):
+        return files
 
     out: list[str] = []
-    n = 0
+    emitted = 0
     ctx = max(0, min(200, int(context)))
     for fp in files:
         try:
@@ -255,34 +291,22 @@ def _grep(root: Path, pattern: str, path: str | None = None,
             continue
         if len(text) > _MAX_BYTES * 8:
             text = text[: _MAX_BYTES * 8]
-        # Binary files yield only mojibake matches — skip them (conventional
-        # grep behaviour); neutralise base64 data-URIs so a matched line can't
-        # carry the marker or a blob into the conversation.
+        # Binary files yield only mojibake; a matched line must not carry a data-URI marker onward
         if _is_binary_text(text):
             continue
         text = _elide_data_uris(text)
         lines = text.splitlines()
         rel = str(fp.relative_to(root)).replace("\\", "/")
 
-        def _clip(s: str) -> str:
-            # Cap the bytes both searched and emitted per line; mark when cut.
-            return s if len(s) <= _MAX_GREP_LINE else s[:_MAX_GREP_LINE] + " …[line clipped]"
-
         for i, line in enumerate(lines):
             # Search only the bounded prefix so a model-supplied pattern can't blow up on a line.
-            if rx.search(line[:_MAX_GREP_LINE]):
-                if ctx:
-                    lo, hi = max(0, i - ctx), min(len(lines), i + ctx + 1)
-                    for j in range(lo, hi):
-                        mark = ":" if j == i else "-"
-                        out.append(f"{rel}:{j + 1}{mark}{_clip(lines[j])}")
-                    out.append("--")
-                else:
-                    out.append(f"{rel}:{i + 1}:{_clip(line)}")
-                n += 1
-                if n >= _MAX_MATCHES:
-                    out.append(f"... (stopped at {_MAX_MATCHES} matches)")
-                    return "\n".join(out)
+            if not rx.search(line[:_MAX_GREP_LINE]):
+                continue
+            emitted += _emit_grep_match(out, rel, i, lines, ctx)
+            if emitted >= _MAX_MATCHES:
+                out.append(f"... (stopped at {_MAX_MATCHES} lines; "
+                           f"narrow pattern, path or glob)")
+                return "\n".join(out)
     return "\n".join(out) if out else "No matches found"
 
 
@@ -348,9 +372,7 @@ _EXEC = {
 
 
 def schemas_for(allowed: list[str]) -> list[dict]:
-    """Return OpenAI `tools=[...]` entries for the requested tool names.
-    Unsupported names (e.g. Bash) are skipped — the caller decides whether
-    that's fatal."""
+    """Return OpenAI `tools=[...]` entries for the requested tool names."""
     out = []
     for name in allowed:
         spec = _SCHEMAS.get(name)
@@ -361,9 +383,7 @@ def schemas_for(allowed: list[str]) -> list[dict]:
 
 
 def anthropic_schemas_for(allowed: list[str]) -> list[dict]:
-    """Return Anthropic Messages-API `tools=[...]` entries for the requested
-    tool names. Same source schemas as schemas_for(); only the envelope
-    differs (`input_schema` vs OpenAI's nested `function.parameters`)."""
+    """Return Anthropic Messages-API `tools=[...]` entries for the requested tool names."""
     out = []
     for name in allowed:
         spec = _SCHEMAS.get(name)
@@ -388,6 +408,11 @@ def summarize_args(args: dict | None) -> str:
         if value:
             text = str(value)
             parts.append(f"{key}={text[:60]}{'...' if len(text) > 60 else ''}")
+    context = (args or {}).get("context")
+    if context:
+        parts.append(f"context={context}")
+    if (args or {}).get("ignore_case"):
+        parts.append("ignore_case=True")
     return ", ".join(parts) or "..."
 
 
@@ -398,7 +423,7 @@ def execute(name: str, args: dict, *, cwd: str) -> str:
         return f"ERROR: tool '{name}' is not available on this backend"
     try:
         result = fn(root, args or {})
-    except Exception as e:  # noqa: BLE001 — tool errors are data, not crashes
+    except Exception as e:
         return f"ERROR: {type(e).__name__}: {e}"
     # Read/Grep results carry file CONTENT and must not be egressed unredacted; Glob returns paths.
     if name in ("Read", "Grep") and not result.startswith("ERROR:"):

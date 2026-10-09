@@ -14,410 +14,201 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
-# Visa Vulnerability Agentic Harness — Agentic Vulnerability Discovery, Remediation, and Validation
+# Visa Vulnerability Agentic Harness (VVAH)
+
+> An application security pipeline that discovers, verifies and fixes vulnerabilities in source code, and validates the fixes.
 
 ![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)
 ![Python](https://img.shields.io/badge/python-%E2%89%A5%203.11-blue.svg)
-![Version](https://img.shields.io/badge/version-1.4.0-informational.svg)
+![Version](https://img.shields.io/badge/version-1.5.0-informational.svg)
 ![Output](https://img.shields.io/badge/output-Markdown%20%2B%20SARIF%202.1.0-green.svg)
 
-VVAH is Visa's open-source harness for autonomous vulnerability discovery,
-remediation, and validation using large language models, built on learnings from
-[Project Glasswing](https://www.anthropic.com/glasswing) (Anthropic's
-initiative for AI-assisted vulnerability research).
+VVAH is Visa's open-source agentic pipeline for vulnerability discovery,
+remediation and validation, built on
+[learnings from Project Glasswing](https://corporate.visa.com/content/dam/VCOM/corporate/visa-perspectives/security-and-trust/documents/project-glasswing.pdf). It runs in three
+phases: **Discover** (S0–S9), **Remediate** (S10) and **Validate** (S11).
+Deterministic stages handle repeatable work, and agentic stages handle
+judgment. A pluggable code graph is built once per scan and queried by the
+analysis stages. Each model-driven role can run on Anthropic models or on any
+OpenAI-compatible endpoint, including open-weight models, so no single provider
+is required.
 
-VVAH supports a four-phase pipeline: an S0 static seed followed by detection
-and reporting (S1–S9), with optional remediation and validation (S10–S11).
-The shipped `default.yaml` and `full.yaml` profiles derive that seed from the
-model; `taint.yaml` uses rules mode, which needs operator-supplied source/sink
-YAML. The four phases:
+<img src="docs/images/pipeline.gif" alt="VVAH pipeline" width="900">
 
-- **Phase 1 — Discovery & Modeling (S1–S3)**: map the attack surface and build a
-  threat-aware plan.
-- **Phase 2 — Deep Dive & Verification (S4–S6)**: run multi-lens analysis and
-  adversarial verification to assess likely exploitability.
-- **Phase 3 — Synthesis & Reporting (S7–S9)**: deduplicate, chain, and emit
-  structured findings (Markdown + SARIF).
-- **Phase 4 — Remediation & Validation (S10–S11, optional)**: propose candidate
-  fixes and adversarially validate them before adoption. Disabled in the shipped
-  default profile, which stops after Phase 3 (S9). See
-  [Run your first scan](#run-your-first-scan) for how to enable these stages.
+## Overview
 
-Three design choices drive finding quality: threat modeling before analysis
-focuses the attack surface; multi-agent deterministic voting reduces false
-positives; and structured triage artifacts compress the lifecycle from
-AI-discovered weakness to actionable finding. The bottleneck in AI-assisted
-vulnerability management is triage speed, not discovery. VVAH is designed
-around that constraint. The primary effectiveness metric is **Mean Time to
-Adapt (MTTA)**: elapsed time from AI-discovered exploitability to a validated
-fix in production.
+Traditional SAST tools generate findings. VVAH closes the loop: it discovers
+vulnerabilities, verifies each one adversarially against the code, proposes or
+applies fixes, and has an independent review panel grade those fixes. The result
+is a shorter Mean Time to Adapt (MTTA): the time from a new vulnerability class
+disclosure to a validated fix moves from weeks to hours. The gain does not come
+from faster scanning. It comes from automating the triage, reproduction and
+verification steps that consume most of that time.
 
-**Multi-model by design.** Every model-driven role — S0 through S11 — can be
-pointed at its own model and provider:
+Each finding ships with its evidence: the code location, the exploit scenario
+and preconditions, the adversarial verifier's rationale and, for HTTP APIs,
+optional live exploit confirmation. Findings stay triage candidates, so a person
+reviews each one before acting; the evidence makes that review fast.
 
-- **Anthropic Claude** — native route
-- **OpenAI-compatible** — OpenAI models and any OpenAI-compatible gateway
-- **Open-weight** — served over Chat Completions-compatible endpoints
+## Quick Start
 
-No single provider is a hard dependency. Detection and remediation/validation
-draw on the same set; see [docs/models.md](docs/models.md) for the per-role
-matrix.
+Needs Python 3.11+ on macOS arm64, Linux x86_64/aarch64 (glibc 2.34+) or
+Windows amd64, and an LLM provider credential ([Models](docs/models.md)).
 
-For setup, see [`docs/SETUP_GUIDE.md`](docs/SETUP_GUIDE.md). GitHub Issues are
-open for bug, documentation, setup, and feature-request reports — see
-[Reporting issues](#reporting-issues). This repository is not currently
-accepting external code contributions; see
-[`CONTRIBUTING.md`](CONTRIBUTING.md) for details.
-
-> **Authorized use only.** Run scans only against code you own or have explicit
-> permission to test. Findings and fixes are LLM-generated triage candidates
-> that require human review — see [Limitations](#limitations-read-before-you-trust-output).
->
-> **Data egress warning.** Any role routed to `via: cli`, `via: sdk`,
-> `via: openai`, or `via: deepagents` sends prompt data to that model provider
-> endpoint (Anthropic/OpenAI or your configured gateway). Use only approved
-> endpoints and scan targets you are authorized to process.
-
-**Docs:** [docs/](docs/README.md) — full documentation index ·
-[SETUP_GUIDE.md](docs/SETUP_GUIDE.md) — install & configuration ·
-[USER_GUIDE.md](docs/USER_GUIDE.md) — commands & options ·
-[models.md](docs/models.md) — model/backend selection ·
-[remediation.md](docs/remediation.md) · [validation.md](docs/validation.md) ·
-[Project Glasswing white paper](https://corporate.visa.com/content/dam/VCOM/corporate/visa-perspectives/security-and-trust/documents/project-glasswing.pdf) — technical background.
-
----
-
-## What's new in 1.4
-
-- **Exploit verification (S6)** — VVAH can now prove a finding is exploitable by
-  attacking it with real HTTP traffic, so a confirmed finding arrives with
-  evidence attached instead of waiting on a human to reproduce it. That is a
-  direct move on MTTA: confirming exploitability is usually the slowest manual
-  step between an AI-discovered weakness and a validated fix. Additive and
-  positive-only — it never drops a finding, and the static verifier keeps the
-  verdict. Beta, API-only, localhost-only, and off unless
-  `EV_API_COLLECTION` is set — see
-  [Exploit verification](#exploit-verification-s6--beta-api-only) below for
-  the full safety constraints.
-- **`vvaharness ev-replay`** — regression-test your fix with the exploit that
-  found the bug. After you patch and redeploy, replay re-runs the confirmed
-  attack against the target and tells you whether it still lands — a regression
-  test derived from the attack itself, not from a guess about it. We are not
-  aware of another open-source harness that closes that loop.
-- **`--stop-after ev`** — validate a collection and target with no model spend
-- **Exploit-verification credentials** — EV's own auth credentials are read only
-  from `EV_AUTH_*` environment variables, never from a profile or a CLI flag, and
-  a collection may name the auth *scheme* but never a value. Other secrets can
-  still reach the target on the wire: a token saved inside the collection's own
-  requests, the client-key passphrase `EV_TARGET_CLIENT_KEY_PASSPHRASE`, and any
-  hardcoded credential the attacker agent finds in the repo and replays.
-
----
-
-## Features
-
-- **From detection to a graded fix** — the S0–S11 pipeline combines threat-
-  modeled discovery, deep-dive analysis, adversarial verification, reporting,
-  remediation, and fix validation.
-- **Threat-aware analysis** — threat modeling and multi-lens research focus review
-  on the attack surface that matters.
-- **Reachable-code analysis** — AST/call-graph seeding focuses model review on
-  relevant code paths rather than the whole repo.
-- **Real data-flow evidence** — interprocedural taint analysis complements
-  model-based review across supported application languages.
-- **Coverage backstop** — unrecognised files can be added to catch-all review
-  chunks instead of being silently excluded. The backstop is best-effort, not a
-  guarantee; see [docs/security.md](docs/security.md) for coverage guidance.
-- **Proof, not just suspicion** *(Beta — API only)* — optional exploit
-  verification attacks a candidate finding over live HTTP and reports back
-  whether it is really exploitable, and `ev-replay` re-runs that same exploit
-  after you ship the fix. Off unless you arm it; see
-  [Exploit verification](#exploit-verification-s6--beta-api-only).
-- **Actionable output** — produce Markdown and SARIF 2.1.0 reports with CVSS,
-  CWE, and per-run diagnostics.
-- **Your models and gateway** — use Anthropic or OpenAI-compatible models through
-  `cli`, `sdk`, `openai`, or `deepagents` routes, configured per role.
-- **Portfolio-scale operations** — scan CSV-defined repositories with resumable
-  state and monitor long-running work through stderr output or the optional
-  `--s6-progress-file` artifact.
-
-See [docs/features.md](docs/features.md) for the full capability reference,
-including backend and stage details, specialist lenses, taint analysis, and
-limitations.
-
----
-
-## Quick start
-
-### Prerequisites
-
-- Python 3.11 or newer.
-- Permission to scan the target repository.
-- One Anthropic credential for the packaged default profile:
-  `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, or `ANTHROPIC_SDK_API_KEY`.
-  Claude Code CLI auth (run `claude`, then `/login`; or `claude setup-token`)
-  is optional and needed only for a role you configure with `via: cli`; no
-  shipped profile does.
-
-Credential and profile details are in [docs/SETUP_GUIDE.md](docs/SETUP_GUIDE.md)
-and [docs/models.md](docs/models.md).
-
-### Install and configure
+> **Authorized use only.** A scan sends source code to your configured model
+> provider and spends model tokens. Scan only code you are authorized to test,
+> through approved endpoints. See [Limitations](docs/limitations.md).
 
 ```bash
-git clone https://github.com/visa/visa-vulnerability-agentic-harness VisaVulnerabilityAgenticHarness
-cd VisaVulnerabilityAgenticHarness
+git clone https://github.com/visa/visa-vulnerability-agentic-harness
+cd visa-vulnerability-agentic-harness
+pip install .                                    # inside a virtual environment
+cp .env.example .env                             # set your LLM provider credential
+vvaharness setup                                 # readiness check; no model spend
+vvaharness estimate --repo /path/to/your/repo    # scope and token preview; no model spend
+vvaharness scan --repo /path/to/your/repo --stop-after s9   # detection only, no code edits
 ```
 
-**macOS / Linux**
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install .
+Using uv? Replace `pip install .` with `uv sync`, then prefix each `vvaharness`
+command with `uv run`. uv creates the virtual environment for you.
+
+Or run a scan from Python. `scan()` does not read `.env`, so export the
+credential first:
+
+```python
+from vvaharness.sdk import ScanOptions, scan
+
+result = scan(ScanOptions(repo="/path/to/your/repo", stop_after="s9"))
+print(result.exit_code)
 ```
 
-**Windows PowerShell**
-```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install .
-```
+Need more detail? See [Install and readiness](docs/USER_GUIDE.md#install-and-readiness)
+in the User Guide. Check [supported models](docs/models.md) before you begin.
 
-```bash
-cp .env.example .env
-$EDITOR .env                       # set an Anthropic credential
-claude                              # optional: only for via: cli roles — /login in the REPL (or: claude setup-token)
-```
+## What's new in 1.5
 
-`pipx install .` is an alternative. For platform-specific setup, TLS/proxy notes, editable installs, and profile selection, use [docs/SETUP_GUIDE.md](docs/SETUP_GUIDE.md).
+Findings that are faster to review, model spend where it counts, and a pipeline
+you can build on.
 
-### Check the installation
+- **Verdicts you can check.** A verdict cites real callers and callees, not one
+  snippet. S2, S4 and S6 query a per-scan
+  [code graph](docs/architecture.md#code-graph) through read-only tools.
+- **Model spend where judgment is needed.** S0, S1, S3 and S5 make no model
+  call, and S8 ranks deterministically, so a failed chain analysis still ships a
+  ranked report. One auto-exclusion survey before S1 calls a model;
+  `--no-auto-step1` turns it off.
+- **An expert's evidence bar.** 17 skills give the deep dive, and the threat
+  model on `via: deepagents`, a playbook per weakness family, so a session checks
+  the evidence an expert would demand before it reports a candidate. See
+  [Skills and hard gates](docs/architecture.md#skills-and-hard-gates).
+- **One answer for every tool.** CI gates, dashboards and reviewers read the same
+  findings: Markdown, SARIF and a versioned `findings.json` render from one
+  [typed report](docs/architecture.md#typed-data-contracts).
+- **Your scanners, verified.** Send findings from the scanners you already run
+  through VVAH verification with `inject_findings`, and run scans from Python.
+  Semgrep is the reference plugin, with its own profile. See the
+  [plugin SDK guide](vvaharness/sdk/README.md).
+- **Safer scans of your code.** Tool confinement (S10 writes on `via: sdk`,
+  reads on the `via: cli` bridge) runs on every tool call, symlinks cannot widen
+  the scan scope, and redaction covers every log field and console line.
 
-```bash
-vvaharness --version
-vvaharness setup                    # readiness check; no model spend
-vvaharness doctor                   # live backend check; spends model tokens
-```
-
-For the full configuration reference, see [docs/configuration.md](docs/configuration.md) and [docs/models.md](docs/models.md).
-
-### Run your first scan
-
-**Step 1** — Detection only, no code edits. Always start here:
-
-```bash
-vvaharness scan --repo /path/to/your/repo --stop-after s9
-```
-
-**Step 2** — Review the Markdown report and SARIF output in
-`/path/to/your/repo/security-scan/`.
-
-**Step 3 (optional)** — When ready, explicitly enable remediation in a scan.
-This can edit source files:
-
-```bash
-vvaharness scan --repo /path/to/your/repo --remediate
-```
-
-The packaged default sets `step_remediate.enabled: false` and
-`step_validate.enabled: false`. `--remediate` enables S10 only, not S11; run
-standalone `validate` afterward to grade the fixes. In-scan S11 requires
-`step_validate.enabled: true` in the effective config (no scan `--validate`
-flag). Other configs or a local overlay can change these defaults; keep
-`--stop-after s9` to explicitly skip S10/S11 with any profile.
-
-Alternatively, after a detection-only run, remediate and validate independently:
-
-```bash
-vvaharness remediate --repo /path/to/your/repo --mode report-only  # propose only
-vvaharness remediate --repo /path/to/your/repo                     # applies fixes
-vvaharness validate --repo /path/to/your/repo                      # validate fixes
-```
-
-For command flags and troubleshooting, see [USER_GUIDE.md](docs/USER_GUIDE.md).
-
-### Use with an AI agent (Claude / Copilot / Gemini)
-
-```bash
-vvaharness setup --install-agents
-```
-
-This writes `AGENTS.md` (cross-tool) and `.github/copilot-instructions.md`
-(Copilot) unconditionally; when the `claude` CLI is detected it also writes
-`CLAUDE.md` + a Claude skill in `~/.claude/skills/` (Claude Code), and when the
-`gemini` CLI is detected it writes `GEMINI.md` (Gemini CLI). Existing files are
-left untouched. See [docs/SKILLS.md](docs/SKILLS.md) for the analysis capabilities.
-
-
----
+> **Upgrading from 1.4?** Use a fresh environment: 1.5.0 adds an embedded graph
+> runtime, installs only on the Quick Start platforms, and does not reuse 1.4.x
+> checkpoints. Full details: [CHANGELOG.md](CHANGELOG.md#150--2026-10-09).
 
 ## Pipeline
 
-VVAH implements an S0 static seed plus an eleven-stage workflow. The common
-operator path is detection through S9. The shipped default profile disables
-S10 remediation and S11 validation; `sdk` and `full` still enable both, while
-`taint` also leaves them off. These stages remain available by explicit opt-in
-or standalone commands.
+**Discover (S0–S9)**
 
-| Stage group | Stages | Purpose |
+| Group | Stages | What happens |
 |---|---|---|
-| Static seed (optional) | S0 | Source/sink callgraph seed for taint-first scanning |
-| Discovery & Modeling | S1–S3 | Attack surface mapping, threat modeling, hunting plan |
-| Deep Dive & Verification | S4–S6 | Multi-lens research, policy gates, adversarial verification |
-| Synthesis, Chaining & Reporting | S7–S9 | Deduplication, chain construction, SARIF emission |
-| Remediation & Validation | S10–S11 | Candidate fixes and adversarial fix validation |
+| Seed | S0 | Matches built-in source and sink patterns. No model call. |
+| Preprocess, threat model, decompose | S1, S2, S3 | S1 builds the shared scan context and S3 turns each threat into an investigation unit, both with no model call. S2 models the threats an attacker would pursue. |
+| Deep dive, enrich, verify | S4, S5, S6 | S4 investigates each unit with playbooks and graph tools. S5 checks every finding against the code on disk and adds deterministic detector findings. S6 verifies each finding adversarially and scores it with CVSS 3.1. |
+| Dedup, chain, report | S7, S8, S9 | S7 merges duplicates, S8 ranks findings and links multi-step attack chains, and S9 writes Markdown, SARIF and `findings.json`. |
 
-For stage-by-stage internals, see [docs/architecture.md](docs/architecture.md).
-For every command and flag, see [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
+> **VVAH Context Graph.** A deterministic map of the code's symbols, calls,
+> imports and communities, built once per scan. S2, S4 and S6 query it to see
+> who calls a function, what it reaches and where sinks cluster, with no extra
+> model calls; the built-in Semgrep plugin can add its own evidence to it.
 
----
+> **Bring your findings.** Findings from another scanner enter the pipeline
+> through the SDK's `inject_findings`. They start at S5 and get the same
+> adversarial verification (S6), deduplication (S7), severity ranking and attack
+> chains (S8) and SARIF output (S9) as VVAH's own findings. So VVAH also works as
+> the verification and reporting layer for the scanners you already run. Semgrep
+> JSON converts directly with the Semgrep plugin's `findings_from_semgrep`; see
+> the [plugin SDK guide](vvaharness/sdk/README.md).
 
-## Skills
+**Remediate (S10).** Applies a minimal fix for each top finding, or proposes one
+without edits through `vvaharness remediate --mode report-only`. In a scan, S10
+runs in fix mode and **edits the target's source**. The `sdk` and `full`
+profiles turn it on, `--remediate` turns it on with any profile, and
+`--stop-after s9` skips it.
 
-The pipeline combines stage prompts, language-specific lenses, specialist
-security lenses, remediation playbooks, and validation personas. See
-[docs/SKILLS.md](docs/SKILLS.md) for the full capability inventory, and
-[docs/features.md](docs/features.md) for how those capabilities are selected by
-configuration.
+**Validate (S11).** A read-only panel of three adversarial reviewer personas
+grades each fix as Fixed, Partially Fixed, Not Fixed or Inconclusive. It reviews
+the code and runs no tests. The `sdk` and `full` profiles turn it on.
 
----
+## Features
 
-## Exploit verification (S6) — Beta (API only)
+| Feature | What you get |
+|---|---|
+| 📚 **17 security playbooks** | Specialist skills per weakness family. Most lenses set a hard gate that the model applies before it reports a finding. For injection: a reachable source, an exploitable sink and no effective defense. |
+| 🔌 **SDK and extensions** | Run scans from Python, send other scanners' findings through verification with `inject_findings`, and add Semgrep evidence with the built-in plugin. |
+| 🎯 **Exploit verification** *(beta)* | Optional live HTTP evidence that a finding is exploitable on a local API; `ev-replay` re-runs the confirming requests after you ship a fix. [Details](docs/features.md#exploit-verification-add-live-api-evidence) |
+| 🔀 **Multi-model** | Each role picks its own model and route: Anthropic, or any OpenAI-compatible endpoint, including open-weight models. No single provider dependency. [Models](docs/models.md) |
+| 🛡️ **Operational resilience** | Handles model refusals, unsupported reasoning settings, malformed tool calls, timeouts, resumes and retries, and redacts sensitive values. |
 
-**What you get.** Exploit verification proves a finding is really exploitable by
-attacking it with live HTTP traffic, so the finding reaches you with evidence
-attached rather than waiting in a queue for someone to reproduce it by hand.
-That is aimed squarely at **MTTA**, VVAH's primary metric: for findings that map
-to an endpoint, it removes the slowest manual step between an AI-discovered
-weakness and a validated fix. It is **positive-only** and **additive** — a
-confirmation is a fact you can act on, a non-confirmation means *not proven*
-(never *safe*), and nothing is ever dropped because EV could not reach it.
+Covered classes: Injection · Access control · Cryptography · CSRF ·
+Deserialization · Secrets · SSRF · Template handling · Sensitive-data exposure ·
+[and more](docs/SKILLS.md). Full details: [Features](docs/features.md).
 
-**And `ev-replay` closes the loop.** Once you have patched and redeployed,
-`vvaharness ev-replay` re-runs the exploit that found the bug against the same
-target — a regression test derived from the attack itself, not from a guess about
-it. We are not aware of another open-source harness that does this.
+## Built to Keep Pace with New Threats
 
-**Now the constraints.** EV is an optional S6 add-on, in Beta. **"API only"**
-means it needs a Postman/OpenAPI/Swagger collection and can verify only findings
-that map to an HTTP endpoint; off-wire classes stay SAST-only. It is off by
-default — it arms when `EV_API_COLLECTION` is set (including a stale value left
-in `.env`), with no CLI flag. It is **not a sandbox**: it sends real HTTP
-requests (`POST` always, and `PUT`/`PATCH` on every shipped profile) to a live
-target, and a reachability pass calls **every distinct path in your collection**
-with its example body — downgrading any method the run has not opted into to
-`OPTIONS`, so a `DELETE` route is never actually exercised there — before any
-finding is selected, so arming it is live traffic even when nothing maps to an
-endpoint. Its destination is pinned in code to a localhost/loopback host —
-enforced in code rather than left to convention — which establishes where EV
-sends, not what is listening there, so pointing it only at a disposable local
-instance you are authorized to attack is the operator's job. See
-[docs/exploit-verification.md](docs/exploit-verification.md) for supported collections, safety
-rules, and setup, and the [Limitations](#limitations-read-before-you-trust-output) note below.
+New vulnerability classes keep emerging. What matters is how long it takes to
+start detecting them and move toward validated fixes: the Mean Time to Adapt.
+VVAH keeps that time short, because a new class needs only a new playbook.
 
----
+> **Example:** A new deserialization vulnerability class is disclosed. You add a
+> playbook that describes how to investigate it and list its name in the S4
+> skill list. The existing context graph, verification and reporting handle the
+> rest. See [Adding or changing a skill](docs/SKILLS.md#adding-or-changing-a-skill).
 
-## Output
+## Documentation
 
-Per target, under `<target>/security-scan/`:
+| Topic | Link |
+|---|---|
+| Install and setup | [User Guide → Install and readiness](docs/USER_GUIDE.md#install-and-readiness) |
+| User Guide | [docs/USER_GUIDE.md](docs/USER_GUIDE.md) |
+| Architecture and outputs | [docs/architecture.md](docs/architecture.md) · [outputs](docs/architecture.md#out) |
+| Models and backends | [docs/models.md](docs/models.md) |
+| Features | [docs/features.md](docs/features.md) |
+| Skills and integrations | [docs/SKILLS.md](docs/SKILLS.md) · [docs/integrations.md](docs/integrations.md) |
+| Security and limitations | [docs/security.md](docs/security.md) · [docs/limitations.md](docs/limitations.md) |
+| Errors and exit codes | [docs/errors.md](docs/errors.md) |
 
-- `findings.json` — typed `FinalReport` JSON
-- `<module>_<ts>_report.md` — findings + dropped-findings appendix
-- `<module>_<ts>_report.sarif` — SARIF 2.1.0
-- `<module>_<ts>_errors.jsonl` — non-fatal errors, written only when one is logged
+Full index: [docs/](docs/README.md) ·
+[Visa Perspectives announcement](https://corporate.visa.com/en/sites/visa-perspectives/newsroom/visa-vulnerability-agentic-harness-expanded.html) ·
+[Project Glasswing white paper](https://corporate.visa.com/content/dam/VCOM/corporate/visa-perspectives/security-and-trust/documents/project-glasswing.pdf)
 
-With S10 enabled by config or `--remediate`, a successful remediation session
-can also write `<target>/security-remediation/<NN_slug>/finding_case.json` and
-**edit source files in the target repo** (fix mode — see
-[Run your first scan](#run-your-first-scan)). The packaged default skips S10/S11;
-`--stop-after s9` explicitly skips them with any profile.
-A timestamped `run_manifest_*.json` is written to the working directory.
+## Contributing
 
-Pipeline checkpoints and resume state are kept **outside** the scanned repo, in
-a SQLite state DB at `$VVAHARNESS_STATE_DIR/vvaharness.db` (default
-`~/.vvaharness/state/`); prune old runs with `vvaharness gc`.
-
-For report, SARIF, `findings.json`, remediation, validation, and manifest
-schemas, see [docs/outputs.md](docs/outputs.md).
-
----
-
-## Limitations (read before you trust output)
-
-- **LLM-generated, non-deterministic.** Findings and fixes are triage candidates,
-  not confirmed vulnerabilities or production-ready patches. Human review is
-  required, and runs may differ.
-- **No compilation or execution.** VVAH reads the target and does not build,
-  run, or test it; findings are never confirmed by execution. No shipped profile
-  grants the agent `Bash`. Exploit verification is the one component that
-  generates traffic, and only against a target you are already running.
-- **No published accuracy numbers yet.** Precision and recall have not been
-  published.
-- **Coverage is bounded, not complete.** Stage caps, failed or timed-out chunks,
-  unsupported languages, and non-path-sensitive taint analysis can leave code
-  unreviewed. See [docs/security.md](docs/security.md) for coverage guidance.
-- **Enabled remediation modifies the target.** The `default` and `taint`
-  profiles disable S10/S11; `full` and `sdk` still enable them. `--remediate`
-  enables S10 only. Use `--stop-after s9` to explicitly skip both stages with
-  any profile.
-- **Review remediation fixes before you rely on them.** VVAH does not build or
-  test patched code; review and test generated fixes before merging.
-- **Elevated privilege.** Run VVAH only against authorized, trusted repositories;
-  prompt data may expose sensitive files or credentials to configured providers.
-- **Exploit verification (S6) is Beta, API only, and localhost-only.** It exists to remove the
-  slowest manual step in triage — proving a finding is really exploitable — and
-  the price of that evidence is live attack traffic, so it is a trade to make
-  deliberately rather than by accident. When armed it sends real
-  HTTP requests — `POST` always, plus state-changing methods on every shipped
-  profile — to a running target; its destination is pinned in code to a localhost
-  address, which fixes where it sends but not what is listening there, so
-  confirming the target is yours to do. "API only" means it works from a
-  Postman/OpenAPI/Swagger collection you supply and skips any finding with no
-  endpoint in that collection. It is positive-only — a non-confirmation is *not
-  proven*, not *safe* — and some classes need manual review. See
-  [`docs/security.md` → Execution boundary](docs/security.md#execution-boundary)
-  and [`docs/exploit-verification.md` → What needs manual validation](docs/exploit-verification.md#what-needs-manual-validation-and-what-you-get).
-- **Token-hungry.** There is no global spend cap. Run `vvaharness estimate` first
-  and scope large scans; see [docs/configuration.md](docs/configuration.md).
-
-See [docs/features.md](docs/features.md) and [docs/security.md](docs/security.md)
-for the complete limitations and safety model.
-
----
-## Learn more
-
-- [Visa Perspectives announcement](https://corporate.visa.com/en/sites/visa-perspectives/newsroom/visa-vulnerability-agentic-harness-expanded.html)
-  — the public VVAH announcement.
-- [Project Glasswing white paper](https://corporate.visa.com/content/dam/VCOM/corporate/visa-perspectives/security-and-trust/documents/project-glasswing.pdf)
-  — technical background on the approach behind VVAH.
-
----
-
-## Security
-
-Report vulnerabilities responsibly through the private channels in
-[SECURITY.md](SECURITY.md). The public issue tracker is open for bug,
-documentation, setup, and feature-request reports — never for security vulnerabilities.
-
----
-
-## Reporting issues
-
-Bugs, documentation, setup, and feature requests go
-through the issue forms in `.github/ISSUE_TEMPLATE/` (blank issues are
-disabled). See reporter guidance in
-[`docs/contributor-issue-guide.md`](docs/contributor-issue-guide.md). Report
-security vulnerabilities privately — see [`SECURITY.md`](SECURITY.md).
-
----
+See [CONTRIBUTING.md](CONTRIBUTING.md). This repository is not currently
+accepting external code contributions; file bug, documentation, setup, and
+feature-request reports through the GitHub issue forms. Report security
+vulnerabilities privately via [SECURITY.md](SECURITY.md) — never through a
+public issue.
 
 ## License
 
 Licensed under the **Apache License, Version 2.0** — see [LICENSE](LICENSE) and
-[NOTICE](NOTICE). Copyright 2026 Visa, Inc.
+[NOTICE](NOTICE). Copyright 2026 Visa, Inc. Third-party licenses:
+[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). Release history:
+[CHANGELOG.md](CHANGELOG.md).
 
-Third-party dependencies are installed from PyPI at install time (not bundled
-in this repository); their licenses are inventoried in
-[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
-
-See [CHANGELOG.md](CHANGELOG.md) for release history.
+> **Authorized use only.** Scans send source code to configured model providers,
+> and exploit verification sends live traffic to a local target. Use only
+> approved endpoints and scan only code you are authorized to test. See
+> [Limitations](docs/limitations.md) and
+> [how the tool handles your data](SECURITY.md#how-the-tool-handles-your-data).

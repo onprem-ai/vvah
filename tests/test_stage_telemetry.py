@@ -185,6 +185,111 @@ def test_compose_reports_cached_stage_with_null_duration():
     assert entry["tokens"]["prompt"] == 0
 
 
+# ── E4: a cached stage's provenance envelope overrides role_models/TOKENS ──
+
+def test_compose_cached_stage_uses_provenance_model_and_tokens():
+    """A cached stage with a provenance envelope reports ITS OWN model and
+    token bucket — never the CURRENT run's role_models (which may name a
+    different model after a --resume switched --config). No phase reopened
+    s2 this run, so its live contribution is genuinely zero here (see
+    test_compose_partially_cached_stage_adds_live_tokens_to_its_envelope for
+    the case where one DID)."""
+    stage_snap = {"s2": st.StageRecord(label="Step 2", outcome="cached",
+                                       duration_sec=None)}
+    # role_models describes the CURRENT (resumed-under) config — deliberately
+    # a DIFFERENT model, so a test that failed to route through the envelope
+    # would see it instead. The unmapped phase below feeds `unattributed`,
+    # never s2, so it cannot leak into this stage's tokens either way.
+    token_snap = _token_snap({"startup-probe": _bucket(prompt=999)})
+    provenance = {"s2": {
+        "model": "claude-opus-4-7", "via": "deepagents",
+        "config_sha256": "abc123",
+        "tokens": {"prompt": 500, "completion": 50, "cache_read": 0,
+                   "cache_write": 0, "calls": 1},
+    }}
+
+    entry = st.compose_stage_section(
+        stage_snap, token_snap, {"threatmodel": "gpt-5.5"}, None,
+        provenance)["stages"]["s2"]
+
+    assert entry["model"] == "claude-opus-4-7"
+    assert entry["tokens"]["prompt"] == 500
+    assert entry["tokens"]["completion"] == 50
+    assert entry["cached_from_config_sha"] == "abc123"
+
+
+def test_compose_partially_cached_stage_adds_live_tokens_to_its_envelope():
+    """A stage whose checkpoint was a cache hit but ALSO ran ONE of its own
+    phases live this run (s1's real shape: the "s1" checkpoint loads, but
+    autoexclude still executes when its own precomputed overlay is absent) —
+    the live phase's tokens must be ADDED to the envelope's, never dropped,
+    or they vanish from both the stage row and (since they are still inside
+    token_snap) the manifest's totals reconciliation."""
+    stage_snap = {"s1": st.StageRecord(label="Step 1", outcome="cached",
+                                       duration_sec=None)}
+    token_snap = _token_snap({"s1-autoexclude": _bucket(prompt=30, completion=10)})
+    provenance = {"s1": {
+        "model": "claude-opus-4-7", "via": "deepagents",
+        "config_sha256": "abc123",
+        "tokens": {"prompt": 500, "completion": 50, "cache_read": 0,
+                   "cache_write": 0, "calls": 1},
+    }}
+
+    entry = st.compose_stage_section(
+        stage_snap, token_snap, {"autoexclude": "gpt-5.5"}, None,
+        provenance)["stages"]["s1"]
+
+    assert entry["tokens"]["prompt"] == 530
+    assert entry["tokens"]["completion"] == 60
+
+
+def test_compose_cached_stage_provenance_prices_against_its_own_model():
+    """Cost is computed from the provenance's OWN model id against the
+    pricing table — never through role_models, which describes the CURRENT
+    config's role and may resolve to an unrelated (or unpriced) model."""
+    pricing = _table({"claude-opus-4-7": ModelPricing(
+        input_per_mtok=3.0, output_per_mtok=15.0)})
+    stage_snap = {"s2": st.StageRecord(label="", outcome="cached",
+                                       duration_sec=None)}
+    provenance = {"s2": {
+        "model": "claude-opus-4-7", "via": "deepagents",
+        "config_sha256": None,
+        "tokens": {"prompt": 1_000_000, "completion": 100_000,
+                   "cache_read": 0, "cache_write": 0, "calls": 1},
+    }}
+
+    entry = st.compose_stage_section(
+        stage_snap, _token_snap({}), {"threatmodel": "gpt-5.5"}, pricing,
+        provenance)["stages"]["s2"]
+
+    # 1 MTok input @ $3 + 0.1 MTok output @ $15 = $4.50 — priced off the
+    # envelope's model, unaffected by role_models naming "gpt-5.5" (unpriced).
+    assert entry["cost_usd"] == pytest.approx(4.5)
+
+
+def test_compose_non_cached_stage_reports_no_config_sha():
+    """A stage this run computed FRESH carries no provenance envelope and no
+    cached_from_config_sha — that field is cached-stage-only."""
+    stage_snap = {"s3": st.StageRecord(label="Step 3", outcome="completed",
+                                       duration_sec=1.0)}
+    entry = st.compose_stage_section(stage_snap, _token_snap({}), {},
+                                    None)["stages"]["s3"]
+    assert entry["cached_from_config_sha"] is None
+
+
+def test_compose_cached_stage_without_a_provenance_envelope_falls_back():
+    """A legacy checkpoint (written before E4) has no provenance row —
+    compose_stage_section must fall back to role_models/TOKENS exactly as it
+    did before this fix, not treat the absence as an error."""
+    stage_snap = {"s2": st.StageRecord(label="", outcome="cached",
+                                       duration_sec=None)}
+    entry = st.compose_stage_section(
+        stage_snap, _token_snap({}), {"threatmodel": "model-a"}, None,
+        {})["stages"]["s2"]
+    assert entry["model"] == "model-a"
+    assert entry["cached_from_config_sha"] is None
+
+
 def test_compose_includes_token_bearing_stage_with_no_record():
     """A phase can charge tokens to a stage the recorder never saw."""
     token_snap = _token_snap({"s10-remediate": _bucket(prompt=500)})
@@ -219,6 +324,50 @@ def test_compose_does_not_flag_single_model_stages_as_estimated():
     assert stages["s4"]["cost_estimated"] is False
 
 
+def test_compose_charges_exploit_verification_to_s6_not_unattributed():
+    """EV runs under its own phase inside S6; its tokens must land on the S6 row."""
+    token_snap = _token_snap({"s6-verify": _bucket(prompt=100),
+                              "s6-ev": _bucket(prompt=40, calls=3)})
+    section = st.compose_stage_section({}, token_snap, {}, None)
+    assert section["stages"]["s6"]["tokens"]["prompt"] == 140
+    assert section["stages"]["s6"]["tokens"]["calls"] == 4
+    assert section["totals"]["unattributed"]["calls"] == 0
+
+
+def test_compose_costs_exploit_verification_at_the_attacker_model():
+    token_snap = _token_snap({"s6-ev": _bucket(prompt=1_000_000)})
+    role_models = {"verify": "model-v", "exploit_verification.attacker": "model-a"}
+    table = _table({"model-a": ModelPricing(input_per_mtok=2.0,
+                                            output_per_mtok=0.0)})
+    entry = st.compose_stage_section({}, token_snap, role_models,
+                                     table)["stages"]["s6"]
+    assert entry["cost_usd"] == pytest.approx(2.0)
+
+
+def test_compose_prices_exploit_verification_without_an_attacker():
+    """The attacker is optional: EV's other roles still spend, so S6 stays priced."""
+    token_snap = _token_snap({"s6-verify": _bucket(prompt=1_000_000),
+                              "s6-ev": _bucket(prompt=1_000_000)})
+    role_models = {"verify": "model-v", "exploit_verification.judge": "model-j"}
+    table = _table({"model-v": ModelPricing(input_per_mtok=2.0, output_per_mtok=0.0),
+                    "model-j": ModelPricing(input_per_mtok=3.0, output_per_mtok=0.0)})
+    entry = st.compose_stage_section({}, token_snap, role_models,
+                                     table)["stages"]["s6"]
+    assert entry["cost_usd"] == pytest.approx(5.0)     # verify + EV at the judge's rate
+    assert entry["model"] == "model-v"                 # the stage's own model is unchanged
+
+
+def test_compose_flags_s6_cost_as_estimated_only_when_ev_ran():
+    """EV's four roles share one phase, so its cost is an estimate; static s6 is not."""
+    with_ev = _token_snap({"s6-verify": _bucket(prompt=10),
+                           "s6-ev": _bucket(prompt=10)})
+    static_only = _token_snap({"s6-verify": _bucket(prompt=10)})
+    assert st.compose_stage_section({}, with_ev, {}, None)[
+        "stages"]["s6"]["cost_estimated"] is True
+    assert st.compose_stage_section({}, static_only, {}, None)[
+        "stages"]["s6"]["cost_estimated"] is False
+
+
 def test_compose_reports_no_model_for_sarif_rendering():
     """s9 is the only stage that can never reach a model."""
     stage_snap = {
@@ -230,85 +379,18 @@ def test_compose_reports_no_model_for_sarif_rendering():
 
 
 # ---------------------------------------------------------------------------
-# s0 costing — the static seed spends real tokens in llm detection mode
+# s0 costing — the static seed makes no model call and reports no model
 # ---------------------------------------------------------------------------
 
-def test_s0_spend_is_priced_via_the_callgraph_annotation_role():
-    """The shipped default profile runs step0.callgraph_detection: llm, so the
-    s0-seed bucket carries the annotator's spend and MUST be priceable."""
-    pricing = _table({"annotate-model": ModelPricing(input_per_mtok=3.0,
-                                                     output_per_mtok=15.0)})
-    token_snap = _token_snap({"s0-seed": _bucket(prompt=1_000_000,
-                                                 completion=100_000)})
-
-    section = st.compose_stage_section(
-        {}, token_snap, {"graph_annotate": "annotate-model"},
-        pricing)
-    entry = section["stages"]["s0"]
-
-    assert entry["model"] == "annotate-model"
-    assert entry["cost_usd"] == pytest.approx(3.0 + 1.5)
-    # One model per run, resolved by a fallback chain — not a mixed-model stage.
-    assert entry["cost_estimated"] is False
-    assert section["pricing_status"] == {"status": "available",
-                                         "reason": "pricing table applied"}
-
-
-def test_s0_spend_does_not_null_the_run_total():
-    """Regression: mapping s0 to no role made every priced default-profile run
-    report totals.cost_usd = null, because an unpriceable token-bearing stage
-    nulls the total."""
-    pricing = _table({"m": ModelPricing(input_per_mtok=3.0, output_per_mtok=15.0)})
-    token_snap = _token_snap({
-        "s0-seed": _bucket(prompt=1_000_000),
-        "s4-deepdive": _bucket(prompt=1_000_000),
-    })
-
-    section = st.compose_stage_section(
-        {}, token_snap, {"graph_annotate": "m", "deepdive": "m"}, pricing)
-
-    assert section["stages"]["s0"]["cost_usd"] == pytest.approx(3.0)
-    assert section["totals"]["cost_usd"] == pytest.approx(6.0)
-
-
-@pytest.mark.parametrize("configured,expected", [
-    ({"graph_annotate": "ga", "preprocess": "pp", "callgraph_creation": "cc",
-      "deepdive": "dd"}, "ga"),
-    ({"preprocess": "pp", "callgraph_creation": "cc", "deepdive": "dd"}, "pp"),
-    ({"callgraph_creation": "cc", "deepdive": "dd"}, "cc"),
-    ({"deepdive": "dd"}, "dd"),
-    ({"verify": "vv"}, None),
-])
-def test_s0_role_fallback_chain_matches_the_annotator(configured, expected):
-    """_annotator.py resolves graph_annotate -> preprocess ->
-    callgraph_creation -> deepdive, first configured role wins."""
-    token_snap = _token_snap({"s0-seed": _bucket(prompt=10)})
-    entry = st.compose_stage_section({}, token_snap, configured,
-                                     None)["stages"]["s0"]
-    assert entry["model"] == expected
-
-
-def test_s0_unpriced_annotation_model_still_nulls_the_total():
-    """The null-cost rule must survive the fallback: an s0 model the table does
-    not price is reported as unavailable, never as zero."""
-    pricing = _table({"other": ModelPricing(input_per_mtok=1.0,
-                                            output_per_mtok=1.0)})
-    token_snap = _token_snap({"s0-seed": _bucket(prompt=1_000)})
-    section = st.compose_stage_section({}, token_snap,
-                                       {"graph_annotate": "unpriced"}, pricing)
-    assert section["stages"]["s0"]["cost_usd"] is None
-    assert section["totals"]["cost_usd"] is None
-    assert section["pricing_status"]["status"] == "incomplete"
-    assert "unpriced" in section["pricing_status"]["reason"]
-
-
-def test_s0_reports_zero_spend_in_rules_mode():
-    """Rules-mode s0 makes no model call: zero tokens, zero cost, no null."""
+def test_s0_reports_zero_spend_and_no_model():
+    """s0 makes no model call: zero tokens, zero cost, no null, and no model
+    attributed even when a legacy graph_annotate role is still configured."""
     pricing = _table({"m": ModelPricing(input_per_mtok=3.0, output_per_mtok=15.0)})
     stage_snap = {"s0": st.StageRecord(label="Step 0 — Static seed (callgraph)",
                                        outcome="completed", duration_sec=12.4)}
     section = st.compose_stage_section(stage_snap, _token_snap({}),
                                        {"graph_annotate": "m"}, pricing)
+    assert section["stages"]["s0"]["model"] is None
     assert section["stages"]["s0"]["tokens"]["prompt"] == 0
     assert section["stages"]["s0"]["cost_usd"] == 0.0
     assert section["totals"]["cost_usd"] == 0.0

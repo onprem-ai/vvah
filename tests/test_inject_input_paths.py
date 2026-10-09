@@ -19,7 +19,7 @@ profiles were "./inputs/...", which _resolve_against joins against the
 profile's own directory (vvaharness/config/profiles/) rather than the repo
 root -- landing in a vvaharness/config/profiles/inputs/ directory that has
 never existed. On a default run this made VulContextSeverity's "no CMDB
-file" warning name a path no operator following docs/SETUP_GUIDE.md would
+file" warning name a path no operator following docs/USER_GUIDE.md would
 ever populate. Fixed by pointing the values at "../../../inputs/..." so they
 climb back up to the real repo-root inputs/ directory; this test pins that
 resolution so a future edit to any shipped profile can't reintroduce the
@@ -46,7 +46,7 @@ def test_repo_root_inputs_dir_exists():
     # reason.
     assert _REPO_ROOT_INPUTS.is_dir(), (
         f"expected the shipped inputs/ directory at {_REPO_ROOT_INPUTS}; "
-        "docs/SETUP_GUIDE.md documents this as where operators place "
+        "docs/USER_GUIDE.md documents this as where operators place "
         "cmdb.csv/known_cves.json/design_controls.yaml")
 
 

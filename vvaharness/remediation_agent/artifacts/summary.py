@@ -19,8 +19,7 @@ from vvaharness.remediation_agent.models import RemediationVerdict
 
 
 def render_summary(verdict: RemediationVerdict, *, meta: dict) -> str:
-    """Human-readable per-finding report. *meta* carries display-only context
-    (severity, title, file, mode, generated timestamp)."""
+    """Human-readable per-finding report."""
     changes = "\n".join(
         f"- `{c.file}` — {c.summary}" for c in verdict.changes
     ) or "- (none reported)"

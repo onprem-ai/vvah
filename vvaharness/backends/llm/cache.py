@@ -15,24 +15,17 @@
 """Prompt-cache policy shared by the cli/sdk/openai backends, so no two can disagree about it."""
 from __future__ import annotations
 
-import sys
 from collections.abc import Mapping
 
 from vvaharness.backends.harness.provider_routing import routes_to_anthropic
 from vvaharness.report.redact import redact
+from vvaharness.util import console
 from vvaharness.util.tokens import TOKENS, unparsed_cache_keys
 
-# Boundary margin applied to the ESTIMATE, not the floor: the content-aware estimator
-# under-counts by up to ~1.35x against the real tokenizer, and the error is asymmetric in both
-# providers' favour. On Anthropic an inert marker wastes one of 4 breakpoint slots (~nil) while
-# refusing a cacheable block re-sends its whole prefix at full price on every later call (~7% of
-# a measured s4 scan); on the OpenAI route a mis-estimate only picks a routing shard and changes
-# no request field at all. So mark when the estimate is within its own error of the floor; well
-# below it (estimate * margin < floor) the block is still refused.
+# Margin on the ESTIMATE, not the floor: estimator under-counts ~1.35x, a refusal re-sends ~7% of s4
 CACHE_EST_MARGIN = 1.35
 
-# Falsey YAML spellings of the kill switch. PyYAML parses an unquoted `off` as the boolean
-# False, so the documented `cache_markers: off` arrives as False rather than the string.
+# Falsey kill-switch spellings: PyYAML parses unquoted `cache_markers: off` as the bool False
 _DISABLED_SPELLINGS = ("off", "false", "no", "0", "none")
 
 
@@ -43,17 +36,7 @@ PREFIX_CACHE_NONE = "none"
 
 def prefix_cache_class(via: str, *, model_id: str = "",
                        provider: str | None = None) -> str:
-    """The prompt-prefix caching mechanism a route's requests can use.
-
-    ``sdk`` places explicit cache_control breakpoints; ``openai`` rides the
-    provider's implicit prefix cache; ``cli`` folds ``cache_prefix`` into the
-    user turn with no mechanism behind it. ``deepagents`` follows its model
-    routing (the same ``routes_to_anthropic`` the transport uses): breakpoints
-    on the Anthropic branch, the gateway's implicit cache on OpenAI-compatible
-    ones. Callers deciding whether to serialize shard siblings (S4's gate) key
-    on this rather than on ``via`` literals, so the encoding lives in one
-    place.
-    """
+    """The prompt-prefix caching mechanism a route's requests can use."""
     if via == "sdk":
         return PREFIX_CACHE_BREAKPOINT
     if via == "openai":
@@ -73,19 +56,26 @@ def markers_enabled(cfg: Mapping) -> bool:
     return str(v).strip().lower() not in _DISABLED_SPELLINGS
 
 
+# `cache_creation` is the per-TTL breakdown of a total already carried — accounted for, not missed
+ANTHROPIC_PARSED_CACHE_KEYS = frozenset({
+    "cache_creation_input_tokens", "cache_read_input_tokens", "cache_creation",
+})
+
+
+def note_unparsed_cache_keys(usage: dict | None, *, via: str) -> None:
+    """Flag cache accounting reported under key names the Anthropic-shaped set does not cover."""
+    report_unparsed_cache_keys(usage, ANTHROPIC_PARSED_CACHE_KEYS, via=via, label=via)
+
+
 def report_unparsed_cache_keys(usage: dict | None, parsed, *,
                                via: str, label: str) -> None:
-    """Flag cache accounting `usage` reports under key names `parsed` does not cover.
-
-    Without this a working cache reads as 0/0 in every artifact kept, because util/tokens.py
-    coerces the names it knows with `or 0` — indistinguishable from an unhonoured marker. Key
-    names only; values never print, since the gateway authors this payload.
-    """
+    """Flag cache accounting `usage` reports under key names `parsed` does not cover."""
+    # Without this a working cache reads 0/0 (util/tokens.py coerces with `or 0`); key names only
     keys = unparsed_cache_keys(usage, parsed)
     # Tolerate a TOKENS stand-in that only implements add() (test doubles patch exactly that).
     note = getattr(TOKENS, "note_cache_unparsed", None)
     if note is not None and note(keys, via=via):
-        print(f"    [{label}] note: usage reports cache accounting under "
-              f"unparsed key(s): {redact(', '.join(keys))} — not included in "
-              f"cache_read/cache_write totals; counted in the cache_unparsed "
-              f"bucket", file=sys.stderr)
+        console.write(f"    [{label}] note: usage reports cache accounting under "
+                      f"unparsed key(s): {redact(', '.join(keys))} — not included in "
+                      f"cache_read/cache_write totals; counted in the cache_unparsed "
+                      f"bucket")

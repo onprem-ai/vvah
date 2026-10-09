@@ -12,48 +12,32 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""remediation_agent.artifacts.diff.synth — synthesized unified diff for non-git targets.
-
-Builds a git-style unified diff with stdlib :mod:`difflib` from a pre-edit
-snapshot of the files (captured by :func:`snapshot_files`) so a patch can always
-be produced even when the target is not under version control."""
+"""Synthesized unified diff (stdlib :mod:`difflib`) from a pre-edit snapshot, for non-git targets."""
 from __future__ import annotations
 
 import difflib
-import logging
 from pathlib import Path
 
 from vvaharness.remediation_agent.artifacts.diff.paths import (
     _norm_path,
     _safe_repo_path,
 )
+from vvaharness.util import logs
 
-log = logging.getLogger(__name__)
+log = logs.get_logger(__name__)
 
 
-# Marker placed at the top of a synthesized (non-git) patch so reviewers can
-# tell it is not a true VCS diff.
+# Marks a synthesized patch so reviewers can tell it is not a true VCS diff.
 SYNTH_HEADER = "# (synthesized diff — target is not a git repository)\n"
 
 
 def synth_unified_diff(repo: Path, before: dict[str, str | None],
                        extra_files: list[str] | None = None) -> str | None:
-    """Synthesize a git-style unified diff for a **non-git** target.
-
-    Compares the pre-edit *before* snapshot (path → contents, ``None`` = the
-    file did not exist) against the current on-disk contents, scoped to the
-    union of the snapshot's paths and *extra_files* (e.g. files the agent
-    reported editing that were not snapshotted up-front — these have no baseline
-    and render as newly-added files).
-
-    Returns the concatenated unified diff (prefixed with :data:`SYNTH_HEADER`),
-    or ``None`` when nothing changed. Best-effort and never raises."""
+    """Synthesize a git-style unified diff for a **non-git** target."""
+    # extra_files paths have no snapshot baseline, so they render as newly added; never raises
     repo = Path(repo)
     before = before or {}
-    # Map each kept repo-relative path to a repo-confined absolute path. Refs
-    # from *extra_files* are LLM/plugin-controlled (``verdict.changes[].file``),
-    # so an absolute/`../`/symlink-escape ref must NOT be read into the diff
-    # (CWE-22). Confine every ref and drop escapes (mirrors snapshot_files).
+    # extra_files refs are LLM-controlled: an abs/../symlink escape must NOT enter the diff (CWE-22)
     paths: list[str] = []
     safe: dict[str, Path] = {}
     for ref in list(before.keys()) + list(extra_files or []):
@@ -91,8 +75,7 @@ def synth_unified_diff(repo: Path, before: dict[str, str | None],
         body = "".join(diff)
         if not body:
             continue
-        # difflib omits a trailing newline on the last hunk line when the source
-        # lacked one; normalise so concatenated chunks stay line-delimited.
+        # difflib omits the final newline when the source lacked one; concatenated chunks need it
         if not body.endswith("\n"):
             body += "\n"
         chunks.append(f"diff --git a/{rel} b/{rel}\n{body}")

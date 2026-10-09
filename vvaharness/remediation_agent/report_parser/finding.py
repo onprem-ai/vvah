@@ -12,11 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""remediation_agent.report_parser.finding — the ``Finding`` dataclass.
-
-A single parsed finding header — enough to drive the remediation loop and
-render a meaningful per-step label. Kept in its own module so the parsing,
-location, and field-extraction helpers can all import it without cycles."""
+"""The ``Finding`` dataclass, in its own module so every parsing helper can import it without cycles."""
 from __future__ import annotations
 
 import re
@@ -25,8 +21,7 @@ from dataclasses import dataclass
 
 @dataclass
 class Finding:
-    """A single parsed finding header — enough to drive the remediation loop
-    and render a meaningful per-step label."""
+    """A single parsed finding header — enough to drive the remediation loop and render a meaningful per-step label."""
 
     index: int
     severity: str
@@ -42,11 +37,7 @@ class Finding:
 
     @property
     def slug(self) -> str:
-        """Stable, filesystem-safe folder name, e.g. ``01_stored-jql-injection``.
-
-        Index is zero-padded for lexical ordering; the title is lower-cased,
-        non-alphanumerics collapse to single hyphens, and the whole thing is
-        length-capped so deep paths stay sane."""
+        """Stable, filesystem-safe folder name, e.g. ``01_stored-jql-injection``."""
         base = re.sub(r"[^a-z0-9]+", "-", self.title.lower()).strip("-")
         base = base[:60].rstrip("-") or "finding"
         return f"{self.index:02d}_{base}"

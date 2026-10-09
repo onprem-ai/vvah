@@ -74,7 +74,7 @@ def _raw_insert(run_id: str, step: str, payload: bytes) -> None:
 def _finding() -> Finding:
     return Finding(chunk_id="c1", file="a.py", line_start=1, line_end=2,
                    vuln_class="other", title="t", description="d",
-                   code_snippet="x=1", confidence=0.5)
+                   code_snippet="x=1")
 
 
 def _dropped() -> DroppedFinding:
@@ -86,18 +86,27 @@ def _dropped() -> DroppedFinding:
     ("s1", ContextPackage(repo_root="/r", language="python",
                           all_files=["a.py"], notes="n")),
     ("s2", ThreatModel(system_context="sc", open_questions=["q"])),
-    ("s3", TaskManifest(chunks=[], rationale="why")),
+    ("s3", TaskManifest(units=[])),
     ("s4", {"findings": [_finding()], "outcomes": {"c1": "ok"}}),
     ("s5", {"findings": [_finding()], "pre_dropped": [_dropped()]}),
     ("s6", {"verified": [_finding()], "dropped": [_dropped()]}),
     ("s7", ([_dropped()], [_finding()], [_dropped()], [_finding()],
             [_dropped()])),
+    # 6-tuple: current shape, trailing int is the post-s5 finding count the
+    # ledger balance check and the redefined raw_findings_count need on a
+    # --resume. The 5-tuple case right above stays in the Union too — a
+    # checkpoint from the prior build must still round-trip for real.
+    ("s7", ([_dropped()], [_finding()], [_dropped()], [_finding()],
+            [_dropped()], 3)),
     ("s8", FinalReport(repo_root="/r", summary="s", raw_findings_count=1,
                        chains=[],
                        findings=[RankedFinding(finding=_finding(),
                                                severity=Severity.LOW,
                                                exploitability_notes="e")])),
     ("s9", "/out/report.sarif"),
+    # Not a stage: the post-S9 ingest-upload marker scan.py saves. Unregistered
+    # until FIX-2 it made every successful upload crash the scan with KeyError.
+    ("ingest", True),
 ])
 def test_checkpoint_roundtrips_legit_payloads(tmp_path, step, obj):
     ck.save_ckpt(tmp_path, RID, step, obj)
@@ -113,21 +122,13 @@ def test_checkpoint_roundtrips_legit_payloads(tmp_path, step, obj):
 
 
 def _populated_seed() -> SeedPackage:
-    """A SeedPackage with the call-graph / def-span maps filled and a Path
-    ``sarif_path`` — the structures that carry the s0 checkpoint's real
+    """A SeedPackage with every field filled — the s0 checkpoint's real
     payload."""
     return SeedPackage(
         entry_points=[EntryPoint(file="ctrl.py", function="handle",
                                  kind="network", reachable_from_unauth=True)],
         unsafe_sinks=[Sink(file="dao.py", line=40, function="raw_query")],
         taint_paths=[["ctrl.py:10", "dao.py:40"]],
-        rule_cwe={"py.sqli": ["CWE-89"]},
-        call_graph={"ctrl.py::handle": ["dao.py::raw_query"]},
-        call_graph_files={"handle": ["ctrl.py:10"],
-                          "raw_query": ["dao.py:40"]},
-        def_spans={"ctrl.py::handle": [10, 20],
-                   "dao.py::raw_query": [40, 45]},
-        sarif_path=Path("/out/seed.sarif"),
         languages=["python"],
         all_files=["ctrl.py", "dao.py"],
     )
@@ -135,25 +136,65 @@ def _populated_seed() -> SeedPackage:
 
 def test_s0_seedpackage_roundtrips_populated(tmp_path):
     """A *populated* SeedPackage must survive the s0 checkpoint round-trip so
-    ``--resume`` can skip Step 0. Every persisted map is keyed by a JSON
-    object key (a string); a non-JSON-native key (e.g. a ``dict`` keyed by a
-    tuple) would ``dump_json`` to a comma-joined string that ``validate_json``
-    cannot rebuild, so ``load_ckpt`` would return ``None`` and this test would
-    fail on the ``got is not None`` / ``got == seed`` assertions."""
+    ``--resume`` can skip Step 0."""
     seed = _populated_seed()
     ck.save_ckpt(tmp_path, RID, "s0", seed)
-    # Stored payload is JSON, and every checkpointed dict uses string keys.
-    con = store.connect()
-    raw = con.execute("SELECT payload FROM checkpoints WHERE run_id=? "
-                      "AND step=?", (RID, "s0")).fetchone()[0]
-    con.close()
-    doc = json.loads(raw)
-    for field_name in ("call_graph", "call_graph_files", "def_spans",
-                       "rule_cwe"):
-        assert all(isinstance(k, str) for k in doc[field_name])
     got = ck.load_ckpt(tmp_path, RID, "s0")
     assert got is not None and type(got) is SeedPackage
     assert got == seed
+
+
+def test_s3_taskmanifest_threats_without_unit_survives_the_resume_roundtrip(
+    tmp_path,
+):
+    """manifest.threats_without_unit must survive the s3 checkpoint
+    round-trip: util.metrics.build() reads it (not a COUNTERS snapshot,
+    which resets on --resume) on every scan.py path, including a --resume
+    past s3 where s3_decompose.run never executes again."""
+    manifest = TaskManifest(units=[], threats_without_unit=["T2", "T3"])
+    ck.save_ckpt(tmp_path, RID, "s3", manifest)
+    got = ck.load_ckpt(tmp_path, RID, "s3")
+    assert got is not None and type(got) is TaskManifest
+    assert got.threats_without_unit == ["T2", "T3"]
+    assert got == manifest
+
+
+# ── E4: stage provenance envelope ────────────────────────────────────────────
+
+def test_stage_provenance_roundtrips(tmp_path):
+    """save_stage_provenance/load_stage_provenance round-trip through the
+    SAME save_ckpt/load_ckpt serde as every other checkpoint (no parallel
+    storage mechanism) under the step's ``<step>_prov`` sibling row."""
+    ck.save_stage_provenance(
+        tmp_path, RID, "s2", model="claude-opus-4-7", via="deepagents",
+        config_sha256="deadbeef" * 8,
+        tokens={"prompt": 100, "completion": 40, "cache_read": 0,
+                "cache_write": 0, "calls": 1})
+    got = ck.load_stage_provenance(tmp_path, RID, "s2")
+    assert got == {
+        "model": "claude-opus-4-7", "via": "deepagents",
+        "config_sha256": "deadbeef" * 8,
+        "tokens": {"prompt": 100, "completion": 40, "cache_read": 0,
+                   "cache_write": 0, "calls": 1},
+    }
+    # The stage's own "s2" row is untouched by its provenance sibling.
+    assert ck.load_ckpt(tmp_path, RID, "s2") is None
+
+
+def test_stage_provenance_absent_for_a_never_saved_step():
+    """A step with no provenance row (never saved, or a legacy checkpoint
+    written before E4) loads as None — the caller's cue to fall back to
+    today's role_models/TOKENS-based attribution, never an error."""
+    assert ck.load_stage_provenance(None, RID, "s2") is None
+
+
+def test_stage_provenance_step_naming_does_not_collide_with_dynamic_prefixes():
+    """``<step>_prov`` must resolve through the provenance schema, not the
+    remediate_/validate_ dynamic-step routing, even though '_prov' and those
+    prefixes share no characters by construction — a direct regression pin
+    on _schema_for's ordering."""
+    assert ck._schema_for("s2_prov") is ck._PROVENANCE_SCHEMA
+    assert ck._schema_for("s2") is not ck._PROVENANCE_SCHEMA
 
 
 def test_checkpoint_refuses_malformed_payload(capsys):
@@ -236,7 +277,7 @@ def test_store_bootstrap_idempotent(tmp_path, monkeypatch):
     assert p.exists()
     # Second open: user_version already set → _migrate must NOT run.
     called = []
-    monkeypatch.setattr(store, "_migrate",
+    monkeypatch.setattr(store._db, "_migrate",
                         lambda *a, **k: called.append(1))
     con = store.connect()
     assert called == []
@@ -303,10 +344,89 @@ def test_prune_checkpoints():
 
 
 def test_prune_checkpoints_no_root(tmp_path, monkeypatch):
-    """No DB yet → prune is a no-op (creates an empty one), not an error."""
-    monkeypatch.setenv("VVAHARNESS_STATE_DIR", str(tmp_path / "fresh"))
+    """No DB yet → prune is a no-op that CREATES NOTHING, not an error.
+
+    This test previously asserted the no-op while documenting "(creates an empty
+    one)" as acceptable. It is not: `gc` reached `store.connect()`
+    unconditionally, so the command materialised the state directory and a
+    fully-schema'd ~100KB database, and `gc --dry-run` -- which promises to touch
+    nothing -- created the very database it then reported on.
+    """
+    root = tmp_path / "fresh"
+    monkeypatch.setenv("VVAHARNESS_STATE_DIR", str(root))
     r = ck.prune_checkpoints(keep_runs=100, max_age_days=5)
     assert r["kept"] == 0 and r["deleted"] == []
+    assert not root.exists(), f"gc created state it had nothing to collect: {root}"
+
+
+def test_gc_dry_run_creates_nothing(tmp_path, monkeypatch, capsys):
+    """`--dry-run` is a read-only contract, through the real CLI entry point."""
+    from vvaharness.cli import _gc
+    root = tmp_path / "fresh"
+    monkeypatch.setenv("VVAHARNESS_STATE_DIR", str(root))
+    assert _gc(["--dry-run"]) == 0
+    output = capsys.readouterr().out
+    assert "would delete 0" in output
+    assert "no state database" in output
+    assert not root.exists()
+
+
+def test_gc_targeted_dry_run_checks_existing_record(tmp_path, monkeypatch, capsys):
+    from vvaharness.cli import _gc
+    from vvaharness.orchestrator import store
+
+    root = tmp_path / "state"
+    target = tmp_path / "target"
+    monkeypatch.setenv("VVAHARNESS_STATE_DIR", str(root))
+    assert _gc(["--run", str(target), "--dry-run"]) == 0
+    assert "no run recorded" in capsys.readouterr().out
+    assert not root.exists()
+    run_id = ck.run_id_for(target)
+    store.register_run(run_id, repo_root=str(target))
+    before = store.db_location().read_bytes()
+    assert _gc(["--run", str(target), "--dry-run"]) == 0
+    assert "would evict" in capsys.readouterr().out
+    assert store.db_location().read_bytes() == before
+    assert store.run_exists(run_id)
+    assert _gc(["--run", str(tmp_path / "unknown"), "--dry-run"]) == 0
+    assert "no run recorded" in capsys.readouterr().out
+    assert store.db_location().read_bytes() == before
+
+
+def test_run_exists_refuses_corrupt_database(tmp_path, monkeypatch):
+    from vvaharness.orchestrator import store
+
+    monkeypatch.setenv("VVAHARNESS_STATE_DIR", str(tmp_path))
+    store.db_location().write_bytes(b"not a database")
+    with pytest.raises(store.StoreError):
+        store.run_exists("missing")
+
+
+def test_run_exists_refuses_database_symlink(tmp_path, monkeypatch):
+    from vvaharness.orchestrator import store
+
+    monkeypatch.setenv("VVAHARNESS_STATE_DIR", str(tmp_path))
+    database = store.db_location()
+    original = type(database).is_symlink
+    monkeypatch.setattr(type(database), "is_symlink",
+                        lambda path: True if path == database else original(path))
+    with pytest.raises(store.StoreError, match="symlink"):
+        store.run_exists("missing")
+    assert not database.exists()
+
+
+def test_gc_evict_one_run_without_a_db_creates_nothing(tmp_path, monkeypatch, capsys):
+    """The targeted `--run` eviction has the same obligation in REAL mode.
+
+    With no database there is no run to evict, so "no run found" is the honest
+    answer -- creating an empty DB to report it is not.
+    """
+    from vvaharness.cli import _gc
+    root = tmp_path / "fresh"
+    monkeypatch.setenv("VVAHARNESS_STATE_DIR", str(root))
+    assert _gc(["--run", str(tmp_path / "some-repo")]) == 0
+    assert "no run found" in capsys.readouterr().out
+    assert not root.exists()
 
 
 def test_step_key_routes_to_the_right_adapter():
@@ -405,15 +525,6 @@ def _ctx_with_graph() -> ContextPackage:
         entry_points=[EntryPoint(file="ctrl.py", function="handle",
                                  kind="network", reachable_from_unauth=True)],
         unsafe_sinks=[Sink(file="dao.py", line=40, function="raw_query")],
-        call_graph={"ctrl.py::handle": ["dao.py::raw_query"]},
-        call_graph_files={
-            "handle": ["ctrl.py:10"],
-            "raw_query": ["dao.py:40"],
-        },
-        def_spans={
-            "ctrl.py::handle": [10, 20],
-            "dao.py::raw_query": [40, 45],
-        },
     )
 
 
@@ -473,7 +584,7 @@ def test_chmod_failure_warns_once_and_never_crashes(monkeypatch, capsys):
 
     def deny(path, mode):
         raise PermissionError("operation not permitted")
-    monkeypatch.setattr(store.os, "chmod", deny)
+    monkeypatch.setattr(store._db.os, "chmod", deny)
     store.connect().close()                # must not raise
     assert "could not tighten permissions" in capsys.readouterr().err
     store.connect().close()                # second open: warned once only
@@ -493,11 +604,123 @@ def test_operator_precreated_loose_state_dir_warns_not_fails(
     assert "group/other-accessible" in capsys.readouterr().err
 
 
+@posix_only
+def test_symlinked_state_dir_is_refused(tmp_path, monkeypatch):
+    """A VVAHARNESS_STATE_DIR that is itself a symlink is refused: whoever
+    controls the link decides where scanned-source excerpts land."""
+    real = tmp_path / "real-state"
+    real.mkdir(mode=0o700)
+    link = tmp_path / "state-link"
+    link.symlink_to(real)
+    monkeypatch.setenv("VVAHARNESS_STATE_DIR", str(link))
+    with pytest.raises(store.StoreError, match="symlink"):
+        store.connect()
+    assert not (real / "vvaharness.db").exists()
+
+
+@posix_only
+@pytest.mark.parametrize("shape", ["dangling", "to_file", "file"])
+def test_non_directory_state_root_is_refused(tmp_path, monkeypatch, shape):
+    """A state root that is a dangling symlink, a symlink to a regular file, or
+    a plain file is refused with StoreError (clean exit 2), not a raw
+    FileExistsError from mkdir -- and nothing is created at the link target."""
+    target = tmp_path / "target"
+    root = tmp_path / "state"
+    if shape == "file":
+        root.write_text("not a directory")
+    else:
+        if shape == "to_file":
+            target.write_text("not a directory")
+        root.symlink_to(target)
+    monkeypatch.setenv("VVAHARNESS_STATE_DIR", str(root))
+    with pytest.raises(store.StoreError, match="refusing to use state directory"):
+        store.ensure_state_dir()
+    with pytest.raises(store.StoreError):
+        store.connect()          # the scan/batch/gc route, which maps StoreError to exit 2
+    if shape == "dangling":
+        assert not target.exists()
+    elif shape == "to_file":
+        assert target.read_text() == "not a directory"
+    else:
+        assert root.is_file()
+
+
+@posix_only
+@pytest.mark.parametrize("target_exists", [True, False],
+                         ids=["existing-target", "dangling"])
+def test_symlinked_db_path_is_refused(tmp_path, monkeypatch, target_exists):
+    """A symlink planted at the DB path inside an owner-only state dir is not
+    followed. An existing target is caught by the lstat fallback (O_EXCL alone
+    would miss it); a dangling one by O_NOFOLLOW/O_EXCL."""
+    root = tmp_path / "state"
+    root.mkdir(mode=0o700)
+    monkeypatch.setenv("VVAHARNESS_STATE_DIR", str(root))
+    target = tmp_path / "attacker-owned"
+    if target_exists:
+        target.write_bytes(b"not a database")
+    (root / "vvaharness.db").symlink_to(target)
+    with pytest.raises(store.StoreError, match="symlink"):
+        store.connect()
+    if target_exists:
+        assert target.read_bytes() == b"not a database"   # untouched
+    else:
+        assert not target.exists()                         # never created
+
+
+@posix_only
+def test_existing_regular_db_still_opens(tmp_path, monkeypatch):
+    """The --resume case: a regular DB file already there opens normally."""
+    root = tmp_path / "state"
+    monkeypatch.setenv("VVAHARNESS_STATE_DIR", str(root))
+    store.connect().close()
+    store.connect().close()
+    assert _mode(root / "vvaharness.db") == 0o600
+
+
+@posix_only
+def test_db_create_failure_names_the_path(tmp_path):
+    """A non-symlink create failure is re-raised naming the DB path."""
+    missing = tmp_path / "no-such-dir" / "vvaharness.db"
+    with pytest.raises(FileNotFoundError, match="could not create state DB"):
+        store._create_db_file_safe(missing)
+
+
+@posix_only
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0,
+                    reason="root ignores directory write permission")
+def test_db_create_failure_reports_the_create_cause(tmp_path):
+    """An existing but read-only state dir reports EACCES, not lstat's ENOENT."""
+    ro = tmp_path / "ro"
+    ro.mkdir(mode=0o500)
+    try:
+        with pytest.raises(FileNotFoundError, match="Permission denied"):
+            store._create_db_file_safe(ro / "vvaharness.db")
+    finally:
+        ro.chmod(0o700)
+
+
+@posix_only
+@pytest.mark.parametrize("argv", [[], ["--run", "some-repo"]],
+                         ids=["prune", "evict"])
+def test_gc_symlinked_db_exits_2(tmp_path, monkeypatch, capsys, argv):
+    from vvaharness.cli import _gc
+    root = tmp_path / "state"
+    root.mkdir(mode=0o700)
+    monkeypatch.setenv("VVAHARNESS_STATE_DIR", str(root))
+    target = tmp_path / "elsewhere.db"
+    target.write_bytes(b"")
+    (root / "vvaharness.db").symlink_to(target)
+    assert _gc(argv) == 2
+    err = capsys.readouterr().err
+    assert "refusing to open state DB" in err and "Traceback" not in err
+
+
 def test_non_posix_platform_degrades_gracefully(monkeypatch, tmp_path):
     """Windows has no meaningful chmod: with the store's POSIX gate off, the
     hardening is skipped entirely and connect() still works.
 
-    The gate is disabled via ``store._POSIX``, NOT by patching ``os.name`` to
+    The gate is disabled via ``store._db._POSIX`` (the module connect()
+    actually reads), NOT by patching ``os.name`` to
     ``"nt"``: on Python 3.13+ ``pathlib.Path()`` picks its flavour from
     ``os.name`` at call time, so under a patched ``os.name`` the absolute
     ``tmp_path`` becomes a ``WindowsPath`` whose ``str()`` is one
@@ -511,7 +734,12 @@ def test_non_posix_platform_degrades_gracefully(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)      # stray relative paths land in tmp_path
     root = tmp_path / "nt-state"
     monkeypatch.setenv("VVAHARNESS_STATE_DIR", str(root))
-    monkeypatch.setattr(store, "_POSIX", False)
+    monkeypatch.setattr(store._db, "_POSIX", False)
+
+    def _posix_branch_ran(_path):
+        raise AssertionError("POSIX hardening ran with _db._POSIX=False")
+
+    monkeypatch.setattr(store._db, "_create_db_file_safe", _posix_branch_ran)
     store.connect().close()                # no chmod path taken, no crash
     assert (root / "vvaharness.db").exists()
     # Regression guard: no backslash-mangled literal filename may be created
@@ -549,13 +777,13 @@ def test_save_callgraph_dedupes_snapshot_and_records_stage_refs():
     ).fetchall()
     con.close()
 
-    assert snap == (2, 1, 1, 1)
+    assert snap == (2, 0, 1, 1)
     assert refs == [("s1", g1), ("s2", g1)]
     assert nodes == [
         ("ctrl.py::handle", 1, "network", 1, 0, 0),
         ("dao.py::raw_query", 0, "", 0, 1, 40),
     ]
-    assert edges == [("ctrl.py::handle", "dao.py::raw_query")]
+    assert edges == []
 
 
 def test_load_callgraph_roundtrip_from_stage_ref():
@@ -565,17 +793,7 @@ def test_load_callgraph_roundtrip_from_stage_ref():
     loaded = store.load_callgraph(RID, "s1")
     assert loaded is not None
     assert loaded["node_count"] == 2
-    assert loaded["edge_count"] == 1
-    assert loaded["call_graph"] == {"ctrl.py::handle": ["dao.py::raw_query"],
-                                    "dao.py::raw_query": []}
-    assert loaded["call_graph_files"] == {
-        "handle": ["ctrl.py:10"],
-        "raw_query": ["dao.py:40"],
-    }
-    assert loaded["def_spans"] == {
-        "ctrl.py::handle": [10, 20],
-        "dao.py::raw_query": [40, 45],
-    }
+    assert loaded["call_graph"] == {"ctrl.py::handle": [], "dao.py::raw_query": []}
 
 
 def test_load_callgraph_missing_stage_ref_returns_none():

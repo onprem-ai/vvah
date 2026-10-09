@@ -12,15 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""remediation_agent.report_augment.locate — locate + copy the scan report.
-
-:func:`_locate_scan_report` finds the ``(*_report.sarif, *_report.md)`` pair to
-augment — non-tamperable when the caller passes the explicit canonical report,
-and refusing to guess among multiple glob candidates otherwise.
-:func:`_ensure_combined` copies that pair into ``security-remediation/`` once."""
+"""Locate the ``(*_report.sarif, *_report.md)`` pair to augment and copy it into ``security-remediation/``."""
 from __future__ import annotations
 
-import logging
 import shutil
 from pathlib import Path
 
@@ -28,8 +22,9 @@ from vvaharness.remediation_agent.report_parser import (
     REMEDIATION_DIR_NAME,
     SCAN_DIR_NAME,
 )
+from vvaharness.util import logs
 
-log = logging.getLogger(__name__)
+log = logs.get_logger(__name__)
 
 # Newest scan SARIF (sibling .md shares the stem), mirrors validation.report.augment.
 SCAN_REPORT_GLOB = "*_report.sarif"
@@ -37,16 +32,8 @@ SCAN_REPORT_GLOB = "*_report.sarif"
 
 def _locate_scan_report(repo: Path,
                         report_md: Path | None = None) -> tuple[Path, Path] | None:
-    """Return ``(scan *_report.sarif, sibling *_report.md)`` to augment, or None.
-
-    Selection is non-tamperable when *report_md* is given: the caller passes the
-    EXACT canonical scan Markdown report this run processed, so a planted/stale
-    sibling report cannot win. The SARIF is its same-stem sibling.
-
-    Only when no explicit report is provided do we fall back to scanning
-    ``security-scan/`` — and that fallback now refuses to silently pick a winner
-    when MULTIPLE candidates exist (newest-wins was the tamperable behaviour):
-    it proceeds only when exactly one report is present, else logs and bails."""
+    """Return ``(scan *_report.sarif, sibling *_report.md)`` to augment, or None."""
+    # report_md is non-tamperable; the glob fallback must NOT be newest-wins, it bails on multiples
     if report_md is not None:
         md = Path(report_md)
         if not md.exists():

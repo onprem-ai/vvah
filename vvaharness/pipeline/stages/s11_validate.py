@@ -22,10 +22,10 @@ if TYPE_CHECKING:
     from vvaharness.config import Config
 
 
-def run(  # noqa: PLR0913  # signature is the orchestrator's keyword contract (scan.py)
+def run(  # signature is the orchestrator's keyword contract (scan.py)
     repo: Path | str,
     *,
-    cfg: Config,  # noqa: ARG001  # orchestrator passes cfg=cfg; keep the keyword accepted
+    cfg: Config,  # orchestrator passes cfg=cfg; keep the keyword accepted
     config_path: str,
     finding_ids: list[str] | None = None,
     resume: bool = False,
@@ -44,10 +44,7 @@ def run(  # noqa: PLR0913  # signature is the orchestrator's keyword contract (s
         argv.append("--resume")
     code = (validate_main(argv, progress=progress)
             if progress is not None else validate_main(argv))
-    # Best-effort, like the manifest blocks: the rollup is reporting, so a failure in
-    # it must never change the answer this stage gives. The import is inside the guard
-    # for the same reason -- reaching case_rollup pulls in the whole orchestrator
-    # package, and this stage's answer must not depend on that succeeding.
+    # Best-effort reporting: neither the rollup nor its orchestrator-wide import may change our code
     try:
         from vvaharness.orchestrator import case_rollup
         case_rollup.record(repo)

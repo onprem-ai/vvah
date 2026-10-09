@@ -16,10 +16,10 @@
 
 The defect under test: the global degenerate-response floors (150 chars /
 30 output tokens, sized for prose stages) misfire on a legitimate
-"nothing to report" reply from s7 and s8 — s7's shortest grammar-valid
-all-clear is two ~52-char lines (~103 chars) and s8's shortest
-schema-conforming reply is a one-finding JSON object (~101 chars), both
-below the defaults — so a correct answer was logged as a VVAH-E003
+"nothing to report" reply from s7 and s8 — s7's shortest schema-conforming
+all-clear is a two-decision DedupDecisions object (105 chars) and s8's
+shortest schema-conforming reply is a one-finding JSON object (~109 chars),
+both below the defaults — so a correct answer was logged as a VVAH-E003
 degenerate response. The fix scopes per-stage floors around each
 dispatch via stage_floors(), keyed on the exact tag the backend receives.
 
@@ -38,9 +38,15 @@ from types import SimpleNamespace
 
 import pytest
 
+from vvaharness.backends.llm import deepagents as _deepagents
 from vvaharness.models import ContextPackage, Finding, VulnClass
+from vvaharness.models.scan.findings import NOT_RANKED_NOTE
 from vvaharness.pipeline.stages import s7_dedup, s8_chain
-from vvaharness.util import response_quality
+from vvaharness.util import errlog, response_quality
+from vvaharness.util.events import Event
+
+# A reply the S8 json-repair gate admits re-asks through dispatch_prompt; offline, never a backend
+pytestmark = pytest.mark.usefixtures("stub_prompt")
 
 
 @pytest.fixture(autouse=True)
@@ -53,7 +59,8 @@ def _fresh_quality_counters():
 
 
 def _fake_dispatch(reply: str, output_tokens: int, seen: dict):
-    """Stand-in for _deepagents.dispatch_prompt that honours the backend
+    """Stand-in for the stage's dispatch seam (S7 ``_deepagents.dispatch_prompt``,
+    S8 ``_deepagents.dispatch_agentic``) that honours the backend
     contract the fix depends on: the quality gate runs INSIDE the dispatch,
     keyed by the verbatim tag (sdk.py: check_response_quality(text,
     stage=tag, output_tokens=...))."""
@@ -68,13 +75,13 @@ def _fake_dispatch(reply: str, output_tokens: int, seen: dict):
 
 # ── s7 dedup ────────────────────────────────────────────────────────────────
 
-# The shortest reply the s7 parser accepts: _semantic_dedup is only
-# dispatched with >= 2 unresolved findings and the grammar demands one line
-# per index even when nothing is a duplicate, so the minimum legitimate
-# all-clear is two lines (105 chars here, ~22 visible-text tokens).
+# The shortest reply the s7 parser accepts: semantic_dedup is only
+# dispatched with >= 2 unresolved findings and DedupDecisions demands one
+# decision per index even when nothing is a duplicate, so the minimum
+# legitimate all-clear is a two-decision object (105 chars here).
 _S7_MIN_ALL_CLEAR = (
-    'index=0 is_duplicate=false canonical=-1 reasoning=""\n'
-    'index=1 is_duplicate=false canonical=-1 reasoning=""'
+    '{"decisions":[{"index":0,"duplicate_of":-1,"reasoning":""},'
+    '{"index":1,"duplicate_of":-1,"reasoning":""}]}'
 )
 
 
@@ -99,7 +106,7 @@ def _s7_findings():
 
 def _run_s7(monkeypatch, reply: str, output_tokens: int):
     seen: dict = {}
-    monkeypatch.setattr(s7_dedup._deepagents, "dispatch_prompt",
+    monkeypatch.setattr(_deepagents, "dispatch_prompt",
                         _fake_dispatch(reply, output_tokens, seen))
     canonical, dropped = s7_dedup.run(
         _s7_findings(), _s7_cfg(),
@@ -108,19 +115,36 @@ def _run_s7(monkeypatch, reply: str, output_tokens: int):
 
 
 def test_s7_minimal_all_clear_is_not_flagged_degenerate(monkeypatch, capsys):
-    """A grammar-valid two-finding all-clear (105 chars / 22 tokens — the
+    """A schema-valid two-finding all-clear (105 chars / 22 tokens — the
     stage's true minimum) must pass the quality gate silently. Red-proof:
-    with the stage_floors scope removed from _semantic_dedup, the 150/30
+    with the stage_floors scope removed from semantic_dedup, the 150/30
     defaults apply and the WARN VVAH-E003 line appears on stderr."""
     canonical, dropped, seen = _run_s7(monkeypatch, _S7_MIN_ALL_CLEAR, 22)
     err = capsys.readouterr().err
     assert "VVAH-E003" not in err
     # The all-clear parsed as a real answer, not a parse miss.
-    assert "matched no grammar lines" not in err
+    assert "did not parse" not in err
     assert len(canonical) == 2 and dropped == []
     # The wrapper is keyed on the exact tag the backend received; drift
     # between the two would make the override a silent no-op.
     assert seen["tag"] == "s7 dedup"
+
+
+@pytest.mark.parametrize("error_name", ["AuthenticationError", "ProxyError"])
+def test_s7_halt_error_is_not_a_nonfatal_dedup_failure(monkeypatch, error_name):
+    from vvaharness.backends.harness import models
+
+    error_type = getattr(models, error_name)
+    error = error_type("invalid credentials", status_code=401)
+
+    def fail(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(_deepagents, "dispatch_prompt", fail)
+    with pytest.raises(error_type) as caught:
+        s7_dedup.run(_s7_findings(), _s7_cfg(),
+                     ctx=ContextPackage(repo_root="/repo", language="python"))
+    assert caught.value is error
 
 
 def test_s7_token_floor_override_applies(monkeypatch, capsys):
@@ -130,15 +154,19 @@ def test_s7_token_floor_override_applies(monkeypatch, capsys):
     independently of the text — chosen so the char axis cannot mask the
     token axis in either direction. Red-proof: without the override the
     30-token default flags it."""
-    reply = (
-        'index=0 is_duplicate=false canonical=-1 reasoning="distinct '
-        'string-built query with its own sanitiser gap in orders"\n'
-        'index=1 is_duplicate=false canonical=-1 reasoning="independent '
-        'command execution sink; separate patch required"'
-    )
+    reply = json.dumps({"decisions": [
+        {"index": 0, "duplicate_of": -1,
+         "reasoning": "distinct string-built query with its own sanitiser "
+                      "gap in orders"},
+        {"index": 1, "duplicate_of": -1,
+         "reasoning": "independent command execution sink; separate patch "
+                      "required"},
+    ]})
     assert len(reply) > 150  # above even the default char floor
     _, _, _ = _run_s7(monkeypatch, reply, output_tokens=16)
-    assert "VVAH-E003" not in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "VVAH-E003" not in err
+    assert "did not parse" not in err  # a parse miss would make this vacuous
 
 
 def test_s7_floor_still_catches_genuine_degenerate(monkeypatch, capsys):
@@ -155,11 +183,11 @@ def test_s7_floor_still_catches_genuine_degenerate(monkeypatch, capsys):
 
 # ── s8 chain ────────────────────────────────────────────────────────────────
 
-# The shortest reply conforming to s8's SYSTEM schema: one ranked_findings
-# entry per finding (run() dispatches with >= 1), empty summary/notes, no
-# chains — 101 chars, ~26 visible-text tokens.
+# The shortest reply conforming to s8's ChainReport schema: one ranked_findings
+# entry per finding (run() dispatches with >= 1), addressed by the id build_prompt
+# mints, empty summary/notes, no chains — 109 chars, ~26 visible-text tokens.
 _S8_MIN_CONFORMING = (
-    '{"summary":"","ranked_findings":[{"index":0,"severity":"low",'
+    '{"summary":"","ranked_findings":[{"finding_id":"f0","severity":"low",'
     '"exploitability_notes":""}],"chains":[]}'
 )
 
@@ -171,18 +199,12 @@ def _s8_cfg():
     )
 
 
-def _run_s8(monkeypatch, reply: str, output_tokens: int, n_findings: int = 1):
+def _run_s8(monkeypatch, reply: str, output_tokens: int):
     seen: dict = {}
-    monkeypatch.setattr(s8_chain._deepagents, "dispatch_prompt",
+    monkeypatch.setattr(_deepagents, "dispatch_agentic",
                         _fake_dispatch(reply, output_tokens, seen))
-    # n_findings > 1 only for the chain-hydration case: _hydrate_report discards
-    # any chain whose remapped steps number fewer than two, so a chain needs at
-    # least two verified findings to survive.
-    findings = [
-        Finding(title=f"sqli{i}", file=f"src/mod{i}.c", line_start=10 + i,
-                line_end=11 + i, vuln_class=VulnClass.OTHER)
-        for i in range(n_findings)
-    ]
+    findings = [Finding(title="sqli0", file="src/mod0.c", line_start=10,
+                        line_end=11, vuln_class=VulnClass.OTHER)]
     report = s8_chain.run(
         findings, ContextPackage(repo_root="/repo", language="c"), _s8_cfg())
     return report, seen
@@ -190,7 +212,7 @@ def _run_s8(monkeypatch, reply: str, output_tokens: int, n_findings: int = 1):
 
 def test_s8_minimal_conforming_reply_is_not_flagged_degenerate(monkeypatch,
                                                                capsys):
-    """The one-finding, empty-chains reply (101 chars / 26 tokens — the
+    """The one-finding, empty-chains reply (109 chars / 26 tokens — the
     schema minimum) must pass the quality gate silently AND hydrate as a
     ranked (non-backfilled) finding. Red-proof: with the stage_floors scope
     removed from run(), the 150/30 defaults flag it as VVAH-E003."""
@@ -212,7 +234,7 @@ def test_s8_token_floor_override_applies(monkeypatch, capsys):
     reply = json.dumps({
         "summary": "Single verified finding; no chain partners exist in "
                    "this set, so it stands alone at its CVSS severity.",
-        "ranked_findings": [{"index": 0, "severity": "low",
+        "ranked_findings": [{"finding_id": "f0", "severity": "low",
                              "exploitability_notes": "standalone"}],
         "chains": [],
     })
@@ -222,76 +244,89 @@ def test_s8_token_floor_override_applies(monkeypatch, capsys):
     assert len(report.findings) == 1
 
 
-def test_s8_parseable_reply_without_ranked_findings_is_loud(monkeypatch,
-                                                            capsys):
-    """The s4-lesson structural check: a reply that clears the floors and
-    parses as JSON but carries no ranked_findings used to ship every
-    finding silently unranked in a report NOT marked degraded. It must now
-    warn and log. Red-proof: with the structural check removed from run(),
-    no warning appears and this fails."""
+def test_s8_parseable_reply_without_ranked_findings_is_not_an_error(monkeypatch,
+                                                                    capsys):
+    """An empty ranking is schema-valid; console line + counter, no errlog row."""
     reply = ('{"summary":"Reviewed the findings; no exploit chains or rank '
-             'adjustments were identified in this set.","chains":[]}')
+             'adjustments were identified in this set.","ranked_findings":[],'
+             '"chains":[]}')
     assert len(reply) >= 90  # clears the stage char floor by construction
     report, _ = _run_s8(monkeypatch, reply, output_tokens=40)
     err = capsys.readouterr().err
     assert "VVAH-E003" not in err
-    assert "ship unranked" in err
+    assert errlog.count_for_stage("s8") == 0
+    assert Event.S8_NO_RANKED_FINDINGS.value not in err
+    assert "sparse ranking (by design); shipping unranked" in err
     # Behaviour (not just telemetry) documented: the finding survives via
     # the CVSS-anchored backfill and the report is not the degraded variant.
     assert len(report.findings) == 1
-    assert report.findings[0].exploitability_notes == \
-        "(not ranked by chaining pass)"
+    assert report.findings[0].exploitability_notes == NOT_RANKED_NOTE
     assert report.degraded is False
 
 
 def test_s8_empty_object_trips_both_layers(monkeypatch, capsys):
     """Guard: '{}' (2 chars) is the parseable-but-empty degenerate case.
-    Layer 1 (floor) warns at the backend; layer 2 (structural check) makes
-    the silent-unranked consequence loud; the report still ships with the
-    finding backfilled."""
+    Layer 1 (floor) warns at the backend. Layer 2 is now validation rather
+    than a structural check — ChainReport requires summary and
+    ranked_findings, so the empty object is rejected whole and run() says so
+    — but the two guarantees are unchanged: the reply is loud, and no
+    verified finding is lost to it."""
     report, _ = _run_s8(monkeypatch, "{}", output_tokens=2)
     err = capsys.readouterr().err
     assert "VVAH-E003" in err
-    assert "ship unranked" in err
+    assert "chain response did not parse" in err
+    assert report.degraded is True
     assert len(report.findings) == 1
+
+
+def test_s8_json_repair_minimal_reply_is_not_flagged_degenerate(monkeypatch):
+    """The json-repair re-ask has its own tag, and floors are looked up by the exact tag: the
+    stage's scope does not reach it, so the 150/30 defaults flagged the schema minimum."""
+    from vvaharness.pipeline.stages.s8.session import repair_call
+    seen: dict = {}
+    monkeypatch.setattr(_deepagents, "dispatch_prompt",
+                        _fake_dispatch(_S8_MIN_CONFORMING, 26, seen))
+    repair_call("ranked_findings is [", ValueError("x"),
+                ContextPackage(repo_root="/repo", language="c"), _s8_cfg())
+    assert seen["tag"] == "s8 chain json-repair"
+    assert errlog.counts_by_stage() == {}
+
+
+def test_s8_replay_minimal_reply_is_not_flagged_degenerate(monkeypatch):
+    """Same gap on the deadline replay leg: its tag is not the stage's."""
+    from vvaharness.pipeline.stages.replay import Transcript
+    from vvaharness.pipeline.stages.s8.session import _replay_leg
+    seen: dict = {}
+    monkeypatch.setattr(_deepagents, "dispatch_prompt",
+                        _fake_dispatch(_S8_MIN_CONFORMING, 26, seen))
+    _replay_leg("u", ContextPackage(repo_root="/repo", language="c"), _s8_cfg(),
+                Transcript())
+    assert seen["tag"] == "s8 chain replay"
+    assert errlog.counts_by_stage() == {}
 
 
 # ── s8 coverage check: the two cases emptiness got backwards ─────────────────
 
-def test_s8_entries_discarded_by_index_filters_are_loud(monkeypatch, capsys):
-    """A NON-EMPTY ranked_findings whose entries all fail hydration's filters.
+def test_s8_entries_discarded_by_id_filters_are_loud(monkeypatch, capsys):
+    """A NON-EMPTY, schema-VALID ranked_findings whose ids name no finding.
 
     This is the silent case the first version of the check missed: it tested
-    only that the list was non-empty, so a string index (or out-of-range, or a
-    duplicate) sailed through, every finding was backfilled as "(not ranked by
-    chaining pass)" at INFO, and report.degraded stayed False. 118 chars clears
-    both the stage floor and the old 150-char default, so the length axis
-    cannot catch it either — only coverage can.
+    only that the list was non-empty, so an id outside the set (or a repeat)
+    sailed through validation, every finding was backfilled as "(not ranked by
+    chaining pass)" at INFO, and report.degraded stayed False. 131 chars is well
+    clear of the stage's 90-char floor, so the length axis cannot catch it
+    either — only coverage can.
     """
     reply = ('{"summary":"No chains identified.","ranked_findings":'
-             '[{"index":"0","severity":"high","exploitability_notes":""}],'
+             '[{"finding_id":"f9","severity":"high","exploitability_notes":""}],'
              '"chains":[]}')
     assert len(reply) >= 90
-    _report, _ = _run_s8(monkeypatch, reply, output_tokens=40)
+    report, _ = _run_s8(monkeypatch, reply, output_tokens=40)
     err = capsys.readouterr().err
     assert "VVAH-E003" not in err, "length is fine; this is a shape problem"
-    assert "ranked 0/1 findings" in err
-    assert "ship unranked" in err
-
-
-def test_s8_salvaged_chains_array_stays_quiet(monkeypatch, capsys):
-    """A top-level chains array is a WORKING reply and must not be reported.
-
-    _coerce_list_payload deliberately maps it to {"chains": [...]}, which has no
-    ranked_findings key by design. The first version of the check fired a WARN
-    and an UNMARKED errlog record here, flipping s8 to completed_with_errors on
-    a reply that hydrated correctly — an error record that fires on the working
-    path and is silent on the broken one desensitises the artifact.
-    """
-    reply = ('[{"title":"UAF -> arb write","steps":[0,1],"severity":"high",'
-             '"narrative":"chain via the same sink"}]')
-    report, _ = _run_s8(monkeypatch, reply, output_tokens=40, n_findings=2)
-    err = capsys.readouterr().err
-    assert "ship unranked" not in err, (
-        "the salvaged chains-array path is working, not degraded")
-    assert len(report.chains) == 1, "the chain must still hydrate"
+    assert "ranked=0 shown=1" in err
+    assert "shipping unranked" in err
+    assert report.findings[0].exploitability_notes == NOT_RANKED_NOTE
+    # The one ranked_findings entry named no finding: the id filter dropped it, so this
+    # stays an unrecovered stage error, unlike a reply that ranks a conforming subset.
+    assert errlog.count_for_stage("s8", include_recovered=False) == 1

@@ -18,8 +18,8 @@ from __future__ import annotations
 import os
 import re
 import stat
-import sys
 from pathlib import Path, PureWindowsPath
+from typing import Final
 from urllib.parse import urlsplit
 
 import yaml
@@ -32,12 +32,24 @@ from vvaharness.config.constants import (
     TLS_ROUTING_KEYS,
     is_secret_var_name,
 )
+from vvaharness.util import console
 
 _ENV_PAT = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)(?::-([^}]*))?\}")
 
 
 class ConfigPolicyError(ValueError):
     """Refusal to load a config that violates the interpolation or overlay-trust policy."""
+
+
+class ConfigPathError(ConfigPolicyError):
+    """The --config path itself is unusable: missing, a directory, or unreadable.
+
+    A subclass of ConfigPolicyError (not a sibling) so every existing
+    ``except config_mod.ConfigPolicyError`` catch site starts reporting this
+    clearly with no changes of its own — the alternative, YAML's own
+    FileNotFoundError/IsADirectoryError/ParserError propagating raw, is the
+    reported bug: a confusing downstream traceback instead of a clear
+    "config not found" message."""
 
 # Overlay paths already announced this process — load() is called several times
 # per run (manifest capture, orchestrator, doctor, …); dedupe so the
@@ -126,57 +138,103 @@ def _deep_merge(base: dict, over: dict) -> dict:
 # Resolution order for any key registered here: profile value > this table >
 # the call-site `getattr(cfg.stepN, key, X)` fallback. The last never fires
 # through load() for a registered key — the merge guarantees the key exists —
-# so an inline fallback that disagrees with this table (e.g. s3_decompose's
-# taint_max_chunks fallback of 40 vs the 60 registered below) is dead code on
+# so an inline fallback that disagrees with this table (e.g. step4's
+# `max_findings_per_run` fallback of `None` at the s4/session.py call site vs
+# the `10` registered below) is dead code on
 # the normal path, not a third effective default. When auditing "what value
-# actually runs", read the loaded profile, never a single layer: three
-# reviewers once reported three different taint_max_chunks values because
-# each read a different layer of this stack.
+# actually runs", read the loaded profile, never a single layer: a reviewer
+# who reads a single call-site fallback instead can report a value that
+# never actually runs.
 _STEP_DEFAULTS: dict = {
     "step0": {
-        # Profile-controlled static seed. The scalar fallback is disabled;
-        # default.yaml, full.yaml and taint.yaml explicitly enable it. Rules mode requires
-        # source/sink YAML; without applicable rules it returns an empty seed.
-        "enabled": False,
         "callgraph_detection": "rules",
-        "sources_yaml": None, "sinks_yaml": None,
         # Optional static-seed language filter (s0_seed._filter_step0_languages).
         "languages": None,
+        # Floor below which a built code graph is treated as degenerate (too
+        # few nodes to back a require_graph evidence gate) -- see
+        # codegraph.build.graph_is_degenerate.
+        "min_graph_nodes_for_gate": 10,
     },
     "step1": {
-        "max_budget_usd": 25.0, "max_turns": 40, "max_file_kb": 1024,
-        # call_graph: DELIBERATE pin, kept at "regex". It overrides the
-        # in-code getattr fallback in s1_preprocess (which names
-        # "tree_sitter"), so any profile that omits the key — only sdk.yaml,
-        # which documents relying on exactly this — runs the regex supplement,
-        # while shipped default.yaml/taint.yaml/full.yaml opt into
-        # tree_sitter explicitly. The tree-sitter AST builder is installed as
-        # a standard dependency and is agent-independent; flipping this
-        # default would change behaviour for every existing key-omitting
-        # profile, so do it only as a deliberate, benchmarked change (large-
-        # repo runtime/memory) together with the sdk.yaml comment,
-        # and update the pin test in tests/test_config_stage_key_defaults.py.
-        "mode": "full", "call_graph": "regex",
-        "call_graph_validate": True, "call_graph_supplement": True,
-        "call_graph_rounds": 4, "call_graph_max_targets": 3,
+        "max_file_kb": 1024,
+        # DEREGISTERED (2026-09-26), because no stage read any of them: `mode`
+        # (full|gap_fill), `call_graph` (regex|tree_sitter),
+        # `call_graph_validate`, `call_graph_supplement`, `call_graph_rounds`,
+        # `call_graph_max_targets`, `max_turns` and `max_budget_usd`.
+        # s1_preprocess.run makes no model call and builds no call graph — the
+        # annotator and graph builder those keys configured lived in the
+        # deleted call-graph engine package, and the graph
+        # later stages query is the S0 entry-point/sink index hydrated from
+        # SQLite. The dead regex def-scanner and callee resolver that still
+        # named `call_graph_max_targets` in a warning were deleted with them.
+        # Config is non-strict, so these keys left in an operator's own config
+        # stay harmless and, as before, do nothing. Note the ONE model call that
+        # is S1-adjacent: `auto_exclude` below (s1_autoexclude), which runs
+        # before s1_preprocess.
         # Opt-in LLM auto-exclusion pass (s1_autoexclude): when enabled, an
         # extra model call proposes scan exclusions from a repo survey.
         # auto_exclude_max_tokens caps that survey prompt.
         "auto_exclude": False, "auto_exclude_max_tokens": 8000,
+        # Reasoning tier for that survey call (low|medium|high|xhigh|max).
+        # Matches every other stage's default: high. A survey reply clipped at
+        # a budget the route could not grow is resent once without the tier
+        # where the route drops it (s1_autoexclude, dispatch_or_retry_unforced).
+        "auto_exclude_effort": "high",
+        # Deterministic veto on MODEL-proposed auto-exclusions that would
+        # remove web-template files (a canonical XSS surface) from scope.
+        # Built-in excludes and operator overlays are never vetoed.
+        "auto_exclude_protect_templates": True,
+        # Same veto mechanism, for MODEL-proposed auto-exclusions that would
+        # remove private-key / credential-dump files by naming convention
+        # (see s1_autoexclude._is_key_material). Built-in excludes and
+        # operator overlays are never vetoed.
+        "auto_exclude_protect_key_material": True,
+        # Same veto mechanism, for MODEL-proposed auto-exclusions that would
+        # remove a file whose head content reads as key/secret material
+        # (redact_counts finds a SECRET/AWS-KEY/etc. match) rather than one
+        # that merely LOOKS like key material by filename convention (see
+        # auto_exclude_protect_key_material above). Built-in excludes and
+        # operator overlays are never vetoed.
+        "auto_exclude_protect_secrets": True,
+        # Same veto mechanism, for MODEL-proposed auto-exclusions that would
+        # remove a first-party JavaScript/TypeScript file where s5's
+        # DOM-sink detector fires (document.write of a URL-derived value).
+        # Vendored/build JS is exempt, same as the vetoes above. Built-in
+        # excludes and operator overlays are never vetoed.
+        "auto_exclude_protect_client_sinks": True,
         # Back-compat symlink toggle: off-root symlink targets are dropped
         # regardless; when set, s1 warns rather than silently honouring it.
         "follow_symlinks": False,
     },
     "step2": {
-        "enabled": True, "max_tokens": 64000, "max_threats": 50,
+        "max_tokens": 64000, "max_threats": 50,
+        # One bounded re-invocation of the threat-model call when the sole
+        # reply is degenerate or parses to zero threats on a non-empty repo,
+        # or is rejected by the structured-output validator, or clips at the
+        # 64000 cap while `effort` is set on a route that drops the tier (that
+        # resend sends no tier) — a one-call stage can never trip the
+        # 3-consecutive degenerate gate, so without this a single bad reply
+        # silently hollows the whole scan.
+        "empty_retry": True,
         "baseline": "auto", "max_doc_chars": 20000, "max_manifest_chars": 4000,
         "max_modules": 100, "max_entry_points": 400, "max_config_reps": 80,
         "max_api_artefacts": 100,
         "max_graph_files": 220, "max_graph_sinks": 80, "max_graph_edges": 100,
-        "max_notes_chars": 2500, "max_function_sites": 80,
+        # DEREGISTERED (2026-09-29): `max_function_sites` (alongside the
+        # since-removed `max_notes_chars`) configured the deleted call-graph
+        # engine's annotator (see step1's DEREGISTERED note above for the
+        # same package). evidence/gather.py's `_Caps`/`_resolve_caps` — the
+        # only reader of the sibling `max_graph_*` keys above — has no
+        # function-sites concept, and nothing else in s2_threatmodel.py reads
+        # it either, so there is no live call site to wire it into.
         # Prompt-truncation caps, distinct from the frontier-view caps above
         # (max_modules / max_entry_points).
         "max_prompt_modules": 100, "max_prompt_entry_points": 400,
+        "max_inventory_files": 1200,
+        # Grants the `execute` native plus an executing backend, for targeted shell
+        # reads. Shell commands are NOT path-jailed — the backend's virtual root
+        # confines file operations only. Off by default.
+        "bash": False,
         # NOTE on `0` semantics, which differ between s2 and s3 and are easy to
         # get wrong: s2's caps go through `_cap_int` (s2_threatmodel.py), where
         # `0` means "emit none of this block" — a legitimate operator choice.
@@ -191,126 +249,252 @@ _STEP_DEFAULTS: dict = {
         # reps are packed as redacted bodies capped at max_config_rep_chars
         # each; the rest of the selection stays path-only.
         "max_config_rep_chars": 2000, "max_config_rep_bodies": 12,
-        # Agentic threat modelling — ships dark. When true, s2 swaps
-        # prompt() -> agentic() with this read-only allowlist (validated in
-        # the stage against {Read, Glob, Grep}; Bash/Edit are rejected) and
-        # max_turns as the only real bound (max_budget_usd is a no-op on
-        # sdk/openai). allowed_tools is registered here despite the
-        # structural-key note above because step2 has no append/merge
-        # semantics: a profile value simply replaces this list outright.
+        # Threat modelling is agentic unconditionally (step2.agentic was
+        # deregistered — s2 always calls agentic() now). allowed_tools is this
+        # read-only allowlist (validated in the stage against {Read, Glob,
+        # Grep}; Bash/Edit are rejected) and max_turns is the only real bound
+        # (max_budget_usd is a no-op on sdk/openai). allowed_tools is
+        # registered here despite the structural-key note above because
+        # step2 has no append/merge semantics: a profile value simply
+        # replaces this list outright.
         # A tuple, not a list: _deep_merge assigns this default OBJECT into
         # every load()'d config, so a mutable default is shared process-wide and
         # one in-place mutation would poison every later load() in a batch run.
         # Immutable removes the aliasing hazard outright; consumers already
         # normalise with list(...).
-        "agentic": False, "allowed_tools": ("Read", "Glob", "Grep"),
+        "allowed_tools": ("Read", "Grep"),
         "max_turns": 12,
+        # 4 read-only graph-query tools (GraphNeighbors/GraphCommunityOf/
+        # GraphImporters/GraphSinksInCommunity), live on both the one-shot and
+        # agentic legs whenever ctx.graph_handle is present. graph_tool_budget
+        # bounds total graph-tool calls per session (ToolCallBudget).
+        "graph_tools": True, "graph_tool_budget": 6, "require_graph": True, "require_graph_rejections": 2, "planning": True, "skills": True, "effort": "high",
+        # deadline bounds the agentic leg on EVERY route (the backends drop step*.timeout
+        # on sdk/openai); on expiry the captured transcript is replayed, tool-free,
+        # under replay_timeout for the structured threat model alone. 0 = no clock.
+        "deadline": 400, "replay_timeout": 300, "replay_max_tokens": 16000,
+        # resume_timeout bounds the deadline RESUME (live session, stage effort);
+        # replay_timeout bounds the tool-free REPLAY. Defaults to replay_timeout. 0 = no clock.
+        "resume_timeout": 300,
+        # max_model_calls is the IN-SESSION cut: on the last permitted call every
+        # tool but ThreatModel is withdrawn and that tool is forced, in the same
+        # conversation with the prompt cache intact. 0 = unmetered, and then only
+        # the deadline bounds the leg -- which costs a resume.
+        "max_model_calls": 0,
     },
-    "step3": {
-        "max_tokens": 64000, "timeout": 3600, "taint_chunks": True,
-        # taint_max_chunks: 60 here is what sdk.yaml and any key-omitting
-        # profile run; default.yaml, full.yaml and taint.yaml raise it to
-        # 120. The s3_decompose call-site fallback of 40 is unreachable
-        # through load() (see the resolution-order note above). Two campaign
-        # arms saturated at exactly 60/60 on a 227-file target, so the `[s3]
-        # taint:` summary equalling the cap means candidates were dropped.
-        "taint_max_hops": 10, "taint_max_chunks": 60, "taint_files_per_hop": 5,
-        "pack_by": "loc", "chunk_token_budget": 180000,
-        "chunk_overhead_tokens": 80000, "risk_chunk_loc": 10000,
-        "catchall_enabled": True, "catchall_mode": "all", "catchall_chunk_loc": 4000,
-        "catchall_max_files": 100, "max_files_per_chunk": 80,
-        # When true, catch-all runs LAST — after specialists and threat-
-        # fallback — but its "covered" set includes only risk/taint/threat-
-        # fallback claims, NOT specialist claims (a specialist lens is scoped
-        # guidance, not a generic review). Default false preserves the legacy
-        # backstop role: catch-all runs FIRST, before specialists exist.
-        "catchall_deduct_lens_coverage": False,
-        "specialist_chunk_loc": 10000, "taint_chunk_slice": "file",
-        # S3 prompt-frontier caps. These registered values are what every
-        # key-omitting profile runs — sdk.yaml and taint.yaml omit them —
-        # while default.yaml and full.yaml raise entry points/sinks/edges to
-        # 200/200/200 and notes to 5000. The divergence is live behaviour: a
-        # 227-file campaign target trimmed at the 80-edge cap under a
-        # key-omitting profile (`call edges 109->80 dropped_by_cap=17`), so
-        # do not assume the flagship's numbers when tuning another profile.
-        # The s3_decompose.py call-site fallbacks happen to match this table
-        # but are dead code for these registered keys (resolution-order note
-        # above).
-        "max_prompt_files": 180, "max_prompt_entry_points": 60,
-        "max_prompt_sinks": 80, "max_prompt_modules": 24,
-        "max_prompt_call_edges": 80, "max_prompt_notes_chars": 2500,
-        "catchall_reachable_min_ratio": 0.0, "catchall_reachable_min_files": 0,
-        # Caps on what the decompose prompt carries from the threat model.
-        # Read as `int(getattr(...) or default)` by the decompose stage, so a
-        # configured `0` means "use the stated default" here — see the
-        # `0`-semantics note under step2.
-        "max_prompt_threats": 50, "max_prompt_assets": 20,
-        "max_prompt_boundaries": 30, "max_prompt_threat_context_chars": 2500,
-        "max_cohesion_groups": 64,
-        # Coalesce ADJACENT under-filled _pack() buckets until the LOC/char and
-        # file caps bind. Without it the bucket count tracks cohesion-GROUP
-        # count rather than code volume (one bucket per group, never
-        # back-filled), and every bucket costs one s4 call per lens — measured
-        # at a median fill of 84 LOC against a 10,000-LOC cap on one target.
-        # `false` restores that one-bucket-per-group packing byte-for-byte:
-        # the escape hatch if detection regresses on a specific target.
-        "pack_merge_underfilled": True,
-        # Matches `max_prompt_threats` so the threat-coverage guarantee holds
-        # for every threat that can reach s3, and this cap only binds when an
-        # operator deliberately lowers it. It was 12 while the fallback pass
-        # exempted any threat carrying s2's `baseline:` marker, which left only
-        # a handful eligible — the ceiling was never reached, so it read as
-        # harmless. With that exemption narrowed to threats naming no code
-        # surface, 12 silently dropped real threats from coverage.
-        "max_threat_fallback_chunks": 50,
-        # Read with an inline default by the threat-fallback pass but never
-        # registered here, so an operator had no way to discover them. The
-        # values match those call sites, making registration behaviour-neutral;
-        # it only extends the setting to user-authored profiles, which the
-        # shipped ones already carry.
-        "threat_surface_fallbacks": True, "threat_fallback_max_files": 12,
-    },
+    # step3 has zero live keys: the annotating S3 makes no model call and its
+    # only sizing logic (_size_for's SMALL/MEDIUM/LARGE thresholds) is module
+    # constants, not config. `pack_by`/`chunk_token_budget`/
+    # `chunk_overhead_tokens`/`risk_chunk_loc`/`max_files_per_chunk` served the
+    # old per-(threat x community) packer and are deregistered along with it.
+    "step3": {},
     "step4": {
-        # Single-pass scalar default. Only full.yaml opts into majority voting
-        # (runs: 3 / vote_threshold: 2); sdk.yaml ships a temperature-capable
-        # deepdive but keeps runs: 1. Only via:cli is
-        # collapsed to 1/1 by _effective_runs() (see s4_deepdive); an sdk model
-        # that rejects `temperature` runs all N at provider-default sampling.
-        "parallel": 5, "timeout": 1800, "runs": 1, "vote_threshold": 1,
-        # max_findings_per_run: 10 here is what a key-omitting profile runs; all
-        # four shipped profiles raise it to 25, so this floor applies only to a
-        # hand-written config. The s4_deepdive call-site fallback of None (= cap off) is
+        # No `timeout` key: it bound only the deleted one-shot leg's plain
+        # `via: cli` subprocess. S4 is agentic unconditionally and its session
+        # always carries a tool_builder (the graph tools), so `via: cli`
+        # always takes the MCP-bridged path (`cli_mcp.agentic_with_tools`,
+        # which does accept a session `timeout` but is never given one here)
+        # rather than the plain `registry.agentic` path that honours one on
+        # `via: cli` directly — S4 is deliberately bounded by `max_turns` and
+        # `max_model_calls` instead of a wall clock.
+        "parallel": 12,
+        "max_turns": 15,
+        # Stage-owned wall clock per session; on expiry the captured transcript is
+        # replayed tool-free at lowest effort for the outcome alone. 0 = no clock.
+        "deadline": 400, "replay_timeout": 60, "replay_max_tokens": 16000,
+        # See step2.resume_timeout.
+        "resume_timeout": 60,
+        "max_model_calls": 0,
+        "batch_size": 1,
+        # A batch (batch_size > 1) whose shared session errors, omits a member, or fails to
+        # parse is retried as one singleton session per lost member instead of leaving every
+        # member uninvestigated -- the same findings, smaller sessions, one retry level deep
+        # (a failed singleton has nothing left to split). Default ON.
+        "split_retry": True,
+        # Read-only jail, a tuple as in step2.allowed_tools. On via: cli a shell needs Bash
+        # listed here plus step4.bash (the plain cli leg does not forward step4.bash).
+        "allowed_tools": ("Read", "Glob", "Grep"),
+        # See step2.bash: same grant, same unjailed-shell caveat. Off by default.
+        "bash": False,
+        # max_findings_per_run: 10 here is what a key-omitting profile runs; every
+        # shipped profile raises it (50 in default/sdk/taint, 100 in full.yaml),
+        # so this floor applies only to a hand-written config. The s4_deepdive
+        # call-site fallback of None (= cap off) is
         # unreachable through load() (resolution-order note above). Over-cap
         # findings are counted as s4_findings_truncated and surfaced in the
         # report's Pipeline Diagnostics.
-        "specialist_runs": 1, "line_bucket": 10, "max_findings_per_run": 10,
-        "max_tokens": 64000, "neighbor_context_lines": 25,
-        "neighbor_context_max": 50,
-        # taint-first overrides. The registered values keep the legacy path
-        # (discover prompt, no per-kind run/model override) for any profile
-        # that omits the keys. default.yaml does NOT inherit these any more —
-        # it sets taint_prompt_mode: confirm_refute and taint_runs: 1
-        # explicitly, as do full.yaml and taint.yaml. (An older comment here
-        # claimed they were "all no-ops under default.yaml"; stale since the
-        # flagship moved to the confirm/refute taint path.)
-        "taint_prompt_mode": "discover", "taint_runs": None, "taint_model": None,
-        # Optional override of step3.taint_chunk_slice. Left None so the
-        # effective mode is read from step3; set to "file"/"function" here to
-        # override the chunk slicing mode for the deep-dive stage only.
-        "taint_chunk_slice": None,
-        # `frontier_fallback_head_lines` was registered here (default 80) but
+        "line_bucket": 10, "max_findings_per_run": 10,
+        "max_tokens": 64000,
+        # Deep-dive is agentic unconditionally (step4.agentic was deregistered
+        # — one tool-using session per threat is the only leg left). Its tools (CweGuidance, the graph tools) reach
+        # the model on ALL FOUR routes — natively on deepagents, through the
+        # in-process tool adapter on sdk/openai, over the in-process MCP bridge
+        # on cli when `cli.mcp_tools` is on. The preflight assertion in
+        # orchestrator/preflight.py still fails loudly rather than degrade
+        # silently, but now only for the one case that really drops them: a route
+        # whose tool seam is switched off or unavailable (`cli.mcp_tools: false`,
+        # or a missing Claude Agent SDK). Off the deepagents route the evidence
+        # gate degrades to telemetry and write_todos/subagents are unavailable;
+        # budgets are metered identically.
+        "cwe_tools": True, "cwe_tool_budget": 6, "graph_tool_budget": 6,
+        "planning": True, "inline_source": False,
+        "evidence_gate": True, "evidence_gate_refusals": 3,
+        "skills": True, "effort": "high", "require_graph": True,
+        # Cap on also_cwes survivors per finding after same_weakness collapse
+        # (s4/outcomes.py::_extra_cwes) -- bounds fan-out from one long
+        # also_cwes list even after same-family/generic-parent dupes are gone.
+        "max_extra_cwes": 2,
+        # `frontier_fallback_head_lines` (default 80) and
+        # `frontier_max_funcs_per_file` (default 24) were registered here but
         # read nowhere: s4's span fallback deliberately ships fallback files
-        # WHOLE (see s4_deepdive) rather than truncated to a fixed head, so
-        # the knob never had an effect. Deregistered rather than wired — a
-        # configured value in an existing profile remains harmless (Config is
-        # non-strict) and simply keeps doing nothing.
-        "frontier_max_funcs_per_file": 24,
+        # WHOLE (see s4_deepdive) rather than truncated, so neither knob ever
+        # had an effect. Deregistered rather than wired — a configured value
+        # in an existing profile remains harmless (Config is non-strict) and
+        # simply keeps doing nothing.
     },
-    "step5_prefilter": {"min_pre_confidence": 0.6, "require_evidence": True,
-                        "ast_backfill_evidence": True},
+    # step5_prefilter deliberately does NOT register line_tolerance: its
+    # absence falls through to step7_dedup.line_tolerance
+    # (s5/__init__._line_tolerance), and a registered default here would sever
+    # that fallback. The old gate knobs (min_pre_confidence / require_evidence
+    # / ast_backfill_evidence) were deregistered: no confidence signal exists
+    # (every s4 finding is 0.5) and the evidence gate cost more true positives
+    # than the verifier false positives it avoided. The reanchor keys below are
+    # safe to register — they have no fallback-chain semantics.
+    "step5_prefilter": {
+        # Deterministic AST re-anchor: a finding whose anchor sits on a
+        # function/class HEADER moves to the nearest matching sink call in the
+        # same scope, so the primary location names the dangerous statement
+        # rather than the decorator line. max_move_lines bounds the move to
+        # roughly one handler body.
+        "sink_reanchor": True, "sink_reanchor_max_move_lines": 40,
+    },
+    # Zero-LLM deterministic detector pass (s5): declarative rules for
+    # mechanical, high-precision weakness shapes (cookie flags, unescaped
+    # template sinks, ...). Every emitted row still flows through s6
+    # verification — nothing unverified reaches the report.
+    # `enabled` is the ONLY config surface, and it is all-or-nothing. Per-rule
+    # enable flags are part of the rule DATA (MatchSpec.enabled in
+    # detect/patterns.py), which is packaged source, NOT operator-reachable:
+    # `detector-form-no-csrf-post` ships `enabled=False` there and cannot be
+    # switched on from a profile or an overlay. Re-measure and flip the rule
+    # datum if that should change; do not add a knob for it without deciding
+    # the whole per-rule surface (see docs/USER_GUIDE.md#5-configuration).
+    # max_rows bounds how many detector rows ONE scan may mint (cost guard —
+    # every row becomes s6 verification work); <= 0 disables the cap.
+    "step5_detectors": {"enabled": True, "max_rows": 200},
     "step6_verify": {
+        # 32000, not step2/step4's 64000: below the cap, so BOTH the AGENTIC
+        # primary call and the bounded json-repair re-ask that can follow it
+        # (dispatch_prompt) get their one doubled-budget retry -- each doubles
+        # 32000 to exactly the harness's 64000 ceiling,
+        # deepagents.limits.MODEL_MAX_OUTPUT_TOKENS, before raising VVAH-E005
+        # (docs/errors.md: "an AGENTIC call gets the same one doubled-budget
+        # retry as a one-shot call, on every route that has one"). step2/step4
+        # ship AT the 64000 cap, so their primary calls have no headroom to
+        # double and raise on the FIRST truncation instead. There, with
+        # `effort` set on a route that drops the tier, the stage seam resends
+        # once without it (thinking is billed inside the same output budget)
+        # — the only lever left at the cap. Any value in [32000, 64000)
+        # reaches the same 64000 retry cap on both calls; 64000 itself makes
+        # both doubled retries dormant.
+        "max_tokens": 32000,
         "parallel": 5, "min_confidence": 7, "max_budget_usd": 10.0,
-        "max_turns": 30,
+        # None = vendor default (deepagents' hardcoded 5s glob / 15s grep); see docs/errors.md.
+        "tool_timeout_s": None,
+        # 20 is what default.yaml and taint.yaml ship; sdk.yaml and full.yaml
+        # raise it to 30 for the agentic tool loop their verifier routes
+        # through. Registered at the lower value so a hand-written config gets
+        # the cheaper bound, not the most expensive one.
+        "max_turns": 20,
+        # batch_size packs this many findings into one verification session,
+        # file-sorted so co-located ones share the reading and the callers traced
+        # for it. Every session is full except the last, so the session count
+        # tracks the finding count, not the file count. 1 = one session per
+        # finding, master's shape. inline_source hands the batch its files whole so
+        # the session needs no Read turn; graph_tools composes the 4 read-only graph
+        # tools, whose GraphImporters answers the reachability question this stage's
+        # decision rule turns on. All three default to master-equivalent behaviour so
+        # each is measurable on its own.
+        "batch_size": 12, "inline_source": True,
+        # graph_tool_budget is a PER-FINDING-IN-THE-BATCH allowance, scaled up
+        # to cover the whole session (s6/session.py's _per_item): a batch of
+        # `batch_size` findings gets `graph_tool_budget * batch_size` calls,
+        # not this flat number -- a session now covers many findings, and a
+        # cap sized for one starves the rest. A batch of 1 gets back exactly
+        # this value, matching the historical flat-cap behaviour.
+        "graph_tools": True, "graph_tool_budget": 4,
+        # OFF by default (consolidated-fixlist B2): the verifier had no
+        # evidence requirement on any route, but the 2026-09-25 replay that
+        # deregistered step5_prefilter's evidence gate (see the block comment
+        # above step5_prefilter) found an earlier gate cost more true
+        # positives than it saved -- the same risk applies here and must be
+        # measured before this flips on, not assumed. When true, mirrors
+        # step4's require_graph: a healthy graph demands GRAPH_TOOL_NAMES
+        # before a verdict; a degenerate one (graph_is_degenerate) stands
+        # that requirement down instead of demanding tools that cannot exist
+        # (B3's predicate, reused verbatim -- see s6/session.py).
+        "require_graph": False,
+        # Re-asks tolerated before the gate relents, once require_graph is
+        # on. Same name and historical default as step4's identical knob, but
+        # (unlike step4's) scaled PER FINDING IN THE BATCH the same way
+        # graph_tool_budget is above -- see s6/session.py's _per_item.
+        "evidence_gate_refusals": 3,
+        "max_model_calls": 0,
+        # Wall-clock ceiling per verification batch, seconds. A multi-finding
+        # batch past the deadline is split-retried as singletons when
+        # split_retry is on; a singleton (or split_retry off) resolves to the
+        # existing VERIFY_ERROR (excluded — undetermined) path. Either way the
+        # late result is discarded; on via:cli (plain or MCP-bridged) and
+        # via:deepagents the in-flight call is cancelled at the ceiling, on
+        # via:sdk/openai it is not (bounded only by max_turns), so this bounds
+        # silent stalls without killing healthy long batches on those routes.
+        # NOT named "timeout": that key is in the backend's accepted-unused
+        # set and would be silently swallowed on the default route. The sweep
+        # that enforces this ceiling is itself scaled by step6_verify.effort
+        # (or the global cli.effort on via:cli) plus a stop grace, so it
+        # never fires before the backend clock it backs up -- a session
+        # clock, sized for high: ×1.1 at xhigh, ×1.5 at max.
+        "batch_wall_clock_ceiling": 900,
+        # Same stage-owned clock as step2.deadline, per batch; 0 = no clock.
+        "batch_deadline": 400, "replay_timeout": 60, "replay_max_tokens": 12000,
+        # See step2.resume_timeout.
+        "resume_timeout": 60,
+        # Trait stamps in the verifier's existing structured reply
+        # (control_absence / posture channel). No extra model call; a missing
+        # stamp defaults to today's behavior.
+        "trait_stamps": True,
+        # Reframe-not-drop: lets a verifier that refutes only the FRAMING of a
+        # claim downgrade+relabel via the existing corrected_cwe path instead
+        # of returning FALSE_POSITIVE. OFF until a follow-up verification
+        # round tunes the prompt (LLM-behavioral).
+        "reframe_enabled": False,
+        # A batch (batch_size > 1) that raises VVAH-E005 -- the primary call,
+        # or the json-repair re-ask after it -- or that is schema-rejected or
+        # times out (raised by the call, or the ceiling above expiring), is
+        # re-submitted as N
+        # one-finding batches instead of dropping every member as
+        # VERIFY_ERROR -- the same findings, smaller sessions, one retry
+        # level deep (a truncated singleton has nothing left to split and
+        # fails normally). Default ON: it completes the contract a
+        # batch_size > 1 config assumes (grouped findings still each get a
+        # verdict), at the cost of up to batch_size extra sessions on the
+        # rare truncated batch. Fires on sdk/openai/deepagents/plain-cli;
+        # cli.mcp_tools's bridge has no truncation detection today, so a
+        # truncated bridged session neither retries nor splits.
+        "split_retry": True,
+        # Reasoning tier for the PRIMARY verification session only
+        # (low|medium|high|xhigh|max); the json-repair re-ask never sends it.
+        # high, matching every other stage. Thinking can leave the tool
+        # unforced (route-dependent) and shares the output budget, so a schema rejection, or
+        # a reply clipped at a budget the route could not grow, retries once
+        # without it (s6/session.verify_batch, dispatch_or_retry_unforced);
+        # via: cli would still send its global tier and never resends.
+        "effort": "high",
+        # Appends one line per verification session to a progress log as it
+        # runs (see s6_verify's progress recorder) instead of only reporting
+        # at the end. OFF by default; `--s6-progress-file` (orchestrator CLI)
+        # flips it on for a long-running scan.
+        "progress_file": False,
     },
     # Exploit verification (S6-EV). Flat for everything that means ONE thing, with a
     # sub-block only where a name would otherwise collide: `parallel` is
@@ -345,29 +529,138 @@ _STEP_DEFAULTS: dict = {
         # reason that names the missing model.
         "ev_replay_variants": True,
         # per module
-        "classify": {"batch": 10, "parallel": 4},
+        # `effort` on every role below: the reasoning tier that role's calls send
+        # (low|medium|high|xhigh|max); None sends none, the backend default.
+        # Read through exploit_verification.settings.ev_effort. The judge's also
+        # drives the ev-replay remediation judge; the mapper's covers both
+        # endpoint_index and finding_map. A classify reply clipped at a budget
+        # the route could not grow (a via: deepagents one-shot runs at the 64k
+        # ceiling) is resent once without the tier (classify/llm._call).
+        "classify": {"batch": 10, "parallel": 4, "effort": "high"},
         "mapper": {
             # both mapping stages share these; only the chunk size differs, because a
             # finding_map chunk may read code while an endpoint_index chunk lists routes
-            "max_turns": 20, "parallel": 4,
+            "max_turns": 20, "parallel": 4, "effort": "high",
             "endpoint_index": {"chunk": 20},
             "finding_map": {"chunk": 6, "max_endpoints": 5},
         },
         "attacker": {"enabled": True, "max_turns": 15,
-                     "max_tool_result_chars": 12000},
+                     "max_tool_result_chars": 12000, "effort": "high"},
         # 4000, not 1500: a reply cut off mid-JSON does not parse, so too low a cap
         # costs the whole ruling rather than shortening it — and nothing detects the
-        # truncation, so it reads as "the judge gave no verdict". Real rulings measure
-        # 500-750 output tokens; max_tokens is a ceiling, not a reservation, so the
-        # headroom is free.
-        "judge": {"max_tokens": 4000, "max_records": 24},
+        # truncation, so it reads as "the judge gave no verdict". A ruling is short;
+        # max_tokens is a ceiling, not a reservation, so the headroom is free.
+        "judge": {"max_tokens": 4000, "max_records": 24, "effort": "high"},
     },
-    "step7_dedup": {"line_tolerance": 3, "semantic": True, "max_tokens": 64000},
-    "step8": {"max_tokens": 64000, "timeout": 3600},
+    "step7_dedup": {"line_tolerance": 3, "semantic": False, "max_tokens": 64000,
+                    # Reasoning tier for the semantic dedup call; high,
+                    # matching every other stage. A DedupDecisions schema
+                    # rejection, or a reply clipped at the 64000 cap, retries
+                    # once without it (not on via: cli, nor on a via: sdk node
+                    # with thinking_budget — both would still send reasoning).
+                    "effort": "high",
+                    # Same-site retention: when the semantic pass judges a
+                    # collapse group "independent sink sites" (each needs its
+                    # own fix), the distinct sink lines are retained as
+                    # locations instead of silently discarded.
+                    "per_sink_keep": True},
+    # prompt_token_budget: fixed numeric guard rail for the enrichment
+    # window. Past ~100k the 64k output cap binds before input does. Operator
+    # invariant:
+    # 1.25 * prompt_token_budget + max_tokens (+ ~5k ctx) < model context.
+    "step8": {"max_tokens": 64000, "timeout": 3600,
+              # Reasoning tier for the chaining call; high, matching every
+              # other stage. A ChainReport schema rejection, or a reply
+              # clipped at the 64000 cap, retries once without it (not on
+              # via: cli, nor on a via: sdk node with thinking_budget — both
+              # would still send reasoning).
+              "effort": "high",
+              "prompt_token_budget": 100000,
+              # s8 reasons over a finding table it is handed whole, so it has
+              # nothing to look up: 1 model call, and max_turns 2 because turn 1
+              # is the forced ChainReport call and turn 2 is the tool result it
+              # ends on. deadline bounds the session; this one-call stage has no
+              # completed turn to resume, so a hit always replays the transcript
+              # instead (see pipeline/stages/s8/session.py). 0 means no clock.
+              "max_model_calls": 1, "max_turns": 2,
+              "deadline": 600, "replay_timeout": 300,
+              "replay_max_tokens": 16000,
+              # Registered for parity with step2/4/6; s8 never resumes (see
+              # above), so this stays unread on this stage.
+              "resume_timeout": 300,
+              # Adds each finding's scenario/preconditions to the chain prompt; opt-in
+              # because the extra text shrinks the window and may shift the refusal rate.
+              "hop_text": False,
+              # Chain-quality controls (all deterministic; annotate/demote,
+              # never drop): severity_lift_gate caps a chain's severity at its
+              # strongest constituent unless its links are fully cited and no
+              # non-terminal step is a stamped control-absence finding;
+              # chain_quality_checks emits the per-chain annotations and the report-level
+              # unpromoted-link disclosure;
+              # chain_dedup collapses byte-identical chains and annotates
+              # near-duplicates; prompt_fact_blocks feeds the chain call the
+              # deterministic entry-point/deployment facts blocks.
+              "severity_lift_gate": True, "chain_quality_checks": True,
+              "chain_dedup": True, "prompt_fact_blocks": True},
+    # S9 emission hygiene: skip results byte-identical on the same dedup key
+    # typed_sarif.py uses for its severity-ranked survivor (channel/origin
+    # included) — not first-in-report-order. Emit-only; findings.json and the
+    # audit trail are untouched.
+    "step9": {"duplicate_result_guard": True},
     "step_remediate": {"max_budget_usd": 10.0, "max_turns": 40,
-                       "top_n_findings": 20},
+                       # Wall clock per finding, seconds. Honoured on via:cli (the
+                       # `claude` subprocess is killed at it), on via:sdk fix mode (a
+                       # mutating-tool request delegates to the Claude Agent SDK
+                       # backend, which enforces it as a session deadline), and on
+                       # via:deepagents (its fix session is wrapped in the same
+                       # deadline). via:openai's raw loop still only bounds itself by
+                       # max_turns and accepts-and-ignores this knob. 3600 because a fix
+                       # session reads, edits and re-reads several files and the
+                       # budget/turn caps are meant to be what stops it -- this is the
+                       # backstop for a session that stops making progress without
+                       # spending, which no other bound catches. S10 has no effort knob,
+                       # so this clock is not scaled by the request/session factor table.
+                       "timeout": 3600,
+                       "top_n_findings": 20,
+                       # Optional overrides for the remediation policy gate /
+                       # playbook (remediation_agent/policy/context.py). Each
+                       # resolves relative to the active config; unset, empty,
+                       # or unresolved falls back to the installed default.
+                       "policy_file": None, "playbook_file": None},
     "step_validate": {"enabled": False, "effort": "high", "max_turns": 50, "max_budget_usd": 15.0, "max_findings": 20},
-    "output": {"emit_unreachable_appendix": False},
+    "output": {"emit_unreachable_appendix": False,
+               # Render posture-channel findings (Finding.channel ==
+               # "posture", stamped by the s6 verifier) in their own report
+               # subsection instead of interleaved with application defects.
+               # They keep their severity and stay in findings.json/SARIF
+               # either way.
+               "posture_channel": True},
+    # The `cli:` gateway block. Its TLS/effort keys are read straight off the
+    # profile node by preflight (`cli.configure`) and are deliberately NOT
+    # registered here — a missing `cli:` block must stay "no CLI settings", not
+    # a synthesized one. `mcp_tools` IS registered, because it gates a
+    # capability a stage asks about before dispatching, so it needs a value
+    # even when a hand-written config omits the whole block.
+    #
+    # mcp_tools: on `via: cli`, publish a stage's own tools (S2/S6's six graph
+    # tools, S4's CweGuidance) to the `claude` session through an in-process
+    # MCP server, so they work on this route instead of silently vanishing.
+    # ON by default: the alternative is an agentic session whose system prompt
+    # advertises tools it cannot call. Set it false only to run those stages
+    # tool-less on purpose (they still work — S2 falls back to reading files,
+    # and the prompt then makes no tool claim), or to rule out the extra
+    # `claude-agent-sdk` transport while debugging. It has no effect on any
+    # other via: `deepagents` composes the same tools natively, and
+    # `sdk`/`openai` never had them.
+    # restricted: pass `--restricted` on via:cli agentic calls — the only read jail this
+    # route has. WITHOUT it a detection session can read any file the operator
+    # can; WITH it such a read is refused. That is the cwd-jail the
+    # sdk/openai localtools have always had. ON by default, because "detection reads the
+    # repository" should mean the repository. Set false only when your gateway auth is an
+    # apiKeyHelper in USER settings, which `--restricted` ignores along with project and
+    # local settings — that is the one thing it breaks, and it breaks auth outright, so
+    # the escape hatch is real. Probe-gated: a build without the flag omits it and WARNs.
+    "cli": {"mcp_tools": True, "restricted": True},
     # Top-level rather than per-step, because all three are properties of the
     # model route rather than of any one stage. `cache_min_block_tokens` is an
     # optional GLOBAL override of the per-model minimum cacheable block size
@@ -385,7 +678,7 @@ _STEP_DEFAULTS: dict = {
     # one) on the `cache_markers` key of the `sdk:` transport block instead —
     # a deliberate reuse of the existing key rather than a third switch. An
     # operator silencing a strict gateway sets both. Documented in
-    # docs/configuration.md; do not restore the "every route" claim without
+    # docs/USER_GUIDE.md; do not restore the "every route" claim without
     # making it true.
     "cache_min_block_tokens": None,
     "cache_markers": "on",
@@ -397,16 +690,18 @@ _STEP_DEFAULTS: dict = {
     # cache_control. "none" forces no markers. Quote the value: an unquoted
     # `no`/`off` is a YAML boolean (tolerated, but quoting is clearer).
     "cache_route": "auto",
+    # deepagents route only. True moves reasoning into the system prompt (REASON_IN_PROMPT) instead
+    # of native reasoning, the only lever on thinking volume (effort tier does not lower it).
+    # No-op on models matching model_building._NO_REASON_IN_PROMPT_RX, which reject it.
+    "think_in_prompt": True,
+    # One identical resend of a refused call, Anthropic routes only: an OpenAI-compatible gateway's
+    # cyber filter can revoke the org. 0 also disables the S6 refused-batch split; load() caps at 1.
+    "refusal_retries": 1,
     # Operator-supplied model price table (US dollars per million tokens) used
     # to cost the run manifest's per-stage token counts. No table is bundled —
     # rates are account/gateway-specific. VVAHARNESS_PRICING_FILE overrides
     # this key; with neither set every cost_usd is reported as null.
     "pricing": {"file": None},
-    # CWE knowledge-base overlays. kb_overlays is an operator-supplied path (or
-    # list of paths) to extra rules/*.kb.yaml corpora spliced onto the built-in
-    # KB by CweKB.load(overlays=...) for the s4 confirm/refute prompt. None ⇒
-    # built-in KB only.
-    "rules": {"kb_overlays": None},
 }
 
 
@@ -428,8 +723,8 @@ def _require_overlay_trust(local: Path, log_overlay: bool) -> None:
     """Raise unless the overlay passes the POSIX trust gate; non-POSIX logs once instead."""
     if getattr(os, "geteuid", None) is None:
         if log_overlay:
-            print(f"  config overlay: {local} ownership unverified "
-                  f"(non-POSIX platform)", file=sys.stderr)
+            console.write(f"  config overlay: {local} ownership unverified "
+                          f"(non-POSIX platform)")
         return
     if not _local_overlay_trusted(local):
         raise ConfigPolicyError(
@@ -449,8 +744,8 @@ def _local_overlay(local: Path) -> tuple[dict | None, bool]:
     _logged_overlays.add(key)
     if os.environ.get(NO_LOCAL_CONFIG_ENV):
         if log_overlay:
-            print(f"  config overlay: {local} present but SKIPPED "
-                  f"({NO_LOCAL_CONFIG_ENV} set)", file=sys.stderr)
+            console.write(f"  config overlay: {local} present but SKIPPED "
+                          f"({NO_LOCAL_CONFIG_ENV} set)")
         return None, log_overlay
     _require_overlay_trust(local, log_overlay)
     over = yaml.safe_load(local.read_text(encoding="utf-8")) or {}
@@ -482,6 +777,30 @@ def _resolved_leaf(data: dict, path: str) -> object:
     return node
 
 
+def _endpoint_display(value: object) -> str:
+    """``host`` or ``host:port`` of an endpoint value — never its userinfo, never its path.
+
+    SECURITY: the banner prints POST-expansion values on every command, so a
+    ``https://user:token@gw.corp/v1`` base URL would otherwise echo the embedded
+    credential to stderr and into CI logs. ``urlsplit().netloc`` KEEPS userinfo;
+    ``.hostname`` drops it, which is the same host-only reduction
+    ``preflight._scheme_host`` applies to this value class. Scheme-less values are
+    re-parsed as an authority so ``user:tok@gw.corp/v1`` cannot fall through to a
+    raw print.
+    """
+    raw = str(value or "").strip()
+    if not raw:
+        return "(unset)"
+    try:
+        parts = urlsplit(raw if "//" in raw else f"//{raw}")
+        host, port = parts.hostname, parts.port
+    except ValueError:                       # malformed authority / bad port
+        return "(unparseable)"
+    if not host:
+        return "(unparseable)"
+    return f"{host}:{port}" if port else host
+
+
 def _override_entry(path: str, resolved: dict) -> str:
     """Render one overlay override with the visibility its value class allows."""
     value = _resolved_leaf(resolved, path)
@@ -489,7 +808,7 @@ def _override_entry(path: str, resolved: dict) -> str:
         entry = f"{path} ({'set' if value else 'unset'})"
     elif path in ENDPOINT_KEYS:
         # urlsplit locally, not preflight's _scheme_host: config must not import orchestrator.
-        entry = f"{path} -> {urlsplit(str(value)).netloc or value}"
+        entry = f"{path} -> {_endpoint_display(value)}"
     elif path in TLS_ROUTING_KEYS or path.rsplit(".", 1)[-1] in TLS_ROUTING_KEYS:
         entry = f"{path}={value}"
     else:
@@ -502,13 +821,45 @@ def _overlay_override_entries(leaves: list[str], resolved: dict) -> list[str]:
     return [_override_entry(path, resolved) for path in sorted(leaves)]
 
 
-def load(path: str | Path = "config.yaml") -> Config:
+def _path_context(p: Path) -> str:
+    """Extra text naming the directory a relative *p* resolved against; empty for an absolute path."""
+    if p.is_absolute():
+        return ""
+    return f" (resolved: {p.resolve()}, cwd: {Path.cwd()})"
+
+
+def read_primary(path: str | Path) -> dict:
+    """Read the primary configuration without overlays or environment expansion."""
     p = Path(path)
+    # Validate the path itself before ever touching its contents, so a bad
+    # --config reports clearly here instead of raising FileNotFoundError /
+    # IsADirectoryError / a raw yaml.YAMLError from three frames down.
+    if not p.exists():
+        raise ConfigPathError(f"config not found: {p}{_path_context(p)}")
+    if not p.is_file():
+        raise ConfigPathError(f"config path is not a file: {p}{_path_context(p)}")
+    if not os.access(p, os.R_OK):
+        raise ConfigPathError(f"config is not readable: {p}{_path_context(p)}")
     # safe_load returns None for an empty/all-comments/whitespace file; treat
     # that as an empty mapping rather than crashing on later attribute access.
-    raw = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+    try:
+        raw = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+    except yaml.YAMLError as e:
+        # The reported symptom: --config pointed at an unintended file
+        # (right type, wrong content) surfaces the raw parser traceback
+        # instead of a message that says WHICH file is the problem.
+        raise ConfigPathError(f"config at {p} is not valid YAML: {e}{_path_context(p)}") from e
+    except UnicodeDecodeError as e:
+        # Same symptom for a binary / non-UTF-8 file: name it, no traceback.
+        raise ConfigPathError(f"config at {p} is not valid UTF-8: {e}{_path_context(p)}") from e
     if not isinstance(raw, dict):
-        raise ValueError(f"config {p} must be a YAML mapping, got {type(raw).__name__}")
+        raise ConfigPathError(f"config {p} must be a YAML mapping, got {type(raw).__name__}")
+    return raw
+
+
+def load(path: str | Path = "config.yaml") -> Config:
+    p = Path(path)
+    raw = read_primary(p)
     # Fill any missing scalar step-knobs from the built-in defaults so partial
     # configs never crash a stage. User-supplied values take precedence.
     raw = _deep_merge(_STEP_DEFAULTS, raw)
@@ -527,17 +878,33 @@ def load(path: str | Path = "config.yaml") -> Config:
     if over is not None:
         raw = _deep_merge(raw, over)
     data = _expand_tree(raw)
+    _check_refusal_retries(data.get("refusal_retries"), p)
     # Banner emitted AFTER expansion so endpoint/TLS entries show resolved values.
     if over is not None and log_overlay:
         overrides = ", ".join(_overlay_override_entries(_leaf_paths(over), data)) or "(empty)"
-        print(f"  config overlay: {local} applied "
-              f"(overrides: {overrides})", file=sys.stderr)
+        console.write(f"  config overlay: {local} applied "
+                      f"(overrides: {overrides})")
     cfg = Config(data)
     # Record the directory the config was loaded from so input-style paths
-    # (e.g. inject.cve_file, step_remediate.policy_file) can be resolved
-    # against it — exactly how scan.py resolves cfg.inject.* against cfg_dir.
+    # (e.g. step_remediate.policy_file, TLS cert paths) can be resolved
+    # against it, the same anchor scan.py uses for cfg.inject.*.
     cfg._data["_config_dir"] = str(p.resolve().parent)
     return cfg
+
+
+#: refusal_retries ceiling: each send past one resend repeats content the classifier flagged.
+_REFUSAL_RETRIES_MAX: Final = 1
+
+
+def _check_refusal_retries(value: object, p: Path) -> None:
+    """Refuse a ``refusal_retries`` that is not an int in 0..1 (null keeps the default)."""
+    # bool is an int subclass: `true` must not read as 1
+    if value is None or (isinstance(value, int) and not isinstance(value, bool)
+                         and 0 <= value <= _REFUSAL_RETRIES_MAX):
+        return
+    raise ConfigPolicyError(
+        f"config {p}: refusal_retries must be an integer from 0 to {_REFUSAL_RETRIES_MAX} "
+        f"(got {value!r}); each extra resend repeats a prompt the model already refused")
 
 
 def _replace_merge(base: dict, over: dict) -> dict:
@@ -585,6 +952,12 @@ def is_network_path(path: str | Path) -> bool:
     return PureWindowsPath(s).drive.startswith("\\\\")
 
 
+# An operator-specified overlay path is one typo away from pointing at the wrong
+# file (a report, a binary, a checked-out repo's own multi-MB YAML); cap the read
+# so that mistake is a clear message, not a multi-second hang decoding garbage.
+_MAX_STEP1_OVERLAY_BYTES: Final = 1 * 1024 * 1024
+
+
 def apply_step1_overlay(cfg: Config, path: str | Path, *,
                         expand: bool = True) -> tuple[Config, bool]:
     """Layer a per-scan step1 file on top of cfg.step1. Accepts either a
@@ -601,7 +974,22 @@ def apply_step1_overlay(cfg: Config, path: str | Path, *,
             f"(reading it could leak credentials over SMB)")
     if not p.is_file():
         return cfg, False
-    over = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+    size = p.stat().st_size
+    if size > _MAX_STEP1_OVERLAY_BYTES:
+        raise ValueError(
+            f"step1 overlay {p} is {size} bytes, exceeding the "
+            f"{_MAX_STEP1_OVERLAY_BYTES}-byte limit; check this is the "
+            f"intended overlay file, not a wrong path")
+    try:
+        text = p.read_text(encoding="utf-8")
+    except UnicodeDecodeError as e:
+        raise ValueError(
+            f"step1 overlay {p} is not valid UTF-8 text ({e}); check this is "
+            f"the intended overlay file, not a wrong or binary path") from e
+    try:
+        over = yaml.safe_load(text) or {}
+    except yaml.YAMLError as e:
+        raise ValueError(f"step1 overlay {p} is not valid YAML: {e}") from e
     if not isinstance(over, dict):
         raise ValueError(f"step1 overlay {p} must be a YAML mapping")
     if set(over) == {"step1"} and isinstance(over["step1"], dict):

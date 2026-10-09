@@ -139,7 +139,7 @@ def test_malformed_case_file_warns_and_is_skipped(
 
     assert rollup == {"cases": 1, "states": {"validated": 1},
                       "decisions": {"fixed": 1}}
-    assert "is not a readable case record" in capsys.readouterr().err
+    assert "not a readable case record" in capsys.readouterr().err
 
 
 def test_an_oversized_case_file_is_skipped_without_being_read(

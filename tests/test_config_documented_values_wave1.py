@@ -23,7 +23,7 @@ that later changed in the same or a sibling file, with no test linking them.
 
 This file pins each number and relation those (now rewritten) comments state,
 so the next value change fails a test instead of silently stranding prose.
-It asserts three kinds of claim:
+It asserts four kinds of claim:
 
 1. Registered defaults in ``_STEP_DEFAULTS`` equal the values the profile
    comments cite as "the registered default".
@@ -35,11 +35,13 @@ It asserts three kinds of claim:
    silently becomes a lie the loaded value cannot expose) — and the inherited
    value equals the registered one, which with (1) pins sdk/full/taint's
    effective frontier caps without restating them row by row.
+4. semgrep.yaml's header claim that it is default.yaml plus the SDK plugin
+   block, and nothing else.
 
 It deliberately does NOT pin values no comment cites — that is
 ``test_config_stage_key_defaults.py``'s job — and it never touches the
-cache-regime invariant pinned there (all four shipped profiles pre-declare
-``cache_route: anthropic`` — the sibling test encodes exactly that).
+cache-regime invariant the sibling test pins (``cache_route: anthropic``,
+which every shipped profile pre-declares).
 """
 from pathlib import Path
 
@@ -62,23 +64,12 @@ def _raw(profile: str) -> dict:
 
 
 # ── 1. Registered defaults the profile comments cite ────────────────────────
-# "restates the registered default" (sdk/full taint_max_chunks,
-# max_findings_per_run), "the registered default and sdk/full ship 3"
-# (default.yaml step7), and the _STEP_DEFAULTS step3/step4 comments' own
-# numbers. If one of these moves, the citing comments move with it.
+# "restates the registered default" (sdk/full max_findings_per_run), "the
+# registered default and sdk/full ship 3" (default.yaml step7), and the
+# _STEP_DEFAULTS step4/step7_dedup comments' own numbers. If one of these
+# moves, the citing comments move with it.
 _DOCUMENTED_REGISTERED = {
-    ("step3", "taint_max_chunks"): 60,
-    ("step3", "max_prompt_files"): 180,
-    ("step3", "max_prompt_entry_points"): 60,
-    ("step3", "max_prompt_sinks"): 80,
-    ("step3", "max_prompt_modules"): 24,
-    ("step3", "max_prompt_call_edges"): 80,
-    ("step3", "max_prompt_notes_chars"): 2500,
     ("step4", "max_findings_per_run"): 10,
-    # The _STEP_DEFAULTS step4 comment claims default.yaml no longer inherits
-    # these two; the registered values are the legacy path it opts out of.
-    ("step4", "taint_prompt_mode"): "discover",
-    ("step4", "taint_runs"): None,
     ("step7_dedup", "line_tolerance"): 3,
 }
 
@@ -100,48 +91,106 @@ def test_registered_default_matches_documented_value(section, key, documented):
 # frontier-cap documentation is that sdk/full/taint run 60/80/80 while
 # default.yaml shows 200/200/200.
 _DOCUMENTED_EFFECTIVE = [
-    # taint_max_chunks: "120 under default/taint/full, registered 60 under sdk"
-    ("default", "step3", "taint_max_chunks", 120),
-    ("taint",   "step3", "taint_max_chunks", 120),
-    ("sdk",     "step3", "taint_max_chunks", 60),
-    ("full",    "step3", "taint_max_chunks", 120),
-    # max_findings_per_run: registered default 10; all four shipped profiles raise it to 25
-    ("default", "step4", "max_findings_per_run", 25),
-    ("sdk",     "step4", "max_findings_per_run", 25),
-    ("full",    "step4", "max_findings_per_run", 25),
-    ("taint",   "step4", "max_findings_per_run", 25),
-    # step3 prompt-frontier caps: default.yaml raises entry points/sinks/edges
-    # to 200/200/200 and notes to 5000; files/modules agree across layers
-    # (180/24, inherited — default.yaml sets neither).
-    # ponytail: NO sdk/full/taint rows here. Their effective frontier values
-    # are already pinned transitively: section 1 fixes the registered numbers
-    # and test_frontier_keys_are_omitted_where_documented_as_inherited asserts
-    # loaded == registered for the same 3 profiles × 6 keys, so 18 rows
-    # repeating 60/80/80/180/24/2500 asserted nothing a failure could add.
-    ("default", "step3", "max_prompt_entry_points", 200),
-    ("default", "step3", "max_prompt_sinks", 200),
-    ("default", "step3", "max_prompt_call_edges", 200),
-    ("default", "step3", "max_prompt_notes_chars", 5000),
-    ("default", "step3", "max_prompt_files", 180),
-    ("default", "step3", "max_prompt_modules", 24),
-    # line tolerances: default.yaml's step5 comment now says S5 EQUALS S7 (5);
-    # full.yaml ships 5 as well, and only sdk.yaml still ships the registered 3.
+    # max_findings_per_run: registered default 10; three profiles raise it to
+    # 50 and full.yaml doubles that again as a recall knob.
+    ("default", "step4", "max_findings_per_run", 50),
+    ("sdk",     "step4", "max_findings_per_run", 50),
+    ("full",    "step4", "max_findings_per_run", 100),
+    ("taint",   "step4", "max_findings_per_run", 50),
+    # line tolerances: default.yaml's step5 comment says S5 EQUALS S7 (5); only
+    # sdk.yaml ships the registered 3; full.yaml narrows BOTH passes to 0 so the
+    # deterministic collapse keeps only identical/overlapping anchors. S5 and S7
+    # must stay equal in each profile that sets both, or the pre-verify pass
+    # re-merges what the post-verify pass was tuned to keep.
     ("default", "step5_prefilter", "line_tolerance", 5),
     ("default", "step7_dedup", "line_tolerance", 5),
     ("sdk",     "step7_dedup", "line_tolerance", 3),
-    ("full",    "step7_dedup", "line_tolerance", 5),
-    # step4.runs relations cited by the step5_prefilter headers: voting is on
-    # in full (runs 3) and off in default/sdk/taint (runs 1).
-    ("default", "step4", "runs", 1),
-    ("taint",   "step4", "runs", 1),
-    ("sdk",     "step4", "runs", 1),
-    ("full",    "step4", "runs", 3),
-    # The rewritten _STEP_DEFAULTS step4 comment: default.yaml (and taint.yaml)
-    # explicitly opt out of the legacy discover taint path.
-    ("default", "step4", "taint_prompt_mode", "confirm_refute"),
-    ("default", "step4", "taint_runs", 1),
-    ("taint",   "step4", "taint_prompt_mode", "confirm_refute"),
-    ("taint",   "step4", "taint_runs", 1),
+    ("full",    "step5_prefilter", "line_tolerance", 0),
+    ("full",    "step7_dedup", "line_tolerance", 0),
+    # S6 confidence floor: registered default 7, three profiles ship 5, and
+    # full.yaml effectively disables the gate (1 drops only a self-contradictory
+    # TRUE_POSITIVE scored 0). full.yaml's comment names the other three's 5.
+    ("default", "step6_verify", "min_confidence", 5),
+    ("sdk",     "step6_verify", "min_confidence", 5),
+    ("taint",   "step6_verify", "min_confidence", 5),
+    ("full",    "step6_verify", "min_confidence", 1),
+    # step2.max_threats: registered default 50, which three profiles restate;
+    # full.yaml raises it so the ranked tail (baseline-checklist threats rank
+    # last) survives truncation and reaches S3/S4.
+    ("default", "step2", "max_threats", 50),
+    ("sdk",     "step2", "max_threats", 50),
+    ("taint",   "step2", "max_threats", 50),
+    ("full",    "step2", "max_threats", 80),
+    # Deep-dive and verification batch, deadline and budget values: default and
+    # semgrep ship the same raised set; full raises a smaller, separate set.
+    ("default", "step4", "batch_size", 4),
+    ("default", "step4", "deadline", 600),
+    ("default", "step4", "replay_timeout", 90),
+    ("default", "step4", "resume_timeout", 90),
+    ("default", "step4", "cwe_tool_budget", 8),
+    ("default", "step4", "graph_tool_budget", 16),
+    ("default", "step4", "max_model_calls", 8),
+    ("default", "step6_verify", "batch_size", 4),
+    ("default", "step6_verify", "batch_deadline", 530),
+    ("default", "step6_verify", "max_model_calls", 12),
+    ("default", "step6_verify", "graph_tool_budget", 20),
+    ("default", "step6_verify", "resume_timeout", 90),
+    ("semgrep", "step4", "batch_size", 4),
+    ("semgrep", "step4", "deadline", 600),
+    ("semgrep", "step4", "replay_timeout", 90),
+    ("semgrep", "step4", "resume_timeout", 90),
+    ("semgrep", "step4", "cwe_tool_budget", 8),
+    ("semgrep", "step4", "graph_tool_budget", 16),
+    ("semgrep", "step4", "max_model_calls", 8),
+    ("semgrep", "step6_verify", "batch_size", 4),
+    ("semgrep", "step6_verify", "batch_deadline", 530),
+    ("semgrep", "step6_verify", "max_model_calls", 12),
+    ("semgrep", "step6_verify", "graph_tool_budget", 20),
+    ("semgrep", "step6_verify", "resume_timeout", 90),
+    ("full",    "step4", "batch_size", 2),
+    ("full",    "step4", "deadline", 500),
+    ("full",    "step4", "resume_timeout", 90),
+    ("full",    "step4", "graph_tool_budget", 20),
+    ("full",    "step4", "max_turns", 20),
+    ("full",    "step6_verify", "batch_size", 8),
+    ("full",    "step6_verify", "batch_deadline", 420),
+    ("full",    "step6_verify", "graph_tool_budget", 20),
+    ("full",    "step6_verify", "resume_timeout", 90),
+    # sdk.yaml and taint.yaml keep every one of the values above unchanged.
+    ("sdk",     "step4", "batch_size", 1),
+    ("sdk",     "step4", "deadline", 400),
+    ("sdk",     "step4", "replay_timeout", 60),
+    ("sdk",     "step4", "resume_timeout", 60),
+    ("sdk",     "step4", "cwe_tool_budget", 6),
+    ("sdk",     "step4", "graph_tool_budget", 6),
+    ("sdk",     "step4", "max_turns", 60),
+    ("sdk",     "step2", "max_turns", 60),
+    ("sdk",     "step4", "max_model_calls", 0),
+    ("sdk",     "step6_verify", "batch_size", 12),
+    ("sdk",     "step6_verify", "batch_deadline", 400),
+    ("sdk",     "step6_verify", "max_model_calls", 0),
+    ("sdk",     "step6_verify", "graph_tool_budget", 16),
+    ("sdk",     "step6_verify", "resume_timeout", 60),
+    ("taint",   "step4", "batch_size", 1),
+    ("taint",   "step4", "deadline", 400),
+    ("taint",   "step4", "replay_timeout", 60),
+    ("taint",   "step4", "resume_timeout", 60),
+    ("taint",   "step4", "cwe_tool_budget", 6),
+    ("taint",   "step4", "graph_tool_budget", 8),
+    ("taint",   "step4", "max_turns", 15),
+    ("taint",   "step4", "max_model_calls", 0),
+    ("taint",   "step6_verify", "batch_size", 12),
+    ("taint",   "step6_verify", "batch_deadline", 400),
+    ("taint",   "step6_verify", "max_model_calls", 0),
+    ("taint",   "step6_verify", "graph_tool_budget", 16),
+    ("taint",   "step6_verify", "resume_timeout", 60),
+    # max_extra_cwes stays 2 on every profile; the fan-out it bounds is
+    # unchanged by the batch, deadline and budget values above.
+    ("default", "step4", "max_extra_cwes", 2),
+    ("sdk",     "step4", "max_extra_cwes", 2),
+    ("taint",   "step4", "max_extra_cwes", 2),
+    ("full",    "step4", "max_extra_cwes", 2),
+    ("semgrep", "step4", "max_extra_cwes", 2),
 ]
 
 
@@ -159,35 +208,6 @@ def test_loaded_profile_matches_documented_effective_value(
 
 # ── 3. The inheritance claims themselves ─────────────────────────────────────
 
-_FRONTIER_KEYS = (
-    "max_prompt_files", "max_prompt_entry_points", "max_prompt_sinks",
-    "max_prompt_modules", "max_prompt_call_edges", "max_prompt_notes_chars",
-)
-
-
-@pytest.mark.parametrize("profile", ("sdk", "taint"))
-def test_frontier_keys_are_omitted_where_documented_as_inherited(profile):
-    """sdk/taint step3 comments say the prompt-frontier caps are
-    'deliberately NOT set in this profile' and inherited from _STEP_DEFAULTS.
-    If someone adds one of the keys, the inheritance prose (and the
-    _STEP_DEFAULTS step3 comment naming these profiles) goes stale — update
-    both alongside the profile change.
-
-    full.yaml is deliberately NOT in this list: it now sets all six frontier
-    caps explicitly, so it inherits nothing to assert. Its own step3 comment
-    documents the explicit values instead.
-    """
-    raw_step3 = _raw(profile).get("step3") or {}
-    for key in _FRONTIER_KEYS:
-        assert key not in raw_step3, (
-            f"{profile}.yaml now sets step3.{key} explicitly — its step3 "
-            f"frontier-caps comment (and the _STEP_DEFAULTS one) still claim "
-            f"the key is omitted and inherited"
-        )
-        # …and the inherited value really is the registered one.
-        assert getattr(_load(profile).step3, key) == _STEP_DEFAULTS["step3"][key]
-
-
 def test_default_yaml_detection_is_deepagents_routed():
     """default.yaml's step5 comment attributes runs:1 to deliberate choice, NOT
     to a CLI temperature limitation, because the deepdive role is not via:cli.
@@ -204,12 +224,30 @@ def test_default_yaml_detection_is_deepagents_routed():
     assert raw["models"]["deepdive"]["via"] != "cli"
 
 
-def test_default_and_taint_opt_out_of_legacy_taint_path_in_yaml():
-    """The _STEP_DEFAULTS step4 comment claims default.yaml and taint.yaml set
-    taint_prompt_mode/taint_runs explicitly rather than inheriting the legacy
-    discover path. Assert against raw YAML, not the loaded config, because the
-    loaded value cannot distinguish 'set explicitly' from 'inherited'."""
-    for profile in ("default", "taint"):
-        raw_step4 = _raw(profile).get("step4") or {}
-        assert raw_step4.get("taint_prompt_mode") == "confirm_refute", profile
-        assert raw_step4.get("taint_runs") == 1, profile
+# ── 4. semgrep.yaml's "default.yaml plus the plugin" claim ──────────────────
+
+def _flatten(value, prefix=""):
+    """Dotted-key map of a nested YAML document; a list is a leaf value."""
+    out: dict = {}
+    if isinstance(value, dict):
+        for key, sub in value.items():
+            out.update(_flatten(sub, f"{prefix}.{key}" if prefix else str(key)))
+    else:
+        out[prefix] = value
+    return out
+
+
+def test_semgrep_yaml_matches_default_yaml_except_the_plugin_block():
+    """semgrep.yaml's header says it differs from default.yaml only by the
+    plugin block (sdk.plugins). Pin that claim: any other drift between the
+    two files must fail here, not surface later as an undocumented behaviour
+    change.
+    """
+    default_flat = _flatten(_raw("default"))
+    semgrep_flat = _flatten(_raw("semgrep"))
+    all_keys = set(default_flat) | set(semgrep_flat)
+    diff_keys = {k for k in all_keys if default_flat.get(k) != semgrep_flat.get(k)}
+    assert diff_keys == {"sdk.plugins"}, (
+        f"semgrep.yaml must equal default.yaml except sdk.plugins; "
+        f"differing keys: {sorted(diff_keys)}"
+    )

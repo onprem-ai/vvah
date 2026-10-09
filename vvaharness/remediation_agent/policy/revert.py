@@ -12,21 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""remediation_agent.policy.revert — roll back forbidden-path edits on disk.
-
-The post-gate reverts the files a patch touched that hit
-``forbid_patch_paths``/``deny_paths``. References are LLM/plugin-controlled, so
-:func:`revert_files` confines every target to the repo (CWE-22) and restores
-from the pre-edit snapshot or git, best-effort and never raising."""
+"""Roll back forbidden-path edits on disk, confined to the repo and restored from snapshot or git."""
 from __future__ import annotations
 
-import logging
 import subprocess
 from pathlib import Path
 
 from vvaharness.remediation_agent.artifacts.diff import _norm_path, _safe_repo_path
+from vvaharness.util import logs
 
-log = logging.getLogger(__name__)
+log = logs.get_logger(__name__)
 
 
 def _is_git_worktree(repo: Path) -> bool:
@@ -51,15 +46,8 @@ def _is_tracked(repo: Path, rel: str) -> bool:
 
 def revert_files(repo: Path, files: list[str],
                  before_snapshot: dict[str, str | None] | None = None) -> list[str]:
-    """Roll back *files* (repo-relative) to their pre-edit state. Best-effort and
-    never raises.
-
-    Preference order per file:
-      1. Pre-edit snapshot (exact baseline the runner captured): restore the
-         original contents, or delete the file if it did not exist before.
-      2. git: ``git checkout -- <file>`` for a tracked file; delete an untracked
-         (newly-created) file.
-      3. Otherwise leave the file as-is (we have no baseline to restore)."""
+    """Roll back *files* (repo-relative) to their pre-edit state. Best-effort and never raises."""
+    # Order: pre-edit snapshot, then git checkout (tracked) / delete (untracked), else leave alone
     repo = Path(repo)
     snap = before_snapshot or {}
     is_git = _is_git_worktree(repo)
@@ -68,12 +56,7 @@ def revert_files(repo: Path, files: list[str],
         rel = _norm_path(raw)
         if not rel:
             continue
-        # Fail closed on path traversal / absolute / symlink escapes (CWE-22):
-        # `rel` is LLM/plugin-controlled, so an absolute path, a `../` traversal,
-        # or an in-repo symlink resolving outside the tree must NEVER reach
-        # unlink/write_text/git below — that would corrupt host or CI-workspace
-        # files under harness privileges. Shared with the diff artifacts' own
-        # confinement check (mirrors `artifacts.diff.paths._safe_repo_path`).
+        # Fail closed on abs/../symlink escapes (CWE-22): LLM refs would unlink host files
         if _safe_repo_path(repo, raw) is None:
             log.warning("refusing to revert out-of-repo path %r (escapes %s)",
                         raw, repo)

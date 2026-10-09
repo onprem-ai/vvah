@@ -12,59 +12,51 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The ``prompt()`` stub contract.
+"""The ``prompt()``/``agentic()`` stub contract.
 
-``PromptStub`` is a drop-in replacement for ``vvaharness.backends.llm.registry.prompt``
-that returns canned, per-stage JSON instead of calling a real model, records
-every call it receives, and can be told to raise instead of returning.
+``PromptStub`` is a drop-in replacement for
+``vvaharness.backends.llm.registry.prompt`` OR
+``vvaharness.backends.llm.deepagents.dispatch_agentic`` that returns canned,
+per-stage JSON instead of calling a real model, records every call it
+receives, and can be told to raise instead of returning. Its call shape
+(``(user_prompt, *, model=None, **kw)``, stage inferred from the ``tag`` kwarg
+every real call site passes) is generic enough to serve as either.
 
-Import form matters. A module that does
-``from vvaharness.backends.llm.registry import prompt`` at load time binds
-the NAME ``prompt`` into its OWN namespace; patching
+Two fixtures in ``conftest.py``, each with its OWN instance:
+
+    stub_prompt      patches vvaharness.backends.llm.registry.prompt   (the
+                      origin — covers every stage whose call routes through
+                      ``_deepagents.dispatch_prompt``, which resolves
+                      ``registry.prompt`` at call time on the legacy
+                      non-deepagents branch: s1_autoexclude, s3, s7_dedup,
+                      s8_chain always; s2 and s4 only for their bounded
+                      json-repair retry, since their PRIMARY call is agentic
+                      unconditionally now)
+    stub_agentic      patches vvaharness.backends.llm.deepagents.dispatch_agentic
+                      (the origin — covers every stage that is agentic
+                      unconditionally: s1_preprocess, s6_verify, s2's and s4's
+                      primary call)
+
+A module that does ``from vvaharness.backends.llm.registry import prompt`` at
+load time binds the NAME ``prompt`` into its OWN namespace; patching
 ``vvaharness.backends.llm.registry.prompt`` after that import has already
 happened does nothing to that module's calls — it already holds its own
-reference to the original function. No stage binds the name any more, so the
-``stub_prompt`` fixture in ``conftest.py`` patches ONE location:
+reference to the original function. No current stage binds either name at
+load time (all migrated to ``from vvaharness.backends.llm import deepagents
+as _deepagents`` and call ``_deepagents.dispatch_prompt``/``dispatch_agentic``
+at call time), so patching the two origins above reaches every one of them.
+The one caller that still binds ``agentic`` at module load time — needing its
+own patch of that module's bound name, not ``stub_agentic`` — is the
+remediation plugin runner (`plugin_runner/__init__.py:38`). The autouse
+network kill in ``conftest.py`` is the only thing standing between an
+unpatched caller and a real backend, and it does not cover the one backend
+that shells out to a subprocess.
 
-    vvaharness.backends.llm.registry.prompt     (the origin — covers every
-                                                   stage that routes through
-                                                   ``_deepagents.dispatch_prompt``,
-                                                   which resolves
-                                                   ``registry.prompt`` at
-                                                   call time on the legacy
-                                                   non-deepagents branch:
-                                                   s1_autoexclude, s2, s3,
-                                                   s4_deepdive, s7_dedup,
-                                                   s8_chain)
-
-``s1_autoexclude``, ``s7_dedup``, ``s8_chain`` and finally ``s4_deepdive``
-used to bind ``prompt`` at module load time and needed their own patches. All
-have since migrated to ``from vvaharness.backends.llm import deepagents as
-_deepagents`` and call ``_deepagents.dispatch_prompt``, so patching the
-origin above DOES reach them now. The one remaining caller that still binds
-``prompt`` at module load time — OUT OF SCOPE, unreachable by the patch
-above — is:
-
-    vvaharness.rules.generic_pack                      (`:40`)
-
-Also out of scope: the callers that never call ``prompt()`` at all —
-``s1_preprocess`` and ``s6_verify`` route through
-``_deepagents.dispatch_agentic`` (imports at `s1_preprocess.py:39` /
-`s6_verify.py:36`), reached by patching
-``vvaharness.backends.llm.registry.agentic`` (call-time resolution on the
-legacy branch, same as ``prompt`` above). The one caller that still binds
-``agentic`` at module load time — needing its own patch of that module's
-bound name — is the remediation plugin runner
-(`plugin_runner/__init__.py:38`). The autouse network kill in
-``conftest.py`` is the only thing standing between an unpatched caller and a
-real backend, and it does not cover the one backend that shells out to a
-subprocess.
-
-Callers that import ``prompt`` INSIDE a function body (``probe_backends``,
-`~preflight.py:579`; ``_call_and_diff``, `~preflight.py:1043`) resolve the
-name from ``registry`` at call time, so patching the origin above does
-cover them (the in-function ``agentic`` import in ``_probe_agentic_roles``,
-`~preflight.py:423`, is call-time-resolved the same way).
+Callers that import ``prompt``/``agentic`` INSIDE a function body
+(``probe_backends``, `~preflight.py:579`; ``_call_and_diff``,
+`~preflight.py:1043`; the in-function ``agentic`` import in
+``_probe_agentic_roles``, `~preflight.py:423`) resolve the name from
+``registry`` at call time, so patching the origin above does cover them too.
 """
 from __future__ import annotations
 
@@ -87,6 +79,7 @@ def _default_s2_response() -> str:
             "threat": "Stub threat for offline tests",
             "actor": "remote_unauth",
             "surface": "stub_entry",
+            "surface_files": [],
             "asset": "primary-asset",
             "impact": "high",
             "likelihood": "possible",
@@ -135,10 +128,10 @@ class PromptStub:
         """Stages are inferred from the ``tag`` kwarg every real call site
         passes (``_threatmodel_call``, `~s2_threatmodel.py:1321`/`:1331`,
         tag="s2 threatmodel"; s3 ``run``, `~s3_decompose.py:229`,
-        tag="s3 decompose"; ``_single_run``, `~s4_deepdive.py:745`,
-        tag=f"s4 {chunk.id}", and its JSON-repair retry at `~:770`,
-        tag=f"s4 {chunk.id} json-repair", which maps to the same "s4"
-        stage). Falls back to "default" for any call with no tag."""
+        tag="s3 decompose"; s4's json-repair retry, `~s4/session.py`,
+        tag=f"s4 {unit.id} json-repair", which maps to the same "s4"
+        stage as any other s4-tagged call on this same stub instance). Falls
+        back to "default" for any call with no tag."""
         tag = str(kw.get("tag") or "")
         # `split()[0]` would raise on a whitespace-only tag.
         return next(iter(tag.split()), "default")

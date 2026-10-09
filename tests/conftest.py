@@ -56,7 +56,33 @@ from pathlib import Path
 import ipaddress
 import os
 
+# Must precede every vvaharness import: the cli backend resolves its binary once, at import.
+os.environ["VVAHARNESS_CLAUDE_BINARY"] = "/usr/bin/false"
+
 import pytest
+
+
+@pytest.fixture(autouse=True)
+def _deterministic_console_colour(monkeypatch):
+    """Pin colour off for every test: a dev shell exporting FORCE_COLOR makes rich paint a non-tty."""
+    for var in ("FORCE_COLOR", "CLICOLOR_FORCE", "COLORTERM"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("NO_COLOR", "1")
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _product_logging_for_tests():
+    """`import vvaharness` no longer configures logging; configure it once for the whole
+    suite, so every test keeps the product renderer the import-time call used to give it.
+
+    A developer's own ``VVAHARNESS_LOG_LEVEL``/``VVAHARNESS_LOG_FILE`` must not reach this
+    call: ``configure()`` reads both from the environment when no explicit value is given,
+    so an exported value would silently change the suite's floor or divert it to a file."""
+    os.environ.pop("VVAHARNESS_LOG_LEVEL", None)
+    os.environ.pop("VVAHARNESS_LOG_FILE", None)
+    from vvaharness.util import logs
+    logs.configure()
+
 
 from fixtures import ctx_builders, repo_builders
 from fixtures.prompt_stub import PromptStub
@@ -100,6 +126,26 @@ def _isolate_errlog_path(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_state_store(tmp_path, monkeypatch):
+    """Point the SQLite state store at a per-test tmp dir.
+
+    Sits here beside the errlog redirect for exactly the same reason: it is a
+    process-external destination that outlives the test. ``store`` resolves its
+    root from ``VVAHARNESS_STATE_DIR`` and otherwise falls back to
+    ``~/.vvaharness/state``, so every test that reached a checkpointing code path
+    without setting the variable itself was writing rows into the developer's (or
+    CI user's) REAL, long-lived database — thousands accumulated there, and a test
+    asserting on row counts would eventually depend on that history rather than on
+    its own fixture. Autouse rather than per-file so a new test cannot reintroduce
+    the leak by omission.
+
+    A test that wants the DEFAULT root (there are a few, covering the fallback and
+    its mode repair) still `monkeypatch.delenv`s this and patches ``Path.home``,
+    which is what keeps them off the real home too."""
+    monkeypatch.setenv("VVAHARNESS_STATE_DIR", str(tmp_path / "vvah-state"))
+
+
+@pytest.fixture(autouse=True)
 def _no_ambient_ev_config(monkeypatch):
     """Hide every ``EV_*`` variable from the test process.
 
@@ -130,6 +176,20 @@ def _reset_token_counter():
     yield
     TOKENS.reset()
     TOKENS._phase = DEFAULT_PHASE
+
+
+@pytest.fixture(autouse=True)
+def _stub_static_seed(monkeypatch):
+    """Stub S0's AST walk, which became unconditional when step0.enabled was removed.
+
+    Until that removal the registered default was ``enabled: False``, so every test that ran the
+    orchestrator got an empty SeedPackage for free. Returning one here reproduces exactly that
+    behaviour, so no test's expectations change -- it only stops a real multi-second repo walk
+    from running thousands of times. A test that wants the real seed re-patches it back.
+    """
+    from vvaharness.pipeline.stages import s0_seed
+
+    monkeypatch.setattr(s0_seed, "run", lambda *a, **k: s0_seed.SeedPackage())
 
 
 @pytest.fixture(autouse=True)
@@ -184,6 +244,26 @@ def _reset_ev_known_secrets():
 
 
 @pytest.fixture(autouse=True)
+def _reset_redact_known_values():
+    """Clear the report redactor's value-carry registry around every test.
+
+    Same class of process-global as ``safety._KNOWN_SECRETS`` above:
+    ``report.redact`` remembers every literal it has masked once (so a value
+    restated later with no keyword/shape anchor is still caught), and that set
+    outlives the test that filled it.
+    Without a reset, a test elsewhere in the suite that masks e.g.
+    ``"password: correcthorsebattery1"`` would leave ``correcthorsebattery1``
+    registered, and a LATER, unrelated test asserting that same literal
+    ships in the clear would be masked into a mismatch — passing alone and
+    failing after its neighbour.
+    """
+    from vvaharness.report import redact
+    redact.reset_known_values()
+    yield
+    redact.reset_known_values()
+
+
+@pytest.fixture(autouse=True)
 def _reset_ev_host_resolution_cache():
     """Clear the localhost-only check's resolution cache around every test.
 
@@ -223,10 +303,12 @@ def _reset_response_quality_counters():
 
 @pytest.fixture(autouse=True)
 def _reset_stage_recorder():
-    from vvaharness.util.stage_telemetry import STAGES
+    from vvaharness.util.stage_telemetry import CACHED_PROVENANCE, STAGES
     STAGES.reset()
+    CACHED_PROVENANCE.reset()  # E4: same per-test isolation as STAGES
     yield
     STAGES.reset()
+    CACHED_PROVENANCE.reset()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -294,19 +376,11 @@ def _deny_network(monkeypatch):
                         guard(socket.getaddrinfo, 0, "host", _is_local))
     monkeypatch.setattr(socket, "create_connection",
                         guard(socket.create_connection, 0, "address", _local_dest))
-    # KNOWN, DELIBERATE GAP — a child process is not covered by any of the
-    # above, because these patches apply to this interpreter only. One backend
-    # drives the `claude` binary as a subprocess, so a test that reaches it on a
-    # machine where that binary is installed can make real, billable calls with
-    # every guard here still green.
-    #
-    # It is left uncovered on purpose. Blocking `subprocess` wholesale breaks the
-    # many tests that legitimately shell out to `git`, and blocking that
-    # backend's entry points breaks the tests that legitimately exercise it with
-    # a mocked subprocess. Both were tried; each cost more than the risk it
-    # removed. The real control is that tests exercising that backend mock it —
-    # which is a review question, not something an autouse fixture can enforce
-    # without breaking the tests doing it correctly.
+    # These patches do not reach a child process. The `claude` subprocess
+    # backend is instead pointed at a fail-fast binary at the top of this file;
+    # blocking `subprocess` would break the many tests that shell out to `git`.
+    # Without `/usr/bin/false` (Windows) the backend falls back to PATH, and
+    # test_conftest_points_the_cli_backend_at_a_fail_fast_binary fails there.
 
 
 @pytest.fixture
@@ -327,6 +401,26 @@ def stub_prompt(monkeypatch):
     from vvaharness.backends.llm import registry as llm
 
     monkeypatch.setattr(llm, "prompt", stub, raising=True)
+    return stub
+
+
+@pytest.fixture
+def stub_agentic(monkeypatch):
+    """Opt-in, offline, deterministic `dispatch_agentic()` for stages that
+    are agentic unconditionally (s2, s4).
+
+    `PromptStub` is call-shape-generic (`(user_prompt, *, model=None, **kw)`,
+    stage inferred from the `tag` kwarg every call site passes), so the same
+    class serves as the stub here — this fixture just points a FRESH instance
+    at a different origin: `vvaharness.backends.llm.deepagents.dispatch_agentic`,
+    resolved at call time by every stage's `from ... import deepagents as
+    _deepagents; _deepagents.dispatch_agentic(...)`. Independent of
+    `stub_prompt`'s instance/patch, so a test can use either, both, or neither.
+    """
+    stub = PromptStub()
+    from vvaharness.backends.llm import deepagents as _deepagents
+
+    monkeypatch.setattr(_deepagents, "dispatch_agentic", stub, raising=True)
     return stub
 
 
@@ -371,3 +465,29 @@ def ctx_taint_multi():
 @pytest.fixture
 def ctx_frontier_ne_full():
     return ctx_builders.make_frontier_ne_full_ctx()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Shared SARIF shapes.
+# ─────────────────────────────────────────────────────────────────────────────
+
+@pytest.fixture
+def aliased_sarif():
+    """Factory for the shape the S9 duplicate-emit guard leaves for
+    byte-identical twins: ONE result whose own fingerprint is *survivor*,
+    with *twin* riding in ``properties.aliasFindingIds`` — two distinct
+    cases, one row a reader sees. Shared by the s10/s11 augmenter tests."""
+    def _make(survivor: str, twin: str) -> dict:
+        return {"version": "2.1.0", "runs": [{
+            "tool": {"driver": {"name": "Agentic SAST"}},
+            "results": [{
+                "ruleId": "CWE-862", "level": "error",
+                "message": {"text": "Missing authz  [CVSS 9.8]"},
+                "locations": [{"physicalLocation": {
+                    "artifactLocation": {"uri": "app/svc.py"},
+                    "region": {"startLine": 134}}}],
+                "partialFingerprints": {"vvaFindingId/v1": survivor},
+                "properties": {"severity": "high",
+                               "aliasFindingIds": [twin]},
+            }]}]}
+    return _make

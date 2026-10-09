@@ -12,19 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""What a harness backend does differently, for hosts that must shape input before running it.
+"""What a harness backend does differently, for hosts that must shape input before running it."""
 
-Keyed by ``via`` rather than declared on :class:`Harness` because callers ask while building a
-prompt, before any harness exists -- and instantiating one would import an optional dependency.
-
-**Scope: the harness agent-graph route (S10 remediate / S11 validate) ONLY.** A ``via`` value
-is no longer enough to identify a transport: ``via: deepagents`` on a detection role (S0-S9)
-selects the detection seam (``backends.llm.deepagents`` — its ``dispatch_prompt`` /
-``dispatch_agentic`` wrappers), which returns raw text -- NOT the harness graph whose native
-subagents carry an output schema. This table answers "what does the harness built by
-``get_harness(via)`` do"; it must never be consulted about a detection-path ``prompt()``
-call, where e.g. ``returns_schema_validated_reports=True`` would be false.
-"""
+# S10/S11 only: never consult for a detection prompt(); keyed by via, not Harness, to dodge imports
 
 from __future__ import annotations
 
@@ -35,10 +25,7 @@ __all__ = ["HarnessCapabilities", "capabilities_for"]
 
 
 class HarnessCapabilities(NamedTuple):
-    """Backend traits a host must know before it can build the right prompt.
-
-    Harness agent-graph route only — see the module docstring.
-    """
+    """Backend traits a host must know before it can build the right prompt."""
 
     reads_injected_claude_config: bool
     returns_schema_validated_reports: bool
@@ -51,17 +38,16 @@ _NONE: Final = HarnessCapabilities(
 )
 
 _BY_VIA: Final[Mapping[str, HarnessCapabilities]] = {
-    # Claude Agent SDK convention: the session auto-loads `.claude/`, so rules need no inlining.
+    # "cli"/"sdk" are one harness (ClaudeHarness): traits MUST stay identical; auto-loads .claude/
     "cli": HarnessCapabilities(
         reads_injected_claude_config=True,
-        returns_schema_validated_reports=False,
+        returns_schema_validated_reports=True,
     ),
     "sdk": HarnessCapabilities(
         reads_injected_claude_config=True,
-        returns_schema_validated_reports=False,
+        returns_schema_validated_reports=True,
     ),
-    # Native subagents carry an output schema, so the host can synthesize gates
-    # deterministically — on the harness graph only (module docstring).
+    # Native subagents carry an output schema, so the host synthesizes gates deterministically
     "deepagents": HarnessCapabilities(
         reads_injected_claude_config=False,
         returns_schema_validated_reports=True,

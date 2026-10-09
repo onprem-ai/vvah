@@ -12,20 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""remediation_agent.policy_gate.matching — glob matching helpers.
-
-The deterministic path-glob primitives the gate and diff inspection share:
-:func:`_glob_match` (fnmatch with a ``**/`` zero-dir fallback) and
-:func:`_first_match` (first changed file hitting any pattern)."""
+"""The deterministic path-glob primitives the gate and diff inspection share."""
 from __future__ import annotations
 
 import fnmatch
 
 
 def _glob_match(path: str, pat: str) -> bool:
-    """fnmatch with a ``**/`` suffix fallback so a bare root-level file (e.g.
-    ``setup.py``) still matches a ``**/setup.py`` glob (fnmatch's ``*`` does not
-    cross ``/``, and ``**/`` does not match zero leading dirs)."""
+    """fnmatch, plus a ``**/`` prefix fallback so a bare root-level file still matches ``**/x``."""
     if fnmatch.fnmatch(path, pat):
         return True
     if pat.startswith("**/") and fnmatch.fnmatch(path, pat[3:]):

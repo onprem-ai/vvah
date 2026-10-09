@@ -35,7 +35,12 @@ from vvaharness.backends.harness import (
 from vvaharness.backends.harness.deepagents.limits import RECURSION_HEADROOM
 from vvaharness.backends.harness.provider_routing import credential_env_overrides
 from vvaharness.backends.llm.cli import stream_trace
-from vvaharness.backends.llm.deepagents import markers_on
+from vvaharness.backends.llm.deepagents import markers_on, raise_if_refused
+from vvaharness.backends.llm.models import (
+    ModelRefusal,
+    call_timeout_error,
+    model_refusal_from,
+)
 from vvaharness.backends.llm.registry import agentic, use_responses_api_of
 from vvaharness.backends.llm.registry import resolve as resolve_model
 from vvaharness.remediation_agent.models import FixerResult, RemediationVerdict
@@ -45,7 +50,7 @@ from vvaharness.remediation_agent.plugin_runner.helpers import (  # noqa: F401
     _coerce_verdict,
     _tools,
 )
-from vvaharness.remediation_agent.plugin_runner.run import (  # noqa: F401
+from vvaharness.remediation_agent.plugin_runner.run import (
     ENGINE_ID,
     Amended,
     EngineRequest,
@@ -56,7 +61,7 @@ from vvaharness.remediation_agent.plugin_runner.run import (  # noqa: F401
     engine_model,
     harness_amend,
 )
-from vvaharness.remediation_agent.plugin_runner.trace import dump as _dump  # noqa: F401
+from vvaharness.remediation_agent.plugin_runner.trace import dump as _dump
 from vvaharness.remediation_agent.plugin_runner.trace import dump_policy as _dump_policy
 from vvaharness.remediation_agent.prompts import (
     FIXER_SYSTEM,
@@ -64,8 +69,10 @@ from vvaharness.remediation_agent.prompts import (
     SYSTEM,
 )
 from vvaharness.remediation_agent.target import RemediationTarget
+from vvaharness.util import console
 from vvaharness.util.json_extract import extract_json
 from vvaharness.util.tokens import TOKENS
+from vvaharness.util.warn_once import warn_once
 
 __all__ = [
     "ENGINE_ID", "Amended", "EngineRequest", "GuardedCall",
@@ -97,6 +104,11 @@ def _run_sync(awaitable: Coroutine[Any, Any, _T]) -> _T:
     if error:
         raise error[0]
     return result[0]
+
+
+def _timeout_of(sr: Any) -> int:
+    """`step_remediate.timeout`, defaulting to one hour when unset or falsy."""
+    return int(getattr(sr, "timeout", 3600) or 3600)
 
 
 def _debug_log(event: str, detail: str = "") -> None:
@@ -138,7 +150,6 @@ def _debug_terminal(terminal: HarnessResult) -> None:
 
 def _report_recursion_limit(terminal: HarnessResult, options: StreamingOptions) -> None:
     """Surface a swallowed recursion-limit truncation with actionable advice."""
-    import sys
     n_msgs, n_calls, shape = _terminal_stats(terminal)
     limit = (options.max_turns or 50) + RECURSION_HEADROOM
     msg = (
@@ -149,7 +160,7 @@ def _report_recursion_limit(terminal: HarnessResult, options: StreamingOptions) 
         f"and produced NO structured verdict. ACTION: raise step_remediate.max_turns in the "
         f"profile (e.g. 40 -> 100)."
     )
-    print(msg, file=sys.stderr)
+    console.write(msg)
     _debug_log("RECURSION_LIMIT_HIT", f"limit={limit} tool_calls={n_calls} messages={n_msgs} last={shape}")
 
 
@@ -197,20 +208,17 @@ def _attempt_extraction(terminal: HarnessResult, options: StreamingOptions) -> A
         len(getattr(m, "tool_calls", None) or [])
         for m in (getattr(terminal, "state", None) or {}).get("messages", [])
     )
-    import sys
-    print(
+    console.write(
         f"  [deepagents] {options.model} made {n_tool_calls} tool call(s) but did not "
-        f"emit a structured verdict — attempting post-hoc extraction from message history",
-        file=sys.stderr,
+        f"emit a structured verdict — attempting post-hoc extraction from message history"
     )
     extracted = _extract_verdict_from_history(terminal, options)
     if extracted is not None:
         _debug_log("EXTRACTION_RESULT", repr(extracted)[:400])
         return extracted
-    print(
+    console.write(
         f"  [deepagents] post-hoc extraction failed for {options.model} — "
-        f"recording as Needs Review. Check endpoint tool-call-parser config.",
-        file=sys.stderr,
+        f"recording as Needs Review. Check endpoint tool-call-parser config."
     )
     return terminal.result_text or ""
 
@@ -221,6 +229,7 @@ async def _consume_deepagents(prompt: str, options: StreamingOptions,
     from vvaharness.backends.harness import HarnessProcessError
     terminal: HarnessResult | None = None
     recursion_error: BaseException | None = None
+    refusal: ModelRefusal | None = None
     try:
         async for message in get_harness("deepagents").run_streaming(prompt, options):
             if isinstance(message, HarnessResult):
@@ -235,13 +244,23 @@ async def _consume_deepagents(prompt: str, options: StreamingOptions,
                     _dump(f"TOOL → {message.name}", str(message.input))
             elif verbose and isinstance(message, HarnessToolResult):
                 _dump("TOOL RESULT", str(message.content))
-    except HarnessProcessError as exc:
-        if "GraphRecursionError" not in str(exc) and terminal is None:
+    except Exception as exc:
+        # A mid-stream provider block is never salvaged into extraction. Recursion: typed flag
+        # primary, string match a belt; `terminal is None` on purpose so it propagates.
+        refusal = model_refusal_from(exc, route="deepagents", stage="s10")
+        recursion = isinstance(exc, HarnessProcessError) and (
+            getattr(exc, "recursion_limited", False) or "GraphRecursionError" in str(exc))
+        if refusal is None and not (recursion and terminal is not None):
             raise
         recursion_error = exc
+    if refusal is not None:
+        # Outside the except, unchained, as deepagents._call_classified does
+        raise refusal
     if terminal is None:
         raise RuntimeError("DeepAgents remediation ended without a terminal result")
     _debug_terminal(terminal)
+    # Before extraction, which would re-send the refused conversation to the same model
+    raise_if_refused(terminal, tag="s10")
     if terminal.is_error and recursion_error is None:
         raise RuntimeError(
             f"DeepAgents remediation failed: {terminal.subtype or 'unknown error'}")
@@ -253,6 +272,24 @@ async def _consume_deepagents(prompt: str, options: StreamingOptions,
     if result is not None or recursion_error is None:
         return result
     raise recursion_error  # extraction failed and it was a recursion crash
+
+
+async def _consume_deepagents_bounded(prompt: str, options: StreamingOptions,
+                                      *, verbose: bool, timeout: int) -> Any:
+    """Bound one DeepAgents remediation session by a wall clock; raises VVAH-E008 on expiry."""
+    # This coroutine runs inside _run_sync's own fresh asyncio.run() loop, so the cancellation
+    # asyncio.timeout delivers on expiry reaches the in-flight LangGraph stream directly.
+    deadline = asyncio.timeout(timeout)
+    try:
+        async with deadline:
+            return await _consume_deepagents(prompt, options, verbose=verbose)
+    except TimeoutError as exc:
+        # .expired() tells OUR deadline apart from a TimeoutError raised inside the session
+        if not deadline.expired():
+            raise
+        raise call_timeout_error(
+            stage="s10", route="deepagents", budget_s=timeout, effort=None,
+            cause_text=f"deepagents remediation session exceeded {timeout:g}s") from exc
 
 
 def _virtualize_deepagents_prompt(user: str) -> str:
@@ -278,10 +315,7 @@ def _invoke_deepagents(user: str, *, model_id: str, repo: Path, mode: str,
             openai_cfg=getattr(cfg, "openai", None),
         ),
     }
-    # In fix mode, split into orchestrator (reads redacted context, plans the fix)
-    # and a fixer subagent (reads unredacted, applies the minimal edit). "Edit" in
-    # the fixer's tool list signals get_subagent_specs to skip RedactToolResults on
-    # it, while the orchestrator parent gets middleware via bool(subagent_specs).
+    # Orchestrator reads redacted, fixer unredacted: "Edit" makes get_subagent_specs skip redaction
     agents: dict[str, SubagentDefinition] = {}
     if fix_mode:
         fixer_tools = tuple(dict.fromkeys((*tools, "Edit")))
@@ -316,7 +350,50 @@ def _invoke_deepagents(user: str, *, model_id: str, repo: Path, mode: str,
             finding_context=user, primary_file=primary_file),) if fix_mode else (),
         cache_markers=markers_on(getattr(cfg, "sdk", None)),
     )
-    return _run_sync(_consume_deepagents(user, options, verbose=verbose))
+    return _run_sync(_consume_deepagents_bounded(
+        user, options, verbose=verbose, timeout=_timeout_of(sr)))
+
+
+#: One-time notice per process for the degradation via:cli cannot close (see below).
+_WARNED_CLI_REDACTION: set[str] = set()
+
+
+def _invoke_cli(user: str, *, cfg, repo: Path, mode: str, sr: Any,
+                verbose: bool, tag: str) -> Any:
+    """S10 on `via: cli`, with the confinement the deepagents branch gets natively."""
+    # Permission-engine scoping, NOT a path jail: symlinks escape, keep run.py's git-status proof
+    fix_mode = mode == "fix"
+    tools = [t for t in _tools(cfg) if t != "Bash"]
+    if fix_mode:
+        # Same two writers the deepagents fixer gets, and only in fix mode.
+        tools = list(dict.fromkeys([*tools, "Edit", "Write"]))
+        warn_once(
+            _WARNED_CLI_REDACTION, "cli-fix-redaction",
+            "  [remediate] NOTE: via:cli runs the fix in ONE context that reads "
+            "unredacted source. The orchestrator-reads-redacted / fixer-edits-"
+            "unredacted split (and its dispatch guard) is via:deepagents-only — the "
+            "CLI exposes no seam to rewrite a tool result the model already has. "
+            "Route models.remediate via: deepagents where that separation is "
+            "required; everything leaving this machine is still redacted.")
+    return agentic(
+        user,
+        model=cfg.models.remediate,
+        system_prompt=SYSTEM,
+        allowed_tools=tools,
+        cwd=str(repo),
+        max_budget_usd=getattr(sr, "max_budget_usd", 10.0),
+        max_turns=getattr(sr, "max_turns", 40),
+        # --max-turns is never forwarded: max_turns is the backend's turn watchdog, this timeout
+        # the outer bound
+        timeout=_timeout_of(sr),
+        tag=tag,
+        stream_cb=(stream_trace if verbose else None),
+        json_schema=RemediationVerdict.model_json_schema(),
+        disallowed_tools=["Bash"],
+        # acceptEdits only where edits are wanted; report mode ships no writer at all.
+        permission_mode="acceptEdits" if fix_mode else "default",
+        permission_prompts="none",
+    )
 
 
 def _invoke(target: RemediationTarget, cfg, repo: Path, mode: str,
@@ -337,15 +414,25 @@ def _invoke(target: RemediationTarget, cfg, repo: Path, mode: str,
                 sr=sr, cfg=cfg, verbose=verbose, provider=provider,
                 use_responses_api=use_responses_api_of(cfg.models.remediate),
                 primary_file=target.file)
+        elif via == "cli":
+            raw = _invoke_cli(
+                user, cfg=cfg, repo=repo, mode=mode, sr=sr, verbose=verbose,
+                tag=f"Remediation Agent remediate #{target.index}")
         else:
+            # sdk/openai has no permission_mode fallback: the tools list is the only gate.
+            fix_mode = mode == "fix"
+            tools = [t for t in _tools(cfg) if t not in ("Edit", "Write")]
+            if fix_mode:
+                tools = list(dict.fromkeys([*tools, "Edit", "Write"]))
             raw = agentic(
                 user,
                 model=cfg.models.remediate,
                 system_prompt=SYSTEM,
-                allowed_tools=_tools(cfg),
+                allowed_tools=tools,
                 cwd=str(repo),
                 max_budget_usd=getattr(sr, "max_budget_usd", 10.0),
                 max_turns=getattr(sr, "max_turns", 40),
+                timeout=_timeout_of(sr),
                 tag=f"Remediation Agent remediate #{target.index}",
                 stream_cb=(stream_trace if verbose else None),
             )

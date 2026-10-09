@@ -415,6 +415,121 @@ def test_persisted_verdict_rejects_no_diff_despite_prior_worktree_changes(
     assert triage["policy_pre_reason"] == "allow_list"
 
 
+def test_apply_plugin_reverts_in_flight_edit_on_engine_timeout(tmp_path, monkeypatch):
+    """A timeout (or any engine exception) mid-session must not: (1) propagate out of
+    apply_plugin and abort the whole batch, (2) leave a half-applied edit on disk with
+    no trace, or (3) skip writing a case file. Reproduces exactly: before this fix,
+    apply_plugin had no try/except around the engine call at all, so a raise there
+    skipped harness_amend/write_case entirely and the in-flight edit from the
+    interrupted session was never reverted."""
+    from vvaharness import config as config_mod
+    from vvaharness.orchestrator import _default_config
+    from vvaharness.remediation_agent import plugin_runner
+
+    repo = tmp_path / "repo"
+    (repo / "app").mkdir(parents=True)
+    path = repo / "app" / "db.py"
+    original = "sql = f'... {x}'\n"
+    path.write_text(original, encoding="utf-8")
+    _git_init(repo)
+
+    def _crashing_invoke(*a, **k):
+        # Simulate a session that got partway through an edit before the timeout fired.
+        path.write_text("sql = 'PARTIALLY-WRITTEN", encoding="utf-8")
+        raise TimeoutError("session exceeded wall clock")
+
+    monkeypatch.setattr(plugin_runner, "_invoke", _crashing_invoke)
+    cfg = config_mod.load(str(_default_config()))
+    cfg._data["models"]["remediate"]["via"] = "cli"
+
+    out = tmp_path / "out"
+    remediation = plugin_runner.apply_plugin(
+        parse_findings(_REPORT)[0], out, cfg=cfg, repo=repo, mode="fix")
+
+    assert path.read_text() == original, "the in-flight edit must be reverted"
+    assert remediation.kind is RemediationKind.NO_ACTION
+    assert "session failed" in remediation.summary
+    case = json.loads((out / "finding_case.json").read_text())
+    assert case["state"] == "declined"
+
+
+def test_apply_plugin_timeout_revert_spares_pre_existing_dirty_files(tmp_path, monkeypatch):
+    """The revert-on-failure baseline is taken PER ATTEMPT, so a file the user already
+    had modified/untracked before this attempt started is never touched — only paths
+    that changed DURING this specific (failed) engine call are rolled back."""
+    from vvaharness import config as config_mod
+    from vvaharness.orchestrator import _default_config
+    from vvaharness.remediation_agent import plugin_runner
+
+    repo = tmp_path / "repo"
+    (repo / "app").mkdir(parents=True)
+    (repo / "app" / "db.py").write_text("sql = f'... {x}'\n", encoding="utf-8")
+    _git_init(repo)
+    # The user's own untracked WIP file, already dirty BEFORE this attempt starts.
+    users_file = repo / "NOTES.txt"
+    users_file.write_text("my own notes\n", encoding="utf-8")
+
+    def _crashing_invoke(*a, **k):
+        (repo / "app" / "db.py").write_text("sql = 'PARTIAL", encoding="utf-8")
+        raise TimeoutError("session exceeded wall clock")
+
+    monkeypatch.setattr(plugin_runner, "_invoke", _crashing_invoke)
+    cfg = config_mod.load(str(_default_config()))
+    cfg._data["models"]["remediate"]["via"] = "cli"
+
+    plugin_runner.apply_plugin(
+        parse_findings(_REPORT)[0], tmp_path / "out", cfg=cfg, repo=repo, mode="fix")
+
+    assert (repo / "app" / "db.py").read_text() == "sql = f'... {x}'\n"
+    assert users_file.read_text() == "my own notes\n"
+
+
+def test_apply_plugin_timeout_revert_preserves_earlier_cases_own_edit(
+        tmp_path, monkeypatch):
+    """Nothing is committed between S10 cases in one run, so a file an EARLIER case
+    already fixed (still uncommitted) is dirty before a LATER, failing case's call even
+    starts. If that later case's crash further modifies the SAME file, reverting it must
+    restore the earlier case's accepted content -- never HEAD, which would destroy that
+    earlier, legitimate fix, not just this failing attempt's own in-flight edit."""
+    from vvaharness import config as config_mod
+    from vvaharness.orchestrator import _default_config
+    from vvaharness.remediation_agent import plugin_runner
+
+    repo = tmp_path / "repo"
+    (repo / "app").mkdir(parents=True)
+    path = repo / "app" / "db.py"
+    path.write_text("sql = f'... {x}'\n", encoding="utf-8")
+    _git_init(repo)
+    cfg = config_mod.load(str(_default_config()))
+    cfg._data["models"]["remediate"]["via"] = "cli"
+
+    # Case A (an earlier finding, same file): a real fix, left UNCOMMITTED on purpose --
+    # nothing is committed between cases in one S10 run.
+    earlier_fix = "sql = '...'  # fixed by an earlier case\n"
+    monkeypatch.setattr(plugin_runner, "_invoke", lambda *a, **k: (
+        path.write_text(earlier_fix, encoding="utf-8"),
+        RemediationVerdict(
+            finding_index=1, verdict="Fixed",
+            gates=Gates(source="pass", sink="pass", missing_control="pass"),
+            changes=[{"file": "app/db.py", "summary": "x"}], summary="ok"))[1])
+    plugin_runner.apply_plugin(
+        parse_findings(_REPORT)[0], tmp_path / "out_a", cfg=cfg, repo=repo, mode="fix")
+    assert path.read_text() == earlier_fix
+
+    # Case B (a different finding, SAME file): crashes after modifying db.py further.
+    def _crashing_invoke(*a, **k):
+        path.write_text("sql = 'CASE-B-PARTIAL-GARBAGE", encoding="utf-8")
+        raise TimeoutError("session exceeded wall clock")
+
+    monkeypatch.setattr(plugin_runner, "_invoke", _crashing_invoke)
+    plugin_runner.apply_plugin(
+        parse_findings(_REPORT)[0], tmp_path / "out_b", cfg=cfg, repo=repo, mode="fix")
+
+    # Case A's fix survives; case B's in-flight garbage is gone. Reverting to HEAD here
+    # (the pre-fix content) would be the bug this test guards against.
+    assert path.read_text() == earlier_fix
+
+
 def test_post_gate_reverts_forbidden_file_omitted_from_changes(tmp_path):
     """A forbidden edit the agent made but OMITTED from verdict.changes
     must still be discovered (via the whole-tree git observation) and reverted.
@@ -453,6 +568,49 @@ def test_post_gate_reverts_forbidden_file_omitted_from_changes(tmp_path):
     assert post.matched_globs
 
 
+def test_post_gate_does_not_revert_preexisting_untracked_forbidden_file(tmp_path):
+    """A forbidden-path file that was ALREADY untracked before remediation started
+    (e.g. the user's own WIP CI change) must not be mistaken for an agent edit.
+
+    The real runner snapshots any pre-existing forbidden-glob match up front
+    (``_snapshot_targets`` -> ``worktree_forbidden_matches``), so ``before_snapshot``
+    carries its original content. The agent here edits only app/db.py and never
+    touches setup.py — the post-gate must leave setup.py alone and accept the fix."""
+    repo = tmp_path / "repo"
+    (repo / "app").mkdir(parents=True)
+    (repo / "app" / "db.py").write_text("sql = f'... {x}'\n", encoding="utf-8")
+    _git_init(repo)
+
+    # Untracked, pre-existing WIP file matching a forbidden path — added AFTER the
+    # commit, so it's untracked when remediation starts, same as a real WIP CI change.
+    (repo / "setup.py").write_text("VERSION = '1.0'  # user's own untracked WIP\n",
+                                   encoding="utf-8")
+
+    # The runner's up-front snapshot already walks the tree for forbidden-glob
+    # matches, so it captures setup.py's pre-existing content here too.
+    before = {
+        "app/db.py": "sql = f'... {x}'\n",
+        "setup.py": "VERSION = '1.0'  # user's own untracked WIP\n",
+    }
+    # The agent edits ONLY app/db.py; setup.py is left untouched.
+    (repo / "app" / "db.py").write_text("sql = '...'  # fixed\n", encoding="utf-8")
+
+    ctx = _ctx(repo)
+    finding = parse_findings(_REPORT)[0]
+    pre = _policy.pre_decision(ctx, finding)
+    assert pre.allowed
+
+    verdict = _verdict(["app/db.py"])
+    post = _policy.enforce_post(ctx, finding, verdict, pre, repo=repo,
+                                before_snapshot=before)
+
+    assert post.reverted == []
+    assert not post.downgraded
+    assert post.final_verdict == "ACCEPT"
+    assert verdict.verdict == "Fixed"
+    assert (repo / "setup.py").read_text() == "VERSION = '1.0'  # user's own untracked WIP\n"
+
+
 # START GENAI
 def test_whole_tree_lists_untracked_without_polluting_index(tmp_path):
     """changed_files_whole_tree must surface agent-created untracked files
@@ -486,6 +644,85 @@ def test_whole_tree_lists_untracked_without_polluting_index(tmp_path):
     assert "app/new_helper.py" not in tracked, "untracked file was intent-added"
     assert "security-scan/report.json" not in tracked, "harness artifact intent-added"
     assert tracked == ["app/db.py"], f"index polluted: {tracked!r}"
+# END GENAI
+
+
+# START GENAI
+def test_whole_tree_scopes_to_repo_when_nested_in_a_larger_git_repo(tmp_path):
+    """A target repo copied in (not cloned) has no .git of its own. `git -C
+    <target> status` then silently discovers the ENCLOSING repo's .git and
+    reports changes across its ENTIRE tree, toplevel-relative — so an
+    unrelated untracked file far outside the target (e.g. this harness's own
+    checkout) was misread as something the remediation agent touched, and
+    the policy post-gate reverted/declined real fixes because of it."""
+    outer = tmp_path / "outer"
+    (outer / "unrelated").mkdir(parents=True)
+    (outer / "unrelated" / "Jenkinsfile").write_text("pipeline {}\n", encoding="utf-8")
+    repo = outer / "repo"
+    (repo / "app").mkdir(parents=True)
+    (repo / "app" / "db.py").write_text("x = 1\n", encoding="utf-8")
+    _git_init(outer)
+
+    # The agent's real edit lands inside repo's own subtree.
+    (repo / "app" / "new_helper.py").write_text("y = 2\n", encoding="utf-8")
+
+    changed = changed_files_whole_tree(repo)
+
+    assert "app/new_helper.py" in changed
+    assert not any("Jenkinsfile" in f or "unrelated" in f for f in changed), (
+        f"leaked a file outside repo's own subtree: {changed!r}")
+# END GENAI
+
+
+# START GENAI
+def test_enforce_post_does_not_leave_intent_to_add_entries(tmp_path):
+    """``enforce_post`` -> ``capture_git_diff`` runs ``git add -N`` on the
+    whole-tree path list (harness output + any pre-existing untracked user
+    file) to make new files show up in the diff, but must never leave those
+    intent-to-add entries behind. An entry left behind is invisible to
+    ``git diff --cached`` yet becomes a real commit on ``git commit -a`` /
+    ``git add -u``. Run two cases back to back (as a multi-finding
+    remediation run would) to confirm the leak doesn't accumulate case over
+    case."""
+    repo = tmp_path / "repo"
+    (repo / "app").mkdir(parents=True)
+    (repo / "app" / "db.py").write_text("sql = f'... {x}'\n", encoding="utf-8")
+    _git_init(repo)
+
+    # Pre-existing untracked user file (e.g. WIP notes), never meant to be committed.
+    (repo / "NOTES.txt").write_text("wip notes\n", encoding="utf-8")
+
+    ctx = _ctx(repo)
+    finding = parse_findings(_REPORT)[0]
+
+    for case in range(2):
+        pre = _policy.pre_decision(ctx, finding)
+        assert pre.allowed
+
+        # Each case also leaves its own harness artefact behind, like
+        # security-remediation/<case>/ in the real runner.
+        case_dir = repo / "security-remediation" / f"{case:02d}_case"
+        case_dir.mkdir(parents=True)
+        (case_dir / "evidence.json").write_text("{}\n", encoding="utf-8")
+
+        verdict = _verdict(["app/db.py"])
+        post = _policy.enforce_post(ctx, finding, verdict, pre, repo=repo)
+        assert post.final_verdict == "ACCEPT"
+
+    tracked = subprocess.run(
+        ["git", "-C", str(repo), "ls-files"],
+        capture_output=True, text=True).stdout.splitlines()
+    status = subprocess.run(
+        ["git", "-C", str(repo), "status", "--porcelain"],
+        capture_output=True, text=True).stdout
+
+    # Core guard: no intent-to-add ("A ") entries for anything the "agent"
+    # never reported as a change. Only app/db.py may show as a real
+    # modification; everything else stays untracked.
+    assert tracked == ["app/db.py"], f"index polluted: {tracked!r}"
+    assert "NOTES.txt" not in tracked
+    assert not any(line.startswith("A ") for line in status.splitlines()), (
+        f"intent-to-add entries leaked into the index:\n{status}")
 # END GENAI
 
 

@@ -12,23 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""remediation_agent.select.pq — the priority-queue "top N by CVSS" selector.
-
-The actual selection: a :mod:`heapq` priority queue keyed by CVSS score (with a
-band→score fallback and a stable original-position tie-breaker), plus the logged
-wrapper both remediation entry points share."""
+"""The "top N by CVSS" selector: a heapq queue with a band fallback and a stable tie-breaker."""
 from __future__ import annotations
 
 import heapq
-import sys
-from typing import Callable, Sequence, TypeVar
+import math
+from collections.abc import Callable, Sequence
+from typing import TypeVar
+
+from vvaharness.util import console
 
 T = TypeVar("T")
 
 
-# Fallback score by qualitative severity band when no numeric CVSS base score
-# is available — the midpoint-ish CVSS 3.1 band anchors, so a band-only
-# CRITICAL still outranks a numeric 7.5 HIGH, etc.
+# CVSS 3.1 band anchors when no numeric score: a band-only CRITICAL outranks a numeric 7.5 HIGH
 _BAND_SCORE: dict[str, float] = {
     "CRITICAL": 9.0,
     "HIGH": 7.0,
@@ -39,8 +36,7 @@ _BAND_SCORE: dict[str, float] = {
 
 
 def band_score(severity: str | None) -> float:
-    """Map a qualitative severity band ("CRITICAL"/"HIGH"/…) to a fallback
-    numeric score; unknown/empty bands score 0.0."""
+    """Fallback numeric score for a qualitative severity band; unknown/empty bands score 0.0."""
     return _BAND_SCORE.get((severity or "").strip().upper(), 0.0)
 
 
@@ -51,30 +47,15 @@ def select_top_by_cvss(
     *,
     severity_of: Callable[[T], str | None] | None = None,
 ) -> list[T]:
-    """Return the *n* highest-CVSS items, ordered highest→lowest.
-
-    Implemented with a priority queue: each item is pushed as
-    ``(-score, original_index)`` so :mod:`heapq` (a min-heap) yields the highest
-    score first; the original index is a stable tie-breaker and keeps heap
-    comparisons total (items themselves are never compared). The queue is
-    popped ``min(n, len(items))`` times to produce the selection.
-
-    ``score_of`` extracts a numeric CVSS base score from an item; when it
-    returns ``None`` the band fallback (via ``severity_of``, defaulting to a
-    ``.severity`` attribute) is used.
-
-    Behaviour is consistent for any positive *n*: the result is always reordered
-    highest→lowest by score, even when *n* covers (or exceeds) every item — so
-    ``--top 3`` of 3 and ``--top 2`` of 3 order their output the same way, with
-    no seam where a larger *n* would silently fall back to report order. When
-    ``n`` is ``None`` (flag absent) or non-positive (a stray ``--top 0`` /
-    negative), the input is returned unchanged — no reorder, nothing dropped."""
+    """Return the *n* highest-CVSS items, ordered highest→lowest."""
+    # (-score, index): min-heap gives highest first, index breaks ties so items are never compared
     if n is None or n <= 0:
         return list(items)
 
     def _score(it: T) -> float:
         s = score_of(it)
-        if s is not None:
+        # NaN is not a score: one NaN key silently derails the whole heap's ordering for --top N
+        if s is not None and not math.isnan(s):
             return float(s)
         sev = (severity_of(it) if severity_of is not None
                else getattr(it, "severity", None))
@@ -93,17 +74,24 @@ def select_top_logged(
     severity_of: Callable[[T], str | None] | None = None,
     log_prefix: str,
 ) -> list[T]:
-    """:func:`select_top_by_cvss` plus the shared "selecting top N of M" log line.
-
-    Both remediation entry points apply the SAME ``--top N`` gate and emit the
-    SAME message (only the bracketed prefix differs), so the gate + message live
-    here once rather than being copy-pasted at each call site. The line is
-    printed to stderr only when a selection actually narrows the set (a positive
-    ``n`` strictly below the total); otherwise the input is returned untouched
-    and nothing is logged."""
+    """:func:`select_top_by_cvss` plus the shared "selecting top N of M" log line."""
+    # Logged only when the selection actually narrows the set (0 < n < total).
     total = len(items)
     selected = select_top_by_cvss(items, n, score_of, severity_of=severity_of)
     if n is not None and 0 < n < total:
-        print(f"  {log_prefix} selecting top {n} of {total} finding(s) "
-              f"by CVSS score", file=sys.stderr)
+        console.write(f"  {log_prefix} selecting top {n} of {total} finding(s) "
+                      f"by CVSS score")
     return selected
+
+
+def drop_non_main_channel(items: Sequence[T], *, log_prefix: str) -> list[T]:
+    """*items* minus every finding the s6 verifier stamped ``channel == "posture"``."""
+    # Fail-safe: ONLY exactly "posture" is dropped; junk and empty channel values are all KEPT
+    kept = [it for it in items
+            if (it.finding.channel or "").strip().casefold() != "posture"]
+    skipped = len(items) - len(kept)
+    if skipped:
+        console.write(f"  {log_prefix} skipping {skipped} posture-stamped finding(s) "
+                      f"(build/deploy/dependency posture, not application code); "
+                      f"every other channel value is kept")
+    return kept

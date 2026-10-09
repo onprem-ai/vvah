@@ -69,8 +69,7 @@ def test_validation_output_schema_unchanged():
 
 #: vvaharness modules the contracts may depend on, each verified to import stdlib only.
 #: vvaharness.report.cwe imports nothing but __future__, and report/__init__.py is empty.
-# vvaharness.lang.hints is stdlib-only (re, pathlib), so it keeps the contracts a leaf.
-_ALLOWED_INTERNAL = ("vvaharness.models", "vvaharness.report.cwe", "vvaharness.lang.hints")
+_ALLOWED_INTERNAL = ("vvaharness.models", "vvaharness.report.cwe")
 
 
 def _imports_run_at_import_time(node):
@@ -79,7 +78,7 @@ def _imports_run_at_import_time(node):
 
     The guarantee this tripwire protects is that ``import vvaharness.models`` pulls in no
     agent stack. A function-local import cannot affect that: it runs only if that function
-    is called, which an embedder reading contracts never does. ``models/_scan.py`` uses one
+    is called, which an embedder reading contracts never does. ``models/scan/`` uses one
     deliberately (and documents it) to render an exploit-verification repro block through
     the renderer that owns it, degrading to no block if the subsystem is absent.
     """
@@ -201,7 +200,7 @@ def _truncating_expr(node: ast.AST) -> str | None:
         return None if _is_redact_call(node.value) else "<sliced>"
     if isinstance(node, ast.Call):
         # whole_or_nothing=True is the repo's explicit NON-truncating mode
-        # (see s2_threatmodel._read_capped: it returns "" instead of a
+        # (see s2._read_capped: it returns "" instead of a
         # truncated prefix, precisely so callers can redact the result).
         for kw in node.keywords:
             if (kw.arg == "whole_or_nothing"
@@ -229,21 +228,43 @@ _REDACT_NAMES = frozenset({"redact", "redact_counts", "redact_tree"})
 #   grep -rln 'redact(\|redact_counts(\|redact_tree(' vvaharness/
 #   grep -rln '_errlog\.log\|errlog\.log' vvaharness/
 # (report/redact.py is the definition site, listed so its internal calls are
-# scanned like any caller's; s5_prefilter calls none of these and is
+# scanned like any caller's; the s5 package calls none of these and is
 # deliberately absent).
 # test_redaction_caller_list_is_complete re-derives that union and fails if
 # any file in the tree starts calling redact*/errlog.log without being listed
 # here, so the list cannot silently drift behind the tree.
 _REDACTION_CALLERS = (
-    "pipeline/stages/callgraph_engine/_annotator.py",
+    "backends/harness/deepagents/options/graph_builder.py",
     "backends/harness/deepagents/redaction.py",
     "backends/llm/agent_sdk.py",
     "backends/llm/cache.py",
-    "backends/llm/cli.py",
+    "backends/llm/cli/discovery.py",
+    "backends/llm/cli/process.py",
+    "backends/llm/cli/retry.py",
+    "backends/llm/cli/session.py",
+    # The via:cli MCP bridge masks on three paths: its own tool results
+    # (repo-derived graph/KB payloads, via the shared _redact_tool_output), the
+    # native tools' results (the same PostToolUse hook agent_sdk installs), and
+    # transport-error text before it reaches stderr.
+    "backends/llm/cli_mcp.py",
     "backends/llm/deepagents.py",
+    # model_refusal() puts redacted provider text in the typed error's message
+    "backends/llm/models.py",
     "backends/llm/sdk.py",
     "backends/llm/openai.py",
+    # The in-process langchain-tool adapter for via:sdk / via:openai masks on two
+    # paths: its own tool results (repo-derived graph/KB payloads, through
+    # report.redact.redact_counts BEFORE the shared size cap, so capping can never
+    # bisect a credential past its pattern) and tool-fault text, which can echo a
+    # value the query read. The NATIVE half of those loops needs no hook here: the
+    # localtools they advertise mask inside `backends/llm/tools.py::execute`, which
+    # is listed below — together that covers every byte those two routes send back.
+    "backends/llm/tool_adapter.py",
     "backends/llm/tools.py",
+    # The S0 count-query except path writes the exception through errlog.
+    "codegraph/build.py",
+    "evidence/configs.py",
+    "evidence/read.py",
     "exploit_verification/safety.py",
     "injectors/cve_feed.py",
     "injectors/design_controls.py",
@@ -255,18 +276,25 @@ _REDACTION_CALLERS = (
     "orchestrator/scan.py",
     "pipeline/stages/s1_autoexclude.py",
     "pipeline/stages/s1_preprocess.py",
-    "pipeline/stages/s2_threatmodel.py",
+    "pipeline/stages/s2/__init__.py",
+    "pipeline/stages/s2/outcomes.py",
     "pipeline/stages/s3_decompose.py",
+    "pipeline/stages/s4/session.py",
     "pipeline/stages/s4_deepdive.py",
+    "pipeline/stages/s6/session.py",
     "pipeline/stages/s6_verify.py",
+    "pipeline/stages/s7/outcomes.py",
+    "pipeline/stages/s7/session.py",
     "pipeline/stages/s7_dedup.py",
     "pipeline/stages/s8_chain.py",
+    "pipeline/stages/s9/typed_sarif.py",
     "remediation_agent/artifacts/writer.py",
     "remediation_agent/interactive/loop.py",
     "remediation_agent/plugin_runner/trace.py",
     "remediation_agent/runner.py",
-    "report/enrich.py",
     "report/redact.py",
+    "scope/walk.py",
+    "util/console.py",
     "util/errlog.py",
     "util/logs.py",
     "util/response_quality.py",
@@ -488,3 +516,60 @@ def test_redact_is_never_handed_pre_truncated_text():
         "redact() must receive the full text and be truncated AFTER, never before:\n  "
         + "\n  ".join(offenders)
     )
+
+
+def test_every_stage_shares_one_response_model_route_set():
+    """S2/S4/S6 must agree on which routes honour a ``response_model``.
+
+    They did not. Each hand-wrote its own set and they drifted: s4 and s6 listed
+    ``{deepagents, sdk, cli}`` while s2 listed only ``{deepagents, sdk}``, so a
+    single scan asked for a schema in S4 and not in S2 on the very same route --
+    and ``openai`` was in none of them, which cost 25 of 27 S4 units on gpt-5.5
+    (unparseable prose) against 0 for the same model on ``via: deepagents``.
+
+    The set now lives once in ``backends.llm.models``. This asserts identity, not
+    equality: a stage that rebuilds an equal literal would pass an ``==`` check
+    and drift again on the next edit.
+    """
+    from vvaharness.backends.llm.models import RESPONSE_MODEL_VIAS
+    from vvaharness.pipeline.stages.s4 import session as s4s
+    from vvaharness.pipeline.stages.s6 import session as s6s
+
+    assert s4s._STRUCTURED_VIAS is RESPONSE_MODEL_VIAS
+    assert s6s._STRUCTURED_VIAS is RESPONSE_MODEL_VIAS
+
+    # s2 reads the shared name inline rather than aliasing it, so assert on the
+    # source that no local set was reintroduced beside it.
+    s2_src = pathlib.Path(
+        "vvaharness/pipeline/stages/s2/session.py").read_text()
+    assert "RESPONSE_MODEL_VIAS" in s2_src
+    assert 'via in {"deepagents", "sdk"}' not in s2_src
+
+    # All four routes carry a schema today; if one ever loses the seam, the note in
+    # models.py must be updated rather than a stage quietly excluding it.
+    assert RESPONSE_MODEL_VIAS == frozenset({"deepagents", "sdk", "openai", "cli"})
+
+
+def test_every_module_binds_the_structlog_logger_not_the_stdlib_one():
+    """One logger factory outside two exempt places, so an ``Event``'s kwargs are always accepted.
+
+    A stdlib ``logging.getLogger`` rejects keyword fields — ``log.warning(Event.X,
+    stage=...)`` raises ``TypeError: Logger._log() got an unexpected keyword
+    argument``. That is a crash, not a formatting nit, and it fires only on the
+    path that logs, so it survives review easily. 59 modules were on the stdlib
+    factory when the catalogue landed.
+
+    ``util/logs.py`` is where the stdlib root logger is deliberately configured,
+    and ``models/`` must stay a stdlib+pydantic leaf (see the import test above),
+    so neither may take the structlog factory.
+    """
+    exempt = {"vvaharness/util/logs.py"}
+    offenders = sorted(
+        str(p) for p in pathlib.Path("vvaharness").rglob("*.py")
+        if "logging.getLogger(" in p.read_text(encoding="utf-8")
+        and str(p) not in exempt
+        and not str(p).startswith("vvaharness/models/")
+    )
+    assert offenders == [], (
+        "bind the logger with vvaharness.util.logs.get_logger(__name__) instead: "
+        + ", ".join(offenders))

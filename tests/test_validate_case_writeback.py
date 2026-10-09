@@ -46,7 +46,7 @@ from fixtures.validation_ws import (
     write_report as _write_report,
 )
 
-_PROV = Provenance(engine="vvaharness.validation", engine_version="1.4.0")
+_PROV = Provenance(engine="vvaharness.validation", engine_version="1.5.0")
 
 
 def _output_finding(**overrides: object) -> dict:

@@ -23,8 +23,11 @@ from __future__ import annotations
 
 import importlib.metadata
 import re
+import subprocess
 import tomllib
 from pathlib import Path
+
+import pytest
 
 from vvaharness.util import environment
 
@@ -50,12 +53,8 @@ def test_no_broad_rules_glob():
 
 
 def test_only_public_corpora_are_packaged():
-    """Only the three public, generated/generic corpora may be packaged."""
-    allowed = {
-        "rules/sources.generated.yaml",
-        "rules/sinks.generated.yaml",
-        "rules/generic.kb.yaml",
-    }
+    """Only the public generic corpus may be packaged."""
+    allowed = {"rules/generic.kb.yaml"}
     packaged_yaml = {e for e in _package_data_rules() if e.endswith((".yaml", ".yml"))}
     extra = packaged_yaml - allowed
     assert not extra, f"Unexpected rule corpora in packaging allowlist: {sorted(extra)}"
@@ -69,6 +68,26 @@ def test_internal_catalogue_not_tracked():
     )
 
 
+def _git(*args: str) -> int:
+    """Exit status of a git command run against the repo root."""
+    return subprocess.run(["git", "-C", str(_REPO_ROOT), *args],
+                          capture_output=True, text=True, check=False).returncode
+
+
+def test_uv_lock_is_not_tracked():
+    """uv.lock pins a resolved local-index URL per package, so `git add -A` must never land it."""
+    if not (_REPO_ROOT / ".git").exists():
+        pytest.skip("not a git checkout")
+    assert _git("ls-files", "--error-unmatch", "uv.lock") != 0, (
+        "uv.lock is tracked again; it pins local package-index URLs that break every "
+        "other clone. Keep it ignored (.gitignore) and delete it from the index."
+    )
+    assert _git("check-ignore", "-q", "uv.lock") == 0, (
+        "uv.lock is no longer covered by .gitignore, so the next `git add -A` after a "
+        "`uv sync` will commit it."
+    )
+
+
 def _dependency(name: str) -> str:
     data = tomllib.loads(_PYPROJECT.read_text(encoding="utf-8"))
     dep = next((d for d in data["project"]["dependencies"]
@@ -77,11 +96,18 @@ def _dependency(name: str) -> str:
     return dep
 
 
-def test_anthropic_pin_still_bars_the_breaking_major(monkeypatch):
-    """Deleting or reshaping the ``anthropic`` ceiling silently reopens the 1.x
-    crash: 1.0 removed ``temperature`` from the Messages methods, so a
-    ``via:sdk`` role configured with one raises ``TypeError`` before any request
-    is sent.
+def test_anthropic_version_check_bars_the_declared_ceiling(monkeypatch):
+    """``anthropic_version_check()`` must bar whatever major the pin's ceiling
+    currently excludes, and allow the floor it declares.
+
+    This used to assert that 1.x specifically was always barred: 1.0 removed
+    ``temperature``/``top_p``/``top_k`` from the Messages methods' typed kwargs,
+    so a ``via:sdk`` role configured with one raised ``TypeError`` before any
+    request was sent. ``backends/llm/sdk.py`` now routes ``temperature`` through
+    ``extra_body`` (the HTTP API still honours it there), which is what let the
+    pin advance past 1.0 safely — so the check's job is to keep enforcing
+    whatever ceiling is CURRENTLY declared, not to assume 1.0 is forever
+    forbidden. Drive it generically off the declaration instead of a literal.
 
     Asserted through ``environment.anthropic_version_check()`` fed the REAL
     declaration from pyproject.toml, not by pattern-matching the string. A
@@ -103,9 +129,12 @@ def test_anthropic_pin_still_bars_the_breaking_major(monkeypatch):
         monkeypatch.setattr(importlib.metadata, "requires", lambda n: [declared])
         return environment.anthropic_version_check()
 
-    blocked = fake("1.2.0")
+    # The ceiling itself is excluded (the range is a half-open `<`, never `<=`).
+    ceiling = re.search(r"<\s*(\d[^,\s]*)", declared)
+    assert ceiling, f"anthropic declaration has no ceiling to check: {declared!r}"
+    blocked = fake(ceiling.group(1))
     assert blocked.status == environment.FAIL and blocked.required, (
-        f"anthropic pin no longer bars the 1.x major: {declared!r} "
+        f"anthropic pin no longer bars its own declared ceiling: {declared!r} "
         f"-> {blocked!r}")
     # Read the floor from the declaration: a literal goes stale on the next bump.
     floor = re.search(r">=\s*(\d[^,\s]*)", declared)

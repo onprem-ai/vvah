@@ -12,11 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Backend registry: maps ``via`` strings to lazy Harness factory callables.
-
-Each factory imports its own SDK inside the function body, so selecting one
-backend never imports another's dependencies.
-"""
+"""Backend registry: maps ``via`` strings to lazy Harness factory callables."""
 
 from __future__ import annotations
 
@@ -61,23 +57,7 @@ _BACKENDS: dict[str, Callable[[], Harness]] = {
 
 
 def get_harness(via: str | None = None) -> Harness:
-    """Return a fresh Harness instance for the given *via* selector.
-
-    Args:
-        via: Backend selector string — one of ``"cli"``, ``"sdk"``, or
-            ``"deepagents"``.  ``None`` (or any falsy value) defaults to the
-            Claude backend (``"sdk"``); ``"cli"`` is an alias for ``"sdk"``
-            (both select the Claude backend). Note: detection-role
-            ``via: deepagents`` dispatches via
-            ``backends.llm.deepagents.dispatch_prompt``/``dispatch_agentic``,
-            not this registry.
-
-    Returns:
-        A concrete ``Harness`` instance for the requested provider.
-
-    Raises:
-        ValueError: If *via* is not a registered backend key.
-    """
+    """Return a fresh Harness instance for the given *via* selector."""
     key = via or "sdk"
     factory = _BACKENDS.get(key)
     if factory is None:

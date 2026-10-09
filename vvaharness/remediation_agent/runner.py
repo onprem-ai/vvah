@@ -14,8 +14,8 @@
 
 """The per-finding processing loop: :func:`process_targets` walks each finding through ``plugin_runner.apply_plugin`` and checkpoints the result."""
 from __future__ import annotations
+from vvaharness.util import logs
 
-import sys
 from collections.abc import MutableMapping
 from enum import Enum
 from pathlib import Path
@@ -39,7 +39,11 @@ from vvaharness.remediation_agent.plugin_runner import (
 )
 from vvaharness.remediation_agent.target import RemediationTarget
 from vvaharness.report.redact import redact
+from vvaharness.util import console
 from vvaharness.util.status import stage
+from vvaharness.util.events import Event
+
+log = logs.get_logger(__name__)
 
 __all__ = ["model_banner", "process_targets", "remediate_one", "step_key_of"]
 
@@ -54,9 +58,7 @@ def _result_for_kind(kind: RemediationKind | str | None, *,
                      diff_captured: bool | None = None) -> _Result:
     """Classify a completed attempt by what the harness proved it did."""
     value = kind.value if isinstance(kind, RemediationKind) else kind
-    # New checkpoints carry finding-scoped diff proof. Preserve legacy resume
-    # behavior when that field is absent, but never call a proven no-diff
-    # attempt fixed.
+    # Absent diff proof keeps legacy resume behaviour, but a PROVEN no-diff attempt is never fixed
     if diff_captured is False:
         return _Result.NOT_FIXED
     return (_Result.FIXED
@@ -113,8 +115,7 @@ def remediate_one(target: RemediationTarget, *, idx: int, total: int, layout: La
             return True
 
     try:
-        # Verbose output must stay plain; otherwise defer to stage()'s TTY gate so
-        # redirected S10 logs never receive spinner frames or cursor escapes.
+        # Verbose stays plain; else stage()'s TTY gate keeps spinners out of redirected S10 logs
         animate = False if opts.verbose else None
         with stage(label, n=idx, total=total, animate=animate) as progress:
             remediation = apply_plugin(target, out_dir, cfg=cfg, repo=repo_path,
@@ -132,8 +133,7 @@ def remediate_one(target: RemediationTarget, *, idx: int, total: int, layout: La
             _results.append(result)
         return True
     except Exception as e:  # noqa: BLE001 — one bad finding shouldn't abort
-        print(f"    WARN: remediation failed for finding {target.index} "
-              f"({redact(str(e))}); continuing.", file=sys.stderr)
+        log.warning(Event.REMEDIATION_FINDING_FAILED, finding=target.index, detail=redact(str(e)))
         if _results is not None:
             _results.append(_Result.FAILED)
         return False
@@ -149,8 +149,8 @@ def process_targets(targets: list[RemediationTarget], *, layout: Layout, cfg,
     # No-op unless step_remediate.enforce_policy is true.
     policy_ctx = _policy.build_context(cfg, repo_path)
     if policy_ctx.enabled:
-        print("  [Remediation Agent] policy gate ENABLED "
-              "(deny-list + playbook + diff post-gate)", file=sys.stderr)
+        console.write("  [Remediation Agent] policy gate ENABLED "
+                      "(deny-list + playbook + diff post-gate)")
     results: list[_Result] = []
     processed_ok = [
         remediate_one(target, idx=i, total=total, layout=layout, cfg=cfg,
@@ -163,19 +163,17 @@ def process_targets(targets: list[RemediationTarget], *, layout: Layout, cfg,
     failed = results.count(_Result.FAILED)
     processed = sum(processed_ok)
     if progress is not None:
-        # ``not_fixed`` is the true outcome count: an infrastructure failure did
-        # not fix the finding either.  Keep the three public fields exhaustive so
-        # log consumers can rely on attempted == fixed + not_fixed.
+        # Failures count as not_fixed: consumers rely on attempted == fixed + not_fixed
         progress.update(
             attempted=total,
             fixed=fixed,
             not_fixed=total - fixed,
         )
     failure_note = f", {failed} failed" if failed else ""
-    marker = "✗" if failed else ("○" if not_fixed else "✓")
-    print(f"\n  {marker} {processed}/{total} findings processed — "
-          f"{fixed}/{total} fixed, {not_fixed} not fixed{failure_note}",
-          file=sys.stderr)
+    outcome = "fail" if failed else ("warn" if not_fixed else "ok")
+    console.mark(outcome, f"{processed}/{total} findings processed — "
+                 f"{fixed}/{total} fixed, {not_fixed} not fixed{failure_note}",
+                 lead="\n")
     # Best-effort — never fails the run.
     from vvaharness.remediation_agent.report_augment import augment_reports
     augment_reports(repo_path, report)

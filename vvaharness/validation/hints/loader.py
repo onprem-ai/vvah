@@ -12,11 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Load per-CWE adversarial bypass hints from the operator-supplied ``inputs/`` file.
-
-Sole source is ``./inputs/validator_hints.yaml``; no bundled fallback — an absent file
-means no hints, and a malformed one is ignored with a warning rather than aborting.
-"""
+"""Load per-CWE adversarial bypass hints from the operator-supplied ``inputs/`` file."""
+# No bundled fallback: an absent file means no hints, a malformed one warns and is ignored.
 from __future__ import annotations
 
 from pathlib import Path

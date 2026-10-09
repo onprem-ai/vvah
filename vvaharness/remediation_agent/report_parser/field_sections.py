@@ -20,16 +20,15 @@ import re
 # Inline metadata lines emitted under each finding header by FinalReport.to_markdown.
 _CLASS_RE = re.compile(r"^\*\*Class:\*\*\s*(.+?)\s*$")
 _CWE_RE = re.compile(r"^\*\*CWE:\*\*\s*(CWE-\d+)")
-_CONF_RE = re.compile(r"^\*\*Confidence:\*\*\s*([0-9.]+)\s*\((\d+)\s+runs?\s+agreed\)")
 _CVSS_SCORE_RE = re.compile(
     r"^\*\*CVSS 3\.1:\*\*\s*\*\*([0-9.]+)\*\*\s*\(([^)]+)\)\s*—\s*`([^`]+)`")
 _CVSS_VECONLY_RE = re.compile(r"^\*\*CVSS 3\.1:\*\*\s*`([^`]+)`")
 # Taint evidence refs — the bundled renderer doesn't emit these, but a report that does carry them must not drop them (the s4 evidence gate).
 _SOURCE_RE = re.compile(r"^\*\*Source:\*\*\s*`?([^`]+?)`?\s*$")
 _SINK_RE = re.compile(r"^\*\*Sink:\*\*\s*`?([^`]+?)`?\s*$")
-# `**Verdict:** TRUE_POSITIVE (confidence: 9/10) — reason`
+# `**Verdict:** X (confidence: 9/10 | not scored)` from _confidence_label; group 2 None if unscored
 _VERDICT_RE = re.compile(
-    r"^\*\*Verdict:\*\*\s*(\w+)\s*\(confidence:\s*(\d+)/10\)\s*—?\s*(.*)$")
+    r"^\*\*Verdict:\*\*\s*(\w+)\s*\(confidence:\s*(?:(\d+)/10|not scored)\)\s*—?\s*(.*)$")
 # `path:174-147` → file, line_start, line_end
 _FILELOC_RE = re.compile(r"^(.*?):(\d+)(?:-(\d+))?$")
 

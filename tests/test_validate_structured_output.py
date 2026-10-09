@@ -214,18 +214,35 @@ def test_failure_reason_without_a_terminal_result() -> None:
 
 # Per-backend gate synthesis
 
-def test_only_deepagents_synthesizes_gates_on_the_host() -> None:
-    assert _synthesizes_gates_on_host(_cfg("deepagents")) is True
-    assert _synthesizes_gates_on_host(_cfg("sdk")) is False
-    assert _synthesizes_gates_on_host(_cfg("cli")) is False
+def test_every_supported_backend_now_synthesizes_gates_on_the_host() -> None:
+    """cli/sdk joined deepagents once they gained a validated report channel.
+
+    Host synthesis needs structured persona reports to synthesize FROM. The Claude
+    harness (which both `cli` and `sdk` alias) now collects them through an in-process
+    MCP tool whose input_schema is PersonaReport.model_json_schema(), validated on
+    submission with retry — the same PersonaReport.model_validate the deepagents route
+    applies to ToolMessage JSON, only earlier. So the host can do the deterministic
+    synthesis on all three instead of asking the model to synthesize on two of them.
+    """
+    for via in ("deepagents", "sdk", "cli"):
+        assert _synthesizes_gates_on_host(_cfg(via)) is True, via
 
 
-def test_synthesis_section_differs_by_backend() -> None:
-    deep = _synthesis_section(_cfg("deepagents"))
-    sdk = _synthesis_section(_cfg("sdk"))
-    assert "empty list `[]`" in deep
-    assert "Fill `synthesized_gates`" in sdk
-    assert "Do NOT compute scores" in sdk
+def test_an_unrecognised_backend_still_asks_the_agent_to_synthesize() -> None:
+    """The fail-safe direction: an unknown via gets every trait off, so it must not be
+    told to leave `synthesized_gates` empty for a host that will never fill it."""
+    assert _synthesizes_gates_on_host(_cfg("some-future-backend")) is False
+
+
+def test_synthesis_section_differs_by_capability() -> None:
+    host_synth = _synthesis_section(_cfg("deepagents"))
+    agent_synth = _synthesis_section(_cfg("some-future-backend"))
+    assert "empty list `[]`" in host_synth
+    assert "Fill `synthesized_gates`" in agent_synth
+    assert "Do NOT compute scores" in agent_synth
+    # cli/sdk take the host-synthesis branch now, byte-identical to deepagents'.
+    assert _synthesis_section(_cfg("cli")) == host_synth
+    assert _synthesis_section(_cfg("sdk")) == host_synth
 
 
 def test_system_prompt_carries_exactly_one_synthesis_section() -> None:

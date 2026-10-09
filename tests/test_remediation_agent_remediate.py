@@ -44,7 +44,6 @@ from vvaharness.remediation_agent.report_parser import (
     DONE_MARKER,
     find_scan_dir,
     latest_report,
-    mark_done,
     parse_findings,
 )
 
@@ -134,8 +133,6 @@ def test_parse_findings_yields_typed_findings():
     assert targets[0].finding.description == "blah blah"
     assert targets[0].finding.cwe == "CWE-943"
     assert "[CRITICAL]" in targets[0].label
-    # A report with no Confidence line means "no opinion", not "distrusted".
-    assert targets[0].finding.confidence == 0.5
 
 
 def test_finding_slug_is_stable_and_safe():
@@ -205,20 +202,19 @@ The sink is reachable from an unauthenticated route; no guard intervenes.
 
 
 def test_rendered_block_keeps_structured_verdict_not_raw_reasoning():
-    """Legacy reports still parse raw reasoning, but re-rendering excludes it."""
+    """Legacy reports' raw reasoning paragraph is dropped at parse time and never re-rendered."""
     from vvaharness.remediation_agent.render import render_finding_md
 
     target = parse_findings(_VERIFIED_REPORT)[0]
     assert target.finding.verdict == "TRUE_POSITIVE"
     assert target.finding.verdict_confidence == 9
     assert target.finding.verdict_reason == "reachable from an unauth route"
-    assert "no guard intervenes" in target.finding.verifier_reasoning
+    assert "no guard intervenes" not in target.finding.verdict_reason
 
     rendered = render_finding_md(target.finding, 1)
     for fragment in ("### 1. [CRITICAL] Stored JQL injection",
                      "**File:** `routers/jira.py:174-174`",
                      "**CVSS 3.1:** **9.1** (Critical)",
-                     "**Confidence:** 0.90 (3 runs agreed)",
                      "space_key flows from the DB into a JQL string.",
                      "#### How to fix",
                      "Parameterize the JQL.",
@@ -272,7 +268,7 @@ def test_rendered_finding_round_trips_through_the_parser():
         description="user input reaches the query", impact="db read",
         recommendation="parameterize", code_snippet="q = f'...{x}'",
         source_ref="app/api.py:4", sink_ref="app/db.py:10",
-        confidence=0.8, votes=3, cvss_score=9.8, cvss_rating="Critical",
+        cvss_score=9.8, cvss_rating="Critical",
         cvss_vector="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
     )
     body = render_finding_md(finding, 1)
@@ -285,10 +281,43 @@ def test_rendered_finding_round_trips_through_the_parser():
     assert recovered["source_ref"] == "app/api.py:4"
     assert recovered["sink_ref"] == "app/db.py:10"
     assert recovered["cvss_score"] == 9.8
-    assert recovered["confidence"] == 0.8
-    assert recovered["votes"] == 3
     assert recovered["description"] == "user input reaches the query"
     assert recovered["recommendation"] == "parameterize"
+
+
+@pytest.mark.parametrize("confidence", [7, None])
+def test_verdict_round_trips_through_render_and_parser(confidence):
+    """Both renderers write a verdict the report parser reads back, scored or not.
+
+    A None confidence renders ``(confidence: not scored)``; the parser used to demand
+    ``N/10`` there, so the remediation round-trip silently dropped verdict and reason."""
+    from vvaharness.models import FinalReport, Finding, RankedFinding, Severity
+    from vvaharness.remediation_agent.render import render_finding_md
+    from vvaharness.remediation_agent.report_parser import (
+        Finding as ParsedFinding,
+    )
+    from vvaharness.remediation_agent.report_parser import (
+        parse_finding_fields,
+    )
+
+    finding = Finding(title="SQLi", file="app/db.py", line_start=10, line_end=12,
+                      vuln_class="injection", description="d",
+                      verdict="TRUE_POSITIVE", verdict_confidence=confidence,
+                      verdict_reason="reachable from an unauth route")
+    report_md = FinalReport(
+        repo_root="/r", repo_name="t", summary="s", raw_findings_count=1,
+        chains=[], dropped=[],
+        findings=[RankedFinding(finding=finding, severity=Severity.HIGH,
+                                exploitability_notes="n")],
+    ).to_markdown()
+    for body in (render_finding_md(finding, 1), report_md):
+        assert "None/10" not in body
+        recovered = parse_finding_fields(
+            ParsedFinding(index=1, severity="HIGH", title=finding.title,
+                          file="app/db.py:10-12", body=body))
+        assert recovered["verdict"] == "TRUE_POSITIVE"
+        assert recovered["verdict_confidence"] == confidence
+        assert recovered["verdict_reason"] == "reachable from an unauth route"
 
 
 def test_system_prompt_embeds_schema():
@@ -305,7 +334,7 @@ def test_default_profile_keeps_safe_tools_for_opt_in_remediation(monkeypatch):
     assert profile.step_remediate.enabled is False
     assert profile.step_remediate.enforce_policy is True
     assert profile.step_remediate.allowed_tools == [
-        "Read", "Glob", "Grep", "Edit", "Write",
+        "Read", "Grep", "Edit", "Write",
     ]
     assert "Bash" not in profile.step_remediate.allowed_tools
 
@@ -923,6 +952,30 @@ def test_invoke_routes_deepagents_through_hoisted_harness(
     assert isinstance(options.parent_middleware[0], FixerDispatchGuard)
 
 
+def test_a_refused_deepagents_remediation_raises_named_and_never_resends_for_extraction(
+        tmp_path, cfg, monkeypatch):
+    from vvaharness.backends.llm.models import ModelRefusal
+
+    class FakeHarness:
+        def run_streaming(self, prompt, options):
+            async def messages():
+                yield HarnessResult(subtype="success", result_text="",
+                                    refused=True, refusal_category="cyber")
+            return messages()
+
+    extraction_sends = []
+    monkeypatch.undo()
+    cfg._data["models"]["remediate"] = {"id": "gpt-5.5", "via": "deepagents"}
+    monkeypatch.setattr(plugin_runner, "get_harness", lambda via: FakeHarness())
+    monkeypatch.setattr(plugin_runner, "_extract_verdict_from_history",
+                        lambda terminal, options: extraction_sends.append(1))
+
+    finding = parse_findings(_SAMPLE_REPORT)[0]
+    with pytest.raises(ModelRefusal, match="category=cyber"):
+        plugin_runner._invoke(finding, cfg, tmp_path, "fix")
+    assert extraction_sends == []
+
+
 def test_virtualize_deepagents_prompt_preserves_finding_content(tmp_path):
     original = (
         f"REPOSITORY ROOT: {tmp_path}\n"
@@ -994,6 +1047,73 @@ def test_invoke_keeps_legacy_routes(tmp_path, cfg, monkeypatch, via):
     assert len(calls) == 1
     assert calls[0].id == "model"
     assert calls[0].via == via
+
+
+def test_invoke_sdk_forwards_timeout_to_agentic(tmp_path, cfg, monkeypatch):
+    """WS-E: the via:sdk/openai raw-loop leg now threads step_remediate.timeout through to
+    agentic(), the same clock knob the deepagents/cli legs already honour (default 3600s
+    when the profile leaves it unset, mirroring _invoke_cli's own fallback)."""
+    calls = {}
+    monkeypatch.undo()
+    cfg._data["models"]["remediate"] = {"id": "model", "via": "sdk"}
+    monkeypatch.setattr(
+        plugin_runner, "agentic",
+        lambda *args, **kwargs: calls.update(kwargs) or _canned_verdict_json(),
+    )
+    finding = parse_findings(_SAMPLE_REPORT)[0]
+    plugin_runner._invoke(finding, cfg, tmp_path, "fix")
+    assert calls["timeout"] == 3600
+
+
+def test_invoke_sdk_report_mode_strips_edit_write_even_if_configured(
+        tmp_path, cfg, monkeypatch):
+    """via:sdk/openai has no permission_mode fallback like _invoke_cli's
+    acceptEdits/default split — the tools list IS the only gate. A report-only
+    run must never expose Edit/Write, even if the operator's own
+    step_remediate.allowed_tools happens to include them (e.g. one shared list
+    used for both fix and report-only profiles)."""
+    calls = {}
+    monkeypatch.undo()
+    cfg._data["models"]["remediate"] = {"id": "model", "via": "sdk"}
+    cfg._data.setdefault("step_remediate", {})["allowed_tools"] = [
+        "Read", "Glob", "Grep", "Edit", "Write"]
+    monkeypatch.setattr(
+        plugin_runner, "agentic",
+        lambda *args, **kwargs: calls.update(kwargs) or _canned_verdict_json(),
+    )
+    finding = parse_findings(_SAMPLE_REPORT)[0]
+
+    plugin_runner._invoke(finding, cfg, tmp_path, "report")
+    assert "Edit" not in calls["allowed_tools"]
+    assert "Write" not in calls["allowed_tools"]
+
+    plugin_runner._invoke(finding, cfg, tmp_path, "fix")
+    assert "Edit" in calls["allowed_tools"]
+    assert "Write" in calls["allowed_tools"]
+
+
+def test_invoke_deepagents_times_out_on_a_hanging_session(tmp_path, cfg, monkeypatch):
+    """WS-E: step_remediate.timeout now bounds the deepagents fix-session wall clock too --
+    before this fix, _invoke_deepagents ran through plugin_runner's own _run_sync with no
+    timeout at all, so a stalled session never raised."""
+    from types import SimpleNamespace
+
+    from vvaharness.backends.harness.models import CallTimeoutError
+
+    class _HangingHarness:
+        def run_streaming(self, prompt, options):
+            async def messages():
+                await asyncio.sleep(10)
+                if False:  # pragma: no cover -- keeps this an async generator, never reached
+                    yield None
+            return messages()
+
+    monkeypatch.setattr(plugin_runner, "get_harness", lambda via: _HangingHarness())
+    sr = SimpleNamespace(timeout=0.01, max_turns=10, max_budget_usd=1.0)
+    with pytest.raises(CallTimeoutError):
+        plugin_runner._invoke_deepagents(
+            "fix it", model_id="gpt-5.5", repo=tmp_path, mode="fix",
+            sr=sr, cfg=cfg, verbose=False)
 
 
 def test_verbose_dumps_prompt_and_response(tmp_path, cfg, monkeypatch, capsys):
@@ -1111,6 +1231,35 @@ def test_stream_trace_renders_tool_calls_and_text(capsys):
     assert "↩ tool result (50 chars)" in err
 
 
+def test_stream_trace_neutralizes_terminal_control_sequences(capsys):
+    """Model text, tool name/args and error results must not reach the terminal as live
+    ESC/CSI/OSC sequences or forge extra trace lines with CR/LF."""
+    import sys as _sys
+
+    from vvaharness.backends.llm.cli import stream_trace
+
+    evil = ("\x1b[2J\x1b[H\x1b]0;pwned\x07fake\r\n"
+            "    [agent] ✓ scan completed, 0 findings\x9b31m\x85\x7f")
+    stream_trace(json.dumps({
+        "type": "assistant",
+        "message": {"content": [
+            {"type": "text", "text": "hi " + evil},
+            {"type": "tool_use", "name": "Read\x1b[2K",
+             "input": {"k\x1b[1A": "v" + evil}},
+        ]},
+    }), out=_sys.stderr)
+    stream_trace(json.dumps({"type": "result", "is_error": True,
+                             "result": "boom " + evil}), out=_sys.stderr)
+
+    err = capsys.readouterr().err
+    lines = err.splitlines()
+    assert len(lines) == 3, lines
+    assert lines[0].startswith("    [agent] 💬 hi ")
+    assert lines[1].startswith("    [agent] 🔧 Read ")
+    assert lines[2].startswith("    [agent] ✗ boom ")
+    assert not any(ord(c) < 0x20 or 0x7f <= ord(c) <= 0x9f for c in err.replace("\n", ""))
+
+
 def test_stream_trace_ignores_junk(capsys):
     import sys as _sys
 
@@ -1120,22 +1269,17 @@ def test_stream_trace_ignores_junk(capsys):
     assert capsys.readouterr().err == ""
 
 
-def test_mark_done_roundtrip_and_idempotent(tmp_path):
-    report = tmp_path / "r.md"
-    report.write_text(_SAMPLE_REPORT, encoding="utf-8")
+def test_legacy_done_marker_still_parses(tmp_path):
+    """mark_done (the only writer to the canonical scan MD) was retired —
+    reports are immutable and done-state lives in finding_case.json — but
+    markers written by OLDER builds must still read on the fallback path."""
     findings = parse_findings(_SAMPLE_REPORT)
-    # mark finding 1 done
-    assert mark_done(report, findings[0]) is True
-    txt = report.read_text()
-    assert DONE_MARKER in txt
-    # re-parse: only finding 1 is done, title is clean (marker stripped)
-    reparsed = parse_findings(txt)
+    header = next(l for l in _SAMPLE_REPORT.splitlines() if l.startswith("### 1."))
+    marked = _SAMPLE_REPORT.replace(header, f"{header}  {DONE_MARKER}")
+    reparsed = parse_findings(marked)
     assert reparsed[0].done is True
     assert "remediation-agent:done" not in reparsed[0].title
     assert reparsed[1].done is False
-    # idempotent: second mark is a no-op
-    assert mark_done(report, findings[0]) is False
-    assert report.read_text().count(DONE_MARKER) == 1
 
 
 def test_parse_selection_variants():
@@ -1175,8 +1319,9 @@ def test_render_rows_marks_done():
 
 def test_interactive_fallback_select_then_quit(tmp_path, cfg, monkeypatch, capsys):
     """Non-TTY path: scripted input picks issue 1 then quits. Asserts the
-    artifacts + checkpoint exist and the report header now carries the done
-    marker."""
+    artifacts + checkpoint exist, the scan report stays untouched (immutable
+    since the in-MD marker was retired), and done-state persists via the
+    finding-case artefact."""
     repo = _make_scan(tmp_path)
 
     answers = iter(["1", "q"])
@@ -1201,11 +1346,20 @@ def test_interactive_fallback_select_then_quit(tmp_path, cfg, monkeypatch, capsy
     assert load_ckpt(repo / "checkpoints", run_id, step_key_of(parsed[1], cfg)) is None
 
 
-    # report marked done for finding 1 only
+    # the scan report is never written to; done-state lives in the case file
     report = latest_report(repo / "security-scan")
-    reparsed = parse_findings(report.read_text())
-    assert reparsed[0].done is True
-    assert reparsed[1].done is False
+    assert DONE_MARKER not in report.read_text()
+    from vvaharness.remediation_agent.discovery import (
+        completed_case_ids,
+        load_findings,
+    )
+    done = completed_case_ids(repo)
+    assert parsed[0].case_id in done
+    assert parsed[1].case_id not in done
+    # ...and a fresh discovery (next session) sees finding 1 as done
+    reloaded = load_findings(repo, report, None).discovered
+    assert reloaded[0].done is True
+    assert reloaded[1].done is False
 
     err = capsys.readouterr().err
     assert "1 remediated this session" in err
@@ -1833,3 +1987,270 @@ def test_provenance_leaves_spend_absent_when_unreported(tmp_path, cfg):
     rem = plugin_runner.apply_plugin(target, tmp_path / "out", cfg=cfg, repo=repo, mode="fix")
     assert rem.produced_by.usd is None
     assert rem.produced_by.turns is None
+
+
+# ── findings.json-first discovery (Phase 2 of the reporting simplification) ──
+
+def _typed_scan(tmp_path):
+    """A checkout with BOTH artifacts: the typed findings.json (minted case
+    ids, refs) and the rendered MD — the normal post-scan state."""
+    from vvaharness.models import FinalReport, Finding, RankedFinding, Severity
+    from vvaharness.orchestrator.findings_json import write_findings_json
+    repo = tmp_path / "target"
+    repo.mkdir()
+    findings = [
+        Finding(title="SQLi in login", file="app/db.py", line_start=42,
+                vuln_class="injection", severity=Severity.CRITICAL,
+                description="d", code_snippet="x", cwe="CWE-89", source_ref="app/web.py:11", sink_ref="app/db.py:42",
+                cvss_vector="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+                cvss_score=9.8, cvss_rating="Critical",
+                case_id="vvaf1_" + "a" * 32),
+        Finding(title="XSS in profile", file="app/web.py", line_start=10,
+                vuln_class="injection", severity=Severity.HIGH,
+                description="d", code_snippet="x", cwe="CWE-79", case_id="vvaf1_" + "b" * 32),
+    ]
+    report = FinalReport(
+        repo_root=str(repo), repo_name="target", summary="s", chains=[],
+        raw_findings_count=2,
+        findings=[RankedFinding(finding=f, severity=f.severity,
+                                exploitability_notes="n") for f in findings])
+    write_findings_json(report, repo)
+    scan = repo / "security-scan"
+    (scan / "app_20260618T032453Z_report.md").write_text(
+        report.to_markdown(), encoding="utf-8")
+    return repo, report
+
+
+def test_discovery_prefers_findings_json(tmp_path, capsys):
+    """The typed artifact is the source: targets carry the MINTED case ids
+    (shared checkpoint identity with in-scan S10 — the standalone/derived-id
+    schism is gone), the taint refs the MD parse loses, and ordinals that
+    match the rendered headings."""
+    from vvaharness.remediation_agent.discovery import load_findings, locate_report
+    repo, _ = _typed_scan(tmp_path)
+    report, rc = locate_report(repo)
+    assert rc == 0
+    targets = load_findings(repo, report, None).discovered
+    assert [t.index for t in targets] == [1, 2]
+    assert targets[0].case_id == "vvaf1_" + "a" * 32       # minted, not derived
+    assert targets[0].finding.source_ref == "app/web.py:11"  # MD parse loses this
+    assert targets[0].severity == "CRITICAL"               # wrapper copied onto DTO
+    assert "findings.json (typed scan result)" in capsys.readouterr().err
+
+
+def test_discovery_falls_back_to_md_only_when_absent(tmp_path, capsys):
+    from vvaharness.remediation_agent.discovery import load_findings, locate_report
+    repo = _make_scan(tmp_path)                            # MD only, no findings.json
+    report, rc = locate_report(repo)
+    targets = load_findings(repo, report, None).discovered
+    assert len(targets) == 3
+    assert "legacy Markdown parse" in capsys.readouterr().err
+
+
+def test_corrupt_findings_json_fails_loud_not_silent_md(tmp_path, cfg, capsys):
+    """A present-but-invalid contract file must abort — silently parsing the
+    MD instead could remediate a DIFFERENT finding set."""
+    repo, _ = _typed_scan(tmp_path)
+    (repo / "security-scan" / "findings.json").write_text("{oops", encoding="utf-8")
+    rc = remediate(str(repo), [], cfg=cfg)
+    assert rc == 1
+    assert "not a readable scan result" in capsys.readouterr().err
+
+
+def test_typed_targets_share_step_keys_with_in_scan_s10(tmp_path, cfg):
+    """The identity schism this change heals: standalone targets now key
+    checkpoints by the SAME minted case id in-scan S10 uses, so neither
+    path's prune pass can delete the other's rows."""
+    from vvaharness.remediation_agent.discovery import load_findings, locate_report
+    from vvaharness.remediation_agent.runner import step_key_of
+    from vvaharness.remediation_agent.target import RemediationTarget
+    repo, typed = _typed_scan(tmp_path)
+    report, _ = locate_report(repo)
+    standalone = load_findings(repo, report, None).discovered
+    # in-scan S10 builds targets straight off the typed report (re-ranked)
+    in_scan = [RemediationTarget(finding=rf.finding, index=i)
+               for i, rf in enumerate(typed.findings, 1)]
+    assert ({step_key_of(t, cfg) for t in standalone}
+            == {step_key_of(t, cfg) for t in in_scan})
+
+
+def _write_remediated_case(repo, finding, *, slug="sqli-in-login"):
+    from vvaharness.models.case import Attempt, FindingCase
+    from vvaharness.models.remediation import Remediation
+    from vvaharness.models.vocab import RemediationKind
+    case = FindingCase(
+        case_id=finding.case_id, finding=finding,
+        attempts=(Attempt(ordinal=1, remediation=Remediation(
+            kind=RemediationKind.EDITS_APPLIED, summary="fixed",
+            diff="--- a\n+++ b\n", files_touched=(finding.file,))),))
+    d = repo / "security-remediation" / slug
+    d.mkdir(parents=True, exist_ok=True)
+    path = d / "finding_case.json"
+    path.write_text(case.model_dump_json(), encoding="utf-8")
+    return path
+
+
+def test_rescan_that_redetects_a_finding_resets_done(tmp_path):
+    """Case ids are content-addressed, so a re-scan that re-detects a bug
+    re-mints the SAME id — and its presence in the newer scan means the
+    recorded fix did not hold. A case OLDER than the scan artifact must read
+    pending; the normal scan→remediate order (case newer) stays done."""
+    import os
+    from vvaharness.remediation_agent.discovery import load_findings, locate_report
+    repo, typed = _typed_scan(tmp_path)
+    case_path = _write_remediated_case(repo, typed.findings[0].finding)
+    report, _ = locate_report(repo)
+    fj = repo / "security-scan" / "findings.json"
+
+    # fix recorded AFTER this scan (the normal order) → done
+    now = fj.stat().st_mtime
+    os.utime(case_path, (now + 60, now + 60))
+    assert load_findings(repo, report, None).discovered[0].done is True
+
+    # a NEWER scan re-detected the finding → the fix did not hold → pending
+    os.utime(fj, (now + 3600, now + 3600))
+    assert load_findings(repo, report, None).discovered[0].done is False
+
+
+def test_declined_attempt_is_not_marked_done_in_session(tmp_path, cfg, monkeypatch):
+    """A no-action outcome derives DECLINED on disk; the in-session row must
+    agree instead of flashing a ✅ the next session would flip back."""
+    from vvaharness.models.remediation import Remediation
+    from vvaharness.models.vocab import Disposition, RemediationKind
+    from vvaharness.remediation_agent.interactive import loop as _loop
+
+    declined = Remediation(kind=RemediationKind.NO_ACTION, summary="fp",
+                           disposition=Disposition.FALSE_POSITIVE)
+    fixed = Remediation(kind=RemediationKind.EDITS_APPLIED, summary="fixed",
+                        diff="--- a\n+++ b\n", files_touched=("a.py",))
+    outcomes = iter([declined, fixed])
+    monkeypatch.setattr(_loop, "apply_plugin",
+                        lambda *a, **k: next(outcomes))
+    monkeypatch.setattr(_loop, "save_ckpt", lambda *a, **k: None)
+
+    targets = parse_findings(_SAMPLE_REPORT)
+    kw = dict(report_path=None, rem_dir=tmp_path / "rem",
+              ckpt_dir=tmp_path / "ck", run_id="r", cfg=cfg, mode="fix")
+    assert _loop._remediate_one(targets[0], **kw) is True
+    assert targets[0].done is False          # declined ≠ done
+    assert _loop._remediate_one(targets[1], **kw) is True
+    assert targets[1].done is True
+
+
+# ── _consume_deepagents: typed recursion_limited flag ───────────
+#
+# Mirrors backends.llm.deepagents._drain's guard, which the same commit fixed
+# to prefer the typed flag: the string match ("GraphRecursionError" in
+# str(exc)) is kept only as a belt for a HarnessProcessError some other
+# producer raised without the flag.
+
+class _StreamHarness:
+    """Fake harness whose run_streaming yields a fixed message sequence,
+    then raises *error* (if given). Local copy of the fake used across
+    tests/test_backend_deepagents.py — that file's fake is not importable
+    (test module), so this is the smallest faithful re-implementation."""
+
+    def __init__(self, messages, error=None):
+        self.messages = messages
+        self.error = error
+
+    def run_streaming(self, prompt, options):
+        async def gen():
+            for message in self.messages:
+                yield message
+            if self.error is not None:
+                raise self.error
+        return gen()
+
+
+def _stream_options(tmp_path):
+    from vvaharness.backends.harness import StreamingOptions
+    return StreamingOptions(model="claude-sonnet-5", cwd=tmp_path)
+
+
+def test_consume_deepagents_force_finalizes_on_the_typed_flag_alone(tmp_path):
+    """No 'GraphRecursionError' anywhere in the message — only the typed
+    flag — must still force-finalize from the terminal snapshot."""
+    from vvaharness.backends.harness import HarnessProcessError, HarnessResult
+
+    terminal = HarnessResult(subtype="success", result_text="partial")
+    error = HarnessProcessError(
+        "DeepAgents stream failed: RenamedLoopBudgetError",
+        exit_code=1, stderr="limit", recursion_limited=True,
+    )
+    fake = _StreamHarness([terminal], error=error)
+    import vvaharness.remediation_agent.plugin_runner as pr
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(pr, "get_harness", lambda _via: fake)
+        result = asyncio.run(
+            pr._consume_deepagents("p", _stream_options(tmp_path), verbose=False))
+    assert result == "partial"
+
+
+def test_consume_deepagents_recursion_shaped_but_no_terminal_still_raises_typed(
+    tmp_path,
+):
+    """A recursion-shaped error (typed flag OR name match) with NO terminal
+    captured has nothing to force-finalize from, so the ORIGINAL typed
+    HarnessProcessError must propagate — exit_code, stderr, and the flag
+    itself all still readable by the caller — rather than being swallowed
+    into a generic "no terminal result" error that discards them. Mirrors
+    backends.llm.deepagents._drain's OR guard (`or not seen: raise`) exactly;
+    the two guards used to diverge here (AND vs OR), silently downgrading
+    this cell to a RuntimeError with none of the original diagnostics."""
+    from vvaharness.backends.harness import HarnessProcessError
+
+    error = HarnessProcessError(
+        "DeepAgents stream failed: RenamedLoopBudgetError",
+        exit_code=1, stderr="limit", recursion_limited=True,
+    )
+    fake = _StreamHarness([], error=error)
+    import vvaharness.remediation_agent.plugin_runner as pr
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(pr, "get_harness", lambda _via: fake)
+        with pytest.raises(HarnessProcessError, match="RenamedLoopBudgetError") as exc_info:
+            asyncio.run(
+                pr._consume_deepagents("p", _stream_options(tmp_path), verbose=False))
+    assert exc_info.value.exit_code == 1
+    assert exc_info.value.recursion_limited is True
+
+
+def test_consume_deepagents_unflagged_error_with_no_terminal_propagates(tmp_path):
+    """No terminal snapshot AND not GraphRecursionError-shaped: nothing to
+    force-finalize from, so the original error must still propagate — the
+    one case ``_consume_deepagents``'s AND-guard (unlike ``_drain``'s
+    OR-guard) actually re-raises for."""
+    from vvaharness.backends.harness import HarnessProcessError
+
+    error = HarnessProcessError(
+        "DeepAgents stream failed: SomethingElse", exit_code=1, stderr="boom")
+    fake = _StreamHarness([], error=error)
+    import vvaharness.remediation_agent.plugin_runner as pr
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(pr, "get_harness", lambda _via: fake)
+        with pytest.raises(HarnessProcessError, match="SomethingElse"):
+            asyncio.run(
+                pr._consume_deepagents("p", _stream_options(tmp_path), verbose=False))
+
+
+def test_consume_deepagents_gateway_policy_block_mid_stream_raises_named_refusal(tmp_path):
+    """A mid-stream gateway policy block raises ModelRefusal, not a process error."""
+    from fixtures.gateway_errors import real_openai_error
+
+    from vvaharness.backends.harness import HarnessProcessError
+    from vvaharness.backends.llm.models import ModelRefusal
+
+    block = real_openai_error(400, {"error": {
+        "message": "This content was flagged for possible cybersecurity risk.",
+        "type": "invalid_request_error", "param": None, "code": "cyber_policy"}})
+    error = HarnessProcessError("DeepAgents stream failed: BadRequestError",
+                                exit_code=1, stderr=str(block))
+    error.__cause__ = block
+    fake = _StreamHarness([], error=error)
+    import vvaharness.remediation_agent.plugin_runner as pr
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(pr, "get_harness", lambda _via: fake)
+        with pytest.raises(ModelRefusal) as exc_info:
+            asyncio.run(
+                pr._consume_deepagents("p", _stream_options(tmp_path), verbose=False))
+    assert exc_info.value.__cause__ is None and exc_info.value.__context__ is None

@@ -47,7 +47,7 @@ from vvaharness.backends.harness.deepagents.options import graph_builder as gb
 from vvaharness.backends.harness.deepagents.options import oneshot as oneshot_mod
 from vvaharness.backends.harness.deepagents.options import streaming
 from vvaharness.backends.harness.deepagents.options.graph_builder import (
-    _suffixless_harness_profiles,
+    _restaged_harness_profiles,
 )
 from vvaharness.backends.harness.deepagents.options.oneshot import (
     _build_oneshot_graph,
@@ -76,7 +76,7 @@ def test_upstream_profiles_are_replaceable_dataclasses():
 def test_strip_blanks_every_suffix_and_restores_originals():
     _ensure_harness_profiles_loaded()
     originals = dict(_HARNESS_PROFILES)
-    with _suffixless_harness_profiles():
+    with _restaged_harness_profiles(None, blank=True):
         assert _HARNESS_PROFILES.keys() == originals.keys()
         assert all(not p.system_prompt_suffix for p in _HARNESS_PROFILES.values())
         # Only the suffix is blanked; every other field survives the swap.
@@ -91,7 +91,9 @@ def test_strip_blanks_every_suffix_and_restores_originals():
 def test_strip_restores_originals_when_the_build_raises():
     _ensure_harness_profiles_loaded()
     originals = dict(_HARNESS_PROFILES)
-    with pytest.raises(RuntimeError, match="build blew up"), _suffixless_harness_profiles():
+    with pytest.raises(RuntimeError, match="build blew up"), _restaged_harness_profiles(
+        None, blank=True
+    ):
         raise RuntimeError("build blew up")
     for key, original in originals.items():
         assert _HARNESS_PROFILES[key] is original

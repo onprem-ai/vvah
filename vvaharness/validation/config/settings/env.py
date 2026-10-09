@@ -21,11 +21,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from vvaharness.validation.constants.artifacts import (
     DEFAULT_CLAUDE_BINARY,
-    DEFAULT_MAX_RETRIES,
     ENV_CLAUDE_BINARY,
     ENV_GHE_ARCHIVED_TOKEN,
     ENV_GHE_TOKEN,
-    ENV_MAX_RETRIES,
 )
 
 
@@ -38,7 +36,6 @@ class _EnvScalars(BaseSettings):
 
     model_config = SettingsConfigDict(extra="ignore", populate_by_name=True)
 
-    max_retries: int = Field(default=DEFAULT_MAX_RETRIES, alias=ENV_MAX_RETRIES)
     binary: str = Field(default=DEFAULT_CLAUDE_BINARY, alias=ENV_CLAUDE_BINARY)
     ghe_token: str = Field(default="", alias=ENV_GHE_TOKEN)
     ghe_archived_token: str = Field(default="", alias=ENV_GHE_ARCHIVED_TOKEN)

@@ -15,7 +15,6 @@
 """Augment the combined SARIF + MD report with remediation results."""
 from __future__ import annotations
 
-import logging
 from pathlib import Path
 
 from vvaharness.remediation_agent.report_augment.dto import _load_cases
@@ -29,8 +28,9 @@ from vvaharness.remediation_agent.report_parser import (
     REMEDIATION_DIR_NAME,
     SCAN_DIR_NAME,
 )
+from vvaharness.util import logs
 
-log = logging.getLogger(__name__)
+log = logs.get_logger(__name__)
 
 __all__ = ["augment_reports"]
 
@@ -58,6 +58,6 @@ def _augment(repo: Path, report_md: Path | None = None) -> None:
                     repo, SCAN_DIR_NAME)
         return
     sarif_dst, md_dst = _ensure_combined(repo, *located)
-    _augment_sarif(sarif_dst, records)
-    _augment_md(md_dst, records)
+    ordinal_matches = _augment_sarif(sarif_dst, records)
+    _augment_md(md_dst, records, ordinal_matches=ordinal_matches)
     log.info("remediation results written to combined report under %s", sarif_dst.parent)

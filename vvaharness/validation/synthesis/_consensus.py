@@ -21,13 +21,17 @@ from collections.abc import Iterable
 
 from pydantic import BaseModel
 
-from vvaharness.models import GateStatus
+from vvaharness.models import FIX_VALIDATION_GATES, GateStatus
+from vvaharness.models.vocab import normalise_gate_name
+from vvaharness.util import logs
 from vvaharness.validation.constants.synthesis import MIN_CONSENSUS_VOTES
 from vvaharness.validation.enums.synthesis import SynthesisConfidence
 from vvaharness.validation.models.persona_report import (
     PersonaGateEntry,
     PersonaReport,
 )
+
+log = logs.get_logger(__name__)
 
 # Most-severe-first ordering for persona synthesis; this panel's tie-break policy, not vocabulary.
 _STATUS_CONSERVATIVE_RANK: tuple[GateStatus, ...] = (
@@ -70,9 +74,62 @@ def _most_conservative_status(statuses: Iterable[GateStatus]) -> GateStatus:
     return GateStatus.INVALID
 
 
+def _persona_votes(
+    entries: list[tuple[str, PersonaGateEntry]],
+    gate_name: str,
+    tracking_id: str,
+) -> dict[str, GateStatus]:
+    """Fold *entries* to one vote per persona, merging a duplicate to the most conservative."""
+    # A duplicate gate would be last-write-wins, faking a vote; logged as agent instability
+    votes: dict[str, GateStatus] = {}
+    for persona, gate in entries:
+        prior = votes.get(persona)
+        if prior:
+            log.warning(
+                "duplicate gate vote for persona=%s gate=%s tracking_id=%s: "
+                "prior=%s new=%s; merging to most conservative status",
+                persona,
+                gate_name,
+                tracking_id,
+                prior,
+                gate.status,
+            )
+        votes[persona] = (
+            _most_conservative_status([prior, gate.status]) if prior else gate.status
+        )
+    return votes
+
+
+def _missing_required_gates(
+    by_gate: dict[str, list[tuple[str, PersonaGateEntry]]],
+    tracking_id: str,
+    required_gates: Iterable[str],
+) -> list[SynthesizedGate]:
+    """Synthesize every required gate no persona answered as INVALID/FLAGGED."""
+    # Zero gates means never examined; partial coverage must not read as a clean consensus
+    if not by_gate:
+        return []
+    answered = {normalise_gate_name(name) for name in by_gate}
+    return [
+        SynthesizedGate(
+            tracking_id=tracking_id,
+            gate_name=gate_name,
+            status=GateStatus.INVALID,
+            confidence=SynthesisConfidence.FLAGGED,
+            summary="",
+            details=f"required gate '{gate_name}' was not answered by any persona",
+            evidence=[],
+            persona_votes={},
+        )
+        for gate_name in required_gates
+        if normalise_gate_name(gate_name) not in answered
+    ]
+
+
 def synthesize_gates_for_finding(
     reports: list[PersonaReport],
     tracking_id: str,
+    required_gates: Iterable[str] = FIX_VALIDATION_GATES,
 ) -> list[SynthesizedGate]:
     """Apply conservative consensus: 2+ votes win at HIGH, else most conservative wins FLAGGED."""
     by_gate: dict[str, list[tuple[str, PersonaGateEntry]]] = {}
@@ -84,13 +141,7 @@ def synthesize_gates_for_finding(
 
     synthesized: list[SynthesizedGate] = []
     for gate_name, entries in sorted(by_gate.items()):
-        # One vote per persona: listing the same gate twice would be last-write-wins, faking a vote.
-        votes: dict[str, GateStatus] = {}
-        for persona, gate in entries:
-            prior = votes.get(persona)
-            votes[persona] = (
-                _most_conservative_status([prior, gate.status]) if prior else gate.status
-            )
+        votes = _persona_votes(entries, gate_name, tracking_id)
 
         evaluated = [s for s in votes.values() if s != GateStatus.SKIP]
         if not evaluated:
@@ -134,4 +185,5 @@ def synthesize_gates_for_finding(
             )
         )
 
+    synthesized.extend(_missing_required_gates(by_gate, tracking_id, required_gates))
     return synthesized

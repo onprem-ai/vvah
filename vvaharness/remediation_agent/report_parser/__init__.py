@@ -15,28 +15,32 @@
 """remediation_agent.report_parser — locate and parse the Markdown reports a scan produced."""
 from __future__ import annotations
 
-from vvaharness.remediation_agent.report_parser.fields import (  # noqa: F401
+from vvaharness.remediation_agent.report_parser.fields import (
     parse_finding_fields,
     to_scan_finding,
 )
-from vvaharness.remediation_agent.report_parser.finding import Finding  # noqa: F401
-from vvaharness.remediation_agent.report_parser.locate import (  # noqa: F401
+from vvaharness.remediation_agent.report_parser.finding import Finding
+from vvaharness.remediation_agent.report_parser.locate import (
     REMEDIATION_DIR_NAME,
     REPORT_GLOB,
     SCAN_DIR_NAME,
     find_scan_dir,
     latest_report,
 )
-from vvaharness.remediation_agent.report_parser.parse import (  # noqa: F401
+from vvaharness.remediation_agent.report_parser.parse import (
     DONE_MARKER,
-    mark_done,
     parse_findings,
 )
 
 __all__ = [
+    "DONE_MARKER",
+    "REMEDIATION_DIR_NAME",
+    "REPORT_GLOB",
+    "SCAN_DIR_NAME",
     "Finding",
-    "SCAN_DIR_NAME", "REMEDIATION_DIR_NAME", "REPORT_GLOB",
-    "find_scan_dir", "latest_report",
-    "DONE_MARKER", "parse_findings", "mark_done",
-    "parse_finding_fields", "to_scan_finding",
+    "find_scan_dir",
+    "latest_report",
+    "parse_finding_fields",
+    "parse_findings",
+    "to_scan_finding",
 ]

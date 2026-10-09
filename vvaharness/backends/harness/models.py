@@ -12,10 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The harness family's data contract: vocabularies, options, messages and errors.
-
-One module because these types are only meaningful together; tools have one source of truth here.
-"""
+"""The harness family's data contract: vocabularies, options, messages and errors."""
 
 from __future__ import annotations
 
@@ -25,10 +22,11 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal
 
+from pydantic import BaseModel
+
 from vvaharness.util.tokens import TokenUsage
 
 if TYPE_CHECKING:
-    # Imported for the annotation only: PermissionsPolicy is behaviour, so it lives elsewhere.
     from langchain.agents.middleware.types import AgentMiddleware
 
     from vvaharness.backends.harness.permissions import PermissionsPolicy
@@ -65,6 +63,12 @@ NATIVE_WRITE_TOOLS: Final[frozenset[str]] = frozenset(
 
 #: Native tools whose results carry file content; ``glob``/``ls`` return only paths.
 NATIVE_CONTENT_TOOLS: Final[frozenset[str]] = frozenset({"read_file", "grep"})
+
+#: Not grantable via LOGICAL_TO_NATIVE -- S2 burned 4 turns on refused ls; granted with reads only
+NATIVE_IMPLIED_READS: Final[frozenset[str]] = frozenset({"ls"})
+
+#: Shell native, deliberately NOT in LOGICAL_TO_NATIVE (would become a write tool); allow_shell only
+NATIVE_SHELL_TOOL: Final = "execute"
 
 #: Legacy custom dispatch tool. Native subagents are used instead, so it is never granted.
 LEGACY_AGENT_TOOL: Final = "Agent"
@@ -115,6 +119,18 @@ class ToolPolicy:
 
 
 @dataclass(frozen=True)
+class FactToolSpec:
+    """One deterministic fact tool, described without reference to any tool framework."""
+    # Beside tool_builder: claude/ imports no langchain; fn takes kwargs, returns JSON, in-process
+
+    name: str
+    description: str
+    #: JSON Schema for the arguments, as ``claude_agent_sdk.tool()`` accepts directly.
+    input_schema: dict[str, Any]
+    fn: Callable[..., Any]
+
+
+@dataclass(frozen=True)
 class SubagentDefinition:
     """SDK-insulated subagent definition for a named agent in a streaming session."""
 
@@ -125,8 +141,6 @@ class SubagentDefinition:
     disallowed_tools: tuple[str, ...] | None = None
     model: str | None = None
     skills: tuple[str, ...] | None = None
-    output_schema: dict[str, Any] | None = None
-    # Pydantic class for structured output; separate since ToolStrategy needs a class, not dict.
     response_model: type | None = None
 
 
@@ -142,16 +156,27 @@ class PermissionDecision:
 # Builds a session's concrete tool objects; typed loosely so the contract skips SDK tool types.
 ToolBuilder = Callable[..., list[Any]]
 
+
+def compose_tool_builders(*builders: ToolBuilder | None) -> ToolBuilder:
+    """Union multiple ``ToolBuilder``s into one — ``tool_builder`` is a single field."""
+    live = [b for b in builders if b is not None]
+
+    def _build(*args: Any, **kwargs: Any) -> list[Any]:
+        out: list[Any] = []
+        for b in live:
+            out.extend(b(*args, **kwargs) or [])
+        return out
+
+    return _build
+
+
 #: Cosmetic name for the compiled agent graph when a consumer does not name it.
 DEFAULT_GRAPH_NAME: Final = "agent"
 
 
 @dataclass
 class SessionOptions:
-    """What every harness invocation needs, whichever shape it takes.
-
-    Extracted because OneShotOptions/StreamingOptions duplicated fifteen fields verbatim.
-    """
+    """What every harness invocation needs, whichever shape it takes."""
 
     model: str
     cwd: Path
@@ -159,6 +184,9 @@ class SessionOptions:
     # deepagents backend selector: "openai" | "anthropic"; None => infer from name.
     model_provider: str | None = None
     effort: str | None = None
+    #: Ask for the reasoning in the prompt instead of native reasoning (deepagents only; a no-op
+    #: where model_building.reasons_in_prompt is False). See model_building.REASON_IN_PROMPT.
+    think_in_prompt: bool = False
     #: OpenAI-branch transport OVERRIDE (config-pinned); None resolves: learned, then Responses.
     use_responses_api: bool | None = None
     system_prompt: str | None = None
@@ -170,6 +198,8 @@ class SessionOptions:
     tool_builder: ToolBuilder | None = None
     #: Extra tool names granted to subagents beyond the policy.
     fact_tools: tuple[str, ...] = ()
+    #: Backend-neutral fact tools: Claude publishes them over MCP, deepagents IGNORES them
+    fact_tool_specs: tuple[FactToolSpec, ...] = ()
     #: When False, write/edit tools are denied.
     allow_writes: bool = False
     #: Paths writes may target when allow_writes is True.
@@ -177,17 +207,14 @@ class SessionOptions:
     #: Directory of agent skill packages to load (None = none).
     skill_root: Path | None = None
     graph_name: str = DEFAULT_GRAPH_NAME
-    #: Per-model-call output-token cap (``CapOutputTokens``). ``None`` inherits
-    #: the model's own ceiling — ``MODEL_MAX_OUTPUT_TOKENS`` (64k) on the
-    #: Anthropic branch, uncapped on OpenAI-compatible gateways. The frozen
-    #: S10/S11 option builders never set it, so their behaviour is unchanged;
-    #: only detection sites opt in — the one-shot parser threads its
-    #: ``max_tokens`` and ``agentic()`` pins ``AGENTIC_MAX_TOKENS`` for parity
-    #: with ``via: sdk``/``openai``.
+    #: Per-call output cap; None inherits 64k on Anthropic, uncapped on OpenAI; detection only
     max_output_tokens: int | None = None
-    #: Whether ``BlockMarkerPromptCaching`` places cache markers; wired from the
-    #: config's ``sdk:`` block ``cache_markers`` key by every construction site.
+    #: models.<role>.max_tokens; bounds CapOutputTokens' ONE doubled-budget retry below 64k
+    output_cap: int | None = None
+    #: Whether BlockMarkerPromptCaching places markers; wired from config sdk.cache_markers
     cache_markers: bool = True
+    #: Caller-specific middleware applied to the graph.
+    parent_middleware: tuple[AgentMiddleware, ...] = ()
 
 
 @dataclass
@@ -196,9 +223,7 @@ class OneShotOptions(SessionOptions):
 
     max_turns: int = 15
     output_schema: Mapping[str, object] | None = None
-    #: Cacheable leading user-turn CONTENT (never a hint): sent as prefix+prompt
-    #: with a cache_control breakpoint, or folded verbatim where markers are
-    #: unsupported.
+    #: Cacheable leading user-turn CONTENT (never a hint); folded verbatim where no marker seam
     cache_prefix: str | None = None
 
 
@@ -208,24 +233,21 @@ class StreamingOptions(SessionOptions):
 
     max_turns: int | None = None
     max_budget_usd: float | None = None
+    #: Grant the shell native and select an executing backend. Off by default.
+    allow_shell: bool = False
     setting_sources: tuple[str, ...] | None = None
     permissions: PermissionsPolicy | None = None
     agents: dict[str, SubagentDefinition] = field(default_factory=dict)
     output_schema: dict[str, object] | None = None
-    #: Caller-specific middleware applied only to the parent graph. This lets a
-    #: workflow enforce its orchestration protocol without changing subagents.
-    parent_middleware: tuple[AgentMiddleware, ...] = ()
-    #: NATIVE tool-call names the executor may run, fed to the ``PermitTools``
-    #: gate at the ``wrap_tool_call`` seam: any tool_call outside the set is
-    #: answered with a synthetic error ToolMessage instead of executing (fail
-    #: closed). The graph builder unions in the caller-built session tools, so
-    #: this carries only the natives the caller's policy actually granted —
-    #: the streaming counterpart of ``_oneshot_permitted_tools``. ``None``
-    #: (the default) installs NO gate: the frozen S10 remediation and S11
-    #: validation option builders never set it, so those paths are inert by
-    #: construction; only the detection ``agentic()`` construction site
-    #: (``backends/llm/deepagents.py``) passes a set.
+    #: NATIVE names PermitTools admits at wrap_tool_call (fail closed); None installs NO gate
     permitted_tool_calls: frozenset[str] | None = None
+    #: Leading user-turn CONTENT in its own marked block -- the 4th and LAST Anthropic breakpoint
+    cache_prefix: str | None = None
+    #: Caller-pinned session identity. Becomes the LangGraph thread_id AND the reported
+    #: session_id, and keys the compiled-graph cache -- which is what makes resume_streaming
+    #: continue THE SAME conversation instead of re-sending a copy of it. "" means a fresh
+    #: random thread, unresumable, which is the historical behaviour.
+    session_id: str = ""
 
 
 @dataclass
@@ -273,17 +295,15 @@ class HarnessToolResult:
 
 @dataclass
 class HarnessResult:
-    """Terminal message marking the end of a streaming session.
-
-    Deliberately NOT frozen: ClaudeHarness sets state after yielding, how persona reports reach it.
-    """
+    """Terminal message marking the end of a streaming session."""
+    # Deliberately NOT frozen: ClaudeHarness sets `state` after yielding, carrying persona reports
 
     kind: Literal["result"] = "result"
     subtype: str = ""
     is_error: bool = False
     session_id: str | None = None
     result_text: str | None = None
-    structured: object = None
+    structured: BaseModel | None = None
     # The only channel separating schema-validation exhaustion from a fallback retracting output.
     errors: list[str] | None = None
     # Cumulative session token usage/cost from the SDK ResultMessage.
@@ -291,6 +311,12 @@ class HarnessResult:
     total_cost_usd: float | None = None
     # Backend-specific terminal state; DeepAgents uses it for host-side subagent report extraction.
     state: object = None
+    #: Final turn clipped by its output budget; blind backends leave False -- only narrows trust
+    truncated: bool = False
+    #: An assistant turn was refused and no valid structured answer followed; backends that
+    #: cannot see refusals leave False. *refusal_category* is the provider's label, if any.
+    refused: bool = False
+    refusal_category: str | None = None
 
 
 HarnessMessage = (
@@ -309,14 +335,27 @@ class OneShotResult:
     is_error: bool = False
     subtype: str = ""
     result_text: str | None = None
-    structured: object = None
+    structured: BaseModel | None = None
     # Cumulative session token usage/cost from the SDK ResultMessage.
     usage: TokenUsage | None = None
     total_cost_usd: float | None = None
+    #: See ``HarnessResult.truncated``.
+    truncated: bool = False
+    #: See ``HarnessResult.refused``.
+    refused: bool = False
+    refusal_category: str | None = None
 
 
 class HarnessError(Exception):
     """Base class for all harness-level failures."""
+
+
+class SessionNotResumableError(HarnessError):
+    """A stopped session cannot be resumed.
+
+    Covers every cause: never pinned, released, capability-gated, still running past the
+    exit grace, or a resume subprocess that failed, errored, or returned no text.
+    """
 
 
 class HarnessCLINotFoundError(HarnessError):
@@ -335,11 +374,15 @@ class HarnessProcessError(HarnessError):
         message: str,
         exit_code: int | None = None,
         stderr: str | None = None,
+        *,
+        recursion_limited: bool = False,
     ) -> None:
-        """Store message, exit_code, and stderr tail."""
+        """Store message, exit_code, stderr tail, and the loop-budget subtype flag."""
         super().__init__(message)
         self.exit_code = exit_code
         self.stderr = stderr
+        #: Recursion-limit death -> consumer may force-finalize; typed so a rename breaks loudly
+        self.recursion_limited = recursion_limited
 
 
 class HarnessJSONDecodeError(HarnessError):
@@ -449,12 +492,8 @@ class DegenerateResponseError(HarnessError):
 
 
 class OversizePromptError(HarnessError):
-    """Prompt exceeds the deepagents route's context ceiling (VVAH-E004).
-
-    Raised BEFORE dispatch, so the owning unit (chunk, dedup pass, chain pass)
-    fails loudly instead of the prompt being silently mutated in flight. NOT a
-    halt error: stage-level handlers record it and the scan continues.
-    """
+    """Prompt exceeds the deepagents route's context ceiling (VVAH-E004)."""
+    # Raised BEFORE dispatch (never a silent in-flight mutation); NOT a halt error, scan continues
 
     error_code: str = "VVAH-E004"
 
@@ -478,6 +517,17 @@ class OversizePromptError(HarnessError):
         self.limit = limit
 
 
+#: Truncation below this fraction of `requested` = gateway cap/hidden reasoning, not long output
+TRUNCATED_BELOW_BUDGET_RATIO: Final = 0.5
+
+
+def truncated_below_budget(produced: int | None, requested: int) -> bool:
+    """True when *produced* output tokens are under half of *requested*."""
+    # produced=None is "unknown" (no usage reported), not "below budget", so it never qualifies
+    return (produced is not None and requested > 0
+            and produced < requested * TRUNCATED_BELOW_BUDGET_RATIO)
+
+
 class TruncatedResponseError(HarnessError):
     """LLM reply cut off by its output-token budget despite one retry (VVAH-E005); non-halt."""
 
@@ -490,33 +540,150 @@ class TruncatedResponseError(HarnessError):
         stage: str = "",
         requested: int = 0,
         retried: int = 0,
+        produced: int | None = None,
+        reasoning_tokens: int | None = None,
     ) -> None:
         """Build the operator-facing message with the budgets that truncated."""
         detail = (
             (f" | stage={stage}" if stage else "")
             + (f" | requested={requested}" if requested else "")
             + (f" | retried_at={retried}" if retried else "")
+            + (f" | produced={produced}" if produced is not None else "")
+            + (f" | reasoning_tokens={reasoning_tokens}"
+               if reasoning_tokens is not None else "")
         )
-        full = f"[{self.error_code}] Truncated LLM response{detail}: {message}"
+        hint = ""
+        if truncated_below_budget(produced, requested):
+            hint = (
+                f" — provider stopped at {produced} output tokens against a "
+                f"{requested} budget: a gateway-side cap or reasoning "
+                f"consumption, not genuinely long output; set "
+                f"models.<role>.max_tokens: {produced} or lower step*.effort"
+            )
+        full = f"[{self.error_code}] Truncated LLM response{detail}: {message}{hint}"
         super().__init__(full)
         self.stage = stage
         self.requested = requested
         self.retried = retried
+        self.produced = produced
+        self.reasoning_tokens = reasoning_tokens
+
+
+_TOOL_STATE_REMEDIATION = """\
+  This model cannot replay a tool call on via: deepagents yet — it requires
+  opaque per-turn state (e.g. a reasoning/thought signature) echoed back on
+  every replayed tool-call part, and this route's transport does not carry
+  it across turns. This is not limited to any particular role (a "planner",
+  a verifier, or any other name) — ANY via: deepagents session that makes one
+  tool call and then continues can hit it, on the session's second tool-using
+  turn.
+
+  Route this model's tool-using role(s) via: openai instead — that route
+  carries the same graph/tool set through a different, in-process adapter
+  that replays tool calls verbatim and does not hit this requirement. See
+    docs/features.md for the backend routing caveats.
+
+  Last resort only, and it is a degradation, not a fix: a tool-less session
+  on via: deepagents avoids this failure, but it also loses ALL graph-tool
+  evidence for that session. This codebase treats graph-tool evidence as
+  first-class (a verdict rests on code-graph evidence, not prose alone), so
+  disabling tools/planning to sidestep this is explicitly the wrong kind of
+  fix — use it only if via: openai is genuinely unavailable, and label the
+  run as running with degraded evidence."""
+
+
+class ToolStateNotRoundTrippedError(HarnessError):
+    """A provider rejected a replayed tool call for missing opaque state (VVAH-E006)."""
+    # Non-halt, deterministic: Gemini 3 needs thought_signature on replay (400), so turn 2 fails
+
+    error_code: str = "VVAH-E006"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        stage: str = "",
+        model_id: str = "",
+    ) -> None:
+        """Build the operator-facing message naming the model/stage, plus the fix."""
+        detail = (
+            (f" | model={model_id}" if model_id else "")
+            + (f" | stage={stage}" if stage else "")
+        )
+        full = (
+            f"[{self.error_code}] Tool-call state not round-tripped{detail}: "
+            f"{message}\n" + _TOOL_STATE_REMEDIATION
+        )
+        super().__init__(full)
+        self.stage = stage
+        self.model_id = model_id
+
+
+class ModelCallBudgetExhaustedError(HarnessError):
+    """A unit's model-call budget ran out before it reached a verdict (VVAH-E007)."""
+    # Opt-in via ModelCallBudget(raise_when_exhausted): S4 only; NOT halt, never changes exit code
+
+    error_code: str = "VVAH-E007"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        stage: str = "",
+        limit: int = 0,
+    ) -> None:
+        """Build the operator-facing message naming the unit/stage and the spent budget."""
+        detail = (
+            (f" | stage={stage}" if stage else "")
+            + (f" | limit={limit}" if limit else "")
+        )
+        full = f"[{self.error_code}] Model-call budget exhausted{detail}: {message}"
+        super().__init__(full)
+        self.stage = stage
+        self.limit = limit
+
+
+class CallTimeoutError(HarnessError, TimeoutError):
+    """A model call exceeded its effort-scaled wall-clock budget (VVAH-E008); non-halt."""
+    # TimeoutError base is load-bearing: is_timeout_failure() and every `except TimeoutError`
+    # pass it through unchanged with no change to either.
+
+    error_code: str = "VVAH-E008"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        stage: str = "",
+        route: str = "",
+        budget_s: float | None = None,
+        effort: str | None = None,
+    ) -> None:
+        """Build the operator-facing message naming the stage/route/budget/effort that timed out."""
+        budget = f"{budget_s:g}s" if budget_s is not None else "unbounded"
+        detail = (
+            (f" | stage={stage}" if stage else "")
+            + (f" | route={route}" if route else "")
+            + f" | budget={budget}"
+            + (f" | effort={effort}" if effort else "")
+        )
+        full = (
+            f"[{self.error_code}] Call timed out{detail}: {message}"
+            " — raise the stage's timeout/ceiling knob or lower its effort"
+        )
+        super().__init__(full)
+        self.stage = stage
+        self.route = route
+        self.budget_s = budget_s
+        self.effort = effort
+
+
+# Next code VVAH-E009 (imbalance gets none); E009+ also extends docs/errors.md
 
 
 def is_halt_error(exc: BaseException) -> bool:
-    """True for VVAH-E001/E002, which must abort the scan immediately.
-
-    Stage-level ``except Exception`` handlers use this to re-raise auth and
-    proxy/TLS failures instead of logging them as recoverable stage errors.
-
-    Deliberately lives HERE, next to the classes it tests, rather than in a
-    separate module that redefines them. A copy of this predicate paired with a
-    copy of the hierarchy silently returns False for every real backend error —
-    the classes are compared by identity, so a duplicate ``AuthenticationError``
-    is simply a different class — which turns every caller's halt guard into a
-    no-op that still reads as protection.
-    """
+    """True for VVAH-E001/E002, which must abort the scan immediately."""
+    # Must live HERE: a copied predicate + copied hierarchy makes every halt guard a silent no-op
     return isinstance(exc, (AuthenticationError, ProxyError))
 
 
@@ -532,14 +699,18 @@ __all__ = [
     "MCP_TOOL_PREFIX",
     "MUTATING_TOOLS",
     "NATIVE_CONTENT_TOOLS",
+    "NATIVE_IMPLIED_READS",
+    "NATIVE_SHELL_TOOL",
     "NATIVE_WRITE_TOOLS",
     "ORCHESTRATION_TOOLS",
     "READ_ONLY_TOOLS",
     "READ_TOOLS",
     "UNCONDITIONALLY_DENIED_TOOLS",
     "AuthenticationError",
+    "CallTimeoutError",
     "DegenerateResponseError",
     "EffortLevel",
+    "FactToolSpec",
     "HarnessAssistantText",
     "HarnessCLINotFoundError",
     "HarnessConnectionError",
@@ -557,13 +728,17 @@ __all__ = [
     "OversizePromptError",
     "PermissionDecision",
     "ProxyError",
+    "SessionNotResumableError",
     "SessionOptions",
     "SettingSource",
     "StreamingOptions",
     "SubagentDefinition",
     "ToolBuilder",
     "ToolPolicy",
+    "ToolStateNotRoundTrippedError",
     "TruncatedResponseError",
+    "compose_tool_builders",
     "is_halt_error",
     "is_token_error",
+    "truncated_below_budget",
 ]

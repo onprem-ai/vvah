@@ -18,9 +18,10 @@ from __future__ import annotations
 import re
 from typing import Literal, cast, get_args
 
+from vvaharness.models import Finding as ScanFinding
+from vvaharness.models import Severity, VulnClass
 from vvaharness.remediation_agent.report_parser.field_sections import (
     _CLASS_RE,
-    _CONF_RE,
     _CVSS_SCORE_RE,
     _CVSS_VECONLY_RE,
     _CWE_RE,
@@ -31,16 +32,11 @@ from vvaharness.remediation_agent.report_parser.field_sections import (
     _first_code_block,
     _sections,
 )
-from vvaharness.models import Finding as ScanFinding
-from vvaharness.models import Severity, VulnClass
 from vvaharness.remediation_agent.report_parser.finding import Finding
 
 # The only two verdict labels the scan contract admits; typed as the Literal so a third label added here fails type-checking.
 _VerdictLabel = Literal["TRUE_POSITIVE", "FALSE_POSITIVE"]
 _VERDICT_LABELS: frozenset[str] = frozenset(get_args(_VerdictLabel))
-
-# What the codebase means by "no opinion" — plain 0.0 would read as actively distrusted, not "the report did not say".
-_NO_OPINION_CONFIDENCE = 0.5
 
 
 def to_scan_finding(finding: Finding) -> ScanFinding:
@@ -62,14 +58,11 @@ def to_scan_finding(finding: Finding) -> ScanFinding:
         impact=f["impact"],
         exploit_scenario=f["exploit_scenario"],
         preconditions=f["preconditions"],
-        confidence=f["confidence"] or _NO_OPINION_CONFIDENCE,
-        votes=f["votes"] or 1,
         source_ref=f["source_ref"],
         sink_ref=f["sink_ref"],
         verdict=_verdict_label(f["verdict"]),
         verdict_confidence=f["verdict_confidence"],
         verdict_reason=f["verdict_reason"],
-        verifier_reasoning=f["verifier_reasoning"],
         cvss_vector=f["cvss_vector"],
         cvss_score=f["cvss_score"],
         cvss_rating=f["cvss_rating"],
@@ -99,8 +92,6 @@ def parse_finding_fields(finding: Finding) -> dict:
     cwe = None
     file_ref = finding.file or ""
     file_path, line_start, line_end = _file_loc(file_ref) if file_ref else ("", 0, 0)
-    confidence = 0.0
-    votes = 0
     cvss_vector = cvss_rating = None
     cvss_score = None
     verdict = None
@@ -113,9 +104,6 @@ def parse_finding_fields(finding: Finding) -> dict:
             vuln_class = m.group(1).strip()
         elif (m := _CWE_RE.match(line)):
             cwe = m.group(1).strip()
-        elif (m := _CONF_RE.match(line)):
-            confidence = float(m.group(1))
-            votes = int(m.group(2))
         elif (m := _CVSS_SCORE_RE.match(line)):
             cvss_score = float(m.group(1))
             cvss_rating = m.group(2).strip()
@@ -133,8 +121,7 @@ def parse_finding_fields(finding: Finding) -> dict:
         if cm:
             cwe = cm.group(1)
 
-    # The adversarial-verification block carries the verdict, its reason, and the verifier's full reasoning.
-    verdict, verdict_confidence, verdict_reason, verifier_reasoning = _verification(
+    verdict, verdict_confidence, verdict_reason = _verification(
         secs.get("adversarial verification", ""))
 
     preconds = [
@@ -159,25 +146,21 @@ def parse_finding_fields(finding: Finding) -> dict:
         "impact": secs.get("impact", ""),
         "exploit_scenario": secs.get("exploit scenario", ""),
         "preconditions": preconds,
-        "confidence": confidence,
-        "votes": votes,
         "verdict": verdict,
         "verdict_confidence": verdict_confidence,
         "verdict_reason": verdict_reason,
-        "verifier_reasoning": verifier_reasoning,
         "cvss_vector": cvss_vector,
         "cvss_score": cvss_score,
         "cvss_rating": cvss_rating,
     }
 
 
-def _verification(section: str) -> tuple[str | None, int | None, str, str]:
-    """Split the adversarial-verification block into verdict, confidence, reason, reasoning."""
+def _verification(section: str) -> tuple[str | None, int | None, str]:
+    """Split the adversarial-verification block into verdict, confidence and reason."""
     for i, line in enumerate(section.splitlines()):
         vm = _VERDICT_RE.match(line.strip())
         if vm:
-            reasoning = "\n".join(section.splitlines()[i + 1:]).strip()
-            return (vm.group(1).strip(), int(vm.group(2)),
-                    vm.group(3).strip(), reasoning)
-    return None, None, "", ""
+            conf = int(vm.group(2)) if vm.group(2) is not None else None
+            return vm.group(1).strip(), conf, vm.group(3).strip()
+    return None, None, ""
 

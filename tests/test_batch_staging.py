@@ -39,6 +39,12 @@ def state_dir(tmp_path, monkeypatch):
     return d
 
 
+def _cfg_step1():
+    """Minimal cfg for a direct ``_walk_repo`` call (only ``step1`` is read)."""
+    import types
+    return types.SimpleNamespace(step1=types.SimpleNamespace(max_file_kb=1024))
+
+
 def _mk_src(tmp_path, name, content="real"):
     src = tmp_path / name
     src.mkdir()
@@ -105,6 +111,41 @@ def test_stage_local_replaces_foreign_binding(tmp_path, state_dir):
     assert (dest / "app.py").read_text() == "B"
     assert _stage_dir_bound(dest, str(src_b))
     assert not _stage_dir_bound(dest, str(src_a))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX symlinks only")
+def test_stage_local_copies_symlinks_as_links_not_their_targets(tmp_path, state_dir):
+    """Staging must not DEREFERENCE a target repo's symlinks.
+
+    S1's off-root-symlink drop (scope/walk.py) can only fire while the entry is
+    still a symlink, so a dereferencing copy would materialise
+    ``key -> ~/.ssh/id_ed25519`` as an ordinary in-root file and smuggle a host
+    secret into the inventory, the prompts and the report."""
+    secret = tmp_path / "outside" / "id_ed25519"
+    secret.parent.mkdir(parents=True)
+    secret.write_text("PRIVATE KEY MATERIAL", encoding="utf-8")
+    src = _mk_src(tmp_path, "src")
+    (src / "key").symlink_to(secret)
+    (src / "dangling").symlink_to(tmp_path / "nope")
+
+    app_dir = tmp_path / "ws" / "app1"
+    _stage_repo(str(src), app_dir, "service", None)
+    dest = app_dir / "service"
+
+    # The entry is still a LINK, and still points off-root — which is exactly
+    # the state scope/walk.py's unconditional drop needs in order to fire. A
+    # dereferencing copy would leave a regular file here instead, with the key's
+    # bytes in it and nothing left for the guard to recognise.
+    assert (dest / "key").is_symlink()
+    assert not (dest / "key").resolve().is_relative_to(dest.resolve())
+    assert (dest / "dangling").is_symlink()                 # and no copy failure
+    assert (dest / "app.py").read_text() == "real"
+
+    # Prove the consequence, not just the shape: S1's walk must not inventory it.
+    from vvaharness.scope import _walk_repo
+    files, excluded = _walk_repo(str(dest), _cfg_step1())
+    assert "key" not in files
+    assert "key" in (excluded.get("symlinks") or {})
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX modes only")

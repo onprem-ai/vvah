@@ -15,10 +15,9 @@
 """remediation_agent.plugin_runner.run — the harness guards, and the engine they wrap."""
 from __future__ import annotations
 
-import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -32,8 +31,10 @@ from vvaharness.models import (
 )
 from vvaharness.remediation_agent import artifacts
 from vvaharness.remediation_agent import policy as _policy
-from vvaharness.remediation_agent.models import RemediationVerdict, to_evidence
+from vvaharness.remediation_agent.artifacts.diff import _norm_path
+from vvaharness.remediation_agent.models import Gates, RemediationVerdict, to_evidence
 from vvaharness.remediation_agent.target import RemediationTarget
+from vvaharness.util import console
 from vvaharness.util.tokens import TOKENS, Spend, reported_between
 
 __all__ = [
@@ -79,6 +80,7 @@ class GuardedCall:
     denied: bool = False
     started: datetime | None = None
     spend_before: Spend = Spend()
+    pre_call_dirty: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -94,7 +96,7 @@ def call_with_guards(fn: Callable[..., Any], request: EngineRequest) -> GuardedC
     """Run *fn* behind the harness's pre-call guards (policy gate, then snapshot) and return what they saw."""
     from vvaharness.remediation_agent import plugin_runner as _pr
 
-    started = datetime.now(timezone.utc)
+    started = datetime.now(UTC)
     spend_before = TOKENS.spend()
     meta = _base_meta(request, started)
     pre = _policy.pre_decision(request.policy_ctx, request.target) if request.enforce else None
@@ -102,17 +104,47 @@ def call_with_guards(fn: Callable[..., Any], request: EngineRequest) -> GuardedC
         _trace_policy(request, pre)
     if pre is not None and not pre.allowed:
         return _denied(request, pre, meta, started, spend_before)
+    # Content baseline BEFORE the engine runs: lets _engine_failed tell this call's own
+    # in-flight edit apart from an earlier case's accepted fix on the same path.
+    pre_call_dirty = artifacts.changed_files_whole_tree(request.repo)
+    pre_call_snapshot = artifacts.snapshot_files(request.repo, pre_call_dirty)
     snapshot = artifacts.snapshot_files(request.repo, _snapshot_targets(request))
-    raw = _call_engine(fn, request, pre)
+    try:
+        raw = _call_engine(fn, request, pre)
+    except Exception as exc:  # noqa: BLE001 — a timeout/crash is a case outcome, not a bug
+        return _engine_failed(request, exc, pre_call_dirty, pre_call_snapshot,
+                              pre, meta, started, spend_before)
     return GuardedCall(verdict=_pr._coerce_verdict(raw, request.target),
                        snapshot=snapshot, pre=pre, meta=meta, started=started,
-                       spend_before=spend_before)
+                       spend_before=spend_before,
+                       pre_call_dirty=tuple(pre_call_dirty))
+
+
+def _engine_failed(request: EngineRequest, exc: Exception, pre_call_dirty: list[str],
+                   pre_call_snapshot: dict[str, str | None], pre: Any, meta: dict,
+                   started: datetime, spend_before: Spend) -> GuardedCall:
+    """The engine call itself raised: revert whatever changed since *pre_call_snapshot* (by content, restoring to that snapshot rather than HEAD, so an earlier case's still-uncommitted fix on the same path survives) so the half-applied edit isn't mistaken for a real fix."""
+    now_dirty = artifacts.changed_files_whole_tree(request.repo)
+    new_untracked = [f for f in now_dirty if f not in set(pre_call_dirty)]
+    changed_during_call = artifacts.changed_since_snapshot(request.repo, pre_call_snapshot)
+    to_revert = list(dict.fromkeys([*changed_during_call, *new_untracked]))
+    reverted = (_policy.revert_files(request.repo, to_revert, pre_call_snapshot)
+               if to_revert else [])
+    console.write(
+        f"    [guard] engine call failed for finding {request.target.index} "
+        f"({type(exc).__name__}: {exc}); reverted {len(reverted)} in-flight edit(s)")
+    verdict = RemediationVerdict(
+        finding_index=request.target.index, verdict="Not Fixed", gates=Gates(),
+        changes=[], summary=f"remediation session failed: {type(exc).__name__}: {exc}")
+    return GuardedCall(verdict=verdict, snapshot={}, pre=pre, meta=meta,
+                       started=started, spend_before=spend_before)
 
 
 def harness_amend(remediation: RemediationVerdict, snapshot: dict[str, str | None], *,
                   request: EngineRequest, pre: Any = None, denied: bool = False,
                   started: datetime | None = None,
-                  spend_before: Spend = Spend()) -> Amended:
+                  spend_before: Spend = Spend(),
+                  pre_call_dirty: tuple[str, ...] = ()) -> Amended:
     """Replace the engine's self-report with what the harness can prove, reading the whole working tree rather than the reported ``changes``."""
     reverted: tuple[str, ...] = ()
     meta: dict = {}
@@ -127,23 +159,15 @@ def harness_amend(remediation: RemediationVerdict, snapshot: dict[str, str | Non
         request, denied=denied, started=started, spend_before=spend_before))
     # The harness supplies mode, diff and file list; the engine couldn't know the first two and is unreliable on the third.
     contract = finalize(evidence, mode=request.mode, diff=diff,
-                        files_touched=_files_touched(request.repo, evidence, snapshot))
+                        files_touched=_files_touched(request.repo, evidence, snapshot,
+                                                     pre_call_dirty))
     meta = _reconcile_post_meta(meta, contract)
     return Amended(remediation=contract, reverted_paths=reverted, meta=meta)
 
 
 def _reconcile_post_meta(meta: dict, remediation: Remediation) -> dict:
-    """Prevent the policy audit label from contradicting persisted evidence.
-
-    The post-gate necessarily runs before the canonical remediation contract is
-    finalized.  In a multi-finding run it can observe an earlier finding's
-    still-dirty worktree patch, so its provisional ACCEPT is not proof that the
-    current finding produced a diff.  The finalized, per-attempt diff is the
-    authority used by ``diff_captured`` and must also bound ``final_verdict``.
-    """
-    # Pre-gate denials and post-gate reverts already carry their own stronger
-    # rejection reason.  This reconciliation is for an otherwise permitted
-    # patch attempt only.
+    """Prevent the policy audit label from contradicting persisted evidence."""
+    # Pre-gate denials and post-gate reverts already carry a stronger reason; permitted patches only
     if meta.get("policy_action") != "patch" or meta.get("policy_reverted"):
         return meta
     no_action = remediation.kind in (
@@ -172,7 +196,8 @@ def apply_plugin(target: RemediationTarget, out_dir: Path, *, cfg, repo: Path,
     guarded = call_with_guards(_pr._invoke, request)
     amended = harness_amend(guarded.verdict, guarded.snapshot,
                             request=request, pre=guarded.pre, denied=guarded.denied,
-                            started=guarded.started, spend_before=guarded.spend_before)
+                            started=guarded.started, spend_before=guarded.spend_before,
+                            pre_call_dirty=guarded.pre_call_dirty)
     artifacts.write_case(out_dir, guarded.verdict, amended.remediation,
                          meta={**guarded.meta, **amended.meta}, target=target,
                          reverted_paths=amended.reverted_paths)
@@ -193,10 +218,18 @@ def checkpoint_record(target: RemediationTarget, out_dir: Path,
 
 
 def _files_touched(repo: Path, evidence: RemediationEvidence,
-                   snapshot: dict[str, str | None]) -> tuple[str, ...]:
-    """What actually changed under *repo* — proven where possible (git status, then snapshot), never merely claimed by the engine."""
+                   snapshot: dict[str, str | None],
+                   pre_call_dirty: tuple[str, ...] = ()) -> tuple[str, ...]:
+    """What actually changed under *repo* during THIS case — proven where possible (git status against the pre-case baseline, then snapshot), never merely claimed by the engine."""
     proven = artifacts.changed_files_whole_tree(repo)
     if proven:
+        # Drop any path already dirty before this call UNLESS this case's own snapshot
+        # proves it changed further by content -- a real edit still gets credited.
+        pre_norm = {_norm_path(f) for f in pre_call_dirty}
+        changed_this_case = ({_norm_path(f) for f in artifacts.changed_since_snapshot(repo, snapshot)}
+                             if snapshot else set())
+        proven = [f for f in proven
+                 if _norm_path(f) not in pre_norm or _norm_path(f) in changed_this_case]
         return tuple(proven)
     from_snapshot = artifacts.changed_since_snapshot(repo, snapshot)
     claimed = [c.file for c in evidence.changes if _resolves(repo, c.file)]
@@ -245,19 +278,17 @@ def _trace_policy(request: EngineRequest, pre: Any) -> None:
     if pre is not None:
         _pr._dump_policy(request.target, pre)
         return
-    print(f"    [policy] enforcement disabled "
-          f"(step_remediate.enforce_policy=false) — no policy gate or "
-          f"playbook strategy injected for finding {request.target.index}",
-          file=sys.stderr)
+    console.write(f"    [policy] enforcement disabled "
+                  f"(step_remediate.enforce_policy=false) — no policy gate or "
+                  f"playbook strategy injected for finding {request.target.index}")
 
 
 def _denied(request: EngineRequest, pre: Any, meta: dict, started: datetime,
             spend_before: Spend) -> GuardedCall:
     """Short-circuit a policy-denied finding to guidance: no model call, no tokens."""
     verdict = _policy.guidance_verdict(request.policy_ctx, request.target, pre)
-    print(f"    [policy] pre-gate guidance-only for finding "
-          f"{request.target.index} ({pre.decision.reason}) — agent skipped",
-          file=sys.stderr)
+    console.write(f"    [policy] pre-gate guidance-only for finding "
+                  f"{request.target.index} ({pre.decision.reason}) — agent skipped")
     return GuardedCall(
         verdict=verdict,
         meta={**meta, "policy_action": pre.decision.action.value,
@@ -271,9 +302,7 @@ def _denied(request: EngineRequest, pre: Any, meta: dict, started: datetime,
 def _snapshot_targets(request: EngineRequest) -> list[str]:
     """Return files needed to prove and, when necessary, revert S10 edits."""
     targets = [request.target.file] if request.target.file else []
-    # Workflow reference integrity is enforced from the pre-edit repository:
-    # known pins are reusable evidence, and every workflow needs a rollback
-    # baseline even when the model omits it from ``changes``.
+    # Workflow refs are judged PRE-EDIT; every workflow needs a rollback baseline even if omitted
     targets.extend(_policy.workflow_snapshot_paths(request.repo))
     if not request.enforce:
         return targets
@@ -300,11 +329,10 @@ def _provenance(request: EngineRequest, *, denied: bool = False,
 
     # Denied = refused before any token was spent, so naming a model would assert a call that never happened.
     model, backend = ("", "") if denied else engine_model(request.cfg)
-    # Denied spent nothing by construction; otherwise take whatever the backend reported.
     usd, turns = (0.0, 0) if denied else reported_between(spend_before, TOKENS.spend())
     return Provenance(engine=ENGINE_ID, engine_version=__version__,
                       model=model, backend=backend, started=started,
-                      ended=datetime.now(timezone.utc) if started else None,
+                      ended=datetime.now(UTC) if started else None,
                       usd=usd, turns=turns)
 
 

@@ -22,7 +22,6 @@ from vvaharness.validation.constants.artifacts import (
     DEFAULT_CLAUDE_BINARY,
     DEFAULT_EFFORT,
     DEFAULT_MAX_BUDGET_USD,
-    DEFAULT_MAX_RETRIES,
     DEFAULT_MAX_TURNS,
     DEFAULT_MODEL,
     DEFAULT_VALIDATION_VIA,
@@ -40,7 +39,6 @@ class AgentConfig(BaseModel):
     max_turns: int = DEFAULT_MAX_TURNS
     max_budget_usd: float | None = DEFAULT_MAX_BUDGET_USD
     effort: EffortLevel = DEFAULT_EFFORT
-    max_retries: int = DEFAULT_MAX_RETRIES
     via: str = DEFAULT_VALIDATION_VIA
     provider: str | None = None  # deepagents backend: openai|anthropic; None → infer
     # OpenAI-branch transport override for deepagents; None resolves (learned, then Responses).

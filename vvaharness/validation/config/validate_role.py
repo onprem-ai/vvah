@@ -12,16 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Resolving the ``models.validate`` role out of a harness profile.
-
-Not CLI code: the orchestrator and preflight need the same answers as ``validation.cli``.
-"""
+"""Resolving the ``models.validate`` role out of a harness profile."""
 
 from __future__ import annotations
 
 from typing import NamedTuple
 
 from vvaharness.config import Config as HarnessConfig
+from vvaharness.util.warn_once import warn_once
 from vvaharness.validation.constants.artifacts import (
     BACKEND_DEEPAGENTS,
     BACKEND_OPENAI,
@@ -29,6 +27,9 @@ from vvaharness.validation.constants.artifacts import (
 )
 
 __all__ = ["BackendRoute", "normalize_validate_backend", "validate_model_spec"]
+
+# `via: openai`→`via: deepagents` (no agentic Harness): warn once per process, not per call
+_WARNED_VIA_REWRITE: set[str] = set()
 
 
 class BackendRoute(NamedTuple):
@@ -39,11 +40,7 @@ class BackendRoute(NamedTuple):
 
 
 def validate_model_spec(cfg: HarnessConfig) -> object | None:
-    """Return ``cfg.models.validate.orchestrator``, or None when any level is undefined.
-
-    ``getattr`` because ``HarnessConfig`` resolves YAML keys dynamically and raises for an
-    absent section; a missing ``models:`` block is normal, not an error.
-    """
+    """Return ``cfg.models.validate.orchestrator``, or None when any level is undefined."""
     models = getattr(cfg, "models", None)
     if models is None:
         return None
@@ -54,12 +51,13 @@ def validate_model_spec(cfg: HarnessConfig) -> object | None:
 
 
 def normalize_validate_backend(via: str, provider: str | None) -> BackendRoute:
-    """Route a legacy ``via: openai`` validate role onto DeepAgents with the OpenAI provider.
-
-    ``via: openai`` is live for detection and report-only remediation but has no agentic
-    Harness, so mapping it beats refusing a spelling that works at other stages. An explicit
-    *provider* wins; every other *via* passes through untouched.
-    """
+    """Route a legacy ``via: openai`` validate role onto DeepAgents with the OpenAI provider."""
     if via != BACKEND_OPENAI:
         return BackendRoute(via, provider)
+    warn_once(
+        _WARNED_VIA_REWRITE, "validate-via-openai-rewritten",
+        "  [validate] models.validate declared via: openai; routing to "
+        "via: deepagents (provider: openai) since openai has no agentic "
+        "Harness. The manifest records both as declared_via/via.",
+    )
     return BackendRoute(BACKEND_DEEPAGENTS, provider or PROVIDER_OPENAI)

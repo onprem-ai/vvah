@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
 from deepagents.backends import FilesystemBackend
 from deepagents.middleware.filesystem import TOO_LARGE_HUMAN_MSG, TOO_LARGE_TOOL_MSG
 from deepagents.middleware.summarization import SummarizationMiddleware
@@ -142,12 +143,93 @@ def test_detection_agentic_construction_gets_scoped_and_no_write(tmp_path):
 
 
 def test_frozen_streaming_keeps_the_stock_writable_backend(tmp_path):
-    """The S10/S11 shape (no permitted_tool_calls): stock backend, writes WORK."""
+    """The S10/S11 shape (no permitted_tool_calls): stock backend, writes WORK.
+
+    isinstance, not an exact type: this backend is _StockReadBackend, a
+    _PathJail-mixed FilesystemBackend subclass that narrows no read/write
+    reach — only converts a path-traversal crash into error=... — so it still
+    satisfies "frozen" in every behavioral sense this test checks."""
     options = StreamingOptions(model="claude-test", cwd=tmp_path)
     backend = _session_backend(options)
-    assert type(backend) is FilesystemBackend
+    assert isinstance(backend, FilesystemBackend)
     result = backend.write("/fix.txt", "patched")
     assert not result.error and (tmp_path / "fix.txt").exists()
+
+
+# ── canary: the "/"-routed CompositeBackend the allow_shell path is built on ──
+#
+# ``_shell_composite`` is the one construction in this package that depends on
+# PRIVATE deepagents routing/guard behaviour with nothing else pinning it (the
+# three other private-surface intrusions — the harness profile suffix strip, the
+# ChatAnthropic ``_client`` injection and the langchain-anthropic caching helpers
+# — each already have one). Two upstream behaviours make it work, and an upgrade
+# that changes either would otherwise surface as a failed SCAN rather than a
+# failed build:
+#
+#   1. a ``"/"`` route round-trips paths unchanged (``_route_for_path`` strips the
+#      prefix, then re-adds the leading slash), so every repo-relative path
+#      already rendered into the prompts stays valid;
+#   2. ``FilesystemMiddleware`` refuses permissions on an execution-capable
+#      backend UNLESS every permission path is covered by a route
+#      (``_all_paths_scoped_to_routes``) — which is the only reason the read-only
+#      deny rules can coexist with ``execute``.
+
+
+def _shell_options(cwd) -> StreamingOptions:
+    """The production ``allow_shell`` detection shape (backends/llm/deepagents.py::agentic)."""
+    return StreamingOptions(
+        model="claude-test",
+        cwd=cwd,
+        tool_policy=ToolPolicy(allowed_tools=("Read", "Glob", "Grep")),
+        permitted_tool_calls=frozenset({"read_file", "glob", "grep", "execute"}),
+        allow_shell=True,
+    )
+
+
+def test_shell_composite_roundtrips_paths_unchanged(tmp_path):
+    """A ``"/"`` route must hand the backend exactly the path it was given."""
+    from vvaharness.backends.harness.deepagents.options.filesystem import (
+        _ShellScopedReadBackend,
+        _shell_composite,
+    )
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "app.py").write_text("readable\n", encoding="utf-8")
+    composite = _shell_composite(str(tmp_path))
+
+    assert isinstance(composite.default, _ShellScopedReadBackend)
+    assert set(composite.routes) == {"/"}
+    for path in ("/src/app.py", "/", "/deep/nested/file.txt"):
+        backend, key = composite._get_backend_and_key(path)
+        # Same object as default AND as the sole route: CompositeBackend.execute
+        # ignores routing and always delegates to default, so the two must agree.
+        assert backend is composite.default is composite.routes["/"]
+        assert key == path
+    assert not composite.read("/src/app.py").error
+
+
+def test_shell_graph_builds_only_because_the_route_covers_every_permission(
+    tmp_path, monkeypatch
+):
+    """The guard is load-bearing: drop the route and the REAL build refuses."""
+    from vvaharness.backends.harness.deepagents.options import filesystem as _fs
+    from vvaharness.backends.harness.deepagents.models import READ_ONLY_PERMISSIONS
+
+    patch_models(monkeypatch, fake_model([AIMessage(content=HEALTHY_TEXT)]))
+    # Every deny-rule path is absolute, which is the whole reason ONE "/" route
+    # satisfies _all_paths_scoped_to_routes.
+    assert all(p.startswith("/") for rule in READ_ONLY_PERMISSIONS for p in rule.paths)
+    build_streaming_agent(_shell_options(tmp_path))
+
+    routeless = _fs.CompositeBackend(
+        default=_fs._ShellScopedReadBackend(
+            root_dir=str(tmp_path), virtual_mode=True, inherit_env=False
+        ),
+        routes={},
+    )
+    monkeypatch.setattr(_fs, "_shell_composite", lambda _cwd: routeless)
+    with pytest.raises(NotImplementedError, match="command execution"):
+        build_streaming_agent(_shell_options(tmp_path))
 
 
 # ── tripwire 1: oversized one-shot prompt reaches the model intact ───────────

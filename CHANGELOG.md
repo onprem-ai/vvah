@@ -16,6 +16,618 @@ limitations under the License.
 
 # Changelog
 
+## [1.5.0] — 2026-10-09
+
+This release rebuilds detection around a **code graph**. The graph replaces the
+legacy call graph. S1, S3 and S5 no longer call a model, and S8 ranking is
+deterministic. S2, S4 and S6 stay agentic and query the graph through read-only
+tools. A **plugin SDK** opens the same graph to outside graph enrichers and agent
+tools, with Semgrep as the reference integration. SARIF is now built from the
+typed report, and `findings.json` is a versioned contract.
+
+### Upgrade notes
+
+Read these before you upgrade. Items marked *(breaking)* can change a working
+setup.
+
+- **Supported platforms are fewer.** *(breaking)* The graph backend ships wheels
+  only for macOS arm64, Linux x86_64 and aarch64 (glibc 2.34 or newer) and
+  Windows amd64. Intel macOS and older Linux distributions cannot install
+  1.5.0. See [Install and readiness](docs/USER_GUIDE.md#install-and-readiness).
+- **Reinstall into a fresh environment.** *(breaking)* `anthropic` moves to
+  `>=1.11,<2`. New dependencies include `arcadedb-embedded`, `typer`,
+  `structlog` and `rich`, and the tree-sitter grammars are pinned exactly.
+  Python stays at 3.11 or newer.
+- **Start new scans fresh.** A 1.4.x checkpoint fails the new typed schema. The
+  stage discards it with a `schema mismatch` warning and runs again, so
+  `--resume` does not carry 1.4.x work forward. Run
+  `vvaharness gc --run <repo-path>` to clear old state.
+- **A code-graph build failure aborts the scan.** *(breaking)* The failure is
+  logged and the command exits with code `1`; it does not continue to produce a
+  degraded report without the graph. S2, S4 and S6 ground their verdicts in it.
+  This occurs before detection-stage model work, although the optional S1
+  auto-exclusion survey may already have run and spent tokens because it
+  precedes graph construction.
+- **`findings.json` and SARIF consumers** *(breaking)*:
+  - `Finding.confidence`, `Finding.votes` and `Finding.verifier_reasoning` are
+    removed. The SARIF result properties `confidence` and `votes` are removed.
+    `Finding` gains `origin`, `channel`, `control_absence`, `is_repeat_clone`,
+    `pre_anchor_line` and `severity_prose_mismatch`.
+  - SARIF run properties replace `scanDegraded` and `unrankedFallback` with
+    `enrichmentUnavailable`, `deepdiveSkipped`, `hollow`, `coverageDegraded`,
+    `coverageDegradedReasons` and the `threats*` counts. The health block is
+    present on every run.
+  - S10/S11 data moved from top-level result keys into `result.properties`
+    (`remediation`, `remediationAliases`, `validation`, `validationAliases`).
+  - `ruleId` now derives from the normalised CWE label, else the vulnerability
+    class. A finding can get a new `ruleId`, so reset any baseline keyed on it.
+  - Duplicate results at one site collapse into one result. The collapsed ids
+    go to `properties.aliasFindingIds`, so the result count can be lower than
+    the finding count.
+  - `&`, `<` and `>` in model-written text are entity-escaped in the Markdown
+    report and in SARIF messages.
+  - `cwe` is stored normalised, and `cvss_score`/`cvss_rating` are recomputed
+    from the vector. Values can differ from 1.4.x.
+  - The CWE taxonomy GUID is now a valid UUID
+    (`ec480a2c-8267-5d90-affc-401687cd64b0`).
+- **Config keys removed.** Config is not strict, so a copy that still sets these
+  keys loads, and the keys do nothing:
+  - `step0`: `enabled`, `sources_yaml`, `sinks_yaml`, `call_graph_max_targets`
+    and the `callgraph` block. Source and sink packs set through
+    `VVA_STEP0_SOURCES_YAML` / `VVA_STEP0_SINKS_YAML` are ignored.
+  - `step1`: `mode`, `call_graph`, `call_graph_validate`,
+    `call_graph_supplement`, `call_graph_rounds`, `call_graph_max_targets`,
+    `max_turns`, `max_budget_usd`.
+  - `step2`: `enabled`, `agentic`, `max_function_sites`, `max_notes_chars`.
+    S2 always runs.
+  - `step3`: every key. S3 has no live keys.
+  - `step4`: `runs`, `vote_threshold`, `specialist_runs`, `taint_runs`,
+    `taint_model`, `taint_prompt_mode`, `taint_chunk_slice`,
+    `neighbor_context_lines`, `neighbor_context_max`,
+    `frontier_max_funcs_per_file`, `timeout`.
+  - `step5_prefilter`: `min_pre_confidence`, `require_evidence`,
+    `ast_backfill_evidence`, `pre_verify_semantic`, `pre_verify_threshold`.
+  - `rules`: `kb_overlays`.
+- **Timeouts.** A flat per-stage `timeout` no longer bounds S4. Use the stage
+  `deadline`, `replay_timeout` and `resume_timeout` keys. Timeouts now scale
+  with reasoning effort, so a value you raised by hand for `xhigh` or `max` is
+  scaled again. Check such overrides before you upgrade.
+- **`--config` inside the target is refused.** *(breaking)* An explicit
+  `--config` under `--repo` exits 2 with `ConfigPolicyError` on `scan`,
+  `estimate`, `remediate`, `ev-replay` and `validate`. An auto-detected
+  `./config.yaml` there still falls back with a warning.
+  `VVAHARNESS_ALLOW_CWD_CONFIG=1` overrides the check.
+- **A bad config path exits 2.** *(breaking)* A missing, unreadable, non-UTF-8
+  or non-YAML config raises `ConfigPathError` and names the file.
+- **S4 on plain `via: cli` is read-only by default.** *(breaking)* It runs
+  under `--tools Read,Glob,Grep`, which needs a `claude` CLI that supports
+  `--tools`. For a shell, list `Bash` in
+  `step4.allowed_tools` and set `step4.bash: true`.
+- **More duplicates by default.** `step7_dedup.semantic` is `false` in every
+  shipped profile.
+- **Remediation policy keys.** The shipped profiles now set `policy_file` and
+  `playbook_file` under `step_remediate`, where the policy gate reads them.
+  The old `inject.policy_file` and `inject.playbook_file` were never read.
+
+### Security
+
+- Remediation write confinement on `via: sdk`, and the read jail of the
+  `cli.mcp_tools` detection bridge, now run as `PreToolUse` hooks on every tool
+  call. In 1.4.x an SDK allow rule could skip both gates, so a fix-mode session
+  could write outside the target repository.
+- The `cli.mcp_tools` read jail confines file, glob and `Grep` `glob` arguments
+  to the repository root, and excludes `.git`, `.hg`, `.svn`, `checkpoints` and
+  `security-scan` with a case-insensitive check.
+- An in-root symlink can no longer bypass the scope exclusions. The repository
+  walk checks each link's target, and Glob and Grep check the resolved path.
+- A symlinked state directory or database is refused. The database is created
+  with `O_EXCL|O_NOFOLLOW`.
+- Redaction covers nested tool results and every log field type (`Path`,
+  list, tuple, set, exception), and every console line.
+- Markdown report hardening: model prose is entity-escaped, fences are tracked
+  by marker type, and setext heading forgery is neutralised.
+- A symlinked or escaping `security-scan/` or `security-remediation/` output
+  directory now fails with `UnsafeArtifactDir`.
+- A corrupt `findings.json` now stops remediation, instead of a fallback that
+  could remediate a different finding set.
+
+### Added
+
+- **Code graph** (vendored `context-graph-sdk`, embedded ArcadeDB). One graph
+  per scan, built before S1.
+- **Graph tools** for S2, S4 and S6: `GraphContext`, `GraphNeighbors`,
+  `GraphImpact`, `GraphImporters`, `GraphCommunityOf` and
+  `GraphSinksInCommunity`, each with node, edge and path caps.
+- **17 detection skills** (`vvaharness/skills`), injected into each scan. The S4
+  prompt points the model to the skill for the weakness family.
+- **Plugin SDK** (`vvaharness/sdk`): contribute graph enrichers and agent tools
+  through the `VvahPlugin` protocol. Only built-in plugins load; config cannot
+  name an import path. Programmatic scans use `ScanOptions` and `scan`, and
+  `inject_findings` verifies a report you already have. See
+  [Integrations](docs/integrations.md) and the
+  [SDK guide](vvaharness/sdk/README.md).
+- **Semgrep integration**: a reference plugin with four graph tools, and a
+  `semgrep` profile.
+- **S5 deterministic detectors** (`step5_detectors`), which add findings with
+  no model call.
+- **Per-stage reasoning effort**, and timeouts that scale with the effort tier.
+- **Native Responses transport** on the `openai` route for tool-carrying calls.
+- **`VVAH-E007`** (S4 model-call budget exhausted) and **`VVAH-E008`** (call
+  timed out).
+- **`schema_version`** in `findings.json` (currently `"1.0"`).
+- `pip install .` and `pipx install .` work without `uv`.
+- `VVAHARNESS_NO_BANNER` hides the start banner, and
+  `VVAHARNESS_TRANSCRIPT_DIR` turns on session transcripts and sets where they
+  are written. When it is unset, no transcripts are written.
+
+### Changed
+
+- **S0** is a deterministic text matcher. Every shipped profile runs it in
+  `step0.callgraph_detection: rules` mode, and none sets
+  `models.graph_annotate`.
+- **S1** makes no model call. It merges the S0 seed, CVEs and controls, and
+  derives modules, notes and language from the graph. S1 auto-exclude still
+  uses a model, and deterministic vetoes now check its proposal.
+- **S2** is always agentic, with graph tools, an evidence gate and a tool-call
+  budget.
+- **S3** makes no model call. It mints one investigation unit per S2 threat.
+- **S4** runs one session per unit batch. Voting is removed.
+- **S5** is a deterministic enricher, not a confidence gate.
+- **S6** verifies findings in batches.
+- **S7** dedup is a typed pass after verification.
+- **S8** ranking is deterministic. A model failure still ships the ranked
+  report.
+- **S9** builds SARIF from the typed report instead of re-parsing Markdown.
+- **Remediation and validation** read `findings.json`.
+- **Logging** sends warnings and above to stderr by default. `--log-file`
+  writes structured lines and still shows warnings on stderr.
+
+### Removed
+
+- Voting (`step4.runs`, `vote_threshold`, `specialist_runs`, `taint_runs`).
+- The Markdown re-parse SARIF producer (`md_to_sarif`, `generate_sarif`).
+- The in-house call-graph engine.
+- The taint rule-pack builder (`vvaharness/rules/build_kb.py`) and its README.
+- `Glob` from the `allowed_tools` lists in every shipped profile (S1, S2, S6,
+  S10, S11). The registered code defaults still include it.
+- `scripts/backfill_cwe.py`. `scripts/inspect_chunks.py` is now
+  `scripts/inspect_units.py`.
+
+### Details by area
+
+The entries below give the per-change record behind the summary.
+
+#### Scope, code graph and S0–S3
+
+- **Changed:** S0 and S9 report no model in run telemetry and checkpoint
+  provenance. S0 calls no model, so keep `step0.callgraph_detection: rules`, as
+  every shipped profile does.
+- **Changed:** S1 auto-exclude has five containment vetoes. The fifth,
+  `step1.auto_exclude_protect_client_sinks` (default `true`), keeps a
+  first-party JavaScript or TypeScript file with a DOM sink in scope. Vendored
+  and build-output copies are exempt. Counters:
+  `s1_autoexclude_client_sink_veto`,
+  `s1_autoexclude_client_sink_files_protected`,
+  `s1_autoexclude_client_sink_veto_vendor_exempt`.
+- **Fixed:** a directory named `target/` is excluded only when it is build
+  output, that is, when `pom.xml`, `build.gradle`, `build.gradle.kts`,
+  `Cargo.toml`, `build.sbt` or `project.clj` sits next to it. The same check
+  applies to the scope walk, the validation scope and the manifest walk.
+- **Fixed:** model-written file paths resolve against the repository inventory
+  through one helper (`scope.resolve_inventory_path`) before every inventory
+  gate. A virtual-root, `./`, backslash, absolute or repo-name-prefixed spelling
+  of a real in-scope file is kept. Bare basenames, invented paths and
+  out-of-repo paths still fail closed. S2 prints how many paths resolved and
+  counts rejections in `s2_surface_files_dropped`. S2 and S4 checkpoints from
+  earlier builds are not repaired by `--resume`; run the scan again.
+- **Changed:** `Threat.surface_files` accepts a null or bare-string value, like
+  its sibling fields.
+- **Added:** S2's deepagents evidence gate also requires a tool call other than
+  `write_todos` or the submit itself, when the surface evidence names a file.
+  It holds a premature threat model up to `step2.require_graph_rejections`
+  (`2`) times before it relents.
+- **Changed:** S2's retry on an empty threat model is a one-shot re-ask with no
+  tools, built from the structural snapshot. The retry prompt states that the
+  previous attempt read no file.
+- **Changed:** baseline matching stems suffixed terms and reads a declared
+  alias. A related category counts only after it is itself disposed, and at
+  least one matched term must come from the category's own text. The
+  undisposed line is the coded diagnostic `S2_BASELINE_UNDISPOSED`.
+- **Fixed:** `s2_evidence_gate_rejected` and
+  `s2_evidence_gate_rejected_relented` are registered in `ScanMetrics` and
+  reach `findings.json`.
+- **Fixed:** S2's agentic prompt names only tools the configuration grants.
+- **Added:** threat coverage is shown per threat in every artifact. It derives
+  from the executed manifest (`TaskManifest.threats_without_unit_for`). It
+  reaches SARIF as `threatsTotal` and `threatsWithoutUnit` (`[]` on full
+  coverage, `null` on a report resumed from an older checkpoint), the Ranked
+  threats table as an `Investigation unit` column, and Pipeline Diagnostics. S3
+  prints its coverage summary even at zero units.
+- **Changed:** the code-graph handle closes on every exit from the scan,
+  including when a stage raises.
+
+#### S4 deep dive
+
+- **Changed:** S4 investigates units in batches (`step4.batch_size`). When a
+  batch member is lost to an error, an omission or an unparsable entry, that
+  member is resubmitted alone, once (`step4.split_retry`, default `true`).
+  Counters: `s4_batch_member_resubmitted`, `s4_batch_member_recovered`.
+- **Changed:** batch members get the same `line_bucket` dedup and
+  `max_findings_per_run` cap as a single unit.
+- **Changed:** S4 no longer collapses findings across units. S5 does that
+  collapse right after S4, and records every drop as a `DroppedFinding`
+  (`reason="DUPLICATE"`). `step4.line_bucket` still governs the merge inside
+  one unit.
+- **Changed:** `step4.allowed_tools` (default `[Read, Glob, Grep]`) reaches
+  every deep-dive session. The plain `via: cli` leg runs under the read-only
+  `--tools Read,Glob,Grep` jail, like S2 and S6, on a `claude` CLI that
+  supports `--tools`. An S4 that needs a shell must
+  list `Bash` and set `step4.bash: true`.
+- **Changed:** S4 rebuilds its tool middleware for each dispatch attempt, so a
+  retry starts with a fresh tool budget and evidence gate.
+- **Changed:** S6's verify prompt shows each finding's `preconditions`.
+- **Added:** `s4_finding_extra_cwes_capped` counts the extra CWE ids that
+  `step4.max_extra_cwes` (`2`) cuts.
+- **Added:** `VVAH-E007` when a unit exhausts `step4.max_model_calls` and the
+  forced final turn still does not end on the outcome tool. Non-halt; the exit
+  code does not change. See
+  [`docs/errors.md`](docs/errors.md#vvah-e007-model-call-budget-exhausted).
+- **Added:** `s4_cwe_guidance_unknown_ids` records CWE ids that `CweGuidance`
+  does not know.
+- **Changed:** shipped S4 and S6 values. `default.yaml` and `semgrep.yaml`:
+  `step4.batch_size: 4`, `deadline: 600`, `replay_timeout: 90`,
+  `resume_timeout: 90`, `cwe_tool_budget: 8`, `graph_tool_budget: 16`,
+  `max_model_calls: 8`, `max_turns: 15`; `step6_verify.batch_size: 4`,
+  `batch_deadline: 530`, `max_model_calls: 12`, `graph_tool_budget: 20`,
+  `resume_timeout: 90`. `full.yaml`: `step4.batch_size: 2`, `deadline: 500`,
+  `graph_tool_budget: 20`, `max_turns: 20`; `step6_verify.batch_size: 8`,
+  `batch_deadline: 420`, `graph_tool_budget: 20`. The registered
+  `step4.parallel` default is `12`.
+- **Changed:** `sdk.yaml` sets `step2.max_turns` and `step4.max_turns` to `60`.
+  On `via: sdk`, `max_turns` is a hard per-session cap. Preflight warns about
+  any stage whose `max_turns` hard-caps its route with a value tuned for
+  deepagents.
+- **Changed:** `semgrep.yaml` matches `default.yaml` in every value except the
+  plugin block.
+
+#### S5 enrich, S6 verify and S7 dedup
+
+- **Changed:** S5 fills each finding's coordinates, snippet, `source_ref` and
+  `sink_ref`. It can re-anchor a header-anchored finding onto its sink call
+  (`step5_prefilter.sink_reanchor`, `sink_reanchor_max_move_lines`). It drops
+  rows whose coordinates do not exist, collapses trivial duplicates within
+  `line_tolerance`, and appends `step5_detectors` rows. The `[s5-enrich]` line
+  shows `+N detector`.
+- **Added:** the `detector-form-get-password` detector (CWE-598) ships
+  disabled.
+- **Changed:** S6 verifies up to `step6_verify.batch_size` findings in one
+  session, sorted by file. The registered default is `12`; the shipped
+  profiles set their own values (see the S4 entry above). Each reply is a typed
+  `VerificationOutcome` that can correct the CWE or line, confirm repeat sites,
+  and report new weaknesses. `step6_verify.graph_tools` is on in `default`,
+  `full`, `taint` and `semgrep`, and off in `sdk`.
+- **Changed:** S6 applies `graph_tool_budget` and `evidence_gate_refusals` per
+  finding in the batch.
+- **Changed:** a multi-finding S6 batch that times out, or whose reply omits
+  members, is split into single-finding retries under `split_retry`. Counters:
+  `s6_batch_timeout_split`, `s6_outcome_members_resubmitted`,
+  `s6_outcome_members_recovered`.
+- **Changed:** S6 reads a confidence of `9/10` as `9`, and clamps an
+  out-of-range value to 0–10 instead of failing the batch.
+  `s6_confidence_clamped` counts each clamp. `s6_confidence_uniform` and the
+  diagnostic `S6_UNIFORM_CONFIDENCE` fire when 12 or more verdicts share one
+  value.
+- **Changed:** S6 holds a `FALSE_POSITIVE` as `INCONCLUSIVE` when its "not
+  imported" premise is contradicted by the file itself
+  (`s6_fp_premise_contradicted`). S6 then ends `completed_with_errors`.
+- **Changed:** a confirmed finding whose CVSS vector scores zero impact ships
+  without a vector or score (`s6_cvss_zero_impact_on_tp`).
+- **Changed:** replayed S6 verdicts are marked. A replayed `FALSE_POSITIVE`
+  below `min_confidence` is held `INCONCLUSIVE` (`s6_replayed_fp_held`). A
+  shipped replayed `TRUE_POSITIVE` starts its `verdict_reason` with
+  `[replayed] `. Findings that a replay proposes are dropped.
+- **Changed:** S6 resets `pre_anchor_line` on repeat-site clones and line
+  corrections, and sorts its output before the checkpoint and S7, so every
+  later artifact is deterministic.
+- **Changed:** the S7 semantic reply is typed. Only
+  `0 <= duplicate_of < index < n` is accepted, and a malformed reply is a
+  counted parse failure.
+- **Changed:** S5 and S7 merge one weakness filed under sibling CWE ids
+  (`rules/cwe.weakness_key`). A generic CWE-20 or CWE-74 never absorbs a
+  specific id, and distinct co-located CWEs never merge. The survivor takes
+  the cluster's first-listed id (`s7_dedup_cwe_inherited`). Header-anchored
+  CWE-943, CWE-564, CWE-77 and CWE-80 findings re-anchor like their cluster
+  head, which changes their case ids once.
+- **Changed:** S7's deterministic collapse merges two findings at one site that
+  share one CWE weakness, even when their class labels differ
+  (`s7_trivial_collapse_cross_class_merged`).
+- **Fixed:** S7's CWE-conflict guard compares against the group root, and CWE
+  ids compare case-insensitively.
+
+#### S8 chain and S9 SARIF
+
+- **Changed:** S8 computes the severity order in code. The model call adds only
+  chains, per-finding notes, the summary and the severity label for findings
+  with no vector. `degraded_reason` now means "chains or narrative
+  unavailable". Large reports are windowed (`step8.prompt_token_budget`,
+  default `100000`).
+- **Changed:** the S8 chain call carries no tools, and a refused chain call is
+  not sent again.
+- **Changed:** S8 addresses findings by id (`f0`, `f1`, …).
+- **Changed:** a blank model severity keeps the finding's own severity. A
+  blank chain severity derives from the chain's weakest hop
+  (`s8_chain_severity_derived`).
+- **Changed:** S8 link evidence. Links with empty ids are filled from adjacent
+  steps. A link ships only when it evidences a hop of the printed path, and
+  `Link coverage: N/M` counts only links that ship. Counters:
+  `s8_chain_links_positionally_filled`, `s8_chain_links_unplaced`,
+  `s8_link_evidence_entry_invalid`, `s8_chain_links_origin_dropped`.
+- **Added:** `step8.hop_text` (default `false`) adds each finding's scenario
+  and preconditions to the chain prompt.
+- **Added:** each ranked entry can name the findings it `feeds`. A `feeds` link
+  that no shipped chain carries is disclosed (`unpromoted_links`,
+  `s8_chain_link_unpromoted`) but never promoted. An unreadable chain counts in
+  `chains_invalid`.
+- **Changed:** chain and impact prompts treat application features and flows
+  as facts that need evidence. This is prompt guidance only; the pipeline
+  checks citations, not prose.
+- **Changed:** a chain call clipped at the output cap, with no larger retry
+  available, halves the finding window and sends once more.
+- **Changed:** a sparse but conforming ranking is a recovered event
+  (`s8_sparse_ranking_recovered`), and Scan Health reports the ranked and
+  omitted split.
+- **Changed:** a refused chain call states that in `degraded_reason`.
+- **Changed:** SARIF rules carry `properties.tags` (`security`,
+  `external/cwe/cwe-<n>`) and a rule-level `properties.security-severity`.
+- **Changed:** SARIF `properties.description` comes from the typed report.
+  `source_ref`, `sink_ref`, per-duplicate metadata and
+  `properties.backfilledRefs` are carried. Case ids are stamped inline, and
+  file URIs are verbatim.
+- **Changed:** `executionSuccessful` is `true` for any report that reaches
+  SARIF, and `false` only for an empty scan scope. The invocation block is
+  always present, so `findings.json` alone reproduces the SARIF.
+- **Changed:** SARIF is validated against the official SARIF 2.1.0 schema in
+  the test suite.
+
+#### Model routes and reasoning effort
+
+- **Added:** `effort` on every stage, defaulting to `high`:
+  `step1.auto_exclude_effort`, `step6_verify.effort`, `step7_dedup.effort`,
+  `step8.effort`, and `step6_exploit_verification.{classify,mapper,attacker,judge}.effort`.
+  The run manifest records each role's `effective_effort`.
+- **Changed:** one shared classifier sorts a reasoning-effort rejection on the
+  `openai` route and the deepagents OpenAI-compatible client into three classes:
+  - **Field unsupported:** the parameter is dropped for that model.
+  - **Tier unsupported:** the tier steps down `max` → `high` → `low` → no
+    field, or to the highest value the rejection lists.
+  - **Effort conflicts with tools:** tool-carrying calls send
+    `reasoning_effort: "none"`.
+
+  Both routes share one memory, and HTTP 400 and 422 shapes are recognised.
+  Counters: `llm_effort_tier_stepped_down`, `llm_effort_field_dropped`,
+  `llm_effort_tools_off`, `llm_effort_tier_stepped_down_on_server_error`.
+- **Changed:** on `via: cli`, a rejected tier is an error. The scan's tier is
+  pinned in `CLAUDE_CODE_EFFORT_LEVEL`, and the `cli.mcp_tools` bridge inherits
+  `cli.effort` when a stage sets none.
+- **Changed:** a persistent server error at one tier gets one extra try at the
+  next tier down. The tier is recorded only when that retry succeeds.
+- **Added:** on `openai`, a model's tool-carrying calls move to the Responses
+  API the first time its gateway rejects tools combined with effort. Reasoning
+  replays under `store: false`. `use_responses_api: true` or `false` on a model
+  node pins the choice. Counters: `openai_responses_api_calls`,
+  `openai_responses_fallback`.
+- **Changed:** a listed model whose Responses replies truncate before any
+  function-call item is kept on Chat Completions. An explicit transport
+  override still wins.
+- **Changed:** for models that reject `thinking: disabled`, `think_in_prompt`
+  on deepagents is a no-op, and those calls run with adaptive thinking and the
+  effort tier.
+- **Changed:** structured output under thinking keeps forced `tool_choice`
+  wherever the API accepts it. A model that rejects it on every request gets a
+  named-tool instruction instead. A forced final that is rejected on
+  `via: sdk` is resent unforced.
+- **Changed:** a reply clipped at an output budget that cannot grow is resent
+  once without the effort tier at the same budget, on routes where that removes
+  the reasoning field (`sdk`, `openai`, `deepagents`). Counters:
+  `<stage>_truncated_retry_attempted` and `_recovered`.
+- **Changed:** model refusals are typed and counted on every route
+  (`llm_model_refusals`). On a route whose provider is `anthropic`, a refused call
+  is sent once more unchanged (`refusal_retries`, default `1`, `0` disables). A refused
+  S6 batch splits into single findings (`s6_batch_refusal_split`). An
+  OpenAI-compatible route never re-sends refused content. S8 never re-sends a
+  refusal. Refusals do not count toward the S4/S6 guardrail abort gate. See
+  [`docs/errors.md`](docs/errors.md#model-refusals-no-e-code).
+- **Changed:** preflight sends the configured effort tier, probes only the
+  roles this run can reach, prints each row as its probe ends, and logs the
+  upstream cause as `PREFLIGHT_PROBE_FAILED`. An unreachable backend logs
+  `PREFLIGHT_BACKENDS_UNREACHABLE`. `doctor` still probes every role.
+- **Changed:** the gateway-credential check runs only when a profile routes to
+  `provider: anthropic`.
+- **Changed:** the run manifest's `resolved_transport` is accurate for
+  `via: openai` roles.
+- **Fixed:** a credential rejection that a gateway reports as 400 or 422 is
+  classified as an authentication failure. Transient and auth checks read the
+  rejection text without the echoed request.
+- **Changed:** a gateway's own validation failure on its upstream reply is
+  treated as transient and retried on the bounded ladder.
+- **Fixed:** a non-string `finish_reason` or `stop_reason` no longer raises.
+  `model_context_window_exceeded` counts as truncated on every route.
+
+#### Timeouts, retries and resumes
+
+- **Added:** `effort_scaled_seconds` scales every armed clock by the call's
+  tier. At `low`, `medium` and `high` the factor is `1.0`, so shipped profiles
+  see the same values. A request clock scales ×1.1 at `xhigh` and ×1.2 at
+  `max`. A session clock scales ×1.1 and ×1.5.
+- **Added:** `VVAH-E008: Call timed out`, a `TimeoutError` subclass with
+  `stage`, `route`, `budget_s` and `effort`. Non-halt. Counters:
+  `llm_call_timeouts`, `llm_call_budget_near`. See
+  [`docs/errors.md`](docs/errors.md#vvah-e008-call-timed-out).
+- **Changed:** a stage deadline resumes the stopped session when the route can
+  (deepagents, and `via: cli` with `claude` 2.1.286 or newer). Otherwise it
+  replays from the transcript. The resume has its own clock, `resume_timeout`.
+- **Changed:** `sdk` and `openai` agentic loops stop at the session clock
+  before each turn, and each send is bounded by what is left of the session
+  budget.
+- **Changed:** `via: cli` stops a subprocess with `SIGINT`, waits up to 20 s,
+  then sends `SIGKILL`. `--session-id` is passed on every agentic attempt and
+  rotates on retry. On a timeout, a call with no stage session asks the stopped
+  session for its final answer before it fails (`cli_timeout_finalized`).
+- **Changed:** the `via: cli` MCP bridge interrupts and drains a timed-out
+  session, then closes it, so no child process outlives the scan. The same
+  helper bounds the S10 fix-mode loop on `via: sdk`.
+- **Changed:** `step_remediate.timeout` reaches `via: sdk` fix mode and
+  `via: deepagents`. `step8.timeout` reaches the deepagents one-shot leg. The
+  registered `step8.timeout` is `3600`.
+- **Changed:** `sdk` and `openai` raise `VVAH-E008` on a timeout instead of
+  retrying it as a connection error. With no threaded timeout, they default to
+  a 900 s request limit.
+- **Changed:** the S6 batch sweep reads `sweep_ceiling_secs`, which is the
+  `batch_wall_clock_ceiling` plus a 20 s stop grace, scaled by effort.
+- **Changed:** a timed-out one-shot `via: cli` call is not resent unchanged.
+- **Changed:** the deepagents route retries 429 and 5xx twice
+  (`MODEL_MAX_RETRIES = 2`) inside its three-attempt outer ladder.
+- **Changed:** the outer 429/5xx retry wait carries ±20% jitter
+  (`jittered_delay()`). A server-sent `retry-after` is honoured exactly.
+- **Fixed:** on `--resume`, S3, S4, S7 and S8 reuse a checkpoint only when the
+  stage they depend on was restored, not run again. An S2 that raises on
+  `--resume` also re-runs S3 onward. `inject_findings` seeds S2 and S3, so its
+  resume path is unchanged.
+- **Added:** `s2_orphan_settled`, `s4_orphan_settled`, `s6_orphan_settled` and
+  `s8_orphan_settled` count abandoned calls that settle later. An abandoned call
+  runs on a daemon worker that does not hold the process open at exit.
+
+#### Tools and evidence gates
+
+- **Changed:** tool-call budget usage is counted as `<budget>_calls_<Tool>`.
+  The `_exhausted` key counts only real refusals.
+- **Added:** one console line the first time a tool-call budget refuses, or an
+  evidence gate relents, in a stage per run. Scan Health shows the relent.
+- **Added:** one warning per (route, stage) when a leg drops a model-call
+  budget or evidence gate. On `sdk` and `openai`, `max_turns` bounds the
+  session; `ModelCallBudget` is not metered there.
+- **Changed:** an ambiguous graph symbol gets a hint that says so.
+  `GraphContext` and `GraphImpact` take an optional `line` argument. Counters
+  `graph_tool_result_error`, `_empty` and `_hit` split each call by outcome.
+- **Changed:** Grep honours `glob` together with `path`, matches globs
+  recursively, caps emitted lines including context, and skips
+  `.vvaharness/` skill content on a recursive search.
+- **Changed:** an empty tool allowlist on the plain `cli` leg sends `--tools ""`,
+  which means zero tools.
+- **Changed:** `via: sdk` and `via: openai` never run a tool the session did
+  not advertise. `via: openai` does not run a tool call with invalid JSON
+  arguments, and rewrites that turn to `{}`. `via: deepagents` repairs invalid
+  arguments to `{}`. Counters: `openai_tool_args_invalid_json`,
+  `deepagents_tool_args_invalid_json`.
+- **Changed:** the in-process tool adapter validates a tool's arguments
+  against its schema before it charges the budget or credits the evidence
+  gate (`llm_adapter_tool_error_<tool>`).
+- **Changed:** media is elided from every outbound text: tool results, grep
+  output and source packed into S4, S6 and S8 prompts, including
+  percent-encoded and bare `data:image/` tokens.
+- **Changed:** the `cli.mcp_tools` bridge treats a truncated or errored session
+  as a failure. It retries once at a doubled output budget, then raises
+  `VVAH-E005`. It forwards `max_tokens`, prints one line per tool call, and
+  counts a structured session with no structured output
+  (`cli_mcp_structured_output_missing`). The turn watchdog enforces
+  `max_turns`.
+
+#### Reports, `findings.json` and diagnostics
+
+- **Changed:** the `## Verification` block reconciles from its own numbers. It
+  splits verifier-discovered and repeat-site true positives
+  (`discovered_true_positive_count`, `repeat_clone_true_positive_count`), shows
+  the below-confidence bucket, and splits duplicates before and after
+  verification. An exploit-verification run that kept a finding the static
+  verifier dropped shows `Kept without a true-positive verdict`
+  (`ev_rescued_count`).
+- **Changed:** `Verification precision` is renamed `Verifier confirmation rate`.
+  It is true positives as a share of the verifier's true- and false-positive
+  verdicts, not precision against ground truth. With no such verdict it shows
+  `n/a`.
+- **Changed:** Pipeline Diagnostics shows replies resent at a doubled output
+  budget, primary calls re-dispatched, and replies re-asked for their
+  structured shape. The "Fallback chunks skipped" line is removed.
+- **Changed:** an unscored verdict renders as `not scored`.
+- **Changed:** CVSS 3.1 round-up follows the specification. A score can shift by
+  0.1 in rare cases.
+- **Changed:** the report parser is fence-aware, a defaulted `line_end` renders
+  as `path:42`, one-line label fields fold newlines, and the CMDB profile
+  renders even when S2 produced nothing.
+- **Changed:** run manifest names are reserved by exclusive creation. A scan
+  stopped by `SIGINT` (exit 130) or `SIGTERM` (exit 143) writes a manifest that
+  names the stage it reached. The `counters` block is redacted.
+- **Changed:** the output-token clamp is a per-call diagnostic,
+  `OUTPUT_TOKENS_CLAMPED`.
+- **Added:** a `[pricing] WARNING` line at entry when `pricing.file` is set and
+  a role model has no rate.
+- **Added:** the first S7 checkpoint prints the exact `vvaharness scan --resume`
+  command.
+- **Added:** a failed S2, S4 or S6 logs `INVESTIGATION_STAGE_FAILED` and says
+  the finding count is not a complete result. The exit code does not change.
+- **Changed:** token usage is counted for a rejected structured-output retry
+  that also fails.
+- **Changed:** prompt caching. The first turn of an agentic session on `sdk` is
+  cache-marked. On `openai`, each agentic session has its own cache key, and
+  sibling calls that share a prefix above the cache minimum share one key.
+  `cache_min_block_tokens: 0` disables the size gate.
+- **Changed:** `report/enrich.py` is now `report/appcontext.py`, and CVSS
+  arithmetic is in `report/cvss.py`. Import paths change; behaviour does not.
+  The standalone `python -m vvaharness.report.enrich` entry point and
+  `report/rows.py` are removed.
+
+#### CLI, config, setup and logging
+
+- **Changed:** the CLI is built on Typer. Commands and flags are unchanged. An
+  unknown command exits 2 with usage.
+- **Changed:** `setup` and `doctor` add a `TLS / client trust` row. It checks
+  the trust that `via: sdk` and `via: deepagents` (provider `anthropic`) build.
+  When only `NODE_EXTRA_CA_CERTS` accepts the endpoint, the row blocks and
+  prints the `export SSL_CERT_FILE=...` fix. When the live probe reaches the
+  endpoint, `doctor` says an earlier TLS warning blocked nothing.
+- **Changed:** `output.ingest_verify` defaults to `true` in all five profiles.
+  Set `VVAHARNESS_INGEST_VERIFY` to a CA-bundle path, or to `false`.
+- **Changed:** a dangling or non-directory `VVAHARNESS_STATE_DIR` exits 2 with
+  `StoreError`.
+- **Changed:** a malformed, non-UTF-8 or oversized (over 1 MiB)
+  `--step1-config` overlay exits 2 with one line.
+- **Changed:** a relative `--config` that fails names the directory it resolved
+  against and the working directory.
+- **Changed:** an invalid `VVAHARNESS_SCAN_PROGRESS_LLM_MAX_CHARS` falls back to
+  `12000`.
+- **Changed:** `import vvaharness` configures no process-wide logging. The CLI
+  configures logging at its entry point, so an SDK embedder keeps its own
+  configuration.
+- **Changed:** log tracebacks render on stderr and in the log file. Every log
+  record carries a stable event code.
+- **Changed:** Django `request.GET`, `POST`, `META`, `FILES`, `COOKIES` and
+  `body` are network sources.
+- **Changed:** comments in the shipped profiles are shorter. No values changed.
+- **Removed:** `VVAHARNESS_MAX_RETRIES` has no effect in validation. It is
+  still accepted.
+
+#### Remediation, validation and exploit verification
+
+- **Changed:** standalone `remediate` takes its targets from `findings.json`
+  when present, with minted case ids shared with in-scan S10. The Markdown
+  parse remains for older scans only.
+- **Changed:** scan reports are not modified by remediation. Completed state
+  comes from each finding's `finding_case.json`. A newer scan that re-detects a
+  finding offers it as pending again.
+- **Changed:** S10/S11 report augmentation matches SARIF results by the
+  `vvaFindingId/v1` fingerprint first. Each augmentation logs its match
+  coverage. The validation join prefers the harness case id.
+- **Changed:** required validation gates that no persona reported now fail
+  closed as `INVALID` or `FLAGGED`. A merge of duplicate gate votes from one
+  persona logs a warning.
+- **Changed:** exploit-verification replays and telemetry carry the scan's
+  `run_id`.
+- **Changed:** exploit-verification probe choice follows the CWE that survives
+  dedup. A CWE-285 or CWE-284 finding merged with a CWE-862 one is probed as
+  missing authentication.
+- **Changed:** S6 counts end-of-file lines through S5's `FileCache`, with its
+  path-containment check and `step1.max_file_kb` cap.
+
 ## [1.4.0] — 2026-09-11
 
 This release ships one headline addition: **exploit verification**.
@@ -26,7 +638,7 @@ findings that map to an HTTP endpoint, is localhost-only, and is off unless
 `EV_API_COLLECTION` is set.
 
 ### Added
-- **Exploit verification (Beta — API only).** A Postman, OpenAPI 3.0 or Swagger 2.0 collection named by `EV_API_COLLECTION` maps findings to endpoints; bounded requests go to `EV_TARGET_URL`. Additive and positive-only: it never drops a finding, and the static S6 verifier keeps the verdict and the ranking CVSS. See [`docs/exploit-verification.md`](docs/exploit-verification.md).
+- **Exploit verification (Beta — API only).** A Postman, OpenAPI 3.0 or Swagger 2.0 collection named by `EV_API_COLLECTION` maps findings to endpoints; bounded requests go to `EV_TARGET_URL`. Additive and positive-only: it never drops a finding, and the static S6 verifier keeps the verdict and the ranking CVSS. See [`docs/exploit-verification.md`](docs/features.md#exploit-verification-add-live-api-evidence).
 - Beta-marked verdicts on live-tested findings, and typed `ev_*` fields in `findings.json`; SARIF output is unchanged.
 - **`step6_exploit_verification:`** block in all four shipped profiles, and a **`models.exploit_verification`** role set (`classify`, `mapper`, `judge`, and an optional `attacker`).
 - **`vvaharness ev-replay --repo <path>`** re-sends a stored confirming exchange against a redeployed target and reports `REMEDIATED`, `STILL VULNERABLE` or `NOT PROVEN FIXED`.

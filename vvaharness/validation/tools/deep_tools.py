@@ -12,11 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Validation's DeepAgents tool-builder: generic readers + deterministic fact tools.
-
-Injected via ``StreamingOptions.tool_builder``; builds the generic readers, then appends
-the five read-only fact tools that operate on ``diff.patch`` and the staged workspace.
-"""
+"""Validation's DeepAgents tool-builder: generic readers + deterministic fact tools."""
 
 from __future__ import annotations
 

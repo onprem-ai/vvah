@@ -20,6 +20,7 @@ it as a pass. Genuine credential/connectivity failures must still fail. No real
 network or subprocess: the probe call and model-role resolution are monkeypatched.
 """
 import os
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -56,12 +57,17 @@ def test_reachable_despite_token_cap_rejects_other_errors(msg):
 
 def _force_single_cli_role(monkeypatch):
     """Make check_backends see exactly one via:cli role, with `claude` on PATH,
-    so the live probe is the only thing under test."""
+    so the live probe is the only thing under test.
+
+    "decompose" specifically: a role NOT in `_AGENTIC_ROLES`, so
+    `_probe_agentic_roles` (also run by check_backends) leaves it alone and
+    only the prompt()-based probe under test here ever touches it.
+    """
     # check_backends/probe_backends live in the preflight submodule and resolve
     # these names through preflight's own bindings (confirmed via cartograph),
     # so patch them there.
     monkeypatch.setattr(orchestrator.preflight, "_iter_model_roles",
-                        lambda cfg: [("threatmodel", "model-node")])
+                        lambda cfg: [("decompose", "model-node")])
     monkeypatch.setattr(orchestrator.preflight, "resolve_model",
                         lambda m: ResolvedModel("test-model", "cli", {}))
     monkeypatch.setattr(orchestrator.shutil, "which", lambda name: "/usr/bin/claude")
@@ -173,6 +179,79 @@ def test_check_backends_genuine_auth_error_still_fails(monkeypatch):
 
     monkeypatch.setattr(llm, "prompt", fake_probe)
     assert orchestrator.check_backends(cfg=object()) is False
+
+
+# Gateway check must be gated on active routing, exactly like doctor
+# (environment.config_check) already gates it — otherwise a profile that
+# never talks to Anthropic can fail check_backends() on a stray JWT-shaped
+# ANTHROPIC_API_KEY it never reads, while doctor reports clean. TEST-GAP-001 /
+# TEST-GAP-002.
+
+def _clear_anthropic(monkeypatch):
+    for v in ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"):
+        monkeypatch.delenv(v, raising=False)
+
+
+def test_check_backends_skips_gateway_check_for_openai_deepagents_role(monkeypatch):
+    """A via:deepagents role routed to OpenAI never talks to Anthropic, so a
+    stray JWT-shaped ANTHROPIC_API_KEY with no ANTHROPIC_BASE_URL must not
+    block it. Before the fix, check_backends() ran _gateway_check()
+    unconditionally and this profile failed scan despite passing doctor."""
+    _clear_anthropic(monkeypatch)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "eyJhbGciOiJI.fake.jwt")  # JWT shape
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    node = SimpleNamespace(id="gpt-5.6-sol", via="deepagents", provider="openai")
+    monkeypatch.setattr(orchestrator.preflight, "_iter_model_roles",
+                        lambda cfg: [("deepdive", node)])
+    monkeypatch.setattr(orchestrator.preflight, "resolve_model",
+                        lambda model: ResolvedModel("gpt-5.6-sol", "deepagents", {}))
+    monkeypatch.setattr(orchestrator.preflight, "probe_backends", lambda cfg, **_: True)
+    assert orchestrator.check_backends(cfg=object()) is True
+
+
+def test_check_backends_still_blocks_gateway_gap_for_anthropic_deepagents_role(
+        monkeypatch, capsys):
+    """The fix must not weaken the existing protection: a profile that DOES
+    route to Anthropic still hits the gateway FAIL before the live probe."""
+    _clear_anthropic(monkeypatch)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "eyJhbGciOiJI.fake.jwt")  # JWT shape
+    node = SimpleNamespace(id="claude-x", via="deepagents", provider="anthropic")
+    monkeypatch.setattr(orchestrator.preflight, "_iter_model_roles",
+                        lambda cfg: [("threatmodel", node)])
+    monkeypatch.setattr(orchestrator.preflight, "resolve_model",
+                        lambda model: ResolvedModel("claude-x", "deepagents", {}))
+    monkeypatch.setattr(
+        orchestrator.preflight, "probe_backends",
+        lambda cfg: pytest.fail("must not reach the live probe"))
+    assert orchestrator.check_backends(cfg=object()) is False
+    assert "ANTHROPIC_BASE_URL" in capsys.readouterr().err
+
+
+def test_doctor_and_scan_agree_for_openai_only_profile_with_jwt_key_present(
+        monkeypatch, tmp_path):
+    """The exact reported symptom (2026-09-02): `doctor` reported '26 ok, 0
+    blocking issues' but `scan` immediately exited on the gateway ERROR, for a
+    profile that only routes via OpenAI. doctor's config_check() already
+    gated the gateway check on active routing; check_backends() must agree —
+    run both against the SAME profile and assert neither blocks."""
+    from vvaharness import config as config_mod
+    from vvaharness.util import environment as env
+
+    _clear_anthropic(monkeypatch)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "eyJhbGciOiJI.fake.jwt")  # JWT shape, gateway trap
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    p = tmp_path / "config.yaml"
+    p.write_text(
+        "models:\n  deepdive: {id: gpt-5.6-sol, via: deepagents, provider: openai}\n",
+        encoding="utf-8")
+
+    checks = env.config_check(p)
+    _, _, n_blocking = env.summarize(checks)
+    assert n_blocking == 0                          # doctor: clean
+
+    cfg = config_mod.load(p)
+    monkeypatch.setattr(orchestrator.preflight, "probe_backends", lambda cfg, **_: True)
+    assert orchestrator.check_backends(cfg) is True  # scan: must agree
 
 
 # LangSmith tracing egress warning — surfaced at scan preflight too, because
@@ -404,6 +483,10 @@ def _agentic_role(monkeypatch, role, via):
     monkeypatch.setattr(orchestrator.preflight, "resolve_model",
                         lambda m: ResolvedModel("test-model", via, {}))
     monkeypatch.setattr(llm, "prompt", lambda *a, **k: "ok")
+    # Route via:cli through the plain unbridged path by default (whatever the
+    # test's own `llm.agentic` monkeypatch is exercising) — a dedicated test
+    # below covers the bridge branch itself.
+    monkeypatch.setattr(pf, "_cli_bridge_enabled", lambda cfg: False)
 
 
 def test_agentic_probe_raise_fails_preflight(monkeypatch):
@@ -424,7 +507,7 @@ def test_agentic_probe_empty_reply_is_not_failure(monkeypatch):
 
 def test_agentic_probe_skips_prompt_only_roles(monkeypatch):
     monkeypatch.setattr(orchestrator.preflight, "_iter_model_roles",
-                        lambda cfg: [("threatmodel", "m"), ("decompose", "m")])
+                        lambda cfg: [("chain", "m"), ("decompose", "m")])
     monkeypatch.setattr(orchestrator.preflight, "resolve_model",
                         lambda m: ResolvedModel("test-model", "sdk", {}))
     monkeypatch.setattr(llm, "prompt", lambda *a, **k: "ok")
@@ -557,9 +640,10 @@ def test_deepagents_harness_probe_routes_through_llm_run_oneshot(monkeypatch):
 
     captured = {}
 
-    def fake_run_oneshot(prompt, options):
+    def fake_run_oneshot(prompt, options, **kwargs):
         captured["prompt"] = prompt
         captured["options"] = options
+        captured["kwargs"] = kwargs
         return SimpleNamespace(is_error=False, subtype="success")
 
     monkeypatch.setattr(deep_backend, "run_oneshot", fake_run_oneshot)
@@ -567,6 +651,28 @@ def test_deepagents_harness_probe_routes_through_llm_run_oneshot(monkeypatch):
     orchestrator.preflight._probe_deepagents_harness(cfg, "claude-x", "anthropic")
     assert captured["options"].model == "claude-x"
     assert captured["options"].model_provider == "anthropic"
+    # Bounded like the sdk/openai ping: an unset timeout blocks _run_sync forever
+    assert captured["kwargs"]["timeout"] == pf._PROBE_PING_TIMEOUT_S
+
+
+def test_deepagents_harness_probe_times_out_instead_of_hanging(monkeypatch):
+    """A deepagents endpoint that never answers must fail the probe within its
+    budget, so doctor and scan preflight always return."""
+    import asyncio
+
+    from vvaharness.backends.llm import deepagents as deep_backend
+
+    node = SimpleNamespace(id="claude-x", via="deepagents", provider="anthropic")
+    monkeypatch.setattr(orchestrator.preflight, "_iter_model_roles",
+                        lambda cfg: [("verify", node)])
+    monkeypatch.setattr(pf, "_PROBE_PING_TIMEOUT_S", 0.2)
+
+    class NeverAnswersHarness:
+        async def run_oneshot(self, prompt, options):
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(deep_backend, "get_harness", lambda via: NeverAnswersHarness())
+    assert orchestrator.preflight.probe_backends(cfg=object()) is False
 
 
 def test_deepagents_harness_probe_honors_cache_markers_kill_switch(monkeypatch):
@@ -577,7 +683,7 @@ def test_deepagents_harness_probe_honors_cache_markers_kill_switch(monkeypatch):
 
     captured = {}
 
-    def fake_run_oneshot(_prompt, options):
+    def fake_run_oneshot(_prompt, options, **_kwargs):
         captured["options"] = options
         return SimpleNamespace(is_error=False, subtype="success")
 
@@ -638,7 +744,7 @@ def test_deepagents_detection_target_probes_with_profile_tls(
         monkeypatch, tmp_path):
     """A detection deepagents role runs with build_harness_env (credentials +
     TLS carriers), so its probe env must carry the profile's TLS material."""
-    cfg, captured, cert = _tls_probe_setup(monkeypatch, tmp_path, "threatmodel")
+    cfg, captured, cert = _tls_probe_setup(monkeypatch, tmp_path, "decompose")
     assert orchestrator.preflight.probe_backends(cfg) is True
     assert captured["options"].env["VVAHARNESS_TLS_CLIENT_CERT"] == cert
 
@@ -651,7 +757,7 @@ def test_deepagents_detection_role_probes_via_harness(monkeypatch):
 
     node = SimpleNamespace(id="claude-x", via="deepagents")
     monkeypatch.setattr(orchestrator.preflight, "_iter_model_roles",
-                        lambda cfg: [("threatmodel", node)])
+                        lambda cfg: [("decompose", node)])
     monkeypatch.setattr(
         llm, "prompt",
         lambda *a, **k: pytest.fail("legacy dispatcher was called"))
@@ -702,9 +808,9 @@ def test_probe_dedup_key_separates_providers(monkeypatch):
     from vvaharness.backends.llm import deepagents as deep_backend
 
     roles = [
-        ("threatmodel",
-         SimpleNamespace(id="m1", via="deepagents", provider="anthropic")),
         ("decompose",
+         SimpleNamespace(id="m1", via="deepagents", provider="anthropic")),
+        ("chain",
          SimpleNamespace(id="m1", via="deepagents", provider="openai")),
     ]
     monkeypatch.setattr(orchestrator.preflight, "_iter_model_roles",
@@ -775,8 +881,178 @@ def test_deepagents_preprocess_admitted_and_probed_via_wrapper(monkeypatch):
     )
 
     assert orchestrator.preflight.probe_backends(cfg=object()) is True
-    assert captured["max_turns"] == 1
+    # 2, not 1: the probe now forces a genuine tool round trip (one turn to
+    # call the tool, one more to answer from its result) — see
+    # `_PROBE_ROUNDTRIP_TURNS`.
+    assert captured["max_turns"] == pf._PROBE_ROUNDTRIP_TURNS
     assert captured["tag"] == "preflight-agentic"
+
+
+def test_deepagents_probe_forwards_a_genuine_timeout(monkeypatch):
+    """The deepagents branch's direct call wires a real, bounded timeout
+    (previously missing entirely — `_deepagents.agentic` had no `timeout`
+    parameter at all until one was threaded through it)."""
+    from vvaharness.backends.llm import deepagents as deep_backend
+
+    monkeypatch.setattr(
+        orchestrator.preflight, "_iter_model_roles",
+        lambda cfg: [("preprocess", SimpleNamespace(id="claude-x", via="deepagents"))],
+    )
+    monkeypatch.setattr(
+        orchestrator.preflight, "resolve_model",
+        lambda model: ResolvedModel("claude-x", "deepagents", {}),
+    )
+
+    class FakeHarness:
+        async def run_oneshot(self, prompt, options):
+            return SimpleNamespace(is_error=False, subtype="success")
+
+    monkeypatch.setattr(deep_backend, "get_harness", lambda via: FakeHarness())
+    captured = {}
+    monkeypatch.setattr(
+        deep_backend, "agentic", lambda *a, **k: captured.update(k) or "ok"
+    )
+
+    assert orchestrator.preflight.probe_backends(cfg=object()) is True
+    assert captured["timeout"] == pf._PROBE_AGENTIC_TIMEOUT_S
+
+
+def test_probe_forces_a_real_tool_roundtrip_with_a_nonce_marker(monkeypatch, tmp_path):
+    """The probe writes a nonce marker file and asks the model to read it back
+    — a lucky "ok" reply with no tool call can no longer pass unnoticed."""
+    _agentic_role(monkeypatch, "verify", "sdk")
+    captured = {}
+
+    def fake_agentic(prompt, *a, cwd, **k):
+        captured["prompt"] = prompt
+        captured["cwd"] = cwd
+        marker_path = next(Path(cwd).glob("*probe*marker*"))
+        return marker_path.read_text(encoding="utf-8")  # a real round trip
+
+    monkeypatch.setattr(llm, "agentic", fake_agentic)
+    assert orchestrator.preflight.probe_backends(cfg=object()) is True
+    assert "read" in captured["prompt"].lower()
+
+
+def test_probe_skips_a_role_with_no_tools_configured(monkeypatch, capsys):
+    """A role whose real session advertises no tool at all structurally cannot
+    hit a tool-replay failure — round-tripping one for it would prove nothing,
+    so the probe skips it and never calls the backend."""
+    monkeypatch.setattr(pf, "_agentic_roles", lambda cfg: ("mystery_role",))
+    monkeypatch.setattr(
+        orchestrator.preflight, "_iter_model_roles",
+        lambda cfg: [("mystery_role", SimpleNamespace(id="m", via="sdk"))],
+    )
+    monkeypatch.setattr(orchestrator.preflight, "resolve_model",
+                        lambda m: ResolvedModel("m", "sdk", {}))
+    monkeypatch.setattr(llm, "prompt", lambda *a, **k: "ok")
+    monkeypatch.setattr(
+        llm, "agentic",
+        lambda *a, **k: pytest.fail("no-tool role must never be probed agentically"))
+
+    assert orchestrator.preflight.probe_backends(cfg=object()) is True
+    assert "skipping the agentic round-trip probe" in capsys.readouterr().err
+
+
+def test_probe_thought_signature_failure_is_fatal_for_a_detection_role(monkeypatch):
+    """A deterministic tool-replay failure fails preflight outright for a
+    detection role — the real session will fail identically every time."""
+    from vvaharness.backends.harness.models import ToolStateNotRoundTrippedError
+
+    _agentic_role(monkeypatch, "verify", "deepagents")
+
+    def boom(*a, **k):
+        raise ToolStateNotRoundTrippedError(
+            "provider rejected a replayed tool call", model_id="gemini-3")
+
+    from vvaharness.backends.llm import deepagents as deep_backend
+    monkeypatch.setattr(deep_backend, "agentic", boom)
+    assert orchestrator.preflight.probe_backends(cfg=object()) is False
+
+
+def test_probe_thought_signature_failure_warns_and_skips_for_a_post_scan_role(
+    monkeypatch, capsys
+):
+    """The identical deterministic failure degrades to a WARN for a role only
+    S10/S11 use — detection must not be blocked by a post-scan-only gap."""
+    from vvaharness.backends.harness.models import ToolStateNotRoundTrippedError
+
+    monkeypatch.setattr(pf, "_agentic_roles", lambda cfg: ("validate",))
+    monkeypatch.setattr(
+        pf, "_agentic_role_tools", lambda cfg, role, via=None: ["Read"])
+    monkeypatch.setattr(
+        orchestrator.preflight, "_iter_model_roles",
+        lambda cfg: [("validate", SimpleNamespace(id="m", via="deepagents"))],
+    )
+    monkeypatch.setattr(orchestrator.preflight, "resolve_model",
+                        lambda m: ResolvedModel("m", "deepagents", {}))
+
+    def boom(*a, **k):
+        raise ToolStateNotRoundTrippedError(
+            "provider rejected a replayed tool call", model_id="gemini-3")
+
+    from vvaharness.backends.llm import deepagents as deep_backend
+    monkeypatch.setattr(deep_backend, "agentic", boom)
+    assert orchestrator.preflight.probe_backends(cfg=object()) is True
+    err = capsys.readouterr().err
+    assert "WARN" in err and "will be skipped" in err
+
+
+def test_probe_tool_dispatch_parse_error_counts_as_reachable(monkeypatch):
+    """A malformed tool_use block on the probe's fresh round-trip code path
+    proves the endpoint answered — it is not a credential/connectivity gap,
+    so it must not fail preflight (same family as the token-cap/degenerate/
+    truncated-reply exemptions above)."""
+    from vvaharness.backends.harness.models import HarnessMessageParseError
+
+    _agentic_role(monkeypatch, "verify", "sdk")
+
+    def boom(*a, **k):
+        raise HarnessMessageParseError("could not parse a streamed tool_use block")
+
+    monkeypatch.setattr(llm, "agentic", boom)
+    assert orchestrator.preflight.probe_backends(cfg=object()) is True
+
+
+def test_probe_routes_via_cli_through_the_mcp_bridge_when_enabled(monkeypatch, tmp_path):
+    """`cli.mcp_tools` on (the default) and the bridge importable: the probe
+    calls the bridge's public entry point IN ADDITION TO the plain unbridged
+    path, never instead of it — none of the probed roles configure a real
+    `tool_builder` for via: cli, so the plain path is what their real
+    sessions actually use; the bridge call is additive coverage for the
+    transport a role WOULD use once it does supply one (S2's graph tools)."""
+    cfg = _load_cfg(tmp_path,
+                    "models:\n  verify: {id: claude-a, via: cli}\n"
+                    "step6_verify:\n  allowed_tools: [Read, Glob, Grep]\n")
+    monkeypatch.setattr(llm, "prompt", lambda *a, **k: "ok")
+    unbridged_captured = {}
+    monkeypatch.setattr(
+        llm, "agentic",
+        lambda *a, **k: (unbridged_captured.update(k) or "ok"))
+    monkeypatch.setattr(pf, "_cli_bridge_enabled", lambda cfg: True)
+    captured = {}
+    monkeypatch.setattr(pf, "_probe_agentic_via_cli_bridge",
+                        lambda *a, **k: (captured.update(k) or "ok"))
+    assert pf.probe_backends(cfg) is True
+    assert unbridged_captured["allowed_tools"] == ["Read", "Glob", "Grep"]
+    assert captured["allowed_tools"] == ["Read", "Glob", "Grep"]
+
+
+def test_probe_via_cli_falls_back_to_unbridged_path_when_bridge_disabled(
+    monkeypatch, tmp_path
+):
+    """`cli.mcp_tools: false`: the probe keeps using the plain unbridged path,
+    exactly as it did before the bridge branch existed."""
+    cfg = _load_cfg(tmp_path,
+                    "models:\n  verify: {id: claude-a, via: cli}\n"
+                    "cli:\n  mcp_tools: false\n"
+                    "step6_verify:\n  allowed_tools: [Read, Glob, Grep]\n")
+    monkeypatch.setattr(llm, "prompt", lambda *a, **k: "ok")
+    captured = {}
+    monkeypatch.setattr(llm, "agentic",
+                        lambda *a, **k: captured.update(k) or "ok")
+    assert pf.probe_backends(cfg) is True
+    assert captured["allowed_tools"] == ["Read", "Glob", "Grep"]
 
 
 def test_deepagents_autoexclude_admitted_without_agentic_probe(monkeypatch):
@@ -818,7 +1094,7 @@ def _roles_on(monkeypatch, roles, via):
         lambda _cfg: [(r, SimpleNamespace(id="test-model", via=via)) for r in roles])
     monkeypatch.setattr(pf, "resolve_model",
                         lambda _m: ResolvedModel("test-model", via, {}))
-    monkeypatch.setattr(pf, "probe_backends", lambda _cfg: True)
+    monkeypatch.setattr(pf, "probe_backends", lambda _cfg, **_: True)
     # Present a gateway so the JWT-without-base_url fast-fail can't short-circuit.
     monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://test-gateway.example/")
 
@@ -838,7 +1114,7 @@ def test_detection_role_cli_gap_still_aborts(monkeypatch, capsys):
     monkeypatch.setattr(orchestrator.shutil, "which", lambda _name: None)
 
     assert orchestrator.check_backends(cfg=object()) is False
-    assert "ERROR: `claude` CLI not found" in capsys.readouterr().err
+    assert "`claude` CLI not found" in capsys.readouterr().err
 
 
 def test_gap_shared_with_detection_role_stays_fatal(monkeypatch, capsys):
@@ -847,7 +1123,7 @@ def test_gap_shared_with_detection_role_stays_fatal(monkeypatch, capsys):
     monkeypatch.setattr(orchestrator.shutil, "which", lambda _name: None)
 
     assert orchestrator.check_backends(cfg=object()) is False
-    assert "ERROR: `claude` CLI not found" in capsys.readouterr().err
+    assert "`claude` CLI not found" in capsys.readouterr().err
 
 
 def test_post_scan_deepagents_gap_warns_and_continues(monkeypatch, capsys):
@@ -859,7 +1135,7 @@ def test_post_scan_deepagents_gap_warns_and_continues(monkeypatch, capsys):
 
     assert orchestrator.check_backends(cfg=object()) is True
     err = capsys.readouterr().err
-    assert "WARN: DeepAgents test-model: OPENAI_API_KEY not set" in err
+    assert "DeepAgents test-model: OPENAI_API_KEY not set" in err
     assert "remediate, validate" in err
     assert "ERROR" not in err
 
@@ -877,7 +1153,7 @@ def test_detection_deepagents_credential_gap_is_fatal(monkeypatch, capsys):
 
     assert orchestrator.check_backends(cfg=object()) is False
     err = capsys.readouterr().err
-    assert "ERROR: DeepAgents test-model" in err
+    assert "DeepAgents test-model" in err
     assert "will be skipped" not in err
 
 
@@ -907,8 +1183,8 @@ def test_excluded_role_rejected_by_check_backends_gate(role, monkeypatch, capsys
 
     assert orchestrator.check_backends(cfg=object()) is False
     err = capsys.readouterr().err
-    assert "ERROR: via:deepagents is supported only for" in err
-    assert f"invalid role(s): {role}" in err
+    assert "this route is supported only for some roles" in err
+    assert f"invalid=['{role}']" in err
 
 
 # sdk_sole — one Anthropic credential may serve sdk and deepagents; only cli
@@ -920,7 +1196,7 @@ def _mixed_roles(monkeypatch, roles):
     """Present *roles* as (name, id, via) triples through the real resolver."""
     nodes = [(r, SimpleNamespace(id=i, via=v)) for r, i, v in roles]
     monkeypatch.setattr(pf, "_iter_model_roles", lambda _cfg: nodes)
-    monkeypatch.setattr(pf, "probe_backends", lambda _cfg: True)
+    monkeypatch.setattr(pf, "probe_backends", lambda _cfg, **_: True)
     monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://test-gateway.example/")
 
 
@@ -1058,12 +1334,13 @@ def test_probe_failure_on_post_scan_role_only_warns(monkeypatch, capsys):
     assert pf.probe_backends(cfg=object()) is True
     err = capsys.readouterr().err
     assert "WARN" in err and "will be skipped" in err
-    assert "FAILED" not in err
+    # Only the coded diagnostic may say FAILED; the row itself is a warning.
+    assert "FAILED" not in err.replace("(PREFLIGHT_PROBE_FAILED)", "")
     # The closing summary must not contradict the WARN above it: an operator (or a
     # log scraper) reading only the summary would otherwise conclude every backend
     # was reachable when one was just reported unreachable.
     assert "all model backends reachable" not in err
-    assert "detection backends reachable ✓" in err and "validate unreachable" in err
+    assert "✓ [probe] detection backends reachable" in err and "validate unreachable" in err
 
 
 def test_probe_summary_says_all_reachable_when_nothing_skipped(monkeypatch, capsys):
@@ -1078,7 +1355,7 @@ def test_probe_summary_says_all_reachable_when_nothing_skipped(monkeypatch, caps
 
     assert pf.probe_backends(cfg=object()) is True
     err = capsys.readouterr().err
-    assert "all model backends reachable ✓" in err
+    assert "✓ [probe] all model backends reachable" in err
     assert "WARN" not in err
 
 
@@ -1094,7 +1371,7 @@ def test_probe_summary_says_all_reachable_when_nothing_skipped(monkeypatch, caps
 def _stage_tools(cfg, role):
     """What the corresponding STAGE would compute — replicated from the
     stage's own inline call (s1_preprocess.run, s6_verify.run, and
-    s2_threatmodel._threatmodel_call all make exactly this call)."""
+    s2._threatmodel_call all make exactly this call)."""
     from vvaharness.backends.llm.models import validate_detection_tools
     if role == "preprocess":
         return validate_detection_tools(
@@ -1119,7 +1396,6 @@ _MINIMAL_AGENTIC_YAML = (
     "  preprocess: {id: m-pre, via: sdk}\n"
     "  verify: {id: m-ver, via: sdk}\n"
     "  threatmodel: {id: m-tm, via: sdk}\n"
-    "step2:\n  agentic: true\n"
 )
 
 
@@ -1142,7 +1418,6 @@ def test_probe_tools_equal_stage_tools_with_cli_bash(tmp_path):
                     "  threatmodel: {id: m-tm, via: cli}\n"
                     "step1:\n  allowed_tools: [Read, Glob, Grep, Bash]\n"
                     "step2:\n"
-                    "  agentic: true\n"
                     "  allowed_tools: [Read, Glob, Grep, Bash]\n"
                     "step6_verify:\n  allowed_tools: [Read, Glob, Grep, Bash]\n")
     for role in ("preprocess", "verify", "threatmodel"):
@@ -1214,6 +1489,7 @@ def test_preflight_accepts_bash_verify_tools_on_cli(monkeypatch, tmp_path):
                     "models:\n  verify: {id: claude-a, via: cli}\n"
                     "step6_verify:\n  allowed_tools: [Read, Glob, Grep, Bash]\n")
     monkeypatch.setattr(llm, "prompt", lambda *a, **k: "ok")
+    monkeypatch.setattr(pf, "_cli_bridge_enabled", lambda cfg: False)
     captured = {}
     monkeypatch.setattr(llm, "agentic",
                         lambda *a, **k: captured.update(k) or "ok")
@@ -1448,6 +1724,25 @@ def test_check_backends_drops_the_backend_of_a_skipped_role(monkeypatch, capsys)
     assert "active backends: cli" in err and "openai" not in err
 
 
+def test_probe_backends_never_probes_a_skipped_role(monkeypatch):
+    """`skip_roles` must drop the LIVE probe too, not just the credential check."""
+    monkeypatch.setattr(
+        pf, "_iter_model_roles",
+        lambda _cfg: [("dedup", SimpleNamespace(id="kept-model", via="sdk")),
+                      ("remediate", SimpleNamespace(id="skipped-model", via="sdk"))])
+    monkeypatch.setattr(pf, "resolve_model", lambda m: ResolvedModel(m.id, m.via, {}))
+    monkeypatch.setenv("ANTHROPIC_SDK_API_KEY", "sk-test")
+    probed: list[str] = []
+
+    def fake_prompt(*_a, model, **_k):
+        probed.append(model.id)
+        return "ok"
+
+    monkeypatch.setattr(llm, "prompt", fake_prompt)
+    assert pf.check_backends(cfg=object(), skip_roles=["remediate"]) is True
+    assert probed == ["kept-model"]
+
+
 def test_ev_model_roles_matches_what_iter_reports():
     """The skip list is derived from the same map `_iter_model_roles` descends, so the
     two cannot drift apart and silently stop skipping."""
@@ -1504,7 +1799,7 @@ def test_api_backend_auth_diagnostics_are_presence_only(monkeypatch, capsys):
 def _sdk_config_nodes(monkeypatch, nodes):
     """Present *nodes* as via:sdk roles with a satisfied credential and no probe."""
     monkeypatch.setattr(pf, "_iter_model_roles", lambda _cfg: nodes)
-    monkeypatch.setattr(pf, "probe_backends", lambda _cfg: True)
+    monkeypatch.setattr(pf, "probe_backends", lambda _cfg, **_: True)
     monkeypatch.setenv("ANTHROPIC_SDK_API_KEY", "sk-test")
     monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://test-gateway.example/")
 
@@ -1539,3 +1834,297 @@ def test_clean_model_nodes_warn_about_nothing(monkeypatch, capsys):
 
     assert orchestrator.check_backends(cfg=object()) is True
     assert "unrecognized model key" not in capsys.readouterr().err
+
+
+# ── s4 tool-seam route gate (unconditional — s4 is agentic unconditionally) ───
+#
+# Deep-dive's tools (CweGuidance + the six graph tools) reach the model on ALL FOUR
+# routes: `deepagents` natively, `sdk`/`openai` through the in-process tool adapter,
+# and `cli` through the in-process MCP bridge. What the gate still catches is a route whose
+# tool seam is switched OFF or unavailable — with `cli.mcp_tools: false` dispatch_agentic
+# falls back to plain registry.agentic and every S4 session runs with no tools and no FP
+# guidance: no error, just findings that never carry a CWE. That silent hole is what this
+# gate exists to prevent.
+
+def _agentic_gate_cfg(deepdive_via, *, mcp_tools=True):
+    from types import SimpleNamespace as NS
+    return NS(step4=NS(),
+              models=NS(deepdive=NS(id="m", via=deepdive_via)),
+              cli=NS(mcp_tools=mcp_tools))
+
+
+def _run_agentic_gate(monkeypatch, cfg):
+    """Drive check_backends far enough to exercise only the s4 tool-seam gate."""
+    monkeypatch.setattr(orchestrator.preflight, "_iter_model_roles",
+                        lambda _cfg: [])
+    return pf.check_backends(cfg)
+
+
+def test_s4_tool_seam_accepts_deepagents(monkeypatch):
+    assert _run_agentic_gate(monkeypatch, _agentic_gate_cfg("deepagents")) is True
+
+
+def test_s4_tool_seam_accepts_cli_when_the_bridge_is_on(monkeypatch):
+    """The bridge delivers CweGuidance + the graph tools to a via:cli S4 session."""
+    assert _run_agentic_gate(monkeypatch, _agentic_gate_cfg("cli")) is True
+
+
+def test_s4_tool_seam_refuses_cli_when_the_bridge_is_off(monkeypatch, capsys):
+    """Knob-off must NOT resurrect the silent tool-less S4 run this gate prevents."""
+    assert _run_agentic_gate(
+        monkeypatch, _agentic_gate_cfg("cli", mcp_tools=False)) is False
+    err = capsys.readouterr().err
+    assert "cli.mcp_tools is off" in err
+    assert "silently vanish" in err
+
+
+@pytest.mark.parametrize("via", ["sdk", "openai"])
+def test_s4_tool_seam_accepts_sdk_and_openai(monkeypatch, via):
+    """The in-process tool adapter carries CweGuidance + the graph tools here — the
+    adapter, not this gate, is what makes that honest (see test_tool_adapter.py)."""
+    assert _run_agentic_gate(monkeypatch, _agentic_gate_cfg(via)) is True
+
+
+def test_s4_tool_seam_refuses_an_unknown_via(monkeypatch, capsys):
+    """The gate is still a gate: a route with no tool seam at all is named and refused."""
+    assert _run_agentic_gate(monkeypatch, _agentic_gate_cfg("bedrock")) is False
+    err = capsys.readouterr().err
+    assert "has no tool seam" in err
+    assert "silently vanish" in err
+
+
+def test_bridge_probe_timeout_abandons_a_daemon_worker(monkeypatch):
+    """A hung probe raises the timeout error; its daemon worker cannot hold the process open."""
+    import threading
+
+    from vvaharness.backends.llm import cli_mcp
+    from vvaharness.pipeline.stages import replay
+
+    release = threading.Event()
+    started = threading.Event()
+    workers: list[bool] = []
+    real_start_daemon = replay.start_daemon
+
+    def hung(*_a, **_k):
+        workers.append(threading.current_thread().daemon)
+        started.set()
+        release.wait(5)
+
+    def start_daemon_running(call, name):
+        # Start the clock once the worker runs, so cancel() never pre-empts the body
+        fut = real_start_daemon(call, name)
+        assert started.wait(5)
+        return fut
+
+    monkeypatch.setattr(cli_mcp, "agentic_with_tools", hung)
+    monkeypatch.setattr(replay, "start_daemon", start_daemon_running)
+    monkeypatch.setattr(pf, "_PROBE_AGENTIC_TIMEOUT_S", 0.05)
+    try:
+        with pytest.raises(TimeoutError, match="did not respond within"):
+            pf._probe_agentic_via_cli_bridge("p", nonce="n", model="m", allowed_tools=[], cwd=".")
+        assert workers == [True]
+    finally:
+        release.set()
+
+
+def test_bridge_probe_passes_its_own_timeout_error_through_unchanged(monkeypatch):
+    """A TimeoutError raised BY the probe call is not relabelled as the probe's clock expiring."""
+    from vvaharness.backends.llm import cli_mcp
+
+    own = TimeoutError("bridge handshake timed out")
+
+    def raises_own(*_a, **_k):
+        raise own
+
+    monkeypatch.setattr(cli_mcp, "agentic_with_tools", raises_own)
+    with pytest.raises(TimeoutError) as caught:
+        pf._probe_agentic_via_cli_bridge("p", nonce="n", model="m", allowed_tools=[], cwd=".")
+    assert caught.value is own
+
+
+# The probe sends the configured effort tier, highest among the roles sharing a model
+
+def test_probe_sends_the_highest_role_effort_tier(monkeypatch):
+    """Two roles share one model at different tiers; the probe sends the higher one."""
+    node = SimpleNamespace(id="m", via="openai")
+    monkeypatch.setattr(pf, "_iter_model_roles",
+                        lambda _cfg: [("dedup", node), ("chain", node)])
+    monkeypatch.setattr(pf, "resolve_model", lambda _m: ResolvedModel("m", "openai", {}))
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    cfg = SimpleNamespace(step7_dedup=SimpleNamespace(effort="high"),
+                          step8=SimpleNamespace(effort="max"))
+    seen: dict = {}
+
+    def fake_prompt(*_a, **kw):
+        seen["effort"] = kw.get("effort")
+        return "ok"
+
+    monkeypatch.setattr(llm, "prompt", fake_prompt)
+    assert pf.check_backends(cfg) is True
+    assert seen["effort"] == "max"
+
+
+def test_probe_fails_before_the_scan_on_an_opaque_effort_rejection(monkeypatch):
+    """A gateway that rejects any `reasoning_effort` with an opaque body fails preflight."""
+    node = SimpleNamespace(id="m", via="openai")
+    monkeypatch.setattr(pf, "_iter_model_roles", lambda _cfg: [("chain", node)])
+    monkeypatch.setattr(pf, "resolve_model", lambda _m: ResolvedModel("m", "openai", {}))
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    cfg = SimpleNamespace(step8=SimpleNamespace(effort="max"))
+
+    def fake_prompt(*_a, **kw):
+        if kw.get("effort"):
+            raise RuntimeError("opaque gateway rejection")
+        return "ok"
+
+    monkeypatch.setattr(llm, "prompt", fake_prompt)
+    assert pf.check_backends(cfg) is False
+
+
+# The coded cause line under a failed probe row carries the unwrapped upstream message
+
+def test_probe_failure_diagnostic_cause_is_not_cut_at_160_characters(monkeypatch, capsys):
+    """At HEAD the `msg` local was `lines[0][:160]`; a marker past that cut was lost."""
+    node = SimpleNamespace(id="m", via="openai")
+    monkeypatch.setattr(pf, "_iter_model_roles", lambda _cfg: [("chain", node)])
+    monkeypatch.setattr(pf, "resolve_model", lambda _m: ResolvedModel("m", "openai", {}))
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+
+    def fake_prompt(*_a, **_k):
+        raise RuntimeError(
+            "Could not process the query for model m. Error: Error code: 400 - "
+            + "x" * 120 + "UPSTREAM-CAUSE-MARKER")
+
+    monkeypatch.setattr(llm, "prompt", fake_prompt)
+    cfg = SimpleNamespace(step8=SimpleNamespace(effort="max"))
+    assert pf.check_backends(cfg) is False
+    err = capsys.readouterr().err
+    assert "UPSTREAM-CAUSE-MARKER" in err
+    assert "(PREFLIGHT_PROBE_FAILED)" in err
+
+
+def test_upstream_message_keeps_the_wrapper_hint_when_it_differs_from_the_body():
+    """A wrapper exception (the openai route's own fail-fast, naming a remedy) is not
+    discarded in favour of the bare upstream body: the hint is what makes the probe's
+    diagnostic actionable, so it is kept alongside the raw upstream text."""
+    upstream = Exception("plain upstream rejection text")
+    upstream.status_code = 400
+    upstream.body = "plain upstream rejection text"
+    wrapper = RuntimeError("OpenAI agentic call failed: route the role via: deepagents")
+    wrapper.__cause__ = upstream
+    msg = pf._upstream_message(wrapper)
+    assert "plain upstream rejection text" in msg
+    assert "deepagents" in msg
+
+
+def test_probe_failure_diagnostic_names_the_effort_tier_sent(monkeypatch, capsys):
+    """#3 Option 1: the failed-probe diagnostic names the effort tier that was actually sent,
+    so a report naming "preflight failed" also says at which reasoning tier."""
+    node = SimpleNamespace(id="m", via="openai")
+    monkeypatch.setattr(pf, "_iter_model_roles", lambda _cfg: [("chain", node)])
+    monkeypatch.setattr(pf, "resolve_model", lambda _m: ResolvedModel("m", "openai", {}))
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+
+    def fake_prompt(*_a, **_k):
+        raise RuntimeError("Error code: 400 - some upstream failure")
+
+    monkeypatch.setattr(llm, "prompt", fake_prompt)
+    cfg = SimpleNamespace(step8=SimpleNamespace(effort="xhigh"))
+    assert pf.check_backends(cfg) is False
+    err = capsys.readouterr().err
+    assert "effort=xhigh" in err or "effort='xhigh'" in err
+
+
+def test_probe_failure_diagnostic_cause_reads_body_before_message(monkeypatch, capsys):
+    """openai 3.22.1's `.message` re-wraps `.body`; the strip must read `.body` first."""
+    from fixtures.gateway_errors import real_openai_error
+
+    node = SimpleNamespace(id="m", via="openai")
+    monkeypatch.setattr(pf, "_iter_model_roles", lambda _cfg: [("chain", node)])
+    monkeypatch.setattr(pf, "resolve_model", lambda _m: ResolvedModel("m", "openai", {}))
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    inner = ("Could not process the query for model m. Error: Error code: 400 - "
+            "{'error': {'message': 'reasoning_effort is not supported', "
+            "'type': 'invalid_request_error'}}")
+
+    def fake_prompt(*_a, **_k):
+        raise real_openai_error(400, {"code": 400, "error": inner})
+
+    monkeypatch.setattr(llm, "prompt", fake_prompt)
+    cfg = SimpleNamespace(step8=SimpleNamespace(effort="max"))
+    assert pf.check_backends(cfg) is False
+    err = capsys.readouterr().err
+    assert "cause=" in err
+    tail = err[err.index("cause=") + len("cause="):]
+    cause = tail.split(" (PREFLIGHT_PROBE_FAILED)")[0]
+    assert cause.startswith("{'error'")
+    assert not cause.startswith("Error code: 400")
+
+
+# Each probe row prints as soon as its own probe finishes — no buffered end table
+
+def test_probe_rows_print_as_each_probe_finishes(monkeypatch, capsys):
+    """A later probe's interrupt must not swallow an earlier probe's already-finished row."""
+    nodes = [("dedup", SimpleNamespace(id="model-a", via="sdk")),
+             ("chain", SimpleNamespace(id="model-b", via="openai"))]
+    monkeypatch.setattr(pf, "_iter_model_roles", lambda _cfg: nodes)
+    monkeypatch.setattr(pf, "resolve_model", lambda m: ResolvedModel(m.id, m.via, {}))
+    monkeypatch.setenv("ANTHROPIC_SDK_API_KEY", "sk-test")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+
+    def fake_prompt(*_a, model, **_k):
+        if model.id == "model-a":
+            return "ok"
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(llm, "prompt", fake_prompt)
+    with pytest.raises(KeyboardInterrupt):
+        pf.probe_backends(SimpleNamespace())
+    err = capsys.readouterr().err
+    assert "model-a" in err and "✓" in err
+
+
+_PROFILE_DIR = Path(__file__).resolve().parent.parent / "vvaharness" / "config" / "profiles"
+
+
+def _turn_warnings(cfg, caplog) -> list:
+    """The max_turns starvation warnings a config provokes, as log records."""
+    from vvaharness.orchestrator import preflight as pf
+    from vvaharness.util.events import Event
+
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        pf._warn_deepagents_tuned_max_turns(cfg)
+    return [r for r in caplog.records
+            if Event.PREFLIGHT_MAX_TURNS_HARD_CAPPED.value in r.getMessage()]
+
+
+@pytest.mark.parametrize("profile", ["default", "sdk", "full", "taint"])
+def test_no_shipped_profile_starves_a_hard_capped_stage(profile, caplog):
+    """Every shipped profile must be clean here; sdk.yaml shipped step2 at 12 and was not."""
+    from vvaharness import config
+
+    assert _turn_warnings(config.load(_PROFILE_DIR / f"{profile}.yaml"), caplog) == []
+
+
+def test_a_deepagents_tuned_max_turns_on_a_hard_cap_route_warns(caplog):
+    """The regression guard: sdk.yaml's pre-fix step2/step4 values must be reported, not trusted."""
+    from vvaharness import config
+
+    cfg = config.load(_PROFILE_DIR / "sdk.yaml")
+    cfg._data["step2"]["max_turns"] = 12
+    cfg._data["step4"]["max_turns"] = 15
+    found = _turn_warnings(cfg, caplog)
+    assert len(found) == 2
+    stages = {r.msg.get("stage") for r in found if isinstance(r.msg, dict)}
+    assert stages == {"step2", "step4"}
+    assert all("60" in r.msg.get("remedy", "") for r in found)
+
+
+def test_a_low_max_turns_on_deepagents_is_not_warned(caplog):
+    """On deepagents max_turns is a +900 floor, so a small value is not starvation."""
+    from vvaharness import config
+
+    cfg = config.load(_PROFILE_DIR / "default.yaml")
+    cfg._data["step2"]["max_turns"] = 2
+    assert _turn_warnings(cfg, caplog) == []

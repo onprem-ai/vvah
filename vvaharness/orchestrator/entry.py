@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from __future__ import annotations
+from vvaharness.util import logs
 
 """orchestrator.entry — see package docstring."""
 import argparse
@@ -22,21 +23,35 @@ from pathlib import Path
 
 from vvaharness import config as config_mod
 from vvaharness.backends.harness.models import AuthenticationError, ProxyError
-from vvaharness.orchestrator.batch import run_batch
-from vvaharness.orchestrator.cmdb import _cmdb_path, _set_cmdb_path
-from vvaharness.orchestrator.config_paths import _default_config, EV_MODEL_ROLES
-from vvaharness.orchestrator.preflight import check_backends, configure_backends
-from vvaharness.orchestrator.scan import scan_repo
-from vvaharness.pipeline.stages.s1_preprocess import EmptyScopeError
-from vvaharness.report.redact import redact
-from vvaharness.util import errlog as _errlog
+from vvaharness.backends.llm.registry import resolve as resolve_model
+from vvaharness.exploit_verification.errors import EVInputError, EVUnreachableError
 from vvaharness.exploit_verification.options import (
     collection_path as ev_collection_path,
-    load_options as ev_load_options,
-    may_run as ev_may_run,
-    resolution_error as ev_resolution_error)
-from vvaharness.exploit_verification.errors import (EVInputError,
-                                                    EVUnreachableError)
+)
+from vvaharness.exploit_verification.options import load_options as ev_load_options
+from vvaharness.exploit_verification.options import may_run as ev_may_run
+from vvaharness.exploit_verification.options import (
+    resolution_error as ev_resolution_error,
+)
+from vvaharness.orchestrator.batch import run_batch
+from vvaharness.orchestrator.cmdb import _cmdb_path, _set_cmdb_path
+from vvaharness.orchestrator.config_paths import (
+    EV_MODEL_ROLES,
+    _default_config,
+    _iter_model_roles,
+    trusted_config,
+)
+from vvaharness.orchestrator.preflight import check_backends, configure_backends
+from vvaharness.orchestrator.scan import scan_repo
+from vvaharness.orchestrator.store import StoreError
+from vvaharness.report.redact import redact
+from vvaharness.scope import EmptyScopeError
+from vvaharness.util import console
+from vvaharness.util import errlog as _errlog
+from vvaharness.util.events import Event
+from vvaharness.util.pricing import load_pricing_cached
+
+log = logs.get_logger(__name__)
 
 for _s in (sys.stdout, sys.stderr):
     try:
@@ -55,46 +70,33 @@ def _top_arg(raw: str):
 
 
 def _ev_gate(args, cfg) -> tuple[int | None, object]:
-    """Run the OFFLINE exploit-verification collection gate.
-
-    Returns ``(exit_code_or_None, collection)``: the exit code aborts ``main()`` when
-    not ``None``; the collection is the parsed, normalized one for ``main`` to hand to
-    the scan in memory (``None`` when EV was not requested here). Never touches the
-    network or a model.
-
-    With no collection path there is nothing to parse here. A ``--resume`` run may
-    still have a checkpointed collection, so it continues with ``(None, None)`` —
-    ``scan.py``'s EV prep loads that from the SQLite state store and runs these same
-    checks over it (see ``gate.run_gate``'s ``collection`` argument).
-    """
+    """Run the OFFLINE exploit-verification collection gate."""
+    # (exit_code_or_None, collection); no network/model; --resume -> (None, None), scan.py re-checks
     path = ev_collection_path(os.environ)
     if not path:
         if (getattr(args, "stop_after", None) == "ev"
                 and not getattr(args, "resume", False)):
-            print("ERROR: --stop-after ev requires EV_API_COLLECTION to be set "
-                  "(or --resume, to re-probe this run's checkpointed collection)",
-                  file=sys.stderr)
+            log.error("--stop-after ev requires EV_API_COLLECTION to be set "
+                  "(or --resume, to re-probe this run's checkpointed collection)")
             return 2, None
         return None, None
     if config_mod.is_network_path(path):
-        print(f"ERROR: EV_API_COLLECTION must be a local path; refusing "
-              f"network/UNC path {path}", file=sys.stderr)
+        log.error(Event.EV_COLLECTION_NOT_LOCAL, path=path)
         return 2, None
     if args.repo_file:
-        # One EV_TARGET_URL cannot stand in for every repo in a batch, so a batch run
-        # verifies nothing rather than sending one target's payloads for all of them.
-        print("  WARN: exploit verification is single-repo only; ignoring "
-              "EV_API_COLLECTION for this batch (--repo-file) run.", file=sys.stderr)
+        # One EV_TARGET_URL cannot cover a whole batch, so a batch run verifies nothing instead
+        log.warning("exploit verification is single-repo only; ignoring "
+              "EV_API_COLLECTION for this batch (--repo-file) run.")
         return None, None
     from vvaharness.exploit_verification import gate as ev_gate
     try:
         result = ev_gate.run_gate(ev_load_options(cfg, os.environ))
     except EVInputError as e:
-        print(f"  ✗ exploit verification: {redact(str(e))}", file=sys.stderr)
+        console.mark("fail", f"exploit verification: {redact(str(e))}", indent=2)
         return 2, None
     if result.enabled:
-        print("  [exploit-verification] collection gate:", file=sys.stderr)
-        print(ev_gate.format_checks(result.checks), file=sys.stderr)
+        console.write("  [exploit-verification] collection gate:")
+        console.write(ev_gate.format_checks(result.checks))
     return None, result.collection
 
 
@@ -118,7 +120,25 @@ def _repo_name(repo: Path, explicit: str | None) -> str:
     return repo.resolve().name or "repo"
 
 
-def main(argv: list[str] | None = None) -> int:
+def _pricing_note(cfg) -> str | None:
+    """One `[pricing] WARNING` line naming role models with no rate — only when pricing.file is set."""
+    file = getattr(getattr(cfg, "pricing", None), "file", None)
+    if file is None:
+        return None
+    table = load_pricing_cached(file)
+    if table is None:
+        # A failed load already wrote the loader's own [pricing] WARNING
+        return None
+    role_model_ids = {resolve_model(m)[0] for _, m in _iter_model_roles(cfg)}
+    missing = set(role_model_ids) - table.models.keys()
+    if not missing:
+        return None
+    return (f"  [pricing] WARNING: no rates for {', '.join(sorted(missing))} "
+            f"in {table.path}; their cost reports as null")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """The `vvaharness scan` parser, extracted so the SDK inherits every CLI default."""
     ap = argparse.ArgumentParser(prog="vvaharness scan", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     src = ap.add_mutually_exclusive_group(required=True)
@@ -130,7 +150,9 @@ def main(argv: list[str] | None = None) -> int:
                           "(Path derived from batch.git_base_url when absent); "
                           "each entry is cloned/scanned in sequence with a "
                           "fresh context")
-    ap.add_argument("--config", default=str(_default_config()))
+    ap.add_argument("--config", default=None,
+                    help="config profile path (else the auto-detected "
+                         "./config.yaml, or the packaged default)")
     ap.add_argument("--repo-name",
                     help="module / repositoryName tag for report filenames and "
                          "SARIF run.properties (single-repo mode only; "
@@ -198,174 +220,186 @@ def main(argv: list[str] | None = None) -> int:
                         "active profile. Wins over --auto-step1 and "
                          "any config default. (To also disable it persistently, "
                          "set step1.auto_exclude: false in your profile.)")
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = build_parser()
     args = ap.parse_args(argv)
 
-    # Trust gate: a config sourced from INSIDE the scan target is attacker-influenced (the canonical "cd into the checkout, then scan" CI pattern); refuse it and fall back to the packaged default unless the operator opts in.
-    if args.repo and not os.environ.get("VVAHARNESS_ALLOW_CWD_CONFIG"):
-        from vvaharness.orchestrator.config_paths import _packaged_default, _path_within
-        if _path_within(args.config, args.repo):
-            print(f"  WARN: ignoring config inside the scan target "
-                  f"({args.config}) — attacker-influenced; using the packaged "
-                  f"default. Set VVAHARNESS_ALLOW_CWD_CONFIG=1 to override.",
-                  file=sys.stderr)
-            args.config = str(_packaged_default())
+    if not args.repo_file:
+        from stat import S_ISDIR
 
+        repo = Path(args.repo)
+        try:
+            if not S_ISDIR(repo.stat().st_mode):
+                log.error(Event.REPO_NOT_A_DIRECTORY, path=repo)
+                return 2
+            repo_name = _repo_name(repo, args.repo_name)
+        except (OSError, ValueError):
+            log.error(Event.REPO_NOT_A_DIRECTORY, path=repo)
+            return 2
+
+    # Trust gate: a config from INSIDE the scan target is attacker-influenced; --repo-file has none
+    config_explicit = args.config is not None
+    if not config_explicit:
+        args.config = str(_default_config())
+    boundary = args.repo  # None for --repo-file
     try:
+        args.config = trusted_config(args.config, boundary, explicit=config_explicit)
         cfg = config_mod.load(args.config)
     except config_mod.ConfigPolicyError as e:
-        print(f"ERROR: {e}", file=sys.stderr)
+        log.error(Event.CONFIG_POLICY_REFUSED, detail=str(e))
         return 2
     if args.s6_progress_file:
         cfg.step6_verify.progress_file = True
     cfg_path = Path(args.config)
     cfg_dir = cfg_path.resolve().parent
     cfg_display = "config.yaml" if cfg_path.resolve() == (Path.cwd() / "config.yaml").resolve() else str(cfg_path)
-    print(f"  config: {cfg_display}", file=sys.stderr)
-    # The config.local.yaml overlay is logged by config.load() itself now, uniformly across every command — no separate provenance print needed here.
+    console.write(f"  config: {cfg_display}")
     _set_cmdb_path(cfg, cfg_dir)
 
-    # AI auto-exclude precedence: --no-auto-step1 hard-disables; --step1-config still wins over an enabled auto-derivation, handled below.
+    # --step1-config still wins over an enabled auto-derivation, handled below.
     args.auto_step1, auto_step1_src = _resolve_auto_step1(
         args.auto_step1, cfg, disable=args.no_auto_step1)
     if args.no_auto_step1:
-        print("  step1 overlay: --no-auto-step1 (AI auto-exclude disabled, "
-              "overriding any config default)", file=sys.stderr)
+        console.write("  step1 overlay: --no-auto-step1 (AI auto-exclude disabled, "
+                      "overriding any config default)")
 
     if args.step1_config:
         if config_mod.is_network_path(args.step1_config):
-            print(f"ERROR: --step1-config must be a local path; refusing "
-                  f"network/UNC path {args.step1_config}", file=sys.stderr)
+            log.error(Event.CONFIG_PATH_NOT_LOCAL, flag="--step1-config", path=args.step1_config)
             return 2
         s1_path = Path(args.step1_config)
         try:
             cfg, s1_applied = config_mod.apply_step1_overlay(cfg, s1_path)
-        except config_mod.ConfigPolicyError as e:
-            print(f"ERROR: {e}", file=sys.stderr)
+        except (config_mod.ConfigPolicyError, ValueError) as e:
+            log.error(Event.STEP1_OVERLAY_REFUSED, path=s1_path, detail=str(e))
             return 2
         if not s1_applied:
-            print(f"ERROR: --step1-config {s1_path} not found", file=sys.stderr)
+            log.error(Event.STEP1_OVERLAY_NOT_FOUND, path=s1_path)
             return 2
         s1 = cfg._data.get("step1", {})
-        print(f"  step1 overlay: {s1_path}  "
-              f"(exclude_dirs={len(s1.get('exclude_dirs') or [])} "
-              f"exts={len(s1.get('exclude_exts') or [])} "
-              f"globs={len(s1.get('exclude_globs') or [])})", file=sys.stderr)
+        console.write(f"  step1 overlay: {s1_path}  "
+                      f"(exclude_dirs={len(s1.get('exclude_dirs') or [])} "
+                      f"exts={len(s1.get('exclude_exts') or [])} "
+                      f"globs={len(s1.get('exclude_globs') or [])})")
         if args.auto_step1:
-            print(f"  step1 overlay: --step1-config given; ignoring "
-                  f"{auto_step1_src}", file=sys.stderr)
+            console.write(f"  step1 overlay: --step1-config given; ignoring "
+                          f"{auto_step1_src}")
             args.auto_step1 = False
     elif args.auto_step1:
-        print(f"  step1 overlay: {auto_step1_src} (per-target "
-              f"checkpoints/step1.yaml will be derived)", file=sys.stderr)
+        console.write(f"  step1 overlay: {auto_step1_src} (per-target "
+                      f"checkpoints/step1.yaml will be derived)")
 
-    # CMDB is OPTIONAL — without it, VulContextSeverity environmental scoring is skipped (CVSS + OffensivePriority still computed). Warn, continue.
+    # CMDB is OPTIONAL: no VulContextSeverity scoring without it; CVSS+OffensivePriority still run
     _cmdb = _cmdb_path()
     if not _cmdb or not os.path.isfile(_cmdb):
         _where = _cmdb or "inject.cmdb_file unset"
-        print(f"  WARN: no CMDB file ({_where}) — VulContextSeverity environmental scoring "
-              f"skipped (CVSS + OffensivePriority still computed).", file=sys.stderr)
+        log.warning(Event.CMDB_MISSING, path=_where)
+
+    _pricing_warning = _pricing_note(cfg)
+    if _pricing_warning:
+        console.write(_pricing_warning)
 
     configure_backends(cfg, cfg_dir)
 
-    # ── Exploit verification: profile switch vs command line, before anything acts on
-    #    either. `enabled: true`/`false` are hard — one requires verification, the other
-    #    forbids it — so either paired with the opposite command line stops the run here.
-    #    Cheaper than the alternative: a full scan whose report cannot say whether EV was
-    #    skipped. `auto` is defined by the command line and never conflicts.
+    # EV `enabled: true/false` are HARD: a conflicting command line stops the run; `auto` never does
     _ev_err = ev_resolution_error(cfg, args)
     if _ev_err:
-        print(f"ERROR: {_ev_err}", file=sys.stderr)
+        log.error(Event.EV_RESOLUTION_CONFLICT, detail=_ev_err)
         return 2
 
-    # ── Exploit verification: OFFLINE collection gate, before any model spend.
-    #    Validates the collection named by EV_API_COLLECTION is complete (parse + auth
-    #    creds) and returns it to hand to the scan in memory. Hard-fails (return 2)
-    #    when EV was requested but the collection can't run; a no-op otherwise.
+    # EV OFFLINE collection gate, before any model spend: return 2 if requested but it can't run
     rc, ev_collection_in = _ev_gate(args, cfg)
     if rc is not None:
         return rc
 
-    # ── Verify whichever backend(s) the config uses ────────────────────
-    # 'ev' (collection check only) needs no model backend — skip the backend
-    # verification so it stays fast and spend-free (the online reachability probe
-    # still runs later, in scan_repo's EV prep).
+    # 'ev' needs no model backend: skip verification to stay spend-free (probe runs in scan_repo)
     if not args.skip_preflight and args.stop_after not in ("clone", "ev"):
-        # A stage this command cannot reach must not demand a credential. EV is off
-        # unless a collection is supplied, and its roles are detection-era, so a gap on
-        # one is fatal rather than a skip-this-stage WARN.
-        _skip = () if (not args.repo_file and ev_may_run(cfg, os.environ)) else EV_MODEL_ROLES
+        # A stage this command cannot reach must not demand a credential; EV off with no collection
+        _skip: set[str] = set(
+            () if (not args.repo_file and ev_may_run(cfg, os.environ)) else EV_MODEL_ROLES)
+        # Mirror scan.py's own s10/s11 gates (:917-920, :950-952): an unreachable stage's model
+        # must not fail preflight for a run that will never call it.
+        _rem_cfg = getattr(cfg, "step_remediate", None)
+        _rem_on = bool(getattr(args, "remediate", False) or getattr(_rem_cfg, "enabled", False))
+        if not (args.stop_after in (None, "s10", "s11") and _rem_on):
+            _skip.add("remediate")
+        _val_cfg = getattr(cfg, "step_validate", None)
+        _val_on = bool(getattr(_val_cfg, "enabled", False))
+        if not (args.stop_after in (None, "s11") and _val_on):
+            _skip.add("validate")
         try:
             if not check_backends(cfg, skip_roles=_skip):
                 return 1
         except KeyboardInterrupt:
-            print("\n  ✗ scan aborted by user (Ctrl-C).", file=sys.stderr)
+            console.mark("fail", "scan aborted by user (Ctrl-C).", indent=2, lead="\n")
             return 130
 
     if args.repo_file:
         list_file = Path(args.repo_file)
         if not list_file.is_file():
-            print(f"ERROR: {list_file} is not a file", file=sys.stderr)
+            log.error(Event.REPO_FILE_NOT_A_FILE, path=list_file)
             return 2
-        return run_batch(list_file, args, cfg)
+        try:
+            return run_batch(list_file, args, cfg)
+        except StoreError as e:
+            # Same one-line exit 2 as the single-repo path below; run_batch re-raises it.
+            console.mark("fail", f"{e}", indent=2, lead="\n")
+            return 2
 
-    repo = Path(args.repo)
-    if not repo.is_dir():
-        print(f"ERROR: {repo} is not a directory", file=sys.stderr)
-        return 2
-    repo_name = _repo_name(repo, args.repo_name)
     try:
         outcome = scan_repo(repo, repo_name, args.application_id, args, cfg,
                             ev_collection_in=ev_collection_in)
     except KeyboardInterrupt:
-        print("\n  ✗ scan aborted by user (Ctrl-C).", file=sys.stderr)
+        console.mark("fail", "scan aborted by user (Ctrl-C).", indent=2, lead="\n")
         return 130
     except AuthenticationError as e:
         # VVAH-E001 is not retryable in-process: halt so the operator can re-auth and --resume.
-        print(f"\n  ✗ {e}", file=sys.stderr)
+        console.mark("fail", f"{e}", indent=2, lead="\n")
         _errlog.log("auth", repo_name, e,
                     error_code=AuthenticationError.error_code,
                     application_id=getattr(args, "application_id", None))
-        print("  (use `vvaharness doctor` to verify credentials; "
-              "add --resume to continue from the last checkpoint)",
-              file=sys.stderr)
+        console.write("  (use `vvaharness doctor` to verify credentials; "
+                      "add --resume to continue from the last checkpoint)")
         return 1
     except ProxyError as e:
         # VVAH-E002 is a configuration fault, not a transient one — no retry can clear it.
-        print(f"\n  ✗ {e}", file=sys.stderr)
+        console.mark("fail", f"{e}", indent=2, lead="\n")
         _errlog.log("proxy", repo_name, e,
                     error_code=ProxyError.error_code,
                     application_id=getattr(args, "application_id", None))
-        print("  (use `vvaharness doctor` to verify network/TLS settings)",
-              file=sys.stderr)
+        console.write("  (use `vvaharness doctor` to verify network/TLS settings)")
         return 1
     except EVUnreachableError as e:
-        # EV target unreachable (nothing live). This aborts the run early, before
-        # S2+ model spend — fix connectivity/auth or unset EV_API_COLLECTION.
-        print(f"  ✗ exploit verification: {redact(str(e))}", file=sys.stderr)
+        # Aborts the run before S2+ model spend — fix connectivity/auth or unset EV_API_COLLECTION.
+        console.mark("fail", f"exploit verification: {redact(str(e))}", indent=2)
         return 2
     except EVInputError as e:
-        # A resumed run's checkpointed collection failed the offline gate's
-        # environment checks (see scan._ev_prep) — the same checklist and exit code
-        # the pre-scan gate above produces for a supplied collection.
-        print(f"  ✗ exploit verification: {redact(str(e))}", file=sys.stderr)
+        # A resumed run's checkpointed collection failed the offline gate's environment checks.
+        console.mark("fail", f"exploit verification: {redact(str(e))}", indent=2)
+        return 2
+    except StoreError as e:
+        # A symlinked state dir/DB is an operator fix, not a scan failure — must precede `except Exception`.
+        console.mark("fail", f"{e}", indent=2, lead="\n")
         return 2
     except EmptyScopeError as e:
         # Exit 2 = refused pre-spend, not 1 — must precede `except Exception`.
-        print(f"\n  ✗ {e}", file=sys.stderr)
+        console.mark("fail", f"{e}", indent=2, lead="\n")
         _errlog.log("s1", repo_name, e,
                     reason="empty_scope",
                     application_id=getattr(args, "application_id", None))
         return 2
     except Exception as e:
-        # Clean one-line failure for the operator; a raw traceback on stdout/stderr is exactly what tempts an agent to "fix" the source, so the full traceback goes to the error log and VVAHARNESS_DEBUG only.
-        print(f"  ✗ scan failed: {type(e).__name__}: {redact(str(e))}", file=sys.stderr)
-        # Log here too so the single-repo path is consistent with both batch paths (which log via _errlog.log("batch", ...)).
+        # A raw traceback tempts an agent to "fix" the source: error log and VVAHARNESS_DEBUG only
+        console.mark("fail", f"scan failed: {type(e).__name__}: {redact(str(e))}", indent=2)
         _errlog.log("scan", repo_name, e, application_id=args.application_id)
         if os.environ.get("VVAHARNESS_DEBUG"):
             traceback.print_exc(file=sys.stderr)
         else:
-            print("  (set VVAHARNESS_DEBUG=1 for the full traceback; details "
-                  "in the *_errors.jsonl under security-scan/)", file=sys.stderr)
+            console.write("  (set VVAHARNESS_DEBUG=1 for the full traceback; details "
+                          "in the *_errors.jsonl under security-scan/)")
         return 1
-    # A stage that ran and did not finish its work is not a clean run — remediation's exit code used to be discarded here, masking an s10 failure as a clean run.
+    # Must return outcome.exit_code: discarding remediation's code once masked an s10 failure clean
     return outcome.exit_code

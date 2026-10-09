@@ -14,8 +14,8 @@
 
 """Load design controls (auth boundaries, sandboxes, mitigations) from YAML."""
 from __future__ import annotations
+from vvaharness.util import logs
 
-import sys
 from pathlib import Path
 
 import yaml
@@ -23,6 +23,9 @@ from pydantic import ValidationError
 
 from vvaharness.models import Control
 from vvaharness.util import errlog as _errlog
+from vvaharness.util.events import Event
+
+log = logs.get_logger(__name__)
 
 
 def load_controls(path: str | Path) -> list[Control]:
@@ -45,8 +48,6 @@ def load_controls(path: str | Path) -> list[Control]:
             items = data
         return [Control.model_validate(item) for item in items]
     except (OSError, ValueError, TypeError, yaml.YAMLError, ValidationError) as e:
-        print(f"  [inject] WARN: could not load controls file {p} "
-              f"({type(e).__name__}: {e}); continuing with no injected controls.",
-              file=sys.stderr)
+        log.warning(Event.DESIGN_CONTROLS_UNREADABLE, path=p, error=type(e).__name__, detail=str(e))
         _errlog.log("inject.controls", str(p), e)
         return []

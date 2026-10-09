@@ -134,8 +134,8 @@ def test_write_sessions_keep_their_edit_tools_but_withhold_delete() -> None:
         for spec in get_subagent_specs(_options(allow_writes=True, agents=agents))
     }
     fixer_kinds = [type(m).__name__ for m in specs["fixer"]["middleware"]]
-    # No RedactToolResults for a writer; caching middleware is gate-neutral.
-    assert fixer_kinds == ["ExcludeTools", "BlockMarkerPromptCaching"]
+    # No RedactToolResults for a writer; caching and the connection retry are gate-neutral.
+    assert fixer_kinds == ["ExcludeTools", "BlockMarkerPromptCaching", "ModelRetryMiddleware"]
     excluded = next(iter(specs["fixer"]["middleware"]))._excluded
     assert excluded == frozenset({DELETE_TOOL_NAME})
     reader_kinds = [type(m).__name__ for m in specs["security-architect"]["middleware"]]

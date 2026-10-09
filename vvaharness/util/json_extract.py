@@ -14,33 +14,26 @@
 
 """Pull a JSON object/array out of a model response that may have prose around it."""
 from __future__ import annotations
+from vvaharness.util import logs
 
 import json
 import re
-import sys
+from vvaharness.util.events import Event
 
-# Strip ```json ... ``` fences if present, then find the first balanced
-# brace/bracket block. Good enough for structured-output prompts.
+log = logs.get_logger(__name__)
+
 _FENCE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL)
-# Leading fence opener only (```/```json/```python …) — used to peek past it
-# at the first content character without committing to a closing fence.
+# Leading fence opener only: peeks at the first content char without needing a closing fence
 _FENCE_OPEN = re.compile(r"^```\w*\s*")
 
-# Defensive ceiling on the text scanned. The balanced-span scan is O(openers ×
-# length), so a pathological blob with many '{'/'[' could be quadratic. Normal
-# LLM envelopes are a few KB; this cap (~5 MB) only ever trims a runaway
-# response, and we scan the bounded window rather than abandoning the parse.
+# The balanced-span scan is O(openers x length), so a '{'-heavy blob is bounded, not abandoned
 _MAX_JSON_INPUT = 5_000_000
 
 _VALID_ESCAPE = set('"\\/nrtu')
 
 
 def _repair_invalid_escapes(s: str) -> str:
-    """Best-effort repair: double any backslash that does NOT introduce a valid
-    JSON escape, so a value like ``"\\d+"`` (regex) or ``"C:\\Users"`` (path)
-    parses. Backslashes only legally appear inside JSON string literals, so
-    scanning the whole span is safe; genuinely valid escapes (``\\\\`` ``\\"``
-    ``\\n`` ``\\uXXXX`` …) are left untouched."""
+    """Best-effort repair: double any backslash that does NOT introduce a valid JSON escape."""
     out: list[str] = []
     i, n = 0, len(s)
     while i < n:
@@ -89,35 +82,19 @@ def _balanced_span(s: str, start: int) -> str | None:
 
 def extract_json(text: str) -> dict | list:
     if len(text) > _MAX_JSON_INPUT:
-        print(f"  [json_extract] WARN: input {len(text)} bytes exceeds "
-              f"{_MAX_JSON_INPUT}; scanning the first {_MAX_JSON_INPUT} only",
-              file=sys.stderr)
+        log.warning(Event.JSON_INPUT_TRUNCATED, size=len(text), cap=_MAX_JSON_INPUT)
         text = text[:_MAX_JSON_INPUT]
     stripped = text.strip()
-    # Prefer fenced block(s), but ALWAYS keep the whole response as a final
-    # candidate so JSON placed OUTSIDE a (possibly non-JSON) fenced block — e.g.
-    # an agent that shows a code snippet in a fence then trails the real JSON —
-    # is still recovered instead of dropped.
+    # ALWAYS keep the whole response as a final candidate, so JSON OUTSIDE a fence survives
     candidates: list[str] = []
-    # A literal ``` appearing INSIDE a JSON string value (e.g. a chain
-    # narrative quoting a code block) makes the non-greedy _FENCE.findall()
-    # terminate at that inner ``` and return a truncated, unbalanced body. When
-    # the WHOLE trimmed response is one fenced block, an anchored fullmatch
-    # yields the correct full body regardless of inner backticks — try that
-    # first. This is purely additive: the original findall() candidates remain
-    # below, so every input the old code handled still falls through unchanged.
+    # A literal ``` inside a JSON string truncates non-greedy findall(); fullmatch gets it all
     whole = _FENCE.fullmatch(stripped)
     if whole:
         candidates.append(whole.group(1))
     candidates += _FENCE.findall(text)
     candidates.append(text)
 
-    # Defence-in-depth for the same failure: if the response (past any opening fence)
-    # visibly starts with '{', a top-level *list* result is almost certainly a
-    # sub-span like "[10]" that happened to balance inside a string literal.
-    # Hold the first such list and keep scanning for a dict; only return the
-    # held list if no dict is found in any candidate. When the response does
-    # NOT start with '{' this guard is inert and behaviour is unchanged.
+    # When the response starts with '{', a top-level list is a sub-span; hold it, keep scanning
     peek = _FENCE_OPEN.sub("", stripped, count=1)
     want_dict = peek[:1] == "{"
     held_list: list | None = None
@@ -131,9 +108,7 @@ def extract_json(text: str) -> dict | list:
                 continue
             span = _balanced_span(cand, i)
             if span is None:
-                # Unbalanced/garbage opener (e.g. a stray "{" in prose or a
-                # truncated fence). Don't abandon the candidate — advance past
-                # this opener and keep scanning for a later balanced block.
+                # Unbalanced opener (a stray "{" in prose): keep scanning, do not abandon it
                 i += 1
                 continue
             val = None
@@ -141,8 +116,7 @@ def extract_json(text: str) -> dict | list:
                 val = json.loads(span)
             except json.JSONDecodeError as e:
                 last_err = e
-                # LLMs frequently emit invalid backslash escapes inside string
-                # values (regexes \d, Windows paths C:\…, code).
+                # LLMs frequently emit invalid backslash escapes inside string values.
                 repaired = _repair_invalid_escapes(span)
                 if repaired != span:
                     try:

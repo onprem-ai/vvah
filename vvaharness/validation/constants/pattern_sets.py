@@ -18,17 +18,16 @@ from __future__ import annotations
 
 import re
 
-from vvaharness.pipeline.stages.s1_preprocess import _INSECURE_RX, _SECRET_RX
-from vvaharness.validation.constants.diff import DIFF_PATCH_FILENAME
+from vvaharness.scope import _INSECURE_RX, _SECRET_RX
+from vvaharness.validation.constants.artifacts import DIFF_FILENAME
 
 DEFAULT_PATTERN_SETS: dict[str, tuple[str, re.Pattern[str]]] = {
     "secret_exposure": ("hardcoded secret or credential", _SECRET_RX),
     "insecure_value": ("insecure configuration value", _INSECURE_RX),
 }
 
-SKIP_IN_SCAN: frozenset[str] = frozenset({DIFF_PATCH_FILENAME})
+SKIP_IN_SCAN: frozenset[str] = frozenset({DIFF_FILENAME})
 
 # A file containing this byte is treated as binary and skipped by the scanner.
 NUL_BYTE: bytes = b"\x00"
-# Rule tag emitted for matches from the builtin pattern sets above.
 BUILTIN_RULE: str = "__builtin__"

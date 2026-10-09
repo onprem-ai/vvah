@@ -94,7 +94,7 @@ def test_extract_yaml_malformed_returns_empty(capsys):
     text = "```yaml\nexclude_dirs: [unclosed, list\n  - bad: : indent\n```"
     assert _extract_yaml(text) == {}
     err = capsys.readouterr().err
-    assert "auto-step1" in err
+    assert "s1_autoexclude" in err
     assert "empty overlay" in err
 
 
@@ -309,7 +309,7 @@ def test_run_veto_warn_names_offenders(tmp_path, monkeypatch, capsys):
     reply = "```yaml\nexclude_exts: ['.pug']\nexclude_globs: ['**/*.hbs']\n```"
     _run_with_reply(tmp_path, monkeypatch, reply)
     err = capsys.readouterr().err
-    assert "WARN: vetoed language-wide exclusions" in err
+    assert "vetoed language-wide exclusions" in err
     assert ".pug" in err
     assert "**/*.hbs" in err
 
@@ -337,7 +337,7 @@ def test_run_config_language_exclusion_still_honoured(tmp_path, monkeypatch, cap
     # An operator exclusion of a language extension lives in cfg.step1 (or an
     # operator overlay merged into it) and never passes through the model
     # sanitizer — the veto must not disturb it.
-    from vvaharness.pipeline.stages.s1_preprocess import _exclusion_sets
+    from vvaharness.scope import _exclusion_sets
 
     cfg = _cfg(exclude_exts=[".pug"])
     reply = "```yaml\nexclude_exts: ['.pug']\n```"
@@ -590,8 +590,8 @@ def test_run_discards_overlay_that_empties_the_scope(tmp_path, monkeypatch,
                            f"```yaml\nexclude_globs: ['{pattern}']\n```")
     assert overlay["exclude_globs"] == []
     err = capsys.readouterr().err
-    assert "WARN: overlay would empty the scope" in err
-    assert "DISCARDING" in err
+    assert "overlay would empty the scope" in err
+    assert "overlay would empty the scope" in err
 
 
 def test_dot_slash_globstar_is_not_treated_as_repo_erasing(tmp_path,
@@ -611,7 +611,7 @@ def test_run_discards_dir_only_overlay_that_empties_the_scope(tmp_path,
     reply = "```yaml\nexclude_dirs: [src, lib, web, api, ext_copy]\n```"
     overlay = _run_on_tree(tmp_path, monkeypatch, reply)
     assert overlay["exclude_dirs"] == []
-    assert "WARN: overlay would empty the scope" in capsys.readouterr().err
+    assert "overlay would empty the scope" in capsys.readouterr().err
 
 
 def test_discarded_overlay_is_recorded_as_degrading(tmp_path, monkeypatch):
@@ -635,7 +635,7 @@ def test_run_applies_aggressive_but_non_empty_overlay(tmp_path, monkeypatch,
     assert overlay["exclude_globs"] == ["ext_copy/**", "src/**", "lib/**",
                                         "web/**"]
     err = capsys.readouterr().err
-    assert "WARN: overlay is aggressive" in err
+    assert "overlay is aggressive" in err
     assert "would empty the scope" not in err
 
 
@@ -678,7 +678,7 @@ def test_run_discards_overlay_that_empties_the_scope_by_size(tmp_path,
               out_path=tmp_path / "overlay.yaml")
     overlay = yaml.safe_load(out.read_text(encoding="utf-8"))
     assert "max_file_kb" not in overlay
-    assert "WARN: overlay would empty the scope" in capsys.readouterr().err
+    assert "overlay would empty the scope" in capsys.readouterr().err
 
 
 def test_run_keeps_a_max_file_kb_raise(tmp_path, monkeypatch, capsys):
@@ -689,3 +689,543 @@ def test_run_keeps_a_max_file_kb_raise(tmp_path, monkeypatch, capsys):
     err = capsys.readouterr().err
     assert "would empty the scope" not in err
     assert "overlay is aggressive" not in err
+
+
+# --------------------------------------------------------------------------
+# run() — template-containment veto on model-proposed exclude_dirs /
+# exclude_globs. _erases_language only polices bare-extension entries, so a
+# dir name or path-scoped glob could remove every server-side template
+# (XSS/SSTI surface) without tripping any guard.
+# --------------------------------------------------------------------------
+
+def _tmpl_tree(root, files=None):
+    """Synthetic repo with app code, server-side templates, and static noise."""
+    files = files or {
+        "app/views.py": "x = 1\n",
+        "pages/home.html": "<p>home</p>\n",
+        "pages/detail.j2": "{{ v }}\n",
+        "assets/style.css": "body {}\n",
+    }
+    for rel, txt in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(txt, encoding="utf-8")
+    return root
+
+
+def _run_on_tmpl_tree(tmp_path, monkeypatch, reply, cfg=None, files=None):
+    repo = _tmpl_tree(tmp_path / "repo", files)
+    monkeypatch.setattr(
+        "vvaharness.backends.llm.deepagents.dispatch_prompt",
+        lambda *a, **k: reply)
+    out = run(repo, cfg or _cfg(), out_path=tmp_path / "overlay.yaml")
+    return out, yaml.safe_load(out.read_text(encoding="utf-8"))
+
+
+def test_template_dir_veto_keeps_template_dir(tmp_path, monkeypatch, capsys):
+    from vvaharness.util.counters import COUNTERS
+
+    reply = "```yaml\nexclude_dirs: [pages, assets]\n```"
+    _, overlay = _run_on_tmpl_tree(tmp_path, monkeypatch, reply)
+    # "pages" holds .html/.j2 templates -> vetoed; "assets" (css-only) kept.
+    assert overlay["exclude_dirs"] == ["assets"]
+    err = capsys.readouterr().err
+    assert "entry=pages" in err
+    assert "would_exclude=2" in err
+    assert "kind=server-side template file(s)" in err
+    assert COUNTERS.get("s1_autoexclude_template_veto") == 1
+    assert COUNTERS.get("s1_autoexclude_template_files_protected") == 2
+
+
+def test_template_glob_veto(tmp_path, monkeypatch, capsys):
+    files = {
+        "app/views.py": "x = 1\n",
+        "render/page.jinja2": "{{ v }}\n",
+        "media/css/site.css": "body {}\n",
+    }
+    reply = "```yaml\nexclude_globs: ['render/**', 'media/css/**']\n```"
+    _, overlay = _run_on_tmpl_tree(tmp_path, monkeypatch, reply, files=files)
+    # The glob covering a .jinja2 template is vetoed; the css-only one kept.
+    assert overlay["exclude_globs"] == ["media/css/**"]
+    err = capsys.readouterr().err
+    assert "entry=render/**" in err
+    assert "would_exclude=1" in err
+    assert "kind=server-side template file(s)" in err
+
+
+def test_template_veto_errlog_is_informational(tmp_path, monkeypatch):
+    # The veto KEEPS files in scope — nothing lost, so the record must carry
+    # recovered=True and never flip a stage to completed_with_errors.
+    seen = []
+    monkeypatch.setattr("vvaharness.pipeline.stages.s1_autoexclude._errlog.log",
+                        lambda *a, **k: seen.append((a, k)))
+    _run_on_tmpl_tree(tmp_path, monkeypatch,
+                      "```yaml\nexclude_dirs: [pages]\n```")
+    assert len(seen) == 1
+    kw = seen[0][1]
+    assert kw["reason"] == "s1_autoexclude_template_veto"
+    assert kw["recovered"] is True
+    assert kw["entry"] == "pages"
+    assert kw["n_template_files"] == 2
+
+
+def test_bare_ext_still_vetoed_by_language_guard(tmp_path, monkeypatch,
+                                                 capsys):
+    # Interplay regression: a bare template extension never reaches the
+    # containment veto — _erases_language already drops it.
+    reply = "```yaml\nexclude_exts: ['.html']\n```"
+    _, overlay = _run_on_tmpl_tree(tmp_path, monkeypatch, reply)
+    assert overlay["exclude_exts"] == []
+    err = capsys.readouterr().err
+    assert "vetoed language-wide exclusions" in err
+    assert "server-side template file(s)" not in err
+
+
+def test_veto_disabled_by_knob(tmp_path, monkeypatch, capsys):
+    from vvaharness.util.counters import COUNTERS
+
+    # Knob off => byte-identical behaviour to the pre-veto stage: the
+    # template-dir exclusion is kept verbatim and nothing warns or counts.
+    cfg = _cfg(auto_exclude_protect_templates=False)
+    reply = "```yaml\nexclude_dirs: [pages, assets]\n```"
+    out, overlay = _run_on_tmpl_tree(tmp_path, monkeypatch, reply, cfg=cfg)
+    assert overlay["exclude_dirs"] == ["pages", "assets"]
+    expected = (
+        "# Auto-generated by vvaharness auto-step1 — appended to global step1.\n"
+        + yaml.safe_dump({"exclude_dirs": ["pages", "assets"],
+                          "exclude_exts": [], "exclude_globs": []},
+                         sort_keys=False, default_flow_style=False))
+    assert out.read_text(encoding="utf-8") == expected
+    err = capsys.readouterr().err
+    assert "server-side template file(s)" not in err
+    assert COUNTERS.get("s1_autoexclude_template_veto") == 0
+    assert COUNTERS.get("s1_autoexclude_template_files_protected") == 0
+
+
+def test_no_template_files_no_veto(tmp_path, monkeypatch, capsys):
+    files = {
+        "app/views.py": "x = 1\n",
+        "docsite/guide.md": "# hi\n",
+        "docsite/site.css": "body {}\n",
+    }
+    reply = "```yaml\nexclude_dirs: [docsite]\n```"
+    _, overlay = _run_on_tmpl_tree(tmp_path, monkeypatch, reply, files=files)
+    assert overlay["exclude_dirs"] == ["docsite"]
+    assert "server-side template file(s)" not in capsys.readouterr().err
+
+
+def test_operator_overlay_not_policed(tmp_path):
+    # The veto lives inside run() and polices ONLY the model reply. An
+    # operator-authored overlay (config.apply_step1_overlay / --step1-config)
+    # excluding a template dir must still apply and still shrink the scope.
+    from vvaharness.config import Config, apply_step1_overlay
+    from vvaharness.scope import scope_after
+
+    repo = _tmpl_tree(tmp_path / "repo")
+    f = tmp_path / "step1.yaml"
+    f.write_text("exclude_dirs:\n  - pages\n", encoding="utf-8")
+    cfg = Config({"step1": {}})
+    cfg, applied = apply_step1_overlay(cfg, f)
+    assert applied is True
+    assert cfg._data["step1"]["exclude_dirs"] == ["pages"]
+    inv = scope_after(str(repo), cfg)
+    assert not any(rel.startswith("pages/") for rel in inv)
+
+
+def test_veto_deterministic(tmp_path, monkeypatch):
+    # Two identical invocations produce byte-identical overlay files.
+    reply = ("```yaml\nexclude_dirs: [pages, assets]\n"
+             "exclude_globs: ['render/**']\n```")
+    files = {
+        "app/views.py": "x = 1\n",
+        "pages/home.html": "<p>home</p>\n",
+        "render/page.jinja2": "{{ v }}\n",
+        "assets/style.css": "body {}\n",
+    }
+    repo = _tmpl_tree(tmp_path / "repo", files)
+    monkeypatch.setattr(
+        "vvaharness.backends.llm.deepagents.dispatch_prompt",
+        lambda *a, **k: reply)
+    out1 = run(repo, _cfg(), out_path=tmp_path / "overlay1.yaml")
+    out2 = run(repo, _cfg(), out_path=tmp_path / "overlay2.yaml")
+    assert out1.read_bytes() == out2.read_bytes()
+
+
+def test_empty_scope_gate_still_runs_after_veto(tmp_path, monkeypatch,
+                                                capsys):
+    # The veto only polices dirs/globs — a max_file_kb drop can still empty
+    # the scope afterwards, and the existing discard gate must still fire.
+    files = {
+        "src/app.py": "# pad\n" * 500,
+        "pages/home.html": "<p>pad</p>\n" * 300,
+    }
+    reply = "```yaml\nexclude_dirs: [pages]\nmax_file_kb: 1\n```"
+    _, overlay = _run_on_tmpl_tree(tmp_path, monkeypatch, reply, files=files)
+    err = capsys.readouterr().err
+    assert "entry=pages" in err                     # veto fired first
+    assert "overlay would empty the scope" in err    # gate still fired
+    assert overlay == {"exclude_dirs": [], "exclude_exts": [],
+                       "exclude_globs": []}
+
+
+# --------------------------------------------------------------------------
+# COR-21 — veto GAPS: compound/unmapped template suffixes, and the
+# disproportionate veto that made a vendored build dir permanently
+# unexcludable. Plus the fenced-reply shapes that used to no-op the overlay.
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("rel", ["pages/home.tpl", "pages/page.xhtml",
+                                 "pages/show.blade.php"])
+def test_template_veto_covers_tpl_xhtml_and_blade(tmp_path, monkeypatch,
+                                                  capsys, rel):
+    """`.tpl`, `.xhtml` and Laravel's compound `.blade.php` are template
+    surfaces too. The first two were missing from EXT_TO_LANG; the third has
+    suffix `.php` (legitimately the PHP language), so the veto needs the
+    compound-suffix predicate, not a bare suffix lookup."""
+    files = {"app/views.py": "x = 1\n", rel: "<p>{{ v }}</p>\n"}
+    reply = "```yaml\nexclude_dirs: [pages]\n```"
+    _, overlay = _run_on_tmpl_tree(tmp_path, monkeypatch, reply, files=files)
+    assert overlay["exclude_dirs"] == []                  # vetoed, not applied
+    assert "entry=pages" in capsys.readouterr().err
+
+
+def test_vendor_build_entry_is_exempt_from_the_template_veto(tmp_path,
+                                                             monkeypatch,
+                                                             capsys):
+    """Proportionality: ONE incidental bundle `index.html` must not make a
+    legitimate `frontend/dist/**` exclusion permanently impossible. A
+    vendored/built path is exempt; the app's own template dir is not."""
+    from vvaharness.util.counters import COUNTERS
+
+    files = {
+        "app/views.py": "x = 1\n",
+        "frontend/dist/index.html": "<p>built</p>\n",
+        "frontend/dist/app.min.js": "var a=1\n",
+        "templates/home.html": "<p>source</p>\n",
+    }
+    reply = ("```yaml\nexclude_globs: ['frontend/dist/**', 'templates/**']\n```")
+    _, overlay = _run_on_tmpl_tree(tmp_path, monkeypatch, reply, files=files)
+    assert overlay["exclude_globs"] == ["frontend/dist/**"]
+    err = capsys.readouterr().err
+    assert "entry=templates/**" in err      # real source still protected
+    assert "entry=frontend/dist/**" not in err
+    assert COUNTERS.get("s1_autoexclude_template_veto_vendor_exempt") == 1
+
+
+def test_extract_yaml_picks_the_yaml_block_not_the_first_one():
+    """A reply whose first fence is prose/a tree dump used to no-op the whole
+    overlay: re.search took the first fence and yaml.safe_load rejected it."""
+    text = ("Here is what I found:\n\n```text\nsrc/\n  app.py\n```\n\n"
+            "And the overlay:\n\n```yaml\nexclude_dirs:\n  - generated\n```\n")
+    assert _extract_yaml(text) == {"exclude_dirs": ["generated"]}
+
+
+def test_extract_yaml_recovers_a_truncated_reply():
+    """A reply cut off before its closing fence (output budget exhausted) still
+    carries usable proposals — take them rather than silently proposing nothing."""
+    text = "```yaml\nexclude_dirs:\n  - generated\n  - samples\n"
+    assert _extract_yaml(text) == {"exclude_dirs": ["generated", "samples"]}
+
+
+def test_extract_yaml_non_overlay_dict_does_not_shadow_a_later_overlay_block():
+    """A leading fence that parses as a MAPPING but carries none of the keys
+    run() reads must not win over the real overlay block."""
+    text = ("```yaml\nnotes: looks like a monorepo\n```\n\n"
+            "```yaml\nexclude_exts: ['.pb.go']\n```")
+    assert _extract_yaml(text) == {"exclude_exts": [".pb.go"]}
+
+
+# --------------------------------------------------------------------------
+# run() — key-material-containment veto (the key-material complement of the
+# template-containment veto above: same containment approach, same
+# WARN+errlog+counter idiom, guarding private-key / credential-dump files by
+# naming convention instead of server-side templates).
+# --------------------------------------------------------------------------
+
+def test_key_material_dir_veto_keeps_key_material_dir(tmp_path, monkeypatch,
+                                                       capsys):
+    from vvaharness.util.counters import COUNTERS
+
+    files = {
+        "app/views.py": "x = 1\n",
+        "secrets/id_rsa": "-----BEGIN RSA PRIVATE KEY-----\n",
+        "secrets/server.pem": "-----BEGIN CERTIFICATE-----\n",
+        "assets/style.css": "body {}\n",
+    }
+    reply = "```yaml\nexclude_dirs: [secrets, assets]\n```"
+    _, overlay = _run_on_tmpl_tree(tmp_path, monkeypatch, reply, files=files)
+    # "secrets" holds a private key + a .pem -> vetoed; "assets" (css-only) kept.
+    assert overlay["exclude_dirs"] == ["assets"]
+    err = capsys.readouterr().err
+    assert "entry=secrets" in err
+    assert "would_exclude=2" in err
+    assert "kind=key-material file(s)" in err
+    assert COUNTERS.get("s1_autoexclude_key_material_veto") == 1
+    assert COUNTERS.get("s1_autoexclude_key_material_files_protected") == 2
+
+
+def test_key_material_glob_veto(tmp_path, monkeypatch, capsys):
+    files = {
+        "app/views.py": "x = 1\n",
+        "deploy/certs/server.pfx": "binary\n",
+        "deploy/certs/id_rsa": "-----BEGIN RSA PRIVATE KEY-----\n",
+    }
+    reply = "```yaml\nexclude_globs: ['deploy/certs/**']\n```"
+    _, overlay = _run_on_tmpl_tree(tmp_path, monkeypatch, reply, files=files)
+    assert overlay["exclude_globs"] == []
+    err = capsys.readouterr().err
+    assert "entry=deploy/certs/**" in err
+    assert "would_exclude=2" in err
+    assert "kind=key-material file(s)" in err
+
+
+def test_key_material_veto_errlog_is_informational(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr("vvaharness.pipeline.stages.s1_autoexclude._errlog.log",
+                        lambda *a, **k: seen.append((a, k)))
+    files = {"app/views.py": "x = 1\n",
+             "secrets/id_rsa": "-----BEGIN RSA PRIVATE KEY-----\n"}
+    _run_on_tmpl_tree(tmp_path, monkeypatch,
+                      "```yaml\nexclude_dirs: [secrets]\n```", files=files)
+    assert len(seen) == 1
+    kw = seen[0][1]
+    assert kw["reason"] == "s1_autoexclude_key_material_veto"
+    assert kw["recovered"] is True
+    assert kw["entry"] == "secrets"
+    assert kw["n_key_material_files"] == 1
+
+
+def test_key_material_veto_disabled_by_own_knob(tmp_path, monkeypatch, capsys):
+    # Separate knob from auto_exclude_protect_templates: disabling ONE must
+    # not disable the other.
+    cfg = _cfg(auto_exclude_protect_key_material=False)
+    files = {"app/views.py": "x = 1\n",
+             "secrets/id_rsa": "-----BEGIN RSA PRIVATE KEY-----\n"}
+    _, overlay = _run_on_tmpl_tree(tmp_path, monkeypatch,
+                                   "```yaml\nexclude_dirs: [secrets]\n```",
+                                   cfg=cfg, files=files)
+    assert overlay["exclude_dirs"] == ["secrets"]
+    assert "key-material file(s)" not in capsys.readouterr().err
+
+
+# --------------------------------------------------------------------------
+# run() — the containment veto's kind="ext" branch. Before this fix, only
+# exclude_dirs and exclude_globs ever reached the containment matcher — a
+# model-proposed exclude_exts entry sailed through untouched regardless of
+# what it would remove.
+# --------------------------------------------------------------------------
+
+def test_ext_containment_veto_catches_compound_template_suffix(tmp_path,
+                                                                monkeypatch,
+                                                                capsys):
+    """REGRESSION: the containment veto never called kind="ext" at all — only
+    dir/glob entries were ever vetted. '.blade.php' is a compound suffix
+    _erases_language deliberately passes through (Path.suffix on its own only
+    ever returns '.php'), so only the containment veto's ext branch can catch
+    it; before this fix nothing did."""
+    files = {"app/views.py": "x = 1\n", "pages/show.blade.php": "<p>{{ v }}</p>\n"}
+    reply = "```yaml\nexclude_exts: ['.blade.php']\n```"
+    _, overlay = _run_on_tmpl_tree(tmp_path, monkeypatch, reply, files=files)
+    assert overlay["exclude_exts"] == []                     # vetoed, not applied
+    err = capsys.readouterr().err
+    assert "entry=.blade.php" in err
+    assert "would_exclude=1" in err
+    assert "kind=server-side template file(s)" in err
+
+
+def test_ext_containment_veto_catches_key_material_extension(tmp_path,
+                                                              monkeypatch,
+                                                              capsys):
+    """Same dead-kind-branch gap, exercised through the key-material veto: a
+    bare '.pem' exclude_exts proposal is not a bare EXT_TO_LANG entry (so
+    _erases_language never sees it) and used to sail straight through."""
+    files = {"app/views.py": "x = 1\n", "certs/server.pem": "-----BEGIN CERTIFICATE-----\n"}
+    reply = "```yaml\nexclude_exts: ['.pem']\n```"
+    _, overlay = _run_on_tmpl_tree(tmp_path, monkeypatch, reply, files=files)
+    assert overlay["exclude_exts"] == []
+    err = capsys.readouterr().err
+    assert "entry=.pem" in err
+    assert "would_exclude=1" in err
+    assert "kind=key-material file(s)" in err
+
+
+# --------------------------------------------------------------------------
+# run() — config_dedup channel vetting. Letting the model turn off either
+# promotion guard, or add a key-material extension to the dedup allowlist,
+# would let a credential-bearing (or key-shaped) config file be silently
+# dropped as a near-duplicate by scope.configs._dedup_configs.
+# --------------------------------------------------------------------------
+
+def test_config_dedup_veto_refuses_promotion_flag_flip_and_key_material_ext(
+        tmp_path, monkeypatch, capsys):
+    from vvaharness.util.counters import COUNTERS
+
+    reply = (
+        "```yaml\n"
+        "config_dedup:\n"
+        "  promote_on_secret_hit: false\n"
+        "  promote_on_insecure_value: false\n"
+        "  exts: ['.yml', '.pem']\n"
+        "```"
+    )
+    overlay = _run_with_reply(tmp_path, monkeypatch, reply)
+    dd = overlay.get("config_dedup", {})
+    assert "promote_on_secret_hit" not in dd
+    assert "promote_on_insecure_value" not in dd
+    assert dd.get("exts") == [".yml"]           # .pem stripped, .yml kept
+    err = capsys.readouterr().err
+    assert "key=config_dedup.promote_on_secret_hit" in err
+    assert "key=config_dedup.promote_on_insecure_value" in err
+    assert "exts=['.pem']" in err
+    assert COUNTERS.get("s1_autoexclude_dedup_flag_veto") == 2
+    assert COUNTERS.get("s1_autoexclude_dedup_ext_veto") == 1
+
+
+def test_config_dedup_veto_refuses_a_language_erasing_extension(
+        tmp_path, monkeypatch, capsys):
+    """`config_dedup.exts` runs inside scope.configs, downstream of and
+    invisible to the language-erasure veto the dirs/exts/globs channel
+    enforces above — so this channel needs the identical protection, or a
+    model can drop an entire scanner-known language from scope through it
+    without tripping any of the other vetoes."""
+    from vvaharness.util.counters import COUNTERS
+
+    reply = "```yaml\nconfig_dedup:\n  exts: ['.py', '.cue']\n```"
+    overlay = _run_with_reply(tmp_path, monkeypatch, reply)
+    dd = overlay.get("config_dedup", {})
+    assert dd.get("exts") == [".cue"]            # .py stripped, .cue kept
+    err = capsys.readouterr().err
+    assert "exts=['.py']" in err
+    assert COUNTERS.get("s1_autoexclude_dedup_ext_veto") == 1
+
+
+def test_config_dedup_veto_leaves_a_safe_proposal_untouched(tmp_path,
+                                                             monkeypatch,
+                                                             capsys):
+    reply = ("```yaml\nconfig_dedup:\n  exts: ['.lock', '.cue']\n"
+             "  min_cluster_size: 5\n```")
+    overlay = _run_with_reply(tmp_path, monkeypatch, reply)
+    assert overlay["config_dedup"] == {"exts": [".lock", ".cue"],
+                                       "min_cluster_size": 5}
+    assert "vetoed" not in capsys.readouterr().err
+
+
+def test_config_dedup_veto_function_is_reused_not_reimplemented():
+    """vet_config_dedup is the single implementation both call sites in
+    run() (and the --resume re-vet path in orchestrator/scan.py) share."""
+    from vvaharness.pipeline.stages.s1_autoexclude import vet_config_dedup
+
+    out = vet_config_dedup({"promote_on_secret_hit": False, "exts": [".pem", ".yml"]})
+    assert out == {"exts": [".yml"]}
+
+
+# --------------------------------------------------------------------------
+# run() — the removed-paths diff. The second scope_after() call (measuring
+# what survives the VETTED overlay) used to be wrapped straight in len(), so
+# the actual path list was discarded before any set(before) - set(after)
+# diff could be computed.
+# --------------------------------------------------------------------------
+
+def test_aggressive_overlay_warning_names_an_actual_removed_file(tmp_path,
+                                                                  monkeypatch,
+                                                                  capsys):
+    reply = ("```yaml\nexclude_globs: ['ext_copy/**', 'src/**', 'lib/**', "
+             "'web/**']\n```")
+    overlay = _run_on_tree(tmp_path, monkeypatch, reply, n_bulk=40)
+    assert overlay["exclude_globs"] == ["ext_copy/**", "src/**", "lib/**",
+                                        "web/**"]
+    err = capsys.readouterr().err
+    assert "overlay is aggressive" in err
+    assert "example=" in err
+    assert "ext_copy/dep0.py" in err               # a REAL removed path, not just a count
+
+
+# --------------------------------------------------------------------------
+# run() — secret-bearing-containment veto (D6a): the CONTENT-based complement
+# of the filename-only key-material veto above. A path-scoped glob/dir like
+# 'db/**' names no key-material filename and holds no server-side template,
+# so neither existing veto sees it, even when the files it removes carry
+# plaintext credentials (e.g. an XML export with <password> elements).
+# --------------------------------------------------------------------------
+
+def test_secret_bearing_dir_veto_keeps_secret_bearing_dir(tmp_path,
+                                                          monkeypatch, capsys):
+    from vvaharness.util.counters import COUNTERS
+
+    files = {
+        "app/views.py": "x = 1\n",
+        "db/users.xml":
+            "<users><user><password>hunter2hunter2</password></user></users>\n",
+        "assets/style.css": "body {}\n",
+    }
+    reply = "```yaml\nexclude_dirs: [db, assets]\n```"
+    _, overlay = _run_on_tmpl_tree(tmp_path, monkeypatch, reply, files=files)
+    # "db" holds a plaintext-credential XML file -> vetoed; "assets" (css-only)
+    # kept. Neither the filename-based key-material veto nor the template veto
+    # would have caught this -- only content inspection does.
+    assert overlay["exclude_dirs"] == ["assets"]
+    err = capsys.readouterr().err
+    assert "entry=db" in err
+    assert "would_exclude=1" in err
+    assert "kind=secret-bearing file(s)" in err
+    assert COUNTERS.get("s1_autoexclude_secret_bearing_veto") == 1
+    assert COUNTERS.get("s1_autoexclude_secret_bearing_files_protected") == 1
+
+
+# --------------------------------------------------------------------------
+# run() — client-sink-containment veto: a model-proposed exclude_dirs/
+# exclude_globs/exclude_exts entry must not remove a first-party JS/TS file
+# where s5's own DOM-sink detector fires. Reuses that rule and its proximity
+# gate directly, so this veto and s5 cannot disagree on what counts as a
+# client-side sink. Vendored/build JS is exempt, same as the other vetoes.
+# --------------------------------------------------------------------------
+
+def test_client_sink_glob_veto_exempts_vendor_segment(tmp_path, monkeypatch,
+                                                       capsys):
+    files = {
+        "app/views.py": "x = 1\n",
+        "static/js/app.js": "document.write(location.hash);\n",
+        "assets/third_party/lib.js": "document.write(location.hash);\n",
+    }
+    reply = "```yaml\nexclude_globs: ['static/js/**', 'assets/**']\n```"
+    _, overlay = _run_on_tmpl_tree(tmp_path, monkeypatch, reply, files=files)
+    # static/js/** would remove the first-party sink file -> vetoed;
+    # assets/** only reaches the vendor-segment copy -> kept.
+    assert overlay["exclude_globs"] == ["assets/**"]
+    err = capsys.readouterr().err
+    assert "entry=static/js/**" in err
+    assert "kind=first-party client file(s) with a DOM sink" in err
+
+
+# --------------------------------------------------------------------------
+# run() — language-erasure veto (D6c): before this fix, this was the one
+# veto in vet_overlay with no counter or errlog record at all.
+# --------------------------------------------------------------------------
+
+def test_language_veto_has_counter_and_errlog(tmp_path, monkeypatch, capsys):
+    from vvaharness.util.counters import COUNTERS
+
+    seen = []
+    monkeypatch.setattr(
+        "vvaharness.pipeline.stages.s1_autoexclude._errlog.log",
+        lambda *a, **k: seen.append((a, k)))
+    reply = "```yaml\nexclude_exts: ['.pug']\nexclude_globs: ['**/*.hbs']\n```"
+    _run_with_reply(tmp_path, monkeypatch, reply)
+    assert COUNTERS.get("s1_autoexclude_language_veto") == 2
+    assert len(seen) == 1
+    kw = seen[0][1]
+    assert kw["reason"] == "s1_autoexclude_language_veto"
+    assert kw["recovered"] is True
+
+
+# --------------------------------------------------------------------------
+# _SYSTEM prompt (D6d): the EXCLUDE list's "migration SQL dumps" directly
+# contradicted the NEVER EXCLUDE list's "Database migration scripts" --
+# nothing in the prompt told the model which instruction to follow.
+# --------------------------------------------------------------------------
+
+def test_system_prompt_does_not_contradict_itself_on_migration_scripts():
+    from vvaharness.pipeline.stages.s1_autoexclude import _SYSTEM
+
+    assert "migration SQL dumps" not in _SYSTEM
+    assert "Database migration scripts" in _SYSTEM

@@ -43,7 +43,6 @@ from vvaharness.remediation_agent.report_parser import (  # noqa: F401
     Finding,
     find_scan_dir,
     latest_report,
-    mark_done,
     parse_findings,
 )
 from vvaharness.remediation_agent.runner import (  # noqa: F401

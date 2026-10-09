@@ -67,7 +67,10 @@ from vvaharness.validation.constants.artifacts import (
 )
 from vvaharness.validation.constants.policy import VALIDATION_POLICY
 from vvaharness.validation.constants.tools import DEFAULT_FACT_TOOLS
-from vvaharness.validation.io.persona_report_stash import extract_subagent_reports
+from vvaharness.validation.io.persona_report_stash import (
+    MAX_TOOL_MESSAGE_CHARS,
+    extract_subagent_reports,
+)
 from vvaharness.validation.models.persona_report import PersonaGateEntry, PersonaReport
 from vvaharness.validation.session.launcher import (
     _DEFAULT_VALIDATE_ENV_VARS,
@@ -141,7 +144,7 @@ def test_openai_model_accepts_node_ca_bundle(monkeypatch: Any, tmp_path: Path) -
     ca = tmp_path / "ca.pem"
     ca.write_text("certificate placeholder", encoding="utf-8")
     sentinel = object()
-    monkeypatch.setattr(deep_options.httpx, "create_ssl_context", lambda **kwargs: sentinel)
+    monkeypatch.setattr(deep_options.httpx2, "create_ssl_context", lambda **kwargs: sentinel)
     assert deep_options._ssl_context({"NODE_EXTRA_CA_CERTS": str(ca)}) is sentinel
 
 
@@ -349,9 +352,12 @@ def test_detection_vcs_and_scan_output_refused_without_scope(tmp_path: Path) -> 
 def test_frozen_construction_retains_full_reach(scoped_repo: Path) -> None:
     """The constraint this whole seam protects: the frozen S10/S11 option
     builders never set permitted_tool_calls, so — even with a scope registered
-    for the very same root, as happens in-process after s1 — their backend is
-    the stock FilesystemBackend and reads the operator-excluded directory,
-    VCS metadata and scanner output exactly as before."""
+    for the very same root, as happens in-process after s1 — their backend
+    reads the operator-excluded directory, VCS metadata and scanner output
+    exactly as before. The frozen invariant is this READ/WRITE REACH, not the
+    exact Python type: a _PathJail-mixed subclass that narrows nothing (see
+    _StockReadBackend) still satisfies it, so isinstance is the right check,
+    not `type(...) is FilesystemBackend`."""
     from deepagents.backends import FilesystemBackend
 
     for kwargs in (
@@ -359,7 +365,7 @@ def test_frozen_construction_retains_full_reach(scoped_repo: Path) -> None:
         {},  # S10 detect-only / S11 validation: read-only, no opt-in
     ):
         backend = _session_backend(_fresh_options(scoped_repo, **kwargs))
-        assert type(backend) is FilesystemBackend
+        assert isinstance(backend, FilesystemBackend)
         res = backend.read("/answer-key/answers.md")
         assert res.error is None
         assert "planted-vuln" in res.file_data["content"]
@@ -529,6 +535,27 @@ def test_response_format_overrides_a_claude_model_with_no_explicit_provider() ->
     assert _response_format(PersonaReport, "claude-opus-5", "openai") is PersonaReport
 
 
+def test_response_format_takes_no_effort_argument_so_thinking_cannot_unforce_it() -> None:
+    """Adaptive thinking ACCEPTS a forced tool_choice; only the retired
+    thinking.type=enabled shape 400'd on the pair. While this seam dropped
+    `ToolStrategy` whenever effort was set, 26 of 26 S4 units on a small web application lost their
+    structured reply and re-sent a whole session (34 discarded sessions per scan).
+    An `effort` parameter here is the regression, so the signature must not accept one."""
+    import inspect
+
+    from vvaharness.backends.harness.deepagents.options.response_format import (
+        _response_format,
+        _strategy_for,
+    )
+
+    for fn in (_strategy_for, _response_format):
+        assert "effort" not in inspect.signature(fn).parameters, (
+            f"{fn.__name__} takes effort again; thinking must not unforce the structured tool")
+    assert isinstance(_response_format(PersonaReport, "claude-opus-5", None), ToolStrategy)
+    assert isinstance(_response_format(PersonaReport, "gpt-test", "anthropic"), ToolStrategy)
+    assert _response_format(PersonaReport, "gpt-test", "openai") is PersonaReport
+
+
 def test_pydantic_response_format_builds_required_fields() -> None:
     schema = {
         "type": "object",
@@ -558,7 +585,7 @@ def test_translate_final_state_prefers_structured_output() -> None:
     result = translate_final_state(state, oneshot=True)
     assert result.structured is not None
     assert "pass" in str(result.structured)
-    assert result.result_text is None
+    assert result.result_text == '{"verdict":"pass"}'
 
 
 def test_translate_final_state_falls_back_to_last_ai_text() -> None:
@@ -709,8 +736,11 @@ def test_fix_mode_backend_writes_to_disk_and_confines_paths(tmp_path: Path) -> N
 
     backend.write("/fixed.py", "safe = True\n")
     assert (tmp_path / "fixed.py").read_text() == "safe = True\n"
-    with pytest.raises(ValueError, match="traversal"):
-        backend.write("../escaped.py", "unsafe = True\n")
+    # A traversal attempt comes back as error=... (via _PathJail's PermissionError,
+    # caught by write()'s own except (OSError, RuntimeError)), not a raised
+    # exception that would kill the whole S10 fix session.
+    result = backend.write("../escaped.py", "unsafe = True\n")
+    assert result.error is not None
     assert not (tmp_path.parent / "escaped.py").exists()
 
 
@@ -750,23 +780,38 @@ def test_skill_sources_reject_root_outside_cwd(tmp_path: Path) -> None:
         _skill_sources(outside, tmp_path)
 
 
-def test_make_terminal_result_extracts_last_ai_text_and_structured() -> None:
+def test_make_terminal_result_prefers_structured_over_last_ai_text() -> None:
+    class Output(BaseModel):
+        verdict: str
+
     state = {
         "messages": [
             HumanMessage(content="hi"),
             AIMessage(content="answer"),
         ],
-        "structured_response": {"verdict": "pass"},
+        "structured_response": Output(verdict="pass"),
     }
     terminal = make_terminal_result(state)
     assert isinstance(terminal, HarnessResult)
     assert terminal.subtype == "success"
-    assert terminal.result_text == "answer"
-    assert terminal.structured == {"verdict": "pass"}
+    assert terminal.result_text == '{"verdict":"pass"}'
+    assert terminal.structured == Output(verdict="pass")
     assert terminal.total_cost_usd is None
 
 
-def test_make_terminal_result_converts_pydantic_model_to_dict() -> None:
+def test_make_terminal_result_falls_back_to_last_ai_text_without_structured() -> None:
+    state = {
+        "messages": [
+            HumanMessage(content="hi"),
+            AIMessage(content="answer"),
+        ],
+    }
+    terminal = make_terminal_result(state)
+    assert terminal.result_text == "answer"
+    assert terminal.structured is None
+
+
+def test_make_terminal_result_preserves_pydantic_model() -> None:
     class Output(BaseModel):
         target_jira_status: str
         findings: list[int]
@@ -776,7 +821,9 @@ def test_make_terminal_result_converts_pydantic_model_to_dict() -> None:
         "structured_response": Output(target_jira_status="In Progress", findings=[1]),
     }
     terminal = make_terminal_result(state)
-    assert terminal.structured == {"target_jira_status": "In Progress", "findings": [1]}
+    assert isinstance(terminal.structured, Output)
+    assert terminal.structured.target_jira_status == "In Progress"
+    assert terminal.structured.findings == [1]
 
 
 # Host-side report / gates writer
@@ -970,6 +1017,52 @@ def test_run_and_check_writes_no_outputs_when_session_fails(tmp_path: Path) -> N
     with pytest.raises(ValidationSessionError):
         anyio.run(_run)
     assert not (tmp_path / VALIDATION_REPORT_FILENAME).exists()
+    assert not (tmp_path / SYNTHESIZED_GATES_FILENAME).exists()
+
+
+def test_run_and_check_names_a_refusal_behind_an_empty_success(tmp_path: Path) -> None:
+    import anyio
+
+    from vvaharness.validation.session.errors import ValidationSessionError
+    from vvaharness.validation.session.launcher import _run_and_check
+
+    class _Harness:
+        async def run_streaming(self, _prompt: str, _options: object) -> Any:
+            yield HarnessResult(subtype="success", refused=True, refusal_category="cyber")
+
+    async def _run() -> int:
+        return await _run_and_check(
+            harness=_Harness(),  # type: ignore[arg-type]
+            prompt="validate", options=object(),  # type: ignore[arg-type]
+            session_id="s1", log_dir=tmp_path / "logs", workspace=tmp_path,
+            tracking_ids=["t1"],
+        )
+
+    with pytest.raises(ValidationSessionError, match="model refused the request .*category=cyber"):
+        anyio.run(_run)
+
+
+def test_run_and_check_names_a_refusal_before_host_gate_synthesis(tmp_path: Path) -> None:
+    import anyio
+
+    from vvaharness.validation.session.errors import ValidationSessionError
+    from vvaharness.validation.session.launcher import _run_and_check
+
+    class _Harness:
+        async def run_streaming(self, _prompt: str, _options: object) -> Any:
+            yield HarnessResult(subtype="success", refused=True, refusal_category="cyber",
+                                state={"messages": []})
+
+    async def _run() -> int:
+        return await _run_and_check(
+            harness=_Harness(),  # type: ignore[arg-type]
+            prompt="validate", options=object(),  # type: ignore[arg-type]
+            session_id="s1", log_dir=tmp_path / "logs", workspace=tmp_path,
+            tracking_ids=["t1"],
+        )
+
+    with pytest.raises(ValidationSessionError, match="refused turn.*category=cyber"):
+        anyio.run(_run)
     assert not (tmp_path / SYNTHESIZED_GATES_FILENAME).exists()
 
 
@@ -1174,6 +1267,16 @@ def test_extract_subagent_reports_happy_path() -> None:
     assert reports[0].tracking_id == "t1"
 
 
+def test_extract_subagent_reports_drops_oversized_tool_message() -> None:
+    content = (
+        '{"persona":"security-architect","tracking_id":"t1","gates":[],'
+        '"extra":"' + "x" * (MAX_TOOL_MESSAGE_CHARS + 1) + '"}'
+    )
+    state = {"messages": [ToolMessage(content=content, tool_call_id="tc1")]}
+
+    assert extract_subagent_reports(state) == []
+
+
 def test_extract_subagent_reports_drops_malformed_json() -> None:
     state = {
         "messages": [
@@ -1271,7 +1374,8 @@ def test_synthesize_gates_majority_agreement_gives_high_confidence() -> None:
         _make_report("pen-tester", "t1", "root_cause", "pass"),
         _make_report("cross-repo-analyzer", "t1", "root_cause", "fail"),
     ]
-    gates = synthesize_gates_for_finding(reports, "t1")
+    # Scoped to root_cause: this test is about vote tallying, not required-gate completeness.
+    gates = synthesize_gates_for_finding(reports, "t1", required_gates=("root_cause",))
     assert len(gates) == 1
     assert gates[0].status == "pass"
     assert gates[0].confidence == "HIGH"
@@ -1279,7 +1383,7 @@ def test_synthesize_gates_majority_agreement_gives_high_confidence() -> None:
 
 def test_synthesize_gates_single_voter_gives_flagged_confidence() -> None:
     reports = [_make_report("security-architect", "t1", "root_cause", "pass")]
-    gates = synthesize_gates_for_finding(reports, "t1")
+    gates = synthesize_gates_for_finding(reports, "t1", required_gates=("root_cause",))
     assert len(gates) == 1
     assert gates[0].confidence == "FLAGGED"
 
@@ -1447,6 +1551,16 @@ def test_parse_diff_patch_returns_empty_when_no_file(tmp_path: Path) -> None:
 
 def test_parse_diff_patch_parses_added_ranges(tmp_path: Path) -> None:
     (tmp_path / "diff.patch").write_text(_SIMPLE_DIFF, encoding="utf-8")
+    changes = parse_diff_patch(tmp_path)
+    assert any(c.path == "src/auth.py" and c.added_ranges for c in changes)
+
+
+def test_parse_diff_patch_tolerates_non_utf8_bytes(tmp_path: Path) -> None:
+    """A non-UTF-8 byte in diff.patch (binary file patch, unusual source
+    encoding) must not raise UnicodeDecodeError and kill the whole S11
+    session over a read-only fact tool."""
+    raw = _SIMPLE_DIFF.encode("utf-8") + b"\xff\xfe binary noise\n"
+    (tmp_path / "diff.patch").write_bytes(raw)
     changes = parse_diff_patch(tmp_path)
     assert any(c.path == "src/auth.py" and c.added_ranges for c in changes)
 

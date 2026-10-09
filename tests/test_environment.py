@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -88,7 +89,8 @@ def test_tls_check_fail_hint_names_route_correct_variables(monkeypatch):
     # With a detected bundle: the export line must target SSL_CERT_FILE.
     monkeypatch.setattr(env, "detect_ca_cert", lambda: "/tmp/ca.pem")
     c = env.tls_check()
-    assert c.status == FAIL
+    assert c.status == WARN
+    assert env.summarize([c]) == (0, 1, 0)
     assert "export SSL_CERT_FILE=/tmp/ca.pem" in c.detail
     assert "export NODE_EXTRA_CA_CERTS" not in c.detail
     assert "via:cli" in c.detail  # the Node variable is scoped to via:cli
@@ -96,7 +98,7 @@ def test_tls_check_fail_hint_names_route_correct_variables(monkeypatch):
     # Without a bundle: same variable priority in the generic advice.
     monkeypatch.setattr(env, "detect_ca_cert", lambda: None)
     c = env.tls_check()
-    assert c.status == FAIL
+    assert c.status == WARN
     assert "SSL_CERT_FILE" in c.detail
     assert "via:cli" in c.detail
 
@@ -131,6 +133,178 @@ def test_tls_check_ok_via_bundle_scopes_node_variable(monkeypatch, tmp_path):
     assert "SSL_CERT_FILE" in c.detail  # names what via:sdk/deepagents need
 
 
+# TLS / client trust: the probe must use the trust the sdk / deepagents-Anthropic client uses
+_CLIENT_CTX, _NODE_CTX = object(), object()
+
+
+def _client_tls_env(monkeypatch, tmp_path, *, roles, client_ok, node_ok,
+                    node_ca="present", error=None):
+    """Offline harness: roles as (role, via, model id); handshake outcome chosen per context."""
+    import ssl as _ssl
+
+    nodes = [(r, SimpleNamespace(via=via, id=model, provider=None)) for r, via, model in roles]
+    monkeypatch.setattr(env.config_mod, "load",
+                        lambda path: SimpleNamespace(sdk=SimpleNamespace(ca_cert=None,
+                                                                         base_url=None)))
+    monkeypatch.setattr(env, "_iter_model_roles", lambda cfg: nodes)
+    monkeypatch.setattr(env, "_client_trust", lambda sdk_cfg, path: (_CLIENT_CTX, "the OS trust store"))
+    monkeypatch.setattr(env.ssl, "create_default_context", lambda cafile=None: _NODE_CTX)
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    if node_ca == "present":
+        ca = tmp_path / "node-ca.pem"
+        ca.write_text("dummy", encoding="utf-8")
+        monkeypatch.setenv("NODE_EXTRA_CA_CERTS", str(ca))
+    else:
+        monkeypatch.delenv("NODE_EXTRA_CA_CERTS", raising=False)
+    calls: list = []
+
+    def handshake(ctx, host, port):
+        calls.append(ctx)
+        if error is not None:
+            raise error
+        if not (client_ok if ctx is _CLIENT_CTX else node_ok):
+            raise _ssl.SSLCertVerificationError("unable to get local issuer certificate")
+
+    monkeypatch.setattr(env, "_handshake", handshake)
+    return calls
+
+
+_DETECTION = [("deepdive", "deepagents", "claude-opus-4-7")]
+
+
+def test_client_tls_check_is_ok_when_the_client_trust_accepts_the_endpoint(
+        monkeypatch, tmp_path):
+    _client_tls_env(monkeypatch, tmp_path, roles=_DETECTION, client_ok=True, node_ok=False)
+    c = env.client_tls_check(tmp_path / "p.yaml")
+    assert c.status == OK and "OS trust store" in c.detail
+
+
+def test_client_tls_check_blocks_when_only_the_node_bundle_trusts_the_endpoint(
+        monkeypatch, tmp_path):
+  
+    _client_tls_env(monkeypatch, tmp_path, roles=_DETECTION, client_ok=False, node_ok=True)
+    c = env.client_tls_check(tmp_path / "p.yaml")
+    assert c.status == FAIL and c.required
+    assert f"export SSL_CERT_FILE={tmp_path / 'node-ca.pem'}" in c.detail
+    assert "certificate-verification error" in c.detail
+    assert env.summarize([c]) == (0, 0, 1)
+
+
+def test_client_tls_check_is_advisory_when_only_post_scan_roles_need_it(
+        monkeypatch, tmp_path):
+    _client_tls_env(monkeypatch, tmp_path, roles=[("remediate", "deepagents", "claude-opus-4-8")],
+                    client_ok=False, node_ok=True)
+    c = env.client_tls_check(tmp_path / "p.yaml")
+    assert c.status == WARN and not c.required
+    assert "export SSL_CERT_FILE=" in c.detail
+
+
+def test_client_tls_check_covers_a_via_sdk_role(monkeypatch, tmp_path):
+    _client_tls_env(monkeypatch, tmp_path, roles=[("deepdive", "sdk", "claude-opus-4-7")],
+                    client_ok=False, node_ok=True)
+    assert env.client_tls_check(tmp_path / "p.yaml").status == FAIL
+
+
+def test_client_tls_check_only_warns_when_the_node_bundle_does_not_help(monkeypatch, tmp_path):
+    _client_tls_env(monkeypatch, tmp_path, roles=_DETECTION, client_ok=False, node_ok=False)
+    c = env.client_tls_check(tmp_path / "p.yaml")
+    assert c.status == WARN and not c.required
+    assert "Fix: export" not in c.detail and "SSL_CERT_FILE" in c.detail
+
+
+def test_client_tls_check_without_a_node_bundle_only_warns(monkeypatch, tmp_path):
+    _client_tls_env(monkeypatch, tmp_path, roles=_DETECTION, client_ok=False, node_ok=True,
+                    node_ca="absent")
+    assert env.client_tls_check(tmp_path / "p.yaml").status == WARN
+
+
+def test_client_tls_check_skips_a_profile_with_no_sdk_or_anthropic_deepagents_role(
+        monkeypatch, tmp_path):
+    calls = _client_tls_env(
+        monkeypatch, tmp_path, client_ok=False, node_ok=False,
+        roles=[("deepdive", "cli", "x"), ("verify", "openai", "gpt-x"),
+               ("dedup", "deepagents", "gpt-5.5")])
+    assert env.client_tls_check(tmp_path / "p.yaml") is None
+    assert calls == []
+
+
+def test_client_tls_check_stays_silent_on_a_network_error(monkeypatch, tmp_path):
+    """DNS, timeout and proxy failures cannot decide trust; tls_check already reports them."""
+    _client_tls_env(monkeypatch, tmp_path, roles=_DETECTION, client_ok=False, node_ok=False,
+                    error=TimeoutError("timed out"))
+    assert env.client_tls_check(tmp_path / "p.yaml") is None
+
+
+def test_client_tls_check_stays_silent_when_the_config_cannot_load(monkeypatch, tmp_path):
+    def broken(path):
+        raise ValueError("bad yaml")
+
+    monkeypatch.setattr(env.config_mod, "load", broken)
+    assert env.client_tls_check(tmp_path / "p.yaml") is None
+
+
+def test_client_trust_prefers_sdk_ca_cert(monkeypatch, tmp_path):
+    ca = tmp_path / "org-ca.pem"
+    ca.write_text("dummy", encoding="utf-8")
+    seen = {}
+    monkeypatch.setattr(env.ssl, "create_default_context",
+                        lambda cafile=None: seen.setdefault("cafile", cafile) or _NODE_CTX)
+    _, source = env._client_trust(SimpleNamespace(ca_cert=str(ca)), tmp_path / "p.yaml")
+    assert source == "sdk.ca_cert" and seen["cafile"] == str(ca)
+
+
+@pytest.mark.parametrize("var,source", [("SSL_CERT_FILE", "SSL_CERT_FILE"),
+                                        ("SSL_CERT_DIR", "SSL_CERT_DIR"),
+                                        (None, "the OS trust store")])
+def test_client_trust_names_where_the_client_gets_its_roots(monkeypatch, tmp_path, var, source):
+    import httpx2
+
+    for name in ("SSL_CERT_FILE", "SSL_CERT_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    if var:
+        monkeypatch.setenv(var, str(tmp_path))
+    monkeypatch.setattr(httpx2, "create_ssl_context", lambda **kw: "ctx")
+    assert env._client_trust(SimpleNamespace(ca_cert=None), tmp_path / "p.yaml") == ("ctx", source)
+
+
+def test_tls_check_note_no_longer_claims_the_os_store_is_ignored(monkeypatch, tmp_path):
+    """The old text said sdk/deepagents-Anthropic "ignore" the variable and "need" SSL_CERT_FILE,
+    which is wrong wherever the CA is already in the OS store."""
+    ca = tmp_path / "ca.pem"
+    ca.write_text("dummy", encoding="utf-8")
+    monkeypatch.setenv("NODE_EXTRA_CA_CERTS", str(ca))
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+
+    class _Sock:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    class _Ctx:
+        def wrap_socket(self, sock, server_hostname=None):
+            return _Sock()
+
+    monkeypatch.setattr(env.socket, "create_connection", lambda *a, **k: _Sock())
+    monkeypatch.setattr(env.ssl, "create_default_context", lambda cafile=None: _Ctx())
+    detail = env.tls_check().detail
+    assert "ignore that variable" not in detail and "OS trust store" in detail
+
+
+def test_run_checks_places_the_client_trust_row_after_the_tls_row(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(env, "tls_check", lambda: env.Check("TLS / CA cert", OK, "stub"))
+    monkeypatch.setattr(env, "client_tls_check",
+                        lambda path: env.Check("TLS / client trust", FAIL, "x", required=True))
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("models:\n  deepdive: {id: x, via: cli}\n", encoding="utf-8")
+    checks = env.run_checks(cfg)
+    names = [c.name for c in checks]
+    assert names.index("TLS / client trust") == names.index("TLS / CA cert") + 1
+    assert env.summarize(checks)[2] >= 1
+
+
 def test_credential_checks_presence_only(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-secret-value-123")
     checks = env.credential_checks()
@@ -144,6 +318,60 @@ def test_required_deps_present():
     deps = {c.name: c for c in env.dep_checks()}
     assert deps["dep: pydantic"].status == OK
     assert deps["dep: anthropic"].status == OK
+
+
+def _sdk_at(monkeypatch, sdk, own):
+    """Point the provenance check at a synthetic layout, so no install has to be staged."""
+    monkeypatch.setattr(env, "_module_dir",
+                        lambda name: sdk if name == "context_graph_sdk" else own)
+
+
+def test_graph_sdk_check_accepts_both_real_install_layouts(monkeypatch):
+    """A wheel puts the SDK beside vvaharness; an editable checkout leaves it under vendor/."""
+    site = Path("/opt/py/lib/python3.12/site-packages")
+    _sdk_at(monkeypatch, site / "context_graph_sdk", site / "vvaharness")
+    assert env.graph_sdk_check().status == OK
+    _sdk_at(monkeypatch, Path("/repo/vendor/context_graph_sdk/src/context_graph_sdk"),
+            Path("/repo/vvaharness"))
+    assert env.graph_sdk_check().status == OK
+
+
+def test_graph_sdk_check_blocks_a_stray_install_sitting_beside_vvaharness(monkeypatch):
+    """The path test alone waves this through: a stray install lands in the same site-packages."""
+    site = Path("/opt/py/lib/python3.12/site-packages")
+    _sdk_at(monkeypatch, site / "context_graph_sdk", site / "vvaharness")
+    monkeypatch.setattr(env, "_separately_installed_sdk", lambda: "1.5.0")
+    check = env.graph_sdk_check()
+    assert check.status == FAIL and check.required is True
+    assert "standalone context-graph-sdk 1.5.0" in check.detail
+
+
+def test_graph_sdk_check_is_silent_when_the_sdk_is_not_a_separate_dist():
+    """A correct install registers no context-graph-sdk distribution, so nothing must be raised."""
+    assert env._separately_installed_sdk() == ""
+
+
+def test_graph_sdk_check_blocks_a_stray_external_install(monkeypatch):
+    """a shadowing checkout fails S0/S1, so doctor must not report green through it."""
+    site = Path("/opt/py/lib/python3.12/site-packages")
+    _sdk_at(monkeypatch, Path("/elsewhere/context_graph_sdk-1.5/src/context_graph_sdk"),
+            site / "vvaharness")
+    check = env.graph_sdk_check()
+    assert check.status == FAIL and check.required is True
+    assert "SHADOWED" in check.detail and "pip uninstall context-graph-sdk" in check.detail
+
+
+def test_graph_sdk_check_blocks_when_the_sdk_is_absent(monkeypatch):
+    """Without the SDK the graph cannot be built at all, which is a blocking install fault."""
+    _sdk_at(monkeypatch, None, Path("/opt/site-packages/vvaharness"))
+    check = env.graph_sdk_check()
+    assert check.status == FAIL and check.required is True
+    assert "not importable" in check.detail
+
+
+def test_graph_sdk_check_is_part_of_doctor():
+    """The check is worthless if `doctor` does not actually run it."""
+    assert "dep: context-graph-sdk" in {c.name for c in env.dep_checks()}
 
 
 def test_dep_checks_warn_when_tree_sitter_missing(monkeypatch):
@@ -174,7 +402,7 @@ def test_python_check_ok_on_current_interpreter():
 # tests supply that metadata rather than depending on how this checkout was
 # installed (a source-tree run has no vvaharness distribution metadata at all).
 
-def _fake_anthropic_env(monkeypatch, *, installed, declared="anthropic<1.0,>=0.125.0"):
+def _fake_anthropic_env(monkeypatch, *, installed, declared="anthropic<2.0,>=1.11.0"):
     # NB the default `declared` puts the ceiling FIRST, because that is what
     # packaging actually emits: it normalises a two-sided requirement and
     # reorders the clauses (verified against the installed langchain-anthropic,
@@ -207,27 +435,26 @@ def _fake_anthropic_env(monkeypatch, *, installed, declared="anthropic<1.0,>=0.1
 
 
 @pytest.mark.parametrize("declared", [
-    "anthropic<1.0,>=0.125.0",   # what packaging normalises the pin to
-    "anthropic>=0.125.0,<1.0",   # what pyproject.toml declares by hand
+    "anthropic<2.0,>=1.11.0",   # what packaging normalises the pin to
+    "anthropic>=1.11.0,<2.0",   # what pyproject.toml declares by hand
 ])
 def test_anthropic_version_check_ok_when_in_range(monkeypatch, declared):
     """Clause ORDER must not matter: the detail has to name the ceiling either
     way, since that string is what tells an operator the pin is in force."""
-    _fake_anthropic_env(monkeypatch, installed="0.125.0", declared=declared)
+    _fake_anthropic_env(monkeypatch, installed="1.11.0", declared=declared)
     c = env.anthropic_version_check()
     assert c.status == OK and not c.required
-    assert "<1.0" in c.detail
+    assert "<2.0" in c.detail
 
 
-def test_anthropic_version_check_fails_on_1x(monkeypatch):
+def test_anthropic_version_check_fails_above_ceiling(monkeypatch):
     """The whole point of the row: a pin cannot fix an already-built venv that
     someone upgraded in place, so doctor has to say so."""
-    _fake_anthropic_env(monkeypatch, installed="1.2.0")
+    _fake_anthropic_env(monkeypatch, installed="2.1.0")
     c = env.anthropic_version_check()
     assert c.status == FAIL and c.required
     # The detail must stay actionable: the remedy and the reason.
-    assert "anthropic<1" in c.detail
-    assert "temperature" in c.detail
+    assert "anthropic<2" in c.detail
 
 
 def test_anthropic_version_check_ok_without_version_metadata(monkeypatch):

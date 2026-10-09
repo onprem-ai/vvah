@@ -27,13 +27,13 @@ import pytest
 
 from vvaharness.models import (FinalReport, Finding, RankedFinding, Severity,
                                VulnClass)
-from vvaharness.report import enrich
+from vvaharness.pipeline.stages.s9.typed_sarif import build_sarif
 
 
 def _finding(**kw):
     base = dict(chunk_id="c1", file="app.py", line_start=29, line_end=32,
                 vuln_class=VulnClass.INJECTION, title="SQL injection in id",
-                description="desc", code_snippet="x", confidence=1.0, cwe="CWE-89")
+                description="desc", code_snippet="x", cwe="CWE-89")
     base.update(kw)
     return Finding(**base)
 
@@ -79,22 +79,43 @@ def test_confirmed_renders_exploit_verified_line():
 
 def test_no_stamp_when_not_confirmed():
     f = _finding(verdict="TRUE_POSITIVE", verdict_confidence=8,
-                 verdict_reason="static", verifier_reasoning="traced")
+                 verdict_reason="static")
     md = _report(f).to_markdown()
     assert "Exploit Verification" not in md               # EV never ran on this finding
     assert "#### Adversarial verification" in md         # static verdict still renders
 
 
+def test_verdict_with_no_confidence_does_not_render_literal_none():
+    # A rescued/reconsidered finding can carry a verdict with
+    # verdict_confidence never set (router.py's rescue path leaves it None for an
+    # undetermined outcome). Before the guard this rendered the literal string
+    # "confidence: None/10" next to a real EV confidence — the exact defect
+    # reported in the ticket.
+    f = _finding(verdict="FALSE_POSITIVE", verdict_confidence=None,
+                 verdict_reason="static verifier (reconsidered): still leaning FP",
+                 ev_status="CONFIRMED", ev_method="deterministic-backed",
+                 ev_evidence="template expression evaluated: 44452*18110 -> 805025720",
+                 ev_confidence_score=10)
+    md = _report(f).to_markdown()
+    assert "confidence: None/10" not in md
+    assert "confidence: not scored" in md
+    assert "**EV Confidence:** 10/10" in md
+
+
 def test_ev_evidence_markdown_headings_neutralized():
     f = _finding(ev_status="CONFIRMED", ev_evidence="ok\n## Injected Heading")
     md = _report(f).to_markdown()
-    assert "## Injected Heading" not in md               # demoted to bold, not a heading
+    # Folded onto the verdict line (newlines collapsed), so the `##` can
+    # never sit at line start where Markdown would honor it as a heading.
+    assert not any(line.startswith("## Injected")
+                   for line in md.splitlines())
+    assert "ok ## Injected Heading" in md
 
 
 # ── SARIF carries no verification entry, by design ───────────────────────────
 #
 # Neither verifier gets a SARIF key: the static verdict has no property either (the
-# builder never sees `verdict`/`verifier_reasoning`), so a dedicated EV block would make
+# builder never sees `verdict`/`verdict_reason`), so a dedicated EV block would make
 # a live confirmation look like the more authoritative of the two — the reverse of how
 # they actually rank, since static owns the verdict. Both live in the Markdown report,
 # which is where a reader compares them side by side.
@@ -136,12 +157,9 @@ def test_sarif_carries_no_verification_entry(tmp_path):
                  ev_cvss_rating="Critical", verdict="TRUE_POSITIVE",
                  verdict_confidence=10, verdict_reason="exploit-verified live (path)",
                  cvss_score=7.5, cvss_rating="High")
-    md_file = tmp_path / "r.md"
-    md_file.write_text(_report(f).to_markdown(), encoding="utf-8")
-    sarif_file = tmp_path / "r.sarif"
-    enrich.md_to_sarif(str(md_file), "app1", None, str(sarif_file))
+    _doc = build_sarif(_report(f), "app1", None)
 
-    result = json.loads(sarif_file.read_text())["runs"][0]["results"][0]
+    result = _doc["runs"][0]["results"][0]
     leaked = _verification_keys(result["properties"])
     assert leaked == [], f"verification entry leaked into SARIF properties: {leaked}"
     # and static's verdict has no key of its own either — the symmetry this rests on
@@ -227,11 +245,8 @@ def test_repro_block_does_not_leak_into_sarif_description(tmp_path):
     """Regression: the MD parser folds unmatched lines into `description`, so an
     un-skipped <details> block would push the captured response body — real target
     data — into every EV finding's SARIF description."""
-    md_file = tmp_path / "r.md"
-    md_file.write_text(_report(_confirmed_with_repro()).to_markdown(), encoding="utf-8")
-    sarif_file = tmp_path / "r.sarif"
-    enrich.md_to_sarif(str(md_file), "app1", None, str(sarif_file))
-    desc = json.loads(sarif_file.read_text())["runs"][0]["results"][0]["properties"]["description"]
+    _doc = build_sarif(_report(_confirmed_with_repro()), "app1", None)
+    desc = _doc["runs"][0]["results"][0]["properties"]["description"]
     for leaked in (_LEAK, "curl -i", "<details>", "Replay this request", "Response: `200`"):
         assert leaked not in desc, f"{leaked!r} leaked into the SARIF description"
 
@@ -247,20 +262,18 @@ def test_findings_after_a_repro_block_still_parse(tmp_path):
                   RankedFinding(finding=second, severity=Severity.HIGH,
                                 exploitability_notes="n")],
         chains=[], dropped=[], summary="s", raw_findings_count=2)
-    md_file = tmp_path / "r.md"
-    md_file.write_text(report.to_markdown(), encoding="utf-8")
-    sarif_file = tmp_path / "r.sarif"
-    enrich.md_to_sarif(str(md_file), "app1", None, str(sarif_file))
-    results = json.loads(sarif_file.read_text())["runs"][0]["results"]
+    _doc = build_sarif(report, "app1", None)
+    results = _doc["runs"][0]["results"]
     assert len(results) == 2
     assert results[1]["message"]["text"].startswith("Second finding")
 
 
 def test_response_body_cannot_truncate_or_inject_findings(tmp_path):
     """A captured response body lands verbatim inside the <details> block, so a hostile
-    target could echo lines shaped like a section boundary (truncating every later
-    finding) or a finding header (injecting a fake one). The parser must skip the block
-    before either check runs, and an inline closing tag must not end it early."""
+    target could echo lines shaped like a section boundary or a finding header. With
+    descriptions taken straight from the tagged renderer (no MD re-parse), those bytes
+    are data, never structure: every finding still emits, and the block stays out of
+    the SARIF descriptions."""
     hostile = "\n".join([
         "</details> echoed inline, must not close the block",
         "[INFO] Planted finding from the response body",
@@ -276,20 +289,22 @@ def test_response_body_cannot_truncate_or_inject_findings(tmp_path):
                   RankedFinding(finding=second, severity=Severity.HIGH,
                                 exploitability_notes="n")],
         chains=[], dropped=[], summary="s", raw_findings_count=2)
-    md_file = tmp_path / "r.md"
-    md_file.write_text(report.to_markdown(), encoding="utf-8")
-    parsed = enrich.parse_findings(str(md_file), None)
+    results = build_sarif(report, "app1", None)["runs"][0]["results"]
     # nothing injected, nothing truncated — the target's bytes control neither
-    assert [f.title for f in parsed] == ["SQL injection in id", "Second finding"]
+    assert len(results) == 2
+    assert results[1]["message"]["text"].startswith("Second finding")
+    for r in results:
+        assert "Planted finding" not in r["properties"]["description"]
+        assert "## Appendix" not in r["properties"]["description"]
 
 
 @pytest.mark.parametrize("first_line", ["</details>", "  </details>  ",
                                         "<details><summary>Replay this request</summary>"])
 def test_a_bare_repro_tag_from_the_target_cannot_close_or_reopen_the_block(tmp_path, first_line):
-    """The case the inline test above does NOT cover: a tag on a line of its own, which
-    would end the skip early and let the target delete later findings from the SARIF and
-    inject its own. Whitespace variants included because the parser strips before
-    comparing."""
+    """A repro tag on a line of its own inside the response body must stay data: the
+    producer masks target-authored tags, and the tagged renderer marks the whole block
+    MD-only regardless — so it can neither delete later findings from the SARIF nor
+    leak the body into a description."""
     hostile = "\n".join([
         first_line,
         "### 9. [CRITICAL] Planted finding from the response body",
@@ -306,19 +321,20 @@ def test_a_bare_repro_tag_from_the_target_cannot_close_or_reopen_the_block(tmp_p
                   RankedFinding(finding=second, severity=Severity.HIGH,
                                 exploitability_notes="n")],
         chains=[], dropped=[], summary="s", raw_findings_count=2)
-    md_file = tmp_path / "r.md"
-    md_file.write_text(report.to_markdown(), encoding="utf-8")
-    titles = [f.title for f in enrich.parse_findings(str(md_file), None)]
-    assert titles == ["SQL injection in id", "Second finding"], (
-        f"target bytes reached the parser as structure: {titles}")
+    results = build_sarif(report, "app1", None)["runs"][0]["results"]
+    assert len(results) == 2
+    assert results[1]["message"]["text"].startswith("Second finding")
+    for r in results:
+        assert "Planted finding" not in r["properties"]["description"], (
+            "target bytes reached the SARIF description")
 
 
 def test_code_snippet_quoting_details_does_not_open_the_repro_skip(tmp_path):
-    """A rendered `code_snippet` is emitted raw inside a fence, so a snippet that merely
-    QUOTES a <details> element must not open the repro skip. It did while the opener was
-    a substring test: the skip then ran to a closer the producer never wrote and every
-    later finding vanished from the SARIF. Note this needs no EV and no hostile target —
-    an XSS finding on that markup is the likeliest way to render such a snippet at all."""
+    """A `code_snippet` that merely QUOTES a <details> element is finding evidence, not
+    a repro block: it must stay in the finding's own SARIF description and must not
+    swallow later findings. It once did, when the legacy parser's opener was a
+    substring test — an XSS finding on that markup is the likeliest way to render such
+    a snippet at all."""
     first = _finding(code_snippet="<details><summary>toggle</summary>Bio</details>")
     second = _finding(title="Second finding", verdict="TRUE_POSITIVE", verdict_confidence=8)
     report = FinalReport(
@@ -328,25 +344,28 @@ def test_code_snippet_quoting_details_does_not_open_the_repro_skip(tmp_path):
                   RankedFinding(finding=second, severity=Severity.HIGH,
                                 exploitability_notes="n")],
         chains=[], dropped=[], summary="s", raw_findings_count=2)
-    md_file = tmp_path / "r.md"
-    md_file.write_text(report.to_markdown(), encoding="utf-8")
-    assert [f.title for f in enrich.parse_findings(str(md_file), None)] == [
-        "SQL injection in id", "Second finding"]
+    results = build_sarif(report, "app1", None)["runs"][0]["results"]
+    assert len(results) == 2
+    assert results[1]["message"]["text"].startswith("Second finding")
+    # the quoted markup is the finding's evidence — it BELONGS in its description
+    assert ("<details><summary>toggle</summary>Bio</details>"
+            in results[0]["properties"]["description"])
 
 
-def test_parser_repro_tags_match_what_the_producer_emits():
-    """`enrich` keeps the repro block's tags as literals rather than importing them from
-    exploit_verification, so the report parser stays independent of the EV package. That
-    decoupling is only safe while the two agree: pin it here, because the skip is now an
-    exact match and a reworded <summary> would silently stop skipping — folding captured
-    target bytes back into every EV finding's SARIF description."""
+def test_repro_block_shape_matches_the_renderers_structural_detection():
+    """The tagged renderer (models.scan.report) marks the repro block MD-only by
+    detecting the block's own shape: one line starting ``<details>`` opens it and a
+    bare ``</details>`` closes it. Pin that shape against the producer, because a
+    reworded tag would desync the open/close tracking and mis-tag the block's
+    surrounding blank lines."""
     from vvaharness.exploit_verification.verify import repro
     from vvaharness.exploit_verification.verify.model import ReproDetail
 
-    emitted = [ln.strip() for ln in repro.render_block(ReproDetail(**_repro_detail()))]
-    assert enrich.EV_REPRO_OPEN in emitted, (
-        "the producer no longer emits the exact line enrich.py skips on")
-    assert enrich.EV_REPRO_CLOSE in emitted
+    emitted = repro.render_block(ReproDetail(**_repro_detail()))
+    opens = [ln for ln in emitted if ln.startswith("<details>")]
+    assert len(opens) == 1, "exactly one block opener expected"
+    assert "</details>" in emitted, (
+        "the producer no longer emits the exact closing line the renderer keys on")
 
 
 # ── non-confirming verdicts are surfaced too (visibility, not just proof) ─────
@@ -360,7 +379,7 @@ def test_parser_repro_tags_match_what_the_producer_emits():
 #
 # The labels a reader sees are NOT the wire values: "INCONCLUSIVE" and "NOT TESTED" read as
 # verdicts on the finding, so they render as REQUIRES REVIEW and SAST-ONLY while ev_status
-# keeps its own vocabulary — see test_rendered_label_parses_back_to_the_wire_status.
+# keeps its own vocabulary (carried by findings.json, never re-parsed from the MD).
 
 def test_not_confirmed_renders_verdict_reason_and_note():
     f = _finding(ev_status="NOT_CONFIRMED", ev_reason_source="judge",
@@ -436,28 +455,11 @@ def test_why_line_and_note_do_not_leak_into_sarif(tmp_path):
     f = _finding(ev_status="INCONCLUSIVE", ev_reason_source="judge",
                  ev_evidence="nothing in the responses rules out the innocent reading",
                  verdict="TRUE_POSITIVE", verdict_confidence=8)
-    md_file = tmp_path / "r.md"
-    md_file.write_text(_report(f).to_markdown(), encoding="utf-8")
-    sarif_file = tmp_path / "r.sarif"
-    enrich.md_to_sarif(str(md_file), "app1", None, str(sarif_file))
-    desc = json.loads(sarif_file.read_text())["runs"][0]["results"][0]["properties"]["description"]
+    _doc = build_sarif(_report(f), "app1", None)
+    desc = _doc["runs"][0]["results"][0]["properties"]["description"]
     for leaked in ("REQUIRES REVIEW", "**Why:**", "Not a false positive",
                    "nothing in the responses rules out"):
         assert leaked not in desc, f"{leaked!r} leaked into the SARIF description"
-
-
-def test_rendered_label_parses_back_to_the_wire_status():
-    """The report renames two outcomes for the reader; a consumer keyed on `ev_status`
-    must still see the wire vocabulary, and an older report must still parse."""
-    for label, wire in (("SAST-ONLY (beta; not live-testable)", "NOT_TESTED"),
-                        ("REQUIRES REVIEW (beta)", "INCONCLUSIVE"),
-                        ("SAST-ONLY (not live-testable)", "NOT_TESTED"),
-                        ("REQUIRES REVIEW", "INCONCLUSIVE"),
-                        ("NOT TESTED — r", "NOT_TESTED"),         # retired spellings
-                        ("INCONCLUSIVE — r", "INCONCLUSIVE")):
-        m = enrich.EV_LINE.search(f"**Exploit Verification:** {label}")
-        assert m, label
-        assert enrich.EV_LABEL_TO_STATUS[m.group(1).upper()] == wire, label
 
 
 def test_ev_confidence_renders_on_every_live_tested_outcome():
@@ -478,28 +480,15 @@ def test_not_tested_carries_no_ev_confidence():
     assert "**EV Confidence:**" not in md
 
 
-def test_ev_confidence_does_not_collide_with_static_confidence(tmp_path):
-    """Regression: the finding's own static confidence renders as `**Confidence:**` and EV's
-    as `**EV Confidence:**`. The `EV ` prefix must keep EV's 0-10 off the static
-    CONFIDENCE_LINE parser — otherwise EV's `9/10` is read as the static confidence `9.0`
-    and the real static confidence is lost. It must also stay out of the SARIF description."""
+def test_ev_confidence_renders_in_markdown_but_not_the_sarif_description(tmp_path):
+    """EV's confidence is a reader-facing Markdown label and must stay out of the SARIF."""
     f = _finding(ev_status="CONFIRMED", ev_evidence="marker reflected",
                  ev_method="deterministic-backed", ev_confidence="high",
-                 ev_confidence_score=9, confidence=0.87, votes=3,
+                 ev_confidence_score=9,
                  verdict="TRUE_POSITIVE", verdict_confidence=8)
-    md_file = tmp_path / "r.md"
-    md_file.write_text(_report(f).to_markdown(), encoding="utf-8")
-    # both labels present and distinct
-    body = md_file.read_text(encoding="utf-8")
-    assert "**Confidence:** 0.87" in body and "**EV Confidence:** 9/10" in body
-    # the parser keeps them apart — static confidence intact, EV confidence captured
-    parsed = enrich.parse_findings(str(md_file), None)[0]
-    assert parsed.confidence == 0.87 and parsed.ev_confidence_score == 9
-    # and neither EV line pollutes the SARIF description
-    sarif_file = tmp_path / "r.sarif"
-    enrich.md_to_sarif(str(md_file), "app1", None, str(sarif_file))
-    desc = json.loads(sarif_file.read_text())["runs"][0]["results"][0]["properties"]["description"]
-    assert "EV Confidence" not in desc
+    assert "**EV Confidence:** 9/10" in _report(f).to_markdown()
+    _doc = build_sarif(_report(f), "app1", None)
+    assert "EV Confidence" not in _doc["runs"][0]["results"][0]["properties"]["description"]
 
 
 def test_verification_summary_counts_the_live_tested():
@@ -525,3 +514,21 @@ def test_no_summary_line_when_ev_did_not_run():
     f = _finding(verdict="TRUE_POSITIVE", verdict_confidence=8)   # ev_status None
     md = _report(f).to_markdown()
     assert "Exploit verification:" not in md
+
+
+def test_confirmed_block_label_lines_stay_out_of_the_description():
+    """Direct pin for the CONFIRMED shape: every EV label line is MD-only,
+    while the heading and the finding's own narrative stay in the SARIF
+    description."""
+    f = _finding(ev_status="CONFIRMED", ev_evidence="marker reflected",
+                 ev_method="deterministic-backed", ev_confidence="high",
+                 ev_confidence_score=9, ev_cvss_score=9.8,
+                 ev_cvss_rating="Critical", ev_repro="GET /u?id=1'--",
+                 verdict="TRUE_POSITIVE", verdict_confidence=8)
+    desc = build_sarif(_report(f), "app1", None)[
+        "runs"][0]["results"][0]["properties"]["description"]
+    for label in ("**Exploit Verification:**", "**EV Confidence:**",
+                  "**EV Method:**", "**EV CVSS:**", "**Repro:**"):
+        assert label not in desc, f"{label} leaked into the SARIF description"
+    assert "#### Exploit Verification" in desc      # the heading stays
+    assert "**Verdict:** TRUE_POSITIVE" in desc     # the static verdict stays

@@ -23,6 +23,11 @@ from pydantic import BaseModel, Field, create_model
 
 from vvaharness.backends.harness.models import OneShotOptions
 from vvaharness.backends.harness.provider_routing import routes_to_anthropic
+from vvaharness.backends.llm.models import with_submit_instruction
+from vvaharness.util.counters import COUNTERS
+from vvaharness.util.warn_once import warn_once
+
+_WARNED_DROPS: set[str] = set()
 
 
 def _pydantic_response_format(schema: dict[str, Any]) -> type[BaseModel]:
@@ -51,8 +56,63 @@ def _strategy_for(schema: type, model_id: str, provider: str | None) -> ToolStra
     return schema
 
 
+def forcing_dropped_under_thinking(model: object, response_format: object) -> bool:
+    """True when langchain-anthropic will silently drop this build's forced ``tool_choice``.
+
+    ``ChatAnthropic.bind_tools`` deletes a forced ``any``/``tool`` choice whenever
+    ``self.thinking.type`` is ``enabled``/``adaptive`` — client-side, before the request, on
+    every effort-bearing Anthropic call, not just a particular tier. Reading ``model.thinking``
+    (what langchain itself consults) rather than re-deriving from an effort string tracks
+    whatever `build_model` actually set; a non-Anthropic model has no such attribute.
+    """
+    if not isinstance(response_format, ToolStrategy):
+        return False
+    thinking = getattr(model, "thinking", None) or {}
+    return thinking.get("type") in ("enabled", "adaptive")
+
+
+def _model_tag(model: object) -> str:
+    """A model identifier for the WARN line, duck-typed like `forcing_dropped_under_thinking`."""
+    return str(getattr(model, "model", None) or getattr(model, "model_name", None) or "unknown")
+
+
+def _warn_tool_choice_dropped(model: object) -> None:
+    """Name, once per model, that manual thinking cost deepagents a forced tool_choice.
+
+    Mirrors `sdk._warn_tool_choice_dropped_for_thinking`: that route's equivalent drop already
+    prints this once per model; this hook had the counter with no console line.
+    """
+    tag = _model_tag(model)
+    warn_once(
+        _WARNED_DROPS, tag,
+        f"WARN [deepagents]: {tag} has manual (`enabled`) thinking, so langchain drops the "
+        "forced tool_choice for this build's structured output -- the session falls back to "
+        "a textual submit instruction in the system prompt instead of a forced tool call. "
+        "The structured-output tool is still advertised and validated when called; a reply "
+        "that skips it is re-asked in-session by the stage's own evidence or plan gate, not "
+        "by this hook.")
+
+
+def submit_instructed_prompt(
+    system_prompt: str | None, model: object, response_model: type | None,
+    response_format: object,
+) -> str | None:
+    """*system_prompt*, with the submit instruction appended when forcing will be dropped.
+
+    `ToolStrategy` names its tool after the schema class itself (`schema_specs[0].name`), not
+    the shared `RESPONSE_MODEL_TOOL_NAME` sdk/openai use — `_strategy_for` always wraps exactly
+    one class, never a union, so there is exactly one spec to read.
+    """
+    if response_model is None or not forcing_dropped_under_thinking(model, response_format):
+        return system_prompt
+    COUNTERS.bump("deepagents_tool_choice_dropped")
+    _warn_tool_choice_dropped(model)
+    tool_name = response_format.schema_specs[0].name
+    return with_submit_instruction(system_prompt, response_model, tool_name=tool_name)
+
+
 def _response_format(
-    response_model: type | None, model_id: str, provider: str | None
+    response_model: type | None, model_id: str, provider: str | None,
 ) -> ToolStrategy | type | None:
     """Wrap an injected Pydantic model class as a strategy (None when unset)."""
     if response_model is None:

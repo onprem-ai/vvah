@@ -29,5 +29,5 @@ FACT_TOOLS: Final[tuple[str, ...]] = (
     "TestInventory",
 )
 
-#: What DeepAgents grants a validation subagent; Claude CLI/SDK personas use their own readers.
+#: DeepAgents grant; Claude harness uses native readers + fact_specs.py MCP (mcp__facts__ prefix)
 DEFAULT_FACT_TOOLS: Final[tuple[str, ...]] = (*sorted(READ_TOOLS), *FACT_TOOLS)

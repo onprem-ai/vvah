@@ -12,11 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Read the bundled validation rules as prompt text.
+"""Read the bundled validation rules as prompt text."""
 
-``.claude/rules/`` is injected only for the ``cli``/``sdk`` backends; others get the same
-rules inlined into their prompts instead -- same files, different delivery.
-"""
+# ``.claude/rules/`` is injected only for cli/sdk backends; others get the same files inlined.
 
 from __future__ import annotations
 

@@ -16,7 +16,6 @@
 from __future__ import annotations
 
 import json
-import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -28,10 +27,11 @@ from vvaharness.models import (
     FindingCase,
     Remediation,
 )
+from vvaharness.util import logs
 
 __all__ = ["DENY", "REMEDIATED", "SKIPPED", "CaseRecord"]
 
-log = logging.getLogger(__name__)
+log = logs.get_logger(__name__)
 
 FINDING_CASE_FILENAME = "finding_case.json"
 TRIAGE_RELPATH = ("evidence", "triage.json")
@@ -115,11 +115,13 @@ def _bucket_and_reason(case: FindingCase, triage: dict) -> tuple[str, str]:
 
 
 def _skipped_reason(case: FindingCase) -> str:
-    """Explain a non-success bucket. A failed validation is not the same as an untried fix."""
+    """Explain a non-success bucket, distinguishing a failed validation from an untried fix."""
     if _disposition_of(case) is Disposition.FALSE_POSITIVE:
         return "finding rejected as a false positive"
     if case.state is CaseState.FAILED:
         return "fix applied but failed validation; needs rework"
+    if case.state is CaseState.OPEN and case.attempts:
+        return "fix applied; validation inconclusive, pending re-validation"
     return "remediation not applied; needs review"
 
 
@@ -131,7 +133,7 @@ def _remediation_of(case: FindingCase | None) -> Remediation | None:
 
 
 def _disposition_of(case: FindingCase | None) -> Disposition | None:
-    """Why nothing landed on the newest attempt, when the engine said."""
+    """The newest attempt's disposition — why nothing landed, when the engine said."""
     remediation = _remediation_of(case)
     return remediation.disposition if remediation is not None else None
 

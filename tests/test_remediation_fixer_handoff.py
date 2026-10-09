@@ -282,7 +282,7 @@ def test_completed_noop_is_terminal_and_cannot_be_retried(capsys):
     assert isinstance(second, ToolMessage) and second.status == "error"
     assert calls == 1
     assert "completed result; do not retry" in str(second.content)
-    assert "no retry permitted" in capsys.readouterr().err
+    assert "permits no retry" in capsys.readouterr().err
 
 
 def test_one_async_retry_is_allowed_only_for_transient_tool_error(capsys):

@@ -165,3 +165,24 @@ def test_errlog_stamps_the_e004_code(monkeypatch, tmp_path):
 
     record = json.loads((tmp_path / "errors.jsonl").read_text(encoding="utf-8"))
     assert record["error_code"] == "VVAH-E004"
+
+
+# ── _screen_legacy_kwargs: a list cache_prefix must join, never str(list) ────
+
+
+def test_screen_legacy_kwargs_string_prefix_passes_through():
+    assert deep._screen_legacy_kwargs({"cache_prefix": "HOT FILE\nbody"}) == "HOT FILE\nbody"
+
+
+def test_screen_legacy_kwargs_list_prefix_joins_instead_of_repr():
+    """A multi-block prefix joins with a blank line; the container repr
+    (``['a', 'b']``) must never reach the prompt content."""
+    out = deep._screen_legacy_kwargs({"cache_prefix": ["block a", "block b"]})
+    assert out == "block a\n\nblock b"
+    assert "[" not in out and "'" not in out
+
+
+def test_screen_legacy_kwargs_empty_prefix_is_blank():
+    assert deep._screen_legacy_kwargs({}) == ""
+    assert deep._screen_legacy_kwargs({"cache_prefix": None}) == ""
+    assert deep._screen_legacy_kwargs({"cache_prefix": []}) == ""

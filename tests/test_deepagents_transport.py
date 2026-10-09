@@ -49,6 +49,7 @@ from langchain_openai import ChatOpenAI
 from langgraph.graph.state import CompiledStateGraph
 
 from vvaharness.backends.harness.deepagents import client as da_client
+from vvaharness.backends.harness.deepagents.limits import MODEL_MAX_RETRIES
 from vvaharness.backends.harness.deepagents.models import CompiledGraph
 from vvaharness.backends.harness.deepagents.options import (
     graph_builder as _da_graph_builder,
@@ -74,6 +75,7 @@ from vvaharness.backends.harness.models import (
     ToolPolicy,
 )
 from vvaharness.util.counters import COUNTERS
+from vvaharness.util.exceptions import exception_chain
 
 _ENV = {"OPENAI_API_KEY": "sk-test"}
 _ANTHROPIC_ENV = {"ANTHROPIC_API_KEY": "sk-ant"}
@@ -171,6 +173,27 @@ def test_build_model_anthropic_route_is_untouched() -> None:
     assert not hasattr(chat, "use_responses_api")
 
 
+def test_build_model_anthropic_carries_the_429_retry_ladder() -> None:
+    """The deepagents Anthropic client's SDK-layer retries match sdk.py/openai.py's
+    own literal ``max_retries=2`` (each keeps its own literal deliberately — see
+    "keep our 429 retry depth" in git log — so this constant is checked against
+    the shared 9-sends-worst-case budget, not against a second literal to drift
+    against)."""
+    chat = build_model("claude-sonnet-4-6", _ANTHROPIC_ENV, "anthropic")
+    assert chat.max_retries == MODEL_MAX_RETRIES
+    assert MODEL_MAX_RETRIES == 2
+
+    # Parity check: this backend's own outer wrapper ladder (deepagents.py's
+    # _run_with_retry, _TRANSIENT_ATTEMPTS=3) multiplies on top of every SDK-layer
+    # send, exactly as sdk.py/openai.py's 3-attempt wrapper multiplies on top of
+    # their own literal-2 client. Both land on the same worst case: raising
+    # MODEL_MAX_RETRIES to 4 would silently blow that budget from 9 to 15.
+    from vvaharness.backends.llm.deepagents import _TRANSIENT_ATTEMPTS
+
+    worst_case_sends = _TRANSIENT_ATTEMPTS * (1 + MODEL_MAX_RETRIES)
+    assert worst_case_sends == 9
+
+
 # Cache rule — resolve BEFORE keying
 
 
@@ -221,6 +244,7 @@ def test_parent_and_subagent_graphs_resolve_the_same_transport(
         _provider: str | None = None,
         _effort: str | None = None,
         use_responses_api: bool | None = None,
+        think_in_prompt: bool = False,
     ) -> BaseChatModel:
         seen.append(use_responses_api)
         return stub
@@ -317,6 +341,25 @@ def test_oneshot_unproven_model_falls_back_on_any_error(
     assert capsys.readouterr().err.count("Responses API") == 1
 
 
+def test_oneshot_unproven_model_never_falls_back_on_a_cyber_policy_block(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from fixtures.gateway_errors import real_openai_error
+
+    block = real_openai_error(400, {"code": 400, "error": (
+        "Could not process the query for model gpt-5.5. Error: Error code: 400 - {'error': "
+        "{'message': 'This content was flagged for possible cybersecurity risk.', "
+        "'type': 'invalid_request_error', 'param': None, 'code': 'cyber_policy'}}")})
+    graph = _ScriptedOneshotGraph([block])
+    _patch_oneshot(monkeypatch, graph)
+    harness = da_client.DeepAgentHarness()
+
+    with pytest.raises(type(block)):
+        asyncio.run(harness.run_oneshot("hi", _openai_oneshot_options(tmp_path)))
+    assert graph.calls == 1
+    assert "gpt-5.5" not in model_building._CHAT_COMPLETIONS_ONLY_MODELS
+
+
 def test_oneshot_both_transports_failing_raises_the_original_and_unlearns(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -354,6 +397,7 @@ def test_oneshot_proven_model_does_not_retry_a_transient_error(
         _StatusFailureError("not found", 404),
         _StatusFailureError("Unsupported parameter: 'store'", 400),
         _StatusFailureError("Unknown parameter: 'include'", 400),
+        _StatusFailureError("Unsupported parameter: 'store'", 422),
     ],
 )
 def test_oneshot_proven_model_falls_back_on_a_shape_rejection(
@@ -404,17 +448,25 @@ def test_oneshot_success_marks_the_model_proven(
 class _ScriptedStreamingGraph:
     """Fake CompiledStateGraph whose astream raises scripted errors, then completes."""
 
-    def __init__(self, errors: list[Exception]) -> None:
-        """Raise each of *errors* in order; complete with no events afterwards."""
+    def __init__(self, errors: list[Exception], events: list[tuple] | None = None) -> None:
+        """Raise each of *errors* in order; complete with no events afterwards.
+
+        *events* (default none, matching every caller before this parameter
+        existed) are yielded, in order, on the call that raises the FIRST
+        scripted error — modelling tokens the provider already streamed
+        (and billed) before that attempt failed.
+        """
         self.errors = list(errors)
+        self.events = list(events) if events else []
         self.calls = 0
 
     async def astream(self, *_args: object, **_kwargs: object):
         """Replay the scripted failure before yielding, or complete empty."""
         self.calls += 1
         if self.errors:
+            for event in self.events:
+                yield event
             raise self.errors.pop(0)
-            yield  # pragma: no cover — makes this an async generator
         return
         yield  # pragma: no cover
 
@@ -495,6 +547,34 @@ def test_streaming_config_pinned_transport_never_falls_back(
     assert "gpt-5.5" not in model_building._CHAT_COMPLETIONS_ONLY_MODELS
 
 
+def test_streaming_generic_failure_banks_the_tokens_already_streamed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """E3: this arm reaches neither a re-delegated retry (which banks via
+    `_bank_partial_usage`) nor `make_terminal_result` (which banks on its
+    own) — a generic, non-fallback, non-recursion-limit failure used to
+    drop the tokens this attempt already streamed and was billed for."""
+    from vvaharness.util.tokens import TOKENS
+
+    event = ((), {"agent": {"messages": [
+        AIMessage(content="partial", id="m1",
+                  usage_metadata={"input_tokens": 100, "output_tokens": 40,
+                                  "total_tokens": 140}),
+    ]}})
+    graph = _ScriptedStreamingGraph([_GenericFailureError("boom")], events=[event])
+    before = TOKENS.snapshot()
+
+    with pytest.raises(HarnessProcessError):
+        _drain_streaming(
+            monkeypatch, graph, _openai_streaming_options(tmp_path, False)
+        )
+
+    after = TOKENS.snapshot()
+    assert after["completion"] == before["completion"] + 40
+    assert after["prompt"] == before["prompt"] + 100
+    assert after["calls_with_usage"] == before["calls_with_usage"] + 1
+
+
 def test_streaming_success_marks_the_model_proven(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -558,3 +638,113 @@ def test_first_call_fallback_rebuilds_through_the_real_model_cache(
     assert not result.is_error
     assert _TransportProbeChatOpenAI.constructions == [True, False]
     assert "gpt-5.5" in model_building._CHAT_COMPLETIONS_ONLY_MODELS
+
+
+# _is_missing_thought_signature — detector shape, cause-chain-only, .stderr fallback
+
+
+def test_thought_signature_detector_matches_a_400_in_the_cause_chain() -> None:
+    wrapper = HarnessProcessError("DeepAgents stream failed: X", exit_code=1)
+    wrapper.__cause__ = _StatusFailureError(
+        "functionCall is missing a thought_signature", 400
+    )
+    assert da_client._is_missing_thought_signature(wrapper)
+
+
+def test_thought_signature_detector_matches_via_stderr_when_chain_has_no_detail() -> None:
+    # The wrapper's own str() names only the class; the useful body only
+    # survives in .stderr (module docstring precedent: "OpenAIInvalidRequestError").
+    wrapper = HarnessProcessError(
+        "DeepAgents stream failed: OpenAIInvalidRequestError",
+        exit_code=1,
+        stderr="Error code: 400 - functionCall is missing a thought_signature",
+    )
+    assert da_client._is_missing_thought_signature(wrapper)
+
+
+def test_thought_signature_detector_ignores_context_only_link() -> None:
+    # A bare `raise` inside `except:` sets __context__, never __cause__ — the
+    # detector must not walk it (tests/test_errlog.py pins this same distinction
+    # for exception_chain's other consumers).
+    inner = _StatusFailureError("functionCall is missing a thought_signature", 400)
+    try:
+        try:
+            raise inner
+        except Exception:
+            raise RuntimeError("unrelated wrapper") from None
+    except RuntimeError as outer:
+        assert outer.__cause__ is None
+        assert outer.__context__ is inner
+        assert not da_client._is_missing_thought_signature(outer)
+
+
+def test_thought_signature_detector_rejects_an_unrelated_400() -> None:
+    assert not da_client._is_missing_thought_signature(
+        _StatusFailureError("Unsupported parameter: 'store'", 400)
+    )
+
+
+def test_thought_signature_detector_rejects_a_non_400_thought_signature_mention() -> None:
+    # The marker alone is not enough without the 400-shaped status: a 500 that
+    # happens to echo the field name back is not this failure.
+    assert not da_client._is_missing_thought_signature(
+        _StatusFailureError("thought_signature echo", 500)
+    )
+
+
+# The second-failure seam — the informative Chat-Completions failure must
+# survive the fallback race, not the (often uninformative) Responses-shape
+# failure it retried past.
+
+
+def test_streaming_second_failure_thought_signature_survives_the_fallback_race(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A Responses-shape rejection followed by a Chat-Completions 400 carrying
+    the thought_signature body must surface the SECOND failure, not the first."""
+    first = _StatusFailureError("Unsupported parameter: 'store'", 400)
+    second = _StatusFailureError(
+        "functionCall is missing a thought_signature", 400
+    )
+    graph = _ScriptedStreamingGraph([first, second])
+    with pytest.raises(HarnessProcessError) as excinfo:
+        _drain_streaming(monkeypatch, graph, _openai_streaming_options(tmp_path))
+    assert graph.calls == 2
+    assert "thought_signature" in (excinfo.value.stderr or "")
+    # `second` is somewhere in the cause chain (the recursive call's own
+    # non-fallback path wraps it once more before it reaches this seam) —
+    # what matters is that it is reachable, not the exact nesting depth.
+    assert second in exception_chain(excinfo.value)
+    assert "gpt-5.5" not in model_building._CHAT_COMPLETIONS_ONLY_MODELS
+
+
+def test_streaming_second_failure_without_thought_signature_keeps_the_original(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """When neither failure carries the marker, the ORIGINAL still wins (no regression)."""
+    first = _GenericFailureError("responses outage")
+    second = _GenericFailureError("retry outage")
+    graph = _ScriptedStreamingGraph([first, second])
+    with pytest.raises(HarnessProcessError) as excinfo:
+        _drain_streaming(monkeypatch, graph, _openai_streaming_options(tmp_path))
+    assert "responses outage" in (excinfo.value.stderr or "")
+    assert excinfo.value.__cause__ is first
+
+
+def test_oneshot_second_failure_thought_signature_survives_the_fallback_race(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Same race, one-shot seam: the second failure's exception is re-raised directly."""
+    first = _StatusFailureError("Unsupported parameter: 'store'", 400)
+    second = _StatusFailureError(
+        "functionCall is missing a thought_signature", 400
+    )
+    graph = _ScriptedOneshotGraph([first, second])
+    _patch_oneshot(monkeypatch, graph)
+    harness = da_client.DeepAgentHarness()
+
+    with pytest.raises(_StatusFailureError) as excinfo:
+        asyncio.run(harness.run_oneshot("hi", _openai_oneshot_options(tmp_path)))
+    assert excinfo.value is second
+    assert excinfo.value.__cause__ is first
+    assert "gpt-5.5" not in model_building._CHAT_COMPLETIONS_ONLY_MODELS

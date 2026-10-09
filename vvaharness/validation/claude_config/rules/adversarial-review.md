@@ -58,7 +58,7 @@ For hardcoded credential, API-key, token, password, private-key, connection-stri
 Report only:
 - Real attack vectors and architectural weaknesses (security-architect)
 - Real exploitability gaps and production failure modes (penetration-tester)
-- Real cross-repo inconsistencies (cross-repo-analyzer)
+- Real completeness gaps and regressions found by exhaustive repo-wide search (cross-repo-analyzer)
 
 Do NOT report:
 - Code style issues

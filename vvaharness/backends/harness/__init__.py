@@ -12,18 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared agent-harness abstraction.
+"""Shared agent-harness abstraction: backend-neutral contract plus concrete backends."""
 
-A backend-neutral contract (:class:`Harness`, the ``models`` dataclasses, the permission
-gate, and the ``get_harness`` registry) plus concrete backends (deepagents, claude).
-Any consumer — validation, remediation, orchestrator — configures a run purely
-through the contract types here; validation-specific values (its output schema,
-fact tools, read-only policy) are injected by the caller, never hardwired.
-
-This module is the family's public surface: import from ``vvaharness.backends.harness``
-rather than reaching into a submodule, so a later reshuffle inside the family cannot
-break consumers.
-"""
+# Public surface of the family: consumers import from here, not from submodules.
 
 from vvaharness.backends.harness.harness import Harness
 from vvaharness.backends.harness.models import (
@@ -39,6 +30,7 @@ from vvaharness.backends.harness.models import (
     READ_TOOLS,
     UNCONDITIONALLY_DENIED_TOOLS,
     EffortLevel,
+    FactToolSpec,
     HarnessAssistantText,
     HarnessCLINotFoundError,
     HarnessConnectionError,
@@ -61,6 +53,7 @@ from vvaharness.backends.harness.models import (
     SubagentDefinition,
     ToolBuilder,
     ToolPolicy,
+    compose_tool_builders,
 )
 from vvaharness.backends.harness.permission_rules import evaluate_write
 from vvaharness.backends.harness.permissions import PermissionsPolicy
@@ -80,6 +73,7 @@ __all__ = [
     "READ_TOOLS",
     "UNCONDITIONALLY_DENIED_TOOLS",
     "EffortLevel",
+    "FactToolSpec",
     "Harness",
     "HarnessAssistantText",
     "HarnessCLINotFoundError",
@@ -104,6 +98,7 @@ __all__ = [
     "SubagentDefinition",
     "ToolBuilder",
     "ToolPolicy",
+    "compose_tool_builders",
     "evaluate_write",
     "get_harness",
     "routes_to_anthropic",

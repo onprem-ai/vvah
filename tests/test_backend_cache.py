@@ -110,10 +110,12 @@ def _numbered_source_block(lines: int = 300) -> str:
 # ─────────────────────────────────────────────────────────────────────────────
 
 class _FakeBlock:
-    def __init__(self, type, text=None):
+    def __init__(self, type, text=None, **attrs):
         self.type = type
         if text is not None:
             self.text = text
+        for k, v in attrs.items():   # tool_use blocks carry id/name/input
+            setattr(self, k, v)
 
 
 class _FakeMessage:
@@ -144,7 +146,9 @@ class _FakeMessages:
 
     def stream(self, **kw):
         self._recorder.append(kw)
-        return _FakeStream(self._msg)
+        # A list scripts a multi-turn conversation, one message per request.
+        msg = self._msg.pop(0) if isinstance(self._msg, list) else self._msg
+        return _FakeStream(msg)
 
 
 class _FakeSdkClient:
@@ -443,6 +447,38 @@ def test_agentic_history_marker_respects_the_route_gate(monkeypatch):
     assert out[0]["content"][-1]["cache_control"] == {"type": "ephemeral"}
 
 
+def test_agentic_first_request_carries_a_history_marker(monkeypatch):
+    # The opening user turn is sent as a block list, so the history marker
+    # already lands on turn 1 instead of re-billing the prompt on turn 2.
+    rec = _install_sdk_client(monkeypatch)   # no base_url -> Anthropic direct
+    monkeypatch.setattr(sdk._localtools, "supported", lambda tools: (tools, []))
+    monkeypatch.setattr(sdk._localtools, "anthropic_schemas_for", lambda tools: [])
+    sdk.agentic("go", model="opus-4-6", cwd="/tmp", allowed_tools=["Read"])
+    msgs = rec[0]["messages"]
+    assert isinstance(msgs[0]["content"], list)
+    assert msgs[0]["content"][-1]["cache_control"] == {"type": "ephemeral"}
+
+
+def test_agentic_history_carries_exactly_one_marker_per_request(monkeypatch):
+    # A real second turn: turn 1 requests a tool, its result is appended, and
+    # the follow-up request must still carry exactly ONE marker — the tail one.
+    turn1 = _FakeMessage([_FakeBlock("tool_use", id="tu_1", name="Read",
+                                     input={"file_path": "a.py"})],
+                         stop_reason="tool_use")
+    turn2 = _FakeMessage([_FakeBlock("text", "done")])
+    recorder: list = []
+    client = _FakeSdkClient(recorder, [turn1, turn2])
+    monkeypatch.setattr(sdk, "_get_client", lambda: client)
+    monkeypatch.setattr(sdk._localtools, "supported", lambda tools: (tools, []))
+    monkeypatch.setattr(sdk._localtools, "anthropic_schemas_for", lambda tools: [])
+    monkeypatch.setattr(sdk._localtools, "execute",
+                        lambda name, args, cwd: "contents")
+    out = sdk.agentic("go", model="opus-4-6", cwd="/tmp", allowed_tools=["Read"])
+    assert out == "done"
+    assert len(recorder) == 2
+    assert _count_markers(recorder[1]["messages"]) == 1
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Minimum-block guard.
 # ─────────────────────────────────────────────────────────────────────────────
@@ -548,6 +584,18 @@ def test_unknown_model_gets_the_largest_published_minimum():
 def test_operator_floor_override_beats_the_table():
     sdk.configure(cache_min_block_tokens=512)
     assert sdk._cache_min_tokens_for("claude-opus-4-6") == 512
+
+
+def test_zero_min_block_tokens_disables_the_size_gate(monkeypatch):
+    # 0 is an explicit operator floor, not "unset": every marker is placed and
+    # the provider silently ignores the below-minimum ones.
+    sdk.configure(cache_min_block_tokens=0)
+    assert sdk._cache_min_tokens_for("claude-opus-4-6") == 0
+    rec = _install_sdk_client(monkeypatch, base_url="https://api.anthropic.com")
+    sdk.prompt("rest", model="opus-4-6", cache_prefix=_BELOW_MIN_PREFIX)
+    content = rec[0]["messages"][0]["content"]
+    assert content[0] == {"type": "text", "text": _BELOW_MIN_PREFIX,
+                          "cache_control": {"type": "ephemeral"}}
 
 
 def test_shipped_default_floor_is_the_per_model_table():
@@ -749,6 +797,9 @@ def test_kill_switch_suppresses_agentic_system_marker(monkeypatch):
 
     class _Client:
         messages = _Messages()
+
+        def with_options(self, **k):
+            return self
 
     monkeypatch.setattr(sdk, "_get_client", lambda: _Client())
     monkeypatch.setattr(sdk._localtools, "supported", lambda tools: (tools, []))
@@ -957,7 +1008,11 @@ def test_a_rejected_prompt_cache_key_is_dropped_and_the_call_retried(monkeypatch
             return self
 
     monkeypatch.setattr(oai, "openai",
-                        types.SimpleNamespace(BadRequestError=_Err), raising=False)
+                        types.SimpleNamespace(
+                            BadRequestError=_Err,
+                            UnprocessableEntityError=type("UnprocessableEntityError",
+                                                          (Exception,), {})),
+                        raising=False)
     monkeypatch.setattr(oai, "_get_client", lambda: _Client())
 
     oai.prompt("hi", model="gw-model", tag="s4 chunk-01")
@@ -1233,8 +1288,10 @@ def test_enabling_fact_usage_extras_survive_the_streaming_accumulator():
         "delta": {"stop_reason": "end_turn", "stop_sequence": None},
         "usage": {"output_tokens": 7},
     }
-    snap = streaming.accumulate_event(event=start, current_snapshot=None)
-    snap = streaming.accumulate_event(event=delta, current_snapshot=snap)
+    # json_bufs buffers partial tool-use JSON across streamed content blocks (keyed by block
+    # index); required since anthropic 1.x, empty here since neither event streams tool-use JSON.
+    snap = streaming.accumulate_event(event=start, current_snapshot=None, json_bufs={})
+    snap = streaming.accumulate_event(event=delta, current_snapshot=snap, json_bufs={})
     dumped = snap.usage.model_dump()
     assert dumped.get("cacheReadInputTokens") == 9000
     assert dumped.get("cacheWriteInputTokens") == 123

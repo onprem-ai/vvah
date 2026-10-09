@@ -14,9 +14,9 @@
 
 """S10's executor-side contract for dispatching work to the fixer subagent."""
 from __future__ import annotations
+from vvaharness.util import logs
 
 import json
-import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any
 
@@ -25,6 +25,10 @@ from langchain_core.messages import ToolMessage
 from langgraph.types import Command
 
 from vvaharness.remediation_agent.models import FixerResult
+from vvaharness.util import console
+from vvaharness.util.events import Event
+
+log = logs.get_logger(__name__)
 
 _TASK_TOOL = "task"
 _FIXER = "fixer"
@@ -49,7 +53,7 @@ class FixerDispatchGuard(AgentMiddleware):
         self._malformed_rejections = 0
 
     def _refusal(self, request: ToolCallRequest, detail: str) -> ToolMessage:
-        print(f"WARN [remediation]: fixer dispatch refused — {detail}", file=sys.stderr)
+        log.warning(Event.FIXER_DISPATCH_REFUSED, detail=detail)
         return ToolMessage(
             content=f"Fixer dispatch was not executed: {detail}",
             name=_TASK_TOOL,
@@ -78,11 +82,7 @@ class FixerDispatchGuard(AgentMiddleware):
         description = args.get("description")
         problem = _invalid_spec(description, self._primary_file)
         if problem:
-            # A malformed dispatch never reached the fixer, so it isn't a real
-            # verdict about the finding — e.g. the orchestrator can legitimately
-            # name a different file than the SAST-reported one when the actual
-            # fix belongs elsewhere. Give it one bounded corrected re-dispatch
-            # before treating it the same as a genuine terminal outcome.
+            # Malformed dispatch is no verdict (may name a non-SAST file): one re-dispatch allowed
             self._malformed_rejections += 1
             if self._malformed_rejections >= 2:
                 self._terminal = True
@@ -105,10 +105,9 @@ class FixerDispatchGuard(AgentMiddleware):
             "=== END AUTHORITATIVE CONTEXT ==="
         )
         amended_args = {**args, "description": enriched}
-        print(
+        console.write(
             f"  [remediation] dispatching complete fixer specification "
-            f"(attempt {self._attempts}/2, {len(enriched)} chars)",
-            file=sys.stderr,
+            f"(attempt {self._attempts}/2, {len(enriched)} chars)"
         )
         return request.override(tool_call={**call, "args": amended_args})
 
@@ -124,37 +123,26 @@ class FixerDispatchGuard(AgentMiddleware):
         if parsed is not None and parsed.status == "tool_error" and parsed.retryable:
             self._record_transient()
             return
-        # Applied, already-applied, not-applied, malformed, and non-retryable
-        # results are all completed outcomes. None may trigger another dispatch.
+        # Applied/already/not-applied/malformed/non-retryable are all terminal: no re-dispatch
         self._terminal = True
         if parsed is None:
-            print(
-                "WARN [remediation]: fixer returned an invalid result; "
-                "no retry permitted",
-                file=sys.stderr,
-            )
+            log.warning(
+                "fixer returned an invalid result; "
+                "no retry permitted")
         elif parsed.status != "applied":
-            print(
-                f"WARN [remediation]: fixer completed with status "
-                f"{parsed.status!r}; no retry permitted",
-                file=sys.stderr,
-            )
+            log.warning(Event.FIXER_STATUS_NO_RETRY, status=parsed.status)
 
     def _record_transient(self) -> None:
         if self._attempts < 2:
             self._retry_allowed = True
-            print(
-                "WARN [remediation]: fixer reported a transient tool error — "
-                "one retry is permitted",
-                file=sys.stderr,
-            )
+            log.warning(
+                "fixer reported a transient tool error — "
+                "one retry is permitted")
         else:
             self._terminal = True
-            print(
-                "WARN [remediation]: fixer transient retry exhausted — "
-                "return Not Fixed",
-                file=sys.stderr,
-            )
+            log.warning(
+                "fixer transient retry exhausted — "
+                "return Not Fixed")
 
     def wrap_tool_call(
         self,

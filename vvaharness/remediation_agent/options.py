@@ -12,12 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""remediation_agent.options — parse the ``remediate`` command's CLI flags.
-
-A small, dependency-light flag parser kept separate from the orchestration in
-:mod:`vvaharness.remediation_agent.remediate` so flag handling is independently
-testable. ``--top N`` parsing/validation lives in
-:mod:`vvaharness.remediation_agent.select` and is reused here."""
+"""Parse the ``remediate`` command's CLI flags; ``--top N`` parsing is reused from ...select."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -29,11 +24,7 @@ VALID_MODES = ("fix", "report-only")
 
 @dataclass(frozen=True)
 class RemediateOptions:
-    """Parsed ``remediate`` CLI flags. ``top`` is ``None`` when ``--top`` was
-    not supplied (fall back to the profile's ``step_remediate.top_n_findings``),
-    a positive int for an explicit cap, or the ``select.ALL_FINDINGS`` wildcard
-    string when ``--top all`` / ``--top *`` was passed (remediate every
-    finding, overriding any numeric profile cap)."""
+    """Parsed ``remediate`` CLI flags."""
     resume: bool = False
     interactive: bool = False
     verbose: bool = False
@@ -42,11 +33,7 @@ class RemediateOptions:
 
 
 def parse_options(args: list[str]) -> RemediateOptions:
-    """Build a :class:`RemediateOptions` from the raw argv slice.
-
-    Raises :class:`ValueError` for an invalid ``--top``/``--mode`` so the caller
-    can print a clean message and exit non-zero (mirrors argparse-style errors
-    without pulling argparse into this hand-rolled flag set)."""
+    """Build a :class:`RemediateOptions` from the raw argv slice."""
     mode = _mode_from(args)
     if mode not in VALID_MODES:
         raise ValueError(f"invalid --mode {mode!r}; choose one of {VALID_MODES}.")

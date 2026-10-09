@@ -15,9 +15,14 @@
 """Unit tests for vvaharness.report.redact.
 
 Offline and deterministic: pure-function string redaction, no network,
-no subprocess, no clock. All card numbers below are well-known public
-test PANs (e.g. 4111-1111-1111-1111) — not live cardholder data.
+no subprocess, no clock -- except the single ReDoS regression bound
+(`test_secret_long_whitespace_run_after_separator_is_linear`), whose loose
+wall-clock ceiling only separates linear from quadratic backtracking. All
+card numbers below are well-known public test PANs (e.g.
+4111-1111-1111-1111) — not live cardholder data.
 """
+import time
+
 import pytest
 
 from vvaharness.report import redact as R
@@ -480,6 +485,66 @@ def test_strong_keyword_value_always_masked():
     assert "[REDACTED-SECRET]" in out
 
 
+# ── SECRET value bounding: prose stays intact, real secrets stay masked ───────
+# The unquoted secret value is bounded at the first structural token so it can
+# no longer swallow a placeholder / call argument and land the mask mid-token
+# (the pipeline-wide prose corruption: `me(token: [REDACTED-SECRET]>)`).
+
+def test_angle_payload_after_keyword_is_neither_masked_nor_mangled():
+    # The exact reviewer-reported shape: an angle-bracket payload placeholder
+    # after a keyword must be left verbatim (the report escapes it at render),
+    # never turned into `[REDACTED-SECRET]>)`.
+    raw = "me(token: <payload>) { password }"
+    out = redact(raw)
+    assert out == raw
+    assert "[REDACTED-SECRET]" not in out
+    assert "SECRET" not in redact.last_counts
+
+
+def test_summary_prose_with_angle_tokens_untouched():
+    raw = ("The handler reflects the token: <script>alert(1)</script> value "
+           "straight into the page.")
+    out = redact(raw)
+    assert out == raw
+    assert "<script>alert(1)</script>" in out
+
+
+def test_fenced_snippet_placeholder_not_masked():
+    # A documentation snippet using an angle-bracket placeholder for a header
+    # value must survive redaction so the fenced block still reads correctly.
+    raw = 'curl -H "Authorization: Bearer <token>" https://api.example.com/v1'
+    out = redact(raw)
+    assert "<token>" in out
+    assert "[REDACTED-SECRET]" not in out
+
+
+def test_remediation_prose_placeholder_not_corrupted():
+    raw = ("Rotate the api_key: <your-key-here> and store it in a secret "
+           "manager rather than in source.")
+    out = redact(raw)
+    assert out == raw
+    assert "<your-key-here>" in out
+
+
+def test_real_secret_adjacent_to_punctuation_is_still_masked():
+    # The bounding must not weaken the control: a genuine credential butted up
+    # against a paren, comma, or closing quote still masks (value out, the
+    # surrounding punctuation preserved).
+    paren = redact("(password=Sup3rSecretValue123)")
+    assert "Sup3rSecretValue123" not in paren
+    assert "[REDACTED-SECRET]" in paren
+    assert paren.startswith("(") and paren.endswith(")")
+
+    comma = redact("api_key=Sup3rSecretValue123, next=1")
+    assert "Sup3rSecretValue123" not in comma
+    assert "[REDACTED-SECRET]" in comma
+    assert ", next=1" in comma
+
+    quoted = redact('config {"token": "Sup3rSecretValue123"}')
+    assert "Sup3rSecretValue123" not in quoted
+    assert "[REDACTED-SECRET]" in quoted
+
+
 # redact_counts: thread-safe variant used for OUTBOUND (prompt / tool) scrubbing
 
 def test_redact_counts_returns_text_and_counts():
@@ -521,6 +586,199 @@ def test_redact_is_idempotent_no_double_bracket():
     assert once == "token=[REDACTED-SECRET]"
     assert redact(once) == once
     assert "]]" not in redact(once)
+
+
+def test_redact_is_idempotent_placeholder_followed_by_code_punctuation():
+    # The whole-value guard misses a placeholder trailed by closing
+    # punctuation (the fullmatch sees the punctuation), and the unquoted-value
+    # rstrip then eats the placeholder's own bracket — so every extra pass
+    # grew the text by one `]` (`[REDACTED-SECRET]})` → `[REDACTED-SECRET]]})`)
+    # until the v_core placeholder guard. Findings.json is re-redacted by the
+    # SARIF replay path, so masked text must be a true fixed point.
+    for raw in ("json={'username':u, 'password':password})",
+                "X-APIKEY: api_key})",
+                "headers={'X-APIKEY': api_key})"):
+        once = redact(raw)
+        assert redact(once) == once, raw
+        assert "]]" not in redact(once)
+
+
+def test_redact_is_idempotent_secret_keyword_with_url_credential():
+    # A secret-keyword RHS that is a credentialed URL masks in two pieces
+    # (`kw=[REDACTED-SECRET][REDACTED-URL-CRED]@host/path`); a second pass
+    # used to re-capture the whole concatenation and collapse it to
+    # `kw=[REDACTED-SECRET]`, destroying the host/path remnant.
+    for raw in ("password=https://u:p123456@h/path",
+                "secret: https://user:hunter2pw@example.com/x"):
+        once = redact(raw)
+        assert "@" in once and "[REDACTED-URL-CRED]" in once
+        assert redact(once) == once, raw
+
+
+def test_placeholder_guard_does_not_unmask_placeholder_prefixed_secrets():
+    # The idempotence guard must only skip values that BEGIN with a complete
+    # `[REDACTED-*]` placeholder (closing bracket and all). A real credential
+    # that merely starts with `[REDACTED-`/`[redacted-` and never closes the
+    # bracket is not a placeholder and must still be masked.
+    for raw in ("password=[REDACTED-hunter2",
+                'password="[redacted-abc123"',
+                "apikey: [ReDaCtEd-MyRealKey99"):
+        out = redact(raw)
+        assert "[REDACTED-SECRET]" in out, raw
+        for secret_tail in ("hunter2", "abc123", "MyRealKey99"):
+            assert secret_tail not in out
+
+
+def test_value_carry_masks_unanchored_restatement_of_a_known_secret():
+    # Every rule is keyword/shape-anchored, so once a value has been
+    # masked ONCE this run at an anchored spot, a LATER call that restates the
+    # same literal with NO anchor nearby (a model spelling out "the literal
+    # string 'X'" in its own prose) must still be caught. Two SEPARATE calls,
+    # deliberately: `redact_tree` masks one string leaf at a time, so the
+    # anchored occurrence and the prose restatement are almost never in the
+    # same call — the registry has to survive across calls to help at all.
+    redact("password: correcthorsebattery1")
+    out = redact("the verifier says the literal string is correcthorsebattery1")
+    assert "correcthorsebattery1" not in out
+    assert redact.last_counts.get("SECRET-RESTATED") == 1
+
+
+def test_value_carry_does_not_remember_a_code_shaped_secret_residual():
+    # A strong keyword's unquoted, code-shaped value
+    # (member access like `request.POST[`, a bare call like `getpass(`) is
+    # masked LOCALLY at its anchor -- an accepted residual, unchanged -- but
+    # must NEVER be remembered by the value-carry registry, or that
+    # identifier fragment gets re-masked wherever it recurs as a plain
+    # substring in every later, unrelated file this run touches. Measured
+    # pre-fix: `request.POST[` got registered from the first line below, then
+    # wholesale-replaced the unrelated `request.POST["name"]` on the second.
+    redact("self.password = request.POST['pw']")
+    out = redact('name = request.POST["name"]')
+    assert out == 'name = request.POST["name"]'
+
+
+def test_generic_keyword_snake_case_identifier_is_prose_and_not_carried():
+    # `token = access_token` names another variable. It is not masked, so
+    # nothing is remembered, and a later path or prose mention stays intact.
+    out, counts = redact_counts("token = access_token")
+    assert out == "token = access_token" and not counts
+    tree = {"uri": "src/oauth/access_token.py",
+            "message": "see access_token handling"}
+    assert redact_tree(tree) == tree
+
+
+@pytest.mark.parametrize("text", [
+    "secret: rotate",
+    "token = manual_review",
+])
+def test_generic_keyword_prose_after_spaced_or_colon_separator_not_redacted(text):
+    # Preserves the original prose/identifier intent that the exemption below
+    # must not lose while it is narrowed: a genuine keyword-prose/identifier
+    # shape -- `keyword: word` or a SPACED `keyword = identifier` -- is not a
+    # credential-shaped assignment line and must stay unmasked.
+    out = redact(text)
+    assert out == text
+    assert "SECRET" not in redact.last_counts
+
+
+@pytest.mark.parametrize("text", [
+    "TOKEN=lowercaseplainvalue",
+    "SECRET=anotherplainvalue",
+    "export CREDENTIAL=someunquotedvalue",
+])
+def test_generic_keyword_bare_env_style_assignment_is_redacted(text):
+    # Regression fix: the generic-keyword prose/identifier exemption fired
+    # for ANY unquoted, word-shaped value after a generic keyword, including
+    # a bare `KEY=value`/`export KEY=value` line (the .env/shell-export
+    # convention: no space on either side of `=`) -- a real credential
+    # assignment, not prose. Narrowed to require a SPACED `=` (or any `:`)
+    # for the exemption to apply; a tight `=` always masks.
+    out, counts = redact_counts(text)
+    assert "[REDACTED-SECRET]" in out and counts.get("SECRET") == 1
+
+
+@pytest.mark.parametrize("text", [
+    "secret: prod_signing_secret_value_x",
+    "token=xoxb_abcdefghijk_lmnopqrstuv",
+    "credential = hunter_two_hunter_two_x",
+])
+def test_generic_keyword_long_snake_case_value_is_still_masked(text):
+    # The identifier exemption shares the plain_word length cap: a 20+
+    # char lowercase snake_case run after a generic keyword is a secret.
+    out, counts = redact_counts(text)
+    assert "[REDACTED-SECRET]" in out and counts.get("SECRET") == 1
+
+
+def test_strong_keyword_long_snake_case_passphrase_is_carried():
+    # A long unquoted passphrase is not an identifier: masked AND remembered,
+    # so a later restatement is masked too.
+    assert "correct_horse_battery_staple" not in redact(
+        "password = correct_horse_battery_staple")
+    assert "correct_horse_battery_staple" not in redact(
+        "restated correct_horse_battery_staple here")
+
+
+def test_strong_keyword_identifier_masks_locally_but_is_not_carried():
+    # A strong keyword still masks an unquoted identifier RHS at its anchor
+    # (accepted residual), but the identifier is never remembered.
+    assert "db_password" not in redact("password = db_password")
+    assert redact("see db_password.py") == "see db_password.py"
+    assert redact_tree({"path": "db_password.py"}) == {"path": "db_password.py"}
+
+
+def test_value_carry_still_remembers_real_key_shapes():
+    # Digit-bearing unquoted values and quoted values are still carried; the
+    # identifier exemption only covers unquoted, digit-free snake_case.
+    redact("API_KEY=sk_live_AbC123xyz")
+    assert "sk_live_AbC123xyz" not in redact("the key sk_live_AbC123xyz leaked")
+    redact('token = "ghp_abc_def_ghi"')
+    assert "ghp_abc_def_ghi" not in redact("restated ghp_abc_def_ghi here")
+
+
+def test_short_common_token_is_never_registered():
+    # Regression: a short, common, mixed-case token (the shape of a class
+    # name, e.g. `MyClass1`) used to clear `_rememberable`'s single-trait bar
+    # at just 6+ chars, get registered from one planted/example line, and
+    # then mangle every later, unrelated mention of that same identifier for
+    # the rest of the run. The raised minimum length keeps it out regardless
+    # of how many character classes it mixes.
+    assert R._rememberable("MyClass1") is False
+    redact("password: MyClass1")
+    out = redact("see MyClass1 for the base implementation")
+    assert out == "see MyClass1 for the base implementation"
+
+
+def test_known_values_registry_is_bounded_with_oldest_eviction():
+    # Regression: the value-carry registry grew without bound for the life
+    # of a run. It must never exceed its cap, and eviction must be
+    # oldest-first: the earliest-registered value is gone once the cap is
+    # exceeded, while the most recently registered one survives.
+    cap = R._KNOWN_VALUES_MAX
+    total = cap + 50
+    for i in range(total):
+        with R._KNOWN_LOCK:
+            R._remember_known_value(f"REGISTEREDVALUE{i:08d}")
+    assert len(R._KNOWN_VALUES) == cap
+    assert "REGISTEREDVALUE00000000" not in R._KNOWN_VALUES
+    assert f"REGISTEREDVALUE{total - 1:08d}" in R._KNOWN_VALUES
+
+
+def test_redact_tree_does_not_carry_into_path_and_id_subtrees():
+    # A remembered literal must not be replaced inside a SARIF location or a
+    # fingerprint dict, however deep, while ordinary text is still masked.
+    redact("password: Zq9secretVal")
+    doc = {"runs": [{"results": [{
+        "message": {"text": "leaks Zq9secretVal"},
+        "locations": [{"physicalLocation": {
+            "artifactLocation": {"uri": "src/Zq9secretVal.py"}}}],
+        "partialFingerprints": {"primaryLocationLineHash": "Zq9secretVal:1"},
+    }]}]}
+    out = redact_tree(doc)
+    res = out["runs"][0]["results"][0]
+    assert "Zq9secretVal" not in res["message"]["text"]
+    assert (res["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+            == "src/Zq9secretVal.py")
+    assert res["partialFingerprints"] == {"primaryLocationLineHash": "Zq9secretVal:1"}
 
 
 def test_url_userinfo_password_masked_user_preserved():
@@ -639,3 +897,599 @@ def test_logging_is_off_unless_asked_for():
     logging.getLogger("vvaharness").handlers.clear()
     assert configure() is False
     assert configure("shout") is False       # a bad level degrades, never raises
+
+
+# ── the secret value runs wide, and only its LAST character is bounded ────────
+# A bounded value class (stop at the first paren/angle) looked tidy and failed
+# OPEN: `password=Pa$$(w0rd)9xk` has four characters before the `(`, so the
+# 6-character minimum could not be met, the whole alternation failed, and the
+# credential shipped in the clear — in the Markdown report, findings.json AND
+# the SARIF, since redact() is the single write boundary for all three.
+
+_SECRETS_WITH_STRUCTURAL_CHARACTERS = (
+    "password=Pa$$(w0rd)9xk",
+    "access_key=(hunter2hunter2)",
+    "api_key=abc(def)ghijkl",
+    "token=abc>def>ghi",
+    "https://host/x?api_key=ab(cdef123456)&y=1",
+    # An INTERIOR `<` must still mask: `"<" not in v` failed OPEN here and
+    # shipped these in the clear — including into outbound LLM prompts. Only a
+    # LEADING `<` marks a markup placeholder.
+    "password=Pa$$w<rd123",
+    'password="Pa$$w<rd456"',
+    "token=abc123def456</script>",
+    "DB_PASSWORD=S3cr3t<pass>word",
+)
+
+
+def test_a_secret_containing_punctuation_is_still_masked():
+    for line in _SECRETS_WITH_STRUCTURAL_CHARACTERS:
+        out = redact(line)
+        assert "[REDACTED" in out, line
+        # And the value itself must be gone, not merely bracketed alongside.
+        assert "hunter2hunter2" not in out
+        assert "w0rd" not in out, line
+        assert "w<rd" not in out and "S3cr3t" not in out, line
+
+
+def test_markup_next_to_a_secret_keyword_is_left_alone():
+    """`<...>` is a placeholder or a payload, never a credential — masking it
+    corrupted exploit payloads and docs snippets pipeline-wide."""
+    for line in ("me(token: <payload>) fails",
+                 "set `token=<your-token>` in the env",
+                 "the token: <script>alert(1)</script> payload"):
+        assert redact(line) == line, line
+
+
+# N9: private_key / passphrase keywords
+
+def test_private_key_and_passphrase_keywords_mask_their_values():
+    for line in ("private_key = 8f3a9bd2deadbeef01",
+                 "private-key: 8f3a9bd2deadbeef01",
+                 'passphrase="correcthorse9!"',
+                 "PRIVATE_KEY=8f3a9bd2deadbeef01"):
+        out = redact(line)
+        assert "[REDACTED-SECRET]" in out, line
+        assert "8f3a9bd2deadbeef01" not in out and "correcthorse9!" not in out
+
+
+def test_strong_keywords_mask_an_all_lowercase_value():
+    """The value shape must not decide it — only the keyword's strength.
+
+    Every value above carries a digit or `!`, so these two keywords passed this
+    file while being absent from the `strong` set and therefore falling through
+    to the `plain_word` prose heuristic. An all-lowercase passphrase — the
+    likeliest real one — shipped in the clear, including into outbound prompts.
+    """
+    for kw in ("passphrase", "private_key", "private-key",
+               "password", "api_key", "client_secret"):
+        out = redact(f"{kw}=correcthorsebattery")
+        assert "[REDACTED-SECRET]" in out, kw
+        assert "correcthorsebattery" not in out, kw
+
+
+def test_generic_keywords_still_leave_prose_alone():
+    """The counterpart: `secret`/`token`/`credential` stay OUT of `strong`.
+
+    These occur in report prose, so a lowercase word after them is not a
+    credential. Widening `strong` must never swallow these.
+    """
+    for line in ("secret: management", "token: the", "credential: rotation"):
+        assert "[REDACTED" not in redact(line), line
+
+
+def test_private_key_keyword_does_not_double_mask_a_pem_block():
+    """The PRIVATE-KEY PEM rule runs first and owns an armored RHS; the new
+    SECRET keyword must not re-capture its placeholder or bracket it twice."""
+    text = ("private_key = -----BEGIN RSA PRIVATE KEY-----\n"
+            "MIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----")
+    out, counts = redact_counts(text)
+    # Two trailing newlines preserve the original 3-line span (C3): the
+    # matched block itself contained 2 newlines, so the placeholder now
+    # carries 2 along with it rather than collapsing the block to one line.
+    assert out == "private_key = [REDACTED-PRIVATE-KEY]\n\n"
+    assert counts == {"PRIVATE-KEY": 1}
+    # Idempotent both directions.
+    assert redact(out) == out
+
+
+# Up to two closing delimiters between keyword and separator
+
+def test_subscripted_and_called_keywords_still_mask():
+    for line, secret in (
+            ("cfg['password'] = 'hunter2hunter2'", "hunter2hunter2"),
+            ('conf["api_key"]: zx81secret99', "zx81secret99"),
+            ("os.environ['AUTH_TOKEN']=tok3nv4lue9", "tok3nv4lue9")):
+        out = redact(line)
+        assert "[REDACTED-SECRET]" in out, line
+        assert secret not in out, line
+
+
+# Markdown bold/table delimiters excluded from an unquoted value
+
+def test_markdown_bold_and_pipe_trail_outside_the_mask():
+    out = redact("**password=sup3rs3cret**")
+    assert "sup3rs3cret" not in out
+    assert "[REDACTED-SECRET]**" in out
+    # A table-cell delimiter hugging the value stays table structure.
+    out = redact("|password=sup3rs3cret|")
+    assert "sup3rs3cret" not in out
+    assert "|password=[REDACTED-SECRET]|" == out
+
+
+# ── SECRET separator widened past bare `:`/`=` ────────────────────────────────
+# Measured: a comparison like `if username == 'admin' and password == 'abcdef1':`
+# shipped its quoted literal verbatim in a real scanned-repo report, because
+# the separator was `\s*[:=]\s*` and a comparison never matched it. Widened to
+# `\s*[!=]?[:=]=?\s*`, which also accepts `==`, `!=`, `:=`, `===` — but ONLY
+# masks through a comparison-shaped separator when the value is quoted (see
+# below): an unquoted RHS there is another identifier being compared
+# (`password == stored_password`), not a credential.
+
+def test_secret_double_equals_comparison_is_masked():
+    out = redact('password == "abcdef123"')
+    assert "abcdef123" not in out
+    assert out == 'password == "[REDACTED-SECRET]"'
+
+
+def test_secret_not_equals_comparison_is_masked():
+    # Pinned per the fix: `!=` reverses a documented prior gap, not a
+    # hypothetical — a rejected-credential check leaked the value being
+    # rejected just as readily as an accepted one.
+    out = redact('if password != "abcdef123":')
+    assert "abcdef123" not in out
+    assert out == 'if password != "[REDACTED-SECRET]":'
+
+
+def test_secret_walrus_style_assignment_is_masked():
+    out = redact('password := "abcdef123"')
+    assert "abcdef123" not in out
+    assert out == 'password := "[REDACTED-SECRET]"'
+
+
+def test_secret_widened_separator_is_additive_only():
+    # Regression: the bare `:`/`=` shapes the widening extends must render
+    # exactly as before it.
+    out = redact("password = \"hunter2xyz\"")
+    assert "hunter2xyz" not in out
+    assert out == 'password = "[REDACTED-SECRET]"'
+
+    out = redact("cfg['password'] = 'hunter2xyz'")
+    assert "hunter2xyz" not in out
+    assert out == "cfg['password'] = '[REDACTED-SECRET]'"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "if password == stored_password:",
+        "if password != confirm_password: raise ValueError",
+        'if user.password == request.form["password"]:',
+        'password := getenv("PW")',
+        "if pwd != argv[1]:",
+        "if password == 0x41414141:",
+        "if (password !== undefined) {",
+        "if token == expected_token:",
+        "if credentials == expected_credentials:",
+    ],
+)
+def test_comparison_against_an_unquoted_identifier_is_untouched(text):
+    # A comparison-shaped separator (`==`/`!=`/`:=`/`!==`) requires a QUOTED
+    # value to mask. Without this, widening the separator to catch
+    # `password == "abcdef1"` also caught `password == stored_password` —
+    # mangling the identifier being compared into `[REDACTED-SECRET]` (and,
+    # for a subscript RHS like `request.form["password"]`, garbling the
+    # trailing syntax too) even though nothing here is a credential.
+    assert redact(text) == text
+    assert "SECRET" not in redact.last_counts
+
+
+def test_unrelated_not_equals_without_a_secret_keyword_is_untouched():
+    # The widened separator alone must never turn an ordinary comparison into
+    # a match — the SECRET keyword group still gates everything.
+    text = 'if x != "abcdef":'
+    assert redact(text) == text
+    assert "SECRET" not in redact.last_counts
+
+
+def test_leading_angle_carveout_still_applies_with_widened_separator():
+    text = "token: <payload>"
+    assert redact(text) == text
+    assert "SECRET" not in redact.last_counts
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'password == "abcdef123"',
+        'if password != "abcdef123":',
+        "cfg['password'] = 'hunter2xyz'",
+    ],
+)
+def test_widened_separator_forms_are_idempotent(text):
+    once = redact(text)
+    assert redact(once) == once, text
+
+
+def test_placeholder_and_redacted_tag_regexes_are_reachable_and_match():
+    # Pins that hoisting the placeholder alternation (and the `[REDACTED-…]`
+    # tag fragment it shares with the mid-value idempotence guard) into
+    # module-level constants did not change what either site recognizes.
+    # Match behavior only — the exact regex source is an implementation detail.
+    assert R._PLACEHOLDER_RX.fullmatch("changeme")
+    assert R._PLACEHOLDER_RX.fullmatch("${DB_PASS}")
+    assert R._PLACEHOLDER_RX.fullmatch("[REDACTED-SECRET]")
+    assert not R._PLACEHOLDER_RX.fullmatch("hunter2xyz")
+
+    assert R._REDACTED_TAG_RX.match("[REDACTED-SECRET]tail")
+    assert R._REDACTED_TAG_RX.match("[redacted-secret]")
+    assert not R._REDACTED_TAG_RX.match("hunter2xyz")
+
+
+# ── C1: SECRET separator must not cross a newline; code-shape guard now also
+# applies to a STRONG keyword's dotted-member-call value ──────────────────
+
+def test_secret_separator_does_not_cross_a_newline():
+    # Measured: a keyword/separator at the end of one line used to reach
+    # across the newline and swallow the START of an unrelated next line.
+    text = "{'username', 'password'}:\n            params.get('x')"
+    out = redact(text)
+    assert out == text
+    assert "SECRET" not in redact.last_counts
+
+
+def test_secret_multiline_keyword_value_is_masked():
+    # Regression fix: crossing a newline between keyword/separator and value
+    # was blocked entirely to fix the dict-literal false positive just above,
+    # but that also broke the legitimate YAML/Java/JS/.env-adjacent shape --
+    # a bare `keyword:`/`keyword =` at the end of a line, with nothing else
+    # there (no dict/set-literal closing bracket), whose value is indented on
+    # the NEXT line. That multi-line assignment must still be masked.
+    text = "password:\n    hunter2superSecretXYZ\nnext"
+    out = redact(text)
+    assert "hunter2superSecretXYZ" not in out
+    assert "[REDACTED-SECRET]" in out
+    assert redact.last_counts.get("SECRET") == 1
+    # Line structure preserved, same C3 contract as the PEM-block case.
+    assert out.count("\n") == text.count("\n")
+
+
+@pytest.mark.parametrize(("text", "secret"), [
+    ('SECRET_KEY = "django-insecure-k3xq9v2mzt7"', "django-insecure-k3xq9v2mzt7"),
+    ("JWT_SECRET_KEY=s3cr3tSigningValue99", "s3cr3tSigningValue99"),
+    ('AES_KEY = b"0123456789abcdef"', "0123456789abcdef"),
+    ("ENCRYPTION_KEY: hunter2hunter2xx", "hunter2hunter2xx"),
+    ("SIGNING_KEY=abcdef123456", "abcdef123456"),
+    ('app.config["SECRET_KEY"] = "flaskSecretValue77"', "flaskSecretValue77"),
+    ('token = jwt.encode(payload, "myJwtSigningSecret1", algorithm="HS256")',
+     "myJwtSigningSecret1"),
+    ("claims = jwt.decode(tok, b'decodeSecretVal9', ['HS256'])", "decodeSecretVal9"),
+])
+def test_key_suffixed_and_positional_secrets_are_masked(text, secret):
+    out = redact(text, carry=False)
+    assert secret not in out
+    assert "[REDACTED-SECRET]" in out
+
+
+@pytest.mark.parametrize("text", [
+    "PRIMARY_KEY = id",
+    'sort_key = "created_at_desc"',
+    "key = cache.get(name)",
+    "jwt.decode(token, settings.SECRET_KEY, algorithms=['HS256'])",
+])
+def test_non_secret_key_names_stay_clear(text):
+    assert redact(text, carry=False) == text
+
+
+def test_key_suffixed_secret_masked_in_tree():
+    out = redact_tree({"description": 'SECRET_KEY = "django-insecure-k3xq9v2mzt7"'})
+    assert "django-insecure-k3xq9v2mzt7" not in str(out)
+
+
+def test_secret_multiline_value_still_excludes_dict_literal_shape():
+    # The narrow fix above must not regress the false positive it must not
+    # reopen: a keyword closed out of a dict/set literal (`}`) right before
+    # the separator stays same-line-only, even across a different bracket
+    # shape than the pinned regression test uses.
+    text = "cfg = {'password'}:\n            params.get('x')"
+    out = redact(text)
+    assert out == text
+    assert "SECRET" not in redact.last_counts
+
+
+def test_strong_keyword_dotted_member_call_value_not_redacted():
+    # The measured defect: `params.get(` (real code) was masked as if it were
+    # the secret value because the code-shape guard only applied to generic
+    # keywords; `password` is strong.
+    text = "password = params.get('password')[0]"
+    out = redact(text)
+    assert out == text
+    assert "SECRET" not in redact.last_counts
+
+
+def test_strong_keyword_unquoted_raw_value_still_redacted():
+    # The code-shape widening must not swallow a genuine unquoted strong-
+    # keyword secret that merely happens to contain a `.`/`(`-free shape.
+    text = "private_key=8f3aB2"
+    out = redact(text)
+    assert "8f3aB2" not in out
+    assert "[REDACTED-SECRET]" in out
+
+
+def test_generic_keyword_dotted_member_call_still_untouched():
+    # Regression: the generic-keyword code-shape carve-out (member access
+    # without a call, e.g. `obj.field`) must be unaffected by narrowing the
+    # strong-keyword arm to dotted-calls only.
+    text = "this.secret = obj.field"
+    assert redact(text) == text
+
+
+# ── C2: element-wrapped credentials (`<password>…</password>`) ────────────
+
+def test_xml_wrapped_password_element_is_masked():
+    out = redact("<password>Y3RFgwZP$v6v#D</password>")
+    assert "Y3RFgwZP$v6v#D" not in out
+    assert out == "<password>[REDACTED-SECRET]</password>"
+    assert redact.last_counts.get("SECRET") == 1
+
+
+@pytest.mark.parametrize(
+    "tag",
+    ["password", "pwd", "passphrase", "secret", "api_key", "access_key",
+     "client_secret", "auth_token", "token", "credential"],
+)
+def test_xml_wrapped_credential_elements_masked_for_every_keyword(tag):
+    out = redact(f"<{tag}>s3cr3tvalue9</{tag}>")
+    assert "s3cr3tvalue9" not in out
+    assert out == f"<{tag}>[REDACTED-SECRET]</{tag}>"
+
+
+def test_xml_wrapped_placeholder_value_not_redacted():
+    out = redact("<password>${DB_PASS}</password>")
+    assert out == "<password>${DB_PASS}</password>"
+    assert "SECRET" not in redact.last_counts
+
+
+def test_xml_wrapped_credential_mask_is_idempotent():
+    once = redact("<password>Y3RFgwZP$v6v#D</password>")
+    assert redact(once) == once
+
+
+def test_xml_wrapped_credential_mismatched_tags_not_masked():
+    # A mismatched open/close tag is not a well-formed element -- must not match.
+    text = "<password>Y3RFgwZP$v6v#D</pwd>"
+    assert redact(text) == text
+
+
+# ── C3: a multi-line match must not collapse line structure ────────────────
+
+def test_pem_block_redaction_preserves_line_count():
+    pk = ("-----BEGIN RSA PRIVATE KEY-----\n"
+          "ABCDEFGHIJKLMNOP\nQRSTUVWXYZ012345\n"
+          "-----END RSA PRIVATE KEY-----")
+    text = f"before\n{pk}\nafter"
+    out = redact(text)
+    # `_redact_source`'s documented contract: preserve line structure (no
+    # newlines added/removed) so a finding's line number, anchored on text
+    # AFTER this PEM block, stays accurate.
+    assert out.count("\n") == text.count("\n")
+    assert "ABCDEFGHIJKLMNOP" not in out
+    assert out.splitlines()[0] == "before"
+    assert out.splitlines()[-1] == "after"
+
+
+def test_pem_block_redaction_is_idempotent_with_preserved_newlines():
+    pk = ("-----BEGIN RSA PRIVATE KEY-----\n"
+          "ABCDEFGHIJKLMNOP\n-----END RSA PRIVATE KEY-----")
+    once = redact(pk)
+    assert redact(once) == once
+
+
+# ── Fable-review followups: C2 sentinel exclusion, C3 partial-replace arms ──
+
+def test_secret_xml_value_class_excludes_nul_sentinel():
+    # Once 10+ prior placeholders exist in one pass, an earlier pattern's
+    # two-digit sentinel (`\x0010\x00`) is a 4-char run the SECRET-XML value
+    # class must not re-capture as part of the XML element's own value --
+    # without the `\x00` exclusion this orphaned the AWS-KEY placeholder
+    # (relabelled the visible tag "SECRET" and overstated the count by 1).
+    prefix = " ".join(f"cvv: {n}" for n in [str(100 + i) for i in range(10)])
+    text = prefix + " <password>AKIAIOSFODNN7EXAMPLE</password>"
+    out, counts = redact_counts(text)
+    assert counts.get("CVV") == 10
+    assert counts.get("AWS-KEY") == 1
+    assert "SECRET" not in counts
+    assert "AKIAIOSFODNN7EXAMPLE" not in out
+    assert "[REDACTED-AWS-KEY]" in out
+    assert "\x00" not in out
+
+
+def test_cvv_multiline_separator_does_not_gain_a_newline():
+    text = "cvv:\n123\nnext"
+    out = redact(text)
+    assert out.count("\n") == text.count("\n")
+
+
+def test_ssn_ctx_multiline_separator_does_not_gain_a_newline():
+    text = "ssn:\n123456789\nnext"
+    out = redact(text)
+    assert out.count("\n") == text.count("\n")
+
+
+def test_xml_wrapped_credential_multiline_does_not_gain_a_newline():
+    text = "<password>\n  hunter2abc\n</password>\nnext"
+    out = redact(text)
+    assert out.count("\n") == text.count("\n")
+    assert "hunter2abc" not in out
+
+
+# ── SECRET multi-line continuation: ReDoS + over-masking / registry poisoning ──
+#
+# The continuation that lets `password:\n    value` mask (pinned above) must
+# require BOTH the newline and indentation. With the newline optional, two
+# adjacent greedy whitespace classes backtracked O(k^2) over one run of spaces
+# (measured: 20k spaces went 3.6ms -> 3969ms; `evidence/configs.py` feeds up to
+# 500k chars of repo config through here), and an un-indented or key-shaped
+# next line was taken as the keyword's VALUE -- masked, and registered for
+# value-carry so the literal key line was then masked everywhere it recurred.
+
+def test_secret_long_whitespace_run_after_separator_is_linear():
+    # Regression (ReDoS): the pre-fix regex took ~4s at 20k spaces and would
+    # take minutes at 200k; the fixed regex measures ~40ms at 200k. The bound
+    # is deliberately loose (CI jitter) -- it only has to separate linear from
+    # quadratic, and the quadratic case is three orders of magnitude slower.
+    text = "password=" + " " * 200_000 + "abc"
+    t0 = time.perf_counter()
+    out = redact(text)
+    assert time.perf_counter() - t0 < 5.0
+    assert out == text  # `abc` is under the value-length floor: nothing to mask
+
+
+@pytest.mark.parametrize("text, false_value", [
+    # docker-compose top-level `secrets:` block: `db_password:` is a sibling
+    # key, not the value of `secrets:`.
+    ("secrets:\n  db_password:\n    file: ./db_password.txt\n", "db_password:"),
+    # k8s secretKeyRef: `valueFrom:` is a child key under `password:`.
+    (("spec:\n  password:\n    valueFrom:\n      secretKeyRef:\n"
+      "        name: db-creds\n        key: password\n"), "valueFrom:"),
+    # GitHub Actions `secrets:` block: `DB_PASSWORD:` is a child key whose own
+    # value is a `${{ }}` placeholder.
+    (("jobs:\n  deploy:\n    secrets:\n"
+      "      DB_PASSWORD: ${{ secrets.DB_PASSWORD }}\n"), "DB_PASSWORD:"),
+    # .env.example: an EMPTY `DB_PASSWORD=` followed by the next key line, at
+    # zero indent and indented (a shell/heredoc block).
+    ("DB_PASSWORD=\nDB_USER=admin\n", "DB_USER=admin"),
+    ("  DB_PASSWORD=\n  DB_USER=admin\n", "DB_USER=admin"),
+    # LLM report prose: a bare `Keyword:` heading whose "value" is the next
+    # sentence, including one whose first token is an UPPER_SNAKE name that
+    # the registry would otherwise carry and mask across the whole report.
+    ("Password:\nHardcoded in config.py line 12", "Hardcoded"),
+    ("Credentials:\nStored in plaintext at /etc/app/creds", "Stored"),
+    ("Secret:\nAWS_SECRET_ACCESS_KEY committed to repo", "AWS_SECRET_ACCESS_KEY"),
+])
+def test_bare_keyword_at_end_of_line_does_not_take_the_next_key_line(text, false_value):
+    out = redact(text)
+    assert out == text
+    assert "SECRET" not in redact.last_counts
+    assert false_value in out
+    # Registry poisoning: the false value must never be remembered, or every
+    # later unanchored mention of that key/word in the run gets masked by the
+    # value-carry pass. (A later mention may still trip a SAME-LINE anchored
+    # match of its own -- `db_password: elsewhere` -- which is pre-existing,
+    # correct behaviour and not what this pins; only the carry pass is.)
+    assert false_value not in R._KNOWN_VALUES
+    redact(f"mention of {false_value} elsewhere")
+    assert "SECRET-RESTATED" not in redact.last_counts
+
+
+def test_helm_child_key_with_an_inline_value_still_masks_that_value():
+    # `existingSecret:` is a child key under an empty `password:` -- the
+    # continuation must not take it as `password:`'s value (over-masking), but
+    # `existingSecret: my-secret` is a real same-line assignment in its own
+    # right and must still be masked by the ordinary same-line SECRET arm,
+    # exactly as it would be if `password:` were not there at all.
+    text = "auth:\n  password:\n    existingSecret: my-secret\n"
+    out = redact(text)
+    assert "existingSecret:" in out  # the key itself is never masked
+    assert "my-secret" not in out
+    assert "[REDACTED-SECRET]" in out
+    assert "existingSecret:" not in R._KNOWN_VALUES
+
+
+@pytest.mark.parametrize("text, secret", [
+    # The consumption-leak regression: an empty `KEY=` whose continuation was
+    # REJECTED as a key line must not swallow that line -- the child's own
+    # `KEY=value` needs its own, independent match, or the value ships in the
+    # clear. Indented (README/heredoc/shell-function shape) and zero-indent,
+    # LF and CRLF, space- and tab-indented.
+    ("    DB_PASSWORD=\n    API_KEY=sk_live_realsecret123\n", "sk_live_realsecret123"),
+    ("DB_PASSWORD=\nAPI_KEY=sk_live_realsecret123\n", "sk_live_realsecret123"),
+    ("  DB_PASSWORD=\r\n  API_KEY=sk_live_realsecret123\r\n", "sk_live_realsecret123"),
+    ("secrets:\n\tAPI_KEY=sk_live_realsecret123\n", "sk_live_realsecret123"),
+    # Same family, YAML-key shaped: a keyword-named parent whose FIRST child
+    # is itself a keyword with an inline value.
+    ("secrets:\n  db_password: hunter2superSecretXYZ\n", "hunter2superSecretXYZ"),
+    ("credentials:\n  password: hunter2superSecretXYZ\n", "hunter2superSecretXYZ"),
+    # Quoted continuation values that happen to end in `:` or look like
+    # `KEY=` -- the quotes make them unambiguously real values, not key
+    # lines, and the `_sub` guard must not reject them either.
+    ('password =\n    "hunter2abc:";', "hunter2abc:"),
+    ('password =\n    "AWS_SECRET=hunter2abc";', "AWS_SECRET=hunter2abc"),
+    # Multi-char `=` padding (base32/TOTP-style, or a double-`=` base64 pad)
+    # is not a plausible env line (`KEY==` doesn't occur) -- must still mask,
+    # unlike the single-`=` accepted residual documented on _NEXT_LINE_ENV_KEY.
+    ("secret:\n    MZXW6YTBOI======\n", "MZXW6YTBOI======"),
+])
+def test_a_rejected_continuation_does_not_swallow_the_childs_own_secret(text, secret):
+    out = redact(text)
+    assert secret not in out
+    assert "[REDACTED-SECRET]" in out
+    assert secret in R._KNOWN_VALUES
+
+
+@pytest.mark.parametrize("text, secret", [
+    # YAML block scalar: value indented on the next line.
+    ("password:\n    hunter2superSecretXYZ\nnext", "hunter2superSecretXYZ"),
+    # Java/JS split assignment: quoted value indented on the next line.
+    ('String password =\n    "hunter2superSecretXYZ";', "hunter2superSecretXYZ"),
+    # base64 with `=` padding: must NOT be mistaken for a `KEY=` line -- the
+    # env-key guard is UPPER_SNAKE-only for exactly this reason.
+    ("password:\n    dGVzdA==\n", "dGVzdA=="),
+])
+def test_indented_multiline_secret_value_is_still_masked(text, secret):
+    # The over-masking fix above must not un-mask the legitimate multi-line
+    # shapes the continuation exists for.
+    out = redact(text)
+    assert secret not in out
+    assert "[REDACTED-SECRET]" in out
+    assert redact.last_counts.get("SECRET") == 1
+    assert out.count("\n") == text.count("\n")
+
+
+# ── Value-carry registry evicts least-recently-USED, not first-inserted ──
+
+def test_known_values_registry_is_lru_a_rehit_value_outlives_one_offs():
+    # Regression: pure insertion-order FIFO meant a real secret registered
+    # early and restated many times still sat at the front of the queue, so a
+    # burst of ~cap DISTINCT one-off values (test fixtures, sample keys) each
+    # seen once flushed it before its next restatement. Both refresh paths are
+    # exercised: re-registration via `_remember_known_value`, and an
+    # unanchored `SECRET-RESTATED` hit inside `redact()`.
+    cap = R._KNOWN_VALUES_MAX
+    real = "RealSecretValue9xQz"
+    redact(f"password: {real}")
+    assert real in R._KNOWN_VALUES
+    # Fill to the cap with one-offs: `real` is now the OLDEST insertion.
+    for i in range(cap - 1):
+        with R._KNOWN_LOCK:
+            R._remember_known_value(f"ONEOFFVALUE{i:08d}")
+    assert len(R._KNOWN_VALUES) == cap
+    assert next(iter(R._KNOWN_VALUES)) == real
+    # (a) re-registration refreshes recency rather than being a no-op.
+    with R._KNOWN_LOCK:
+        R._remember_known_value(real)
+    assert next(iter(R._KNOWN_VALUES)) == "ONEOFFVALUE00000000"
+    assert next(reversed(R._KNOWN_VALUES)) == real
+    # A further one-off now evicts the oldest ONE-OFF, not `real`.
+    with R._KNOWN_LOCK:
+        R._remember_known_value("ONEOFFVALUE_EXTRA_A")
+    assert "ONEOFFVALUE00000000" not in R._KNOWN_VALUES
+    assert real in R._KNOWN_VALUES
+    # (b) an unanchored restatement hit is a USE and refreshes recency too:
+    # evict every one-off ahead of `real` so it is the LRU again, restate it,
+    # then push another burst -- under FIFO it would be the first thing evicted.
+    for i in range(cap - 2):
+        with R._KNOWN_LOCK:
+            R._remember_known_value(f"SECONDBURST{i:08d}")
+    assert real in R._KNOWN_VALUES  # survived only via the refresh in (a)
+    assert next(iter(R._KNOWN_VALUES)) == real  # ...but is the LRU again
+    out = redact(f"the literal string {real} appears in the title too")
+    assert real not in out
+    assert "[REDACTED-SECRET-RESTATED]" in out
+    assert next(reversed(R._KNOWN_VALUES)) == real
+    for i in range(cap - 1):
+        with R._KNOWN_LOCK:
+            R._remember_known_value(f"THIRDBURST{i:08d}")
+    assert real in R._KNOWN_VALUES
+    assert "SECONDBURST00000000" not in R._KNOWN_VALUES
+    assert len(R._KNOWN_VALUES) == cap

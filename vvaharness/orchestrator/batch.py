@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from __future__ import annotations
+from vvaharness.util import logs
 
 """orchestrator.batch — see package docstring."""
 import csv
@@ -29,6 +30,7 @@ from pathlib import Path
 
 from vvaharness.backends.harness.models import AuthenticationError, ProxyError
 from vvaharness.backends.llm import cli
+
 # The single audited Markdown neutraliser — a hardening fix there must never leave this path behind.
 from vvaharness.models import _md_cell
 from vvaharness.orchestrator import store as _store
@@ -36,12 +38,17 @@ from vvaharness.orchestrator.case_rollup import EXIT_NOT_REMEDIATED
 from vvaharness.orchestrator.cleanup import _preserve_set, _purge_clone, _rmtree_rw
 from vvaharness.orchestrator.cmdb import _load_app_profile
 from vvaharness.orchestrator.scan import ScanOutcome, scan_repo
+from vvaharness.report.redact import reset_known_values as _reset_redact_known_values
+from vvaharness.util import console
 from vvaharness.util import errlog as _errlog
 from vvaharness.util.counters import COUNTERS
+from vvaharness.util.events import Event
 from vvaharness.util.response_quality import reset_counters as _reset_quality_counters
-from vvaharness.util.stage_telemetry import STAGES
+from vvaharness.util.stage_telemetry import CACHED_PROVENANCE, STAGES
 from vvaharness.util.tokens import TOKENS
 from vvaharness.util.warn_once import reset_warn_once_registries as _reset_warn_once
+
+log = logs.get_logger(__name__)
 
 
 def _module_name_from(ref: str) -> str:
@@ -89,15 +96,12 @@ def _write_stage_marker(dest: Path, ref: str, kind: str) -> None:
     """Record that `dest` was staged from `ref`. Best-effort — a marker-write failure just means the next run re-stages."""
     mp = _stage_marker_path(dest)
     try:
-        # Through store, so this integrity control is not the one directory under
-        # the state root created at the umask default: a marker a foreign writer can
-        # read is a marker they can learn to forge around.
+        # Via store so the dir isn't umask-default: a marker a foreign writer can read is forgeable
         _store.ensure_state_dir("stage-markers")
         mp.write_text(json.dumps({"v": 1, "kind": kind, "ref_id": _ref_id(ref)}),
                       encoding="utf-8")
     except OSError as e:
-        print(f"  [batch] WARN: could not write stage marker for {dest}: {e}",
-              file=sys.stderr)
+        log.warning(Event.BATCH_MARKER_WRITE_FAILED, path=dest, detail=str(e))
 
 
 def _stage_dir_bound(dest: Path, ref: str) -> bool:
@@ -117,7 +121,7 @@ def _assign_slugs(repos: list[dict]) -> list[str]:
         base = _module_name_from(r["repo_name"])
         slug = base
         salt = r["repo_name"]
-        while slug in used:                  # collision (or pathological re-hit)
+        while slug in used:
             slug = f"{base}-{hashlib.sha1(salt.encode('utf-8')).hexdigest()[:8]}"
             salt = slug + r["repo_name"]
         used.add(slug)
@@ -312,21 +316,18 @@ def _acquire_repo(ref: str, workspace: Path, git_token: str | None,
         has_content = any(p for p in dest.iterdir() if p.name != ".git")
         # Reuse ONLY a dir that is both non-empty AND bound (by a state-dir marker) to THIS ref — never a stale/foreign/pre-seeded dir.
         if has_content and _stage_dir_bound(dest, ref):
-            print(f"  [batch] reusing verified checkout {dest}", file=sys.stderr)
+            console.write(f"  [batch] reusing verified checkout {dest}")
             return dest
         reason = ("empty" if not has_content else
                   "unverified (no matching stage marker — stale, foreign, or "
                   "pre-seeded)")
-        print(f"  [batch] {reason} dir at {dest} — removing and re-cloning",
-              file=sys.stderr)
+        console.write(f"  [batch] {reason} dir at {dest} — removing and re-cloning")
         _rmtree_rw(dest)
         if dest.exists():
-            print(f"  [batch] could not remove {dest}; reusing as-is",
-                  file=sys.stderr)
+            console.write(f"  [batch] could not remove {dest}; reusing as-is")
             return dest
     clone_url = _with_token(ref, git_token)
-    print(f"  [batch] git clone {_scrub_url_secrets(ref)} -> {dest}",
-          file=sys.stderr)
+    console.write(f"  [batch] git clone {_scrub_url_secrets(ref)} -> {dest}")
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
     # Bound the clone so a network stall / unresponsive remote cannot hang the whole batch; GIT_TERMINAL_PROMPT=0 only suppresses interactive auth, not stalls.
     try:
@@ -354,9 +355,7 @@ def _outcome_status(outcome: ScanOutcome) -> dict[str, object]:
     if outcome.exit_code == 0:
         status, error = "OK", ""
     elif outcome.exit_code == EXIT_NOT_REMEDIATED:
-        # An outcome claim, not a health claim: every stage ran. Reporting this row as
-        # "a scan stage exited 3" would rebuild at the batch layer the exact conflation
-        # between a broken run and an unsuccessful one that the exit code removes.
+        # An outcome claim, not a health claim: every stage ran, so do not report it as a failure
         status = "NOT_REMEDIATED"
         error = "the scan completed but nothing it remediated validated as fixed"
     else:
@@ -371,19 +370,8 @@ def _outcome_status(outcome: ScanOutcome) -> dict[str, object]:
 
 
 def _split_non_ok(results: list[dict]) -> tuple[list[dict], list[dict]]:
-    """Partition the non-OK rows into ``(unremediated, failures)``.
-
-    One function because the ``status != "OK"`` fold exists three times — both
-    invocation returns and the summary's Failures section — and all three now need the
-    same three-way answer. Fixing two of them and not the third would leave
-    batch_summary.md contradicting the exit code it was written beside.
-
-    A deny-list on purpose: any status this has never heard of lands in *failures*, so a
-    sixth status added later cannot fall out of both buckets and silently turn a failure
-    into "all repos OK". That is also why ABORTED needs no mention here — it is set per
-    repo on KeyboardInterrupt, and an interrupted batch did not run fine and validate
-    nothing.
-    """
+    """Partition the non-OK rows into ``(unremediated, failures)``."""
+    # One fold for all three call sites; deny-list on purpose: an unknown status lands in *failures*
     unremediated = [r for r in results if r["status"] == "NOT_REMEDIATED"]
     failures = [r for r in results if r["status"] not in ("OK", "NOT_REMEDIATED")]
     return unremediated, failures
@@ -399,7 +387,7 @@ def run_batch(list_file: Path, args, cfg) -> int:
         else:
             entries = _parse_repo_file(list_file)
     except ValueError as e:
-        print(f"ERROR: {e}", file=sys.stderr)
+        log.error(Event.BATCH_ROW_INVALID, detail=str(e))
         return 2
 
     # Filtered out here, before cloning/scanning, via case-insensitive fnmatch globs against RepoName (e.g. "*automation*", "*-karate*").
@@ -412,19 +400,16 @@ def run_batch(list_file: Path, args, cfg) -> int:
             hit = next((p for p in skip_pats
                         if fnmatch.fnmatch(name.lower(), p)), None)
             if hit:
-                print(f"  [batch] skipping '{name}' (app {e['application_id']}) "
-                      f"— matches batch.skip_repo_patterns: {hit}",
-                      file=sys.stderr)
+                console.write(f"  [batch] skipping '{name}' (app {e['application_id']}) "
+                              f"— matches batch.skip_repo_patterns: {hit}")
             else:
                 kept.append(e)
         if len(kept) != len(entries):
-            print(f"  [batch] {len(entries)} rows → {len(kept)} after "
-                  f"skip_repo_patterns ({len(entries) - len(kept)} dropped)",
-                  file=sys.stderr)
+            console.write(f"  [batch] {len(entries)} rows → {len(kept)} after "
+                          f"skip_repo_patterns ({len(entries) - len(kept)} dropped)")
         entries = kept
         if not entries:
-            print(f"ERROR: all rows in {list_file} were excluded by "
-                  f"batch.skip_repo_patterns", file=sys.stderr)
+            log.error(Event.BATCH_ALL_ROWS_SKIPPED, path=list_file)
             return 2
 
     workspace = Path(args.workspace)
@@ -440,17 +425,17 @@ def run_batch(list_file: Path, args, cfg) -> int:
         ref = entry["ref"]
         repo_name = entry["repo_name"]
         app_id = entry["application_id"]
-        print(f"\n{'='*72}\n[batch {i}/{len(entries)}] {repo_name}  "
-              f"app_id={app_id}  ({_scrub_url_secrets(ref)})\n{'='*72}",
-              file=sys.stderr)
-        TOKENS.reset()  # fresh accounting per repo
+        console.write(f"\n{'='*72}\n[batch {i}/{len(entries)}] {repo_name}  "
+                      f"app_id={app_id}  ({_scrub_url_secrets(ref)})\n{'='*72}")
+        TOKENS.reset()
         STAGES.reset()
         COUNTERS.reset()
+        CACHED_PROVENANCE.reset()  # E4: repo N>1 must not inherit repo 1's cached-stage provenance
         _reset_quality_counters()
-        # Re-arm the one-shot diagnostics too: without this, repo N>1 loses
-        # every warn-once (including the deepagents "no token usage recorded"
-        # WARN — the only signal that a stage's usage went unrecorded there).
+        # Without this repo N>1 loses every warn-once, incl. deepagents' "no token usage recorded"
         _reset_warn_once()
+        # Same reason: the value-carry registry is process-global; repo N-1's secrets would leak
+        _reset_redact_known_values()
         cli.reset_abort()  # don't let a prior repo's guardrail abort poison this one
         t0 = time.time()
         cloned: Path | None = None
@@ -479,12 +464,11 @@ def run_batch(list_file: Path, args, cfg) -> int:
                             "elapsed": time.time() - t0,
                             "error": "interrupted by user"})
             raise
-        except (AuthenticationError, ProxyError):
-            # VVAH-E001 / VVAH-E002 are environment-wide — every remaining repo would fail identically.
+        except (AuthenticationError, ProxyError, _store.StoreError):
+            # VVAH-E001 / VVAH-E002 / a refused state store are environment-wide — every remaining repo would fail identically.
             raise
         except Exception as e:
-            # Ordinary failures are repo-scoped: record them and keep the rest
-            # of the batch moving.
+            # Ordinary failures are repo-scoped: record them and keep the batch moving.
             traceback.print_exc(file=sys.stderr)
             _errlog.log("batch", repo_name, e, app_id=app_id, ref=ref)
             results.append({"ref": ref, "module": repo_name, "app_id": app_id,
@@ -499,25 +483,23 @@ def run_batch(list_file: Path, args, cfg) -> int:
     summary_path.write_text(_render_batch_summary(results, list_file,
                                                   time.time() - batch_t0),
                             encoding="utf-8")
-    print(f"\n[batch] summary written to {summary_path}", file=sys.stderr)
+    console.write(f"\n[batch] summary written to {summary_path}")
 
     unremediated, failed = _split_non_ok(results)
     if not (unremediated or failed):
-        print(f"\n[batch] all {len(results)} repos OK", file=sys.stderr)
+        console.write(f"\n[batch] all {len(results)} repos OK")
         return 0
     if unremediated:
-        print(f"\n[batch] {len(unremediated)}/{len(results)} repos validated nothing "
-              f"they remediated:", file=sys.stderr)
+        console.write(f"\n[batch] {len(unremediated)}/{len(results)} repos validated "
+                      f"nothing they remediated:")
         for r in unremediated:
-            print(f"  - {r['module']} ({_scrub_url_secrets(r['ref'])})",
-                  file=sys.stderr)
+            console.write(f"  - {r['module']} ({_scrub_url_secrets(r['ref'])})")
     if failed:
-        print(f"\n[batch] {len(failed)}/{len(results)} repos FAILED:", file=sys.stderr)
+        console.write(f"\n[batch] {len(failed)}/{len(results)} repos FAILED:")
         for r in failed:
-            print(f"  - {r['module']} ({_scrub_url_secrets(r['ref'])}): "
-                  f"{_scrub_url_secrets(r['error'])}", file=sys.stderr)
-        # Health outranks outcome, the same precedence the single-repo path applies: a
-        # batch with a real failure in it reports the failure, not the shortfall.
+            console.write(f"  - {r['module']} ({_scrub_url_secrets(r['ref'])}): "
+                          f"{_scrub_url_secrets(r['error'])}")
+        # Health outranks outcome, the same precedence the single-repo path applies.
         return 1
     return EXIT_NOT_REMEDIATED
 
@@ -534,18 +516,19 @@ def _stage_repo(ref: str, app_dir: Path, slug: str, git_token: str | None) -> No
     if dest.exists():
         # Reuse ONLY a copy bound (by a state-dir marker) to THIS ref — never a stale/foreign/pre-seeded dir that happens to sit at the same path.
         if _stage_dir_bound(dest, ref):
-            print(f"  [batch] reusing verified local copy {dest}", file=sys.stderr)
+            console.write(f"  [batch] reusing verified local copy {dest}")
             return
-        print(f"  [batch] unverified local copy at {dest} (stale, foreign, or "
-              f"pre-seeded) — replacing", file=sys.stderr)
+        console.write(f"  [batch] unverified local copy at {dest} (stale, foreign, or "
+                      f"pre-seeded) — replacing")
         _rmtree_rw(dest)
         if dest.exists():
-            print(f"  [batch] could not remove {dest}; reusing as-is",
-                  file=sys.stderr)
+            console.write(f"  [batch] could not remove {dest}; reusing as-is")
             return
     app_dir.mkdir(parents=True, exist_ok=True)
-    print(f"  [batch] copytree {src} -> {dest}", file=sys.stderr)
-    shutil.copytree(src, dest, ignore=shutil.ignore_patterns(".git"))
+    console.write(f"  [batch] copytree {src} -> {dest}")
+    # SECURITY: default shutil DEREFERENCES, copying `key -> ~/.ssh/id_ed25519` in; cf scope/walk.py
+    shutil.copytree(src, dest, symlinks=True,
+                    ignore=shutil.ignore_patterns(".git"))
     _write_stage_marker(dest, ref, "local")
 
 
@@ -575,15 +558,17 @@ def _run_batch_grouped(entries: list[dict], workspace: Path,
         safe_app = "".join(c if c.isalnum() or c in "._-" else "_"
                            for c in str(app_id)).strip(".") or "app"
         app_dir = workspace / safe_app
-        slugs = _assign_slugs(repos)   # unique per repo — no silent slug collision
-        print(f"\n{'='*72}\n[batch {n}/{len(groups)}] app_id={app_id}  "
-              f"({len(repos)} repos → {app_dir})\n  repos: {', '.join(slugs)}\n"
-              f"{'='*72}", file=sys.stderr)
+        slugs = _assign_slugs(repos)
+        console.write(f"\n{'='*72}\n[batch {n}/{len(groups)}] app_id={app_id}  "
+                      f"({len(repos)} repos → {app_dir})\n  repos: {', '.join(slugs)}\n"
+                      f"{'='*72}")
         TOKENS.reset()
         STAGES.reset()
         COUNTERS.reset()
+        CACHED_PROVENANCE.reset()  # E4: same per-repo reset as the other loop above
         _reset_quality_counters()
-        _reset_warn_once()  # re-arm one-shot diagnostics for this app-group
+        _reset_warn_once()
+        _reset_redact_known_values()  # same reason: no cross-app-group secret leakage
         cli.reset_abort()  # don't let a prior app's guardrail abort poison this one
         t0 = time.time()
         try:
@@ -592,16 +577,17 @@ def _run_batch_grouped(entries: list[dict], workspace: Path,
                 try:
                     _stage_repo(r["ref"], app_dir, slug, git_token)
                     staged.append(slug)
+                except _store.StoreError:
+                    raise  # the state store is shared, so this is no per-repo clone failure
                 except Exception as ce:
-                    print(f"  [batch] WARN skipping repo '{slug}': {ce}",
-                          file=sys.stderr)
+                    log.warning(Event.BATCH_REPO_SKIPPED, repo=slug, detail=str(ce))
                     _errlog.log("batch.clone", slug, ce, app_id=app_id)
             if not staged:
                 raise RuntimeError(
                     f"all {len(repos)} repo(s) failed to stage for app {app_id}")
             if len(staged) < len(repos):
-                print(f"  [batch] staged {len(staged)}/{len(repos)} repos for "
-                      f"app {app_id}; continuing scan", file=sys.stderr)
+                console.write(f"  [batch] staged {len(staged)}/{len(repos)} repos for "
+                              f"app {app_id}; continuing scan")
             module = _app_module_name(app_id, repos)
             if args.stop_after == "clone":
                 results.append({
@@ -623,8 +609,8 @@ def _run_batch_grouped(entries: list[dict], workspace: Path,
                             "report": "", "elapsed": time.time() - t0,
                             "error": "interrupted by user"})
             raise
-        except (AuthenticationError, ProxyError):
-            # VVAH-E001 / VVAH-E002 are environment-wide — every remaining app would fail identically.
+        except (AuthenticationError, ProxyError, _store.StoreError):
+            # VVAH-E001 / VVAH-E002 / a refused state store are environment-wide — every remaining app would fail identically.
             raise
         except Exception as e:
             traceback.print_exc(file=sys.stderr)
@@ -642,30 +628,28 @@ def _run_batch_grouped(entries: list[dict], workspace: Path,
     summary_path.write_text(_render_batch_summary(results, list_file,
                                                   time.time() - batch_t0),
                             encoding="utf-8")
-    print(f"\n[batch] summary written to {summary_path}", file=sys.stderr)
+    console.write(f"\n[batch] summary written to {summary_path}")
 
     unremediated, failed = _split_non_ok(results)
     if not (unremediated or failed):
-        print(f"\n[batch] all {len(results)} apps OK", file=sys.stderr)
+        console.write(f"\n[batch] all {len(results)} apps OK")
         return 0
     if unremediated:
-        print(f"\n[batch] {len(unremediated)}/{len(results)} apps validated nothing "
-              f"they remediated:", file=sys.stderr)
+        console.write(f"\n[batch] {len(unremediated)}/{len(results)} apps validated "
+                      f"nothing they remediated:")
         for r in unremediated:
-            print(f"  - app_id={r['app_id']}", file=sys.stderr)
+            console.write(f"  - app_id={r['app_id']}")
     if failed:
-        print(f"\n[batch] {len(failed)}/{len(results)} apps FAILED:", file=sys.stderr)
+        console.write(f"\n[batch] {len(failed)}/{len(results)} apps FAILED:")
         for r in failed:
-            print(f"  - app_id={r['app_id']}: {_scrub_url_secrets(r['error'])}",
-                  file=sys.stderr)
+            console.write(f"  - app_id={r['app_id']}: {_scrub_url_secrets(r['error'])}")
         return 1
     return EXIT_NOT_REMEDIATED
 
 
 def _render_batch_summary(results: list[dict], list_file: Path, elapsed: float) -> str:
     ok = sum(1 for r in results if r["status"] == "OK")
-    # The same three-way split the invocation returns use. Without it this report calls an
-    # unremediated repo failed while the exit code beside it says otherwise.
+    # Same three-way split the exit code uses, else this report contradicts it on unremediated
     unremediated, failed = _split_non_ok(results)
     counts = f"{ok} OK"
     if unremediated:
@@ -682,17 +666,14 @@ def _render_batch_summary(results: list[dict], list_file: Path, elapsed: float) 
         "|--:|---|---|---|--:|--:|---|---|",
     ]
     for i, r in enumerate(results, 1):
-        # Every operator-supplied field is credential-scrubbed then Markdown-neutralised via _md_cell, so a crafted value can't forge cells or append fake Markdown.
-        # Inside a code span a backslash escape is inert, so an embedded backtick is folded to U+02CB — nothing else can stop it closing the span early.
+        # _md_cell scrubs+neutralises operator fields; backtick -> U+02CB, as escapes are inert here
         rep = (f"`{_md_cell(r['report']).replace(chr(96), chr(0x2CB))}`"
                if r["report"] else "")
         src = _md_cell(_scrub_url_secrets(r["ref"]))
         out.append(f"| {i} | {_md_cell(r['app_id'])} | {_md_cell(r['module'])} | "
                    f"{_md_cell(r['status'])} | {r['findings']} | {r['elapsed']:.0f} | "
                    f"{rep} | {src} |")
-    # Its own section, not an entry under Failures and not only a status cell: the table
-    # carries no error column, so dropping these rows from the fold below would leave the
-    # report with no prose at all saying what happened.
+    # Its own section, not under Failures: the table has no error column, so prose is the only place
     if unremediated:
         out.extend(["", "## Not remediated", "",
                     "These scans ran to completion. Nothing they remediated validated as "

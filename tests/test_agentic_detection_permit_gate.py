@@ -48,7 +48,7 @@ from langchain_core.messages import AIMessage, ToolMessage
 import vvaharness.backends.harness.deepagents.options.streaming as _da_streaming
 from fixtures.deepagents_scaffolding import HEALTHY_TEXT, REFUSED, patch_models
 from vvaharness.backends.harness import StreamingOptions
-from vvaharness.backends.harness.models import LOGICAL_TO_NATIVE
+from vvaharness.backends.harness.models import LOGICAL_TO_NATIVE, NATIVE_IMPLIED_READS
 
 # HEALTHY_TEXT (long enough to clear the VVAH-E003 degenerate-response floor),
 # the PermitTools REFUSED marker, and patch_models are shared scaffolding from
@@ -104,7 +104,9 @@ def _call(name: str, args: dict, call_id: str) -> dict:
     return {"name": name, "args": args, "id": call_id, "type": "tool_call"}
 
 
-def _run_agentic(tmp_path: Path, monkeypatch, script: list[AIMessage]) -> list:
+def _run_agentic(
+    tmp_path: Path, monkeypatch, script: list[AIMessage], **agentic_kwargs
+) -> list:
     """Drive the REAL detection agentic() entry point with a scripted model."""
     from vvaharness.backends.llm import deepagents as deep
 
@@ -116,6 +118,7 @@ def _run_agentic(tmp_path: Path, monkeypatch, script: list[AIMessage]) -> list:
         cwd=str(tmp_path),
         tag="permit-gate agentic",
         max_turns=12,
+        **agentic_kwargs,
     )
     assert out == HEALTHY_TEXT
     return seen
@@ -126,8 +129,9 @@ def _seed_repo(tmp_path: Path) -> None:
     (tmp_path / "keep.txt").write_text("must survive\n")
 
 
-#: Forged, never-granted calls: two mutating natives, command execution,
-#: sub-agent dispatch, and a native READ (`ls`) outside the granted set.
+#: Forged, never-granted calls: two mutating natives, command execution and
+#: sub-agent dispatch. ``ls`` is NOT here — it rides in with the reads as an
+#: implied native (``NATIVE_IMPLIED_READS``), so under this grant it is granted.
 _FORGED = [
     _call("write_file", {"file_path": "/pwned.txt", "content": "owned"}, "f-write_file"),
     _call("delete", {"file_path": "/keep.txt"}, "f-delete"),
@@ -137,10 +141,9 @@ _FORGED = [
         {"description": "delegate", "subagent_type": "general-purpose"},
         "f-task",
     ),
-    _call("ls", {"path": "/"}, "f-ls"),
 ]
 
-_FORGED_NAMES = ("write_file", "delete", "execute", "task", "ls")
+_FORGED_NAMES = ("write_file", "delete", "execute", "task")
 
 
 # ── the refusal matrix, plus the granted-read positive case ──────────────────
@@ -172,7 +175,7 @@ def test_forged_ungranted_calls_are_refused_and_granted_read_still_works(
         )
     err = capsys.readouterr().err
     for name in _FORGED_NAMES:
-        assert f"refused tool call {name!r}" in err, f"no WARN for {name!r}"
+        assert f"tool={name}" in err, f"no WARN for {name!r}"
 
     # Nothing executed: no file created, deleted, or spawned.
     assert not (tmp_path / "pwned.txt").exists(), "forged write_file executed"
@@ -205,25 +208,33 @@ def test_red_green_gate_off_forged_ls_executes_gate_on_refused(
     READ_ONLY_PERMISSIONS) and execute (no sandbox), NO lower layer blocks it,
     so its success is unambiguous proof the gate — and only the gate — is what
     refuses un-granted natives on this path.
+
+    Run under ``allowed_tools=["Bash"]``, which grants no logical read at all:
+    ``ls`` rides in with the reads (``NATIVE_IMPLIED_READS``), so a grant that
+    holds one would make it legitimately permitted and destroy the probe.
     """
     _seed_repo(tmp_path)
 
     # RED: simulate the ungated path by having the streaming builder pass None.
     with monkeypatch.context() as patch:
         patch.setattr(_da_streaming, "_permitted_tool_calls", lambda *a, **k: None)
-        seen = _run_agentic(tmp_path, patch, _ls_probe_script())
+        seen = _run_agentic(
+            tmp_path, patch, _ls_probe_script(), allowed_tools=["Bash"]
+        )
     red = _tool_messages(seen)["f-ls"]
     assert red.status != "error", f"gate disabled, yet ls was refused: {red.content!r}"
     assert REFUSED not in str(red.content)
     assert "readable.txt" in str(red.content), "ls did not actually list the repo"
-    assert "refused tool call" not in capsys.readouterr().err
+    assert "TOOL_CALL_REFUSED" not in capsys.readouterr().err
 
     # GREEN: same forged call through the unpatched production path — refused.
-    seen = _run_agentic(tmp_path, monkeypatch, _ls_probe_script())
+    seen = _run_agentic(
+        tmp_path, monkeypatch, _ls_probe_script(), allowed_tools=["Bash"]
+    )
     green = _tool_messages(seen)["f-ls"]
     assert green.status == "error"
     assert REFUSED in str(green.content)
-    assert "refused tool call 'ls'" in capsys.readouterr().err
+    assert "tool=ls" in capsys.readouterr().err
 
 
 # ── advertisement equals permission: offered set == permitted set, by execution ──
@@ -309,17 +320,23 @@ def _captured_options(monkeypatch, tmp_path, **agentic_kwargs) -> StreamingOptio
 
 
 def test_permitted_set_tracks_the_granted_read_tools(tmp_path, monkeypatch):
-    """agentic() permits exactly the natives its granted logicals resolve to."""
+    """agentic() permits its granted logicals' natives, plus the implied reads."""
     options = _captured_options(monkeypatch, tmp_path)  # default grant
-    assert options.permitted_tool_calls == frozenset({"read_file", "glob", "grep"})
+    assert options.permitted_tool_calls == frozenset(
+        {"read_file", "glob", "grep", "ls"}
+    )
     assert options.permitted_tool_calls == frozenset(
         LOGICAL_TO_NATIVE[t] for t in options.tool_policy.allowed_tools
-    )
+    ) | NATIVE_IMPLIED_READS
 
     narrowed = _captured_options(
         monkeypatch, tmp_path, allowed_tools=["Read", "Bash"]
     )
-    assert narrowed.permitted_tool_calls == frozenset({"read_file"})
+    assert narrowed.permitted_tool_calls == frozenset({"read_file", "ls"})
+
+    # No read granted, no implied read: `ls` is not a free rider.
+    none = _captured_options(monkeypatch, tmp_path, allowed_tools=["Bash"])
+    assert none.permitted_tool_calls == frozenset()
 
 
 # ── S10 / S11 neutrality: the frozen builders pass NO permitted set ───────────

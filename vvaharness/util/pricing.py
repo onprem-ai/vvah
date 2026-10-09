@@ -12,67 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Operator-supplied model price table used to cost a run's token counts.
-
-vvaharness bundles no price list: rates differ per account, per gateway and
-over time, so a shipped table would go stale and quietly misreport spend. An
-operator points the tool at their own YAML table with the
-``VVAHARNESS_PRICING_FILE`` environment variable or the ``pricing.file`` config
-key (env wins); with neither set the run manifest reports token counts and
-leaves every ``cost_usd`` null.
-
-Table schema — rates are US dollars per million tokens, keyed by the exact
-model id the run resolves::
-
-    models:
-      claude-sonnet-4-6:
-        input_per_mtok: 3.0
-        output_per_mtok: 15.0
-        cache_read_per_mtok: 0.30
-        cache_creation_per_mtok: 3.75
-
-``cache_read_per_mtok`` and ``cache_creation_per_mtok`` are optional; a missing
-rate is derived from ``input_per_mtok`` and a stderr note records it. Setting
-them explicitly is strongly preferred, because cache multipliers are
-PROVIDER- and MODEL-specific and no single derivation is right for all of them.
-An explicit ``0`` is honored, for providers that charge no cache-write fee.
-
-When a table omits them, the derivation multipliers themselves are declarable,
-so no provider's economics are baked into this module::
-
-    cache_rate_defaults:      # optional; applies to every model in the table
-      read_fraction: 0.10     # cache read as a fraction of input_per_mtok
-      write_multiplier: 1.25  # cache write as a multiple of input_per_mtok
-    models:
-      ...
-
-Published multipliers at the time of writing, for operators filling a table in
-(verify against your own provider's current pricing — these move):
-
-===================================  ==========  =============
-model family                         cache read  cache write
-===================================  ==========  =============
-Anthropic Claude                     0.10x       1.25x (5-min TTL), 2.0x (1-hour)
-OpenAI gpt-5.x                       0.10x       no write fee -> 0
-OpenAI gpt-4.1 / o3 / o4-mini        0.25x       no write fee -> 0
-OpenAI gpt-4o / o1 / o3-mini         0.50x       no write fee -> 0
-OpenAI GPT-5.6 family                0.10x       1.25x (writes ARE billed)
-===================================  ==========  =============
-
-Two traps worth naming. A single global ``read_fraction`` cannot be right for a
-table mixing gpt-4o (0.50x) with gpt-5.x (0.10x) — per-model
-``cache_read_per_mtok`` is the only correct answer there. And most OpenAI models
-charge nothing to create a cache entry, so a derived write rate invents a cost
-that does not exist; set ``cache_creation_per_mtok: 0`` for them.
-
-Pricing is best-effort reporting and must never fail a scan: an unreadable or
-malformed table degrades to ``None`` with a stderr warning.
-"""
+"""Operator-supplied model price table used to cost a run's token counts."""
+# USD/Mtok by exact model id; one read_fraction can't fit 0.50x and 0.10x; must NEVER fail a scan
 from __future__ import annotations
 
 import hashlib
 import os
-import sys
+import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -80,18 +26,12 @@ from typing import TypedDict
 
 import yaml
 
+from vvaharness.util import console
+
 PRICING_FILE_ENV = "VVAHARNESS_PRICING_FILE"
 _PER_MTOK = 1_000_000.0
 
-# Last-resort derivation multipliers, used only when the table declares neither
-# a per-model rate nor `cache_rate_defaults`. SOME number is unavoidable here:
-# costing cached tokens at zero silently under-reports every cached run, and
-# refusing to cost would null out tables that are valid under the documented
-# schema. These particular values are Anthropic's 5-minute-TTL economics, which
-# is a real limitation rather than a neutral choice — they are wrong for most
-# OpenAI models, where reads range 0.10x-0.50x by family and writes are usually
-# free. That is why `cache_rate_defaults` exists and why the load path warns per
-# model when it falls back this far.
+# Last resort only: Anthropic 5-min-TTL economics, WRONG for most OpenAI models (writes free)
 FALLBACK_CACHE_READ_FRACTION = 0.10
 FALLBACK_CACHE_WRITE_MULTIPLIER = 1.25
 
@@ -102,8 +42,7 @@ class CacheRateDefaults:
 
     read_fraction: float = FALLBACK_CACHE_READ_FRACTION
     write_multiplier: float = FALLBACK_CACHE_WRITE_MULTIPLIER
-    #: True when both values came from this module rather than the table, so
-    #: the load path can say so and the operator can see the assumption.
+    #: True when both values came from this module, not the table, so the load path can say so
     is_fallback: bool = True
 
 
@@ -161,12 +100,7 @@ def _model_pricing(raw: object) -> ModelPricing | None:
 
 
 def _parse_cache_defaults(data: object) -> CacheRateDefaults:
-    """Read optional table-level ``cache_rate_defaults``.
-
-    A partially-specified block is honored field by field: declaring only
-    ``write_multiplier: 0`` is a legitimate way to say "this provider charges
-    nothing for cache writes" without also having to restate the read fraction.
-    """
+    """Read optional table-level ``cache_rate_defaults``."""
     if not isinstance(data, Mapping):
         return CacheRateDefaults()
     raw = data.get("cache_rate_defaults")
@@ -203,21 +137,15 @@ def _table_from_file(path: Path, source: str) -> PricingTable | None:
         blob = path.read_bytes()
         data: object = yaml.safe_load(blob.decode("utf-8"))
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as e:
-        print(f"  [pricing] WARNING: ignoring price table {path}: {e}",
-              file=sys.stderr)
+        console.write(f"  [pricing] WARNING: ignoring price table {path}: {e}")
         return None
     models = _parse_models(data)
     if not models:
-        print(f"  [pricing] WARNING: no usable model rates in {path}; "
-              f"costs will be reported as null", file=sys.stderr)
+        console.write(f"  [pricing] WARNING: no usable model rates in {path}; "
+                      f"costs will be reported as null")
         return None
     defaults = _parse_cache_defaults(data)
-    # The manifest records only the table's provenance, not per-model rates, so
-    # this stderr note is the operator's one chance to see that cache tokens
-    # will be costed at derived rates. The multipliers are named explicitly, and
-    # a fallback to this module's values says so — those are Anthropic-shaped
-    # and wrong for most OpenAI models, which is worth surfacing rather than
-    # burying.
+    # The manifest records provenance only, so this stderr note is the ONLY sign of derived rates
     for name, priced in models.items():
         omitted = [field for field, rate in
                    (("cache_read_per_mtok", priced.cache_read_per_mtok),
@@ -228,10 +156,9 @@ def _table_from_file(path: Path, source: str) -> PricingTable | None:
         origin = ("built-in fallback — Anthropic-shaped, verify it suits this "
                   "model's provider" if defaults.is_fallback
                   else "from cache_rate_defaults")
-        print(f"  [pricing] NOTE: {name} omits {', '.join(omitted)}; deriving "
-              f"from input_per_mtok at reads x{defaults.read_fraction:g}, "
-              f"writes x{defaults.write_multiplier:g} ({origin})",
-              file=sys.stderr)
+        console.write(f"  [pricing] NOTE: {name} omits {', '.join(omitted)}; deriving "
+                      f"from input_per_mtok at reads x{defaults.read_fraction:g}, "
+                      f"writes x{defaults.write_multiplier:g} ({origin})")
     return PricingTable(models=models, path=str(path),
                         sha256=hashlib.sha256(blob).hexdigest(), source=source,
                         cache_defaults=defaults)
@@ -247,16 +174,8 @@ def _selected_source(cfg_pricing_file: str | None) -> tuple[str, str] | None:
 
 
 def load_pricing(cfg_pricing_file: str | None) -> PricingTable | None:
-    """Load the active price table, or ``None`` when costing is unavailable.
-
-    Args:
-        cfg_pricing_file: The ``pricing.file`` config value, if any. The
-            ``VVAHARNESS_PRICING_FILE`` environment variable overrides it.
-
-    Returns:
-        The parsed table, or ``None`` when no table is configured, the file
-        cannot be read/parsed, or it declares no usable model rates.
-    """
+    """Load the active price table, or ``None`` when costing is unavailable."""
+    # ``VVAHARNESS_PRICING_FILE`` overrides *cfg_pricing_file*.
     selected = _selected_source(cfg_pricing_file)
     if selected is None:
         return None
@@ -264,28 +183,26 @@ def load_pricing(cfg_pricing_file: str | None) -> PricingTable | None:
     return _table_from_file(Path(raw_path).expanduser(), source)
 
 
+#: Keyed on the RESOLVED (path, source), so a VVAHARNESS_PRICING_FILE change is a distinct entry
+_PRICING_CACHE: dict[tuple[str, str] | None, PricingTable | None] = {}
+_PRICING_CACHE_LOCK = threading.Lock()
+
+
+def load_pricing_cached(cfg_pricing_file: str | None) -> PricingTable | None:
+    """Memoized ``load_pricing`` — same contract, one disk read per distinct resolved table."""
+    selected = _selected_source(cfg_pricing_file)
+    with _PRICING_CACHE_LOCK:
+        if selected not in _PRICING_CACHE:
+            _PRICING_CACHE[selected] = (
+                _table_from_file(Path(selected[0]).expanduser(), selected[1])
+                if selected is not None else None
+            )
+        return _PRICING_CACHE[selected]
+
+
 def bucket_cost_usd(bucket: TokenBucket, pricing: ModelPricing,
                     cache_defaults: CacheRateDefaults | None = None) -> float:
-    """Cost one token bucket at *pricing*'s rates.
-
-    ``prompt`` is billable input — fresh plus cache-write, per
-    :mod:`vvaharness.util.tokens` — so the fresh share is
-    ``prompt - cache_write``.
-
-    Args:
-        bucket: A ``util.tokens`` bucket (``prompt``/``completion``/
-            ``cache_read``/``cache_write``).
-        pricing: Rates for the model that produced the bucket. An explicit
-            cache rate always wins, including an explicit ``0``.
-        cache_defaults: Multipliers for deriving cache rates the model omits —
-            normally ``PricingTable.cache_defaults``, so the operator's table
-            decides. Omit only when costing a standalone ``ModelPricing``; the
-            module fallback then applies, which is Anthropic-shaped and wrong
-            for most OpenAI models.
-
-    Returns:
-        The bucket's cost in US dollars.
-    """
+    """Cost one token bucket at *pricing*'s rates."""
     d = cache_defaults or CacheRateDefaults()
     cache_write = bucket.get("cache_write", 0)
     fresh = max(bucket.get("prompt", 0) - cache_write, 0)

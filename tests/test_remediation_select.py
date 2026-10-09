@@ -129,6 +129,19 @@ def test_select_is_stable_on_ties():
     assert [it.id for it in out] == ["x", "y"]
 
 
+def test_select_nan_score_cannot_poison_the_ordering():
+    """COR-22: NaN compares False against everything, so one NaN key used to
+    derail the heap's ordering for the whole --top N selection. NaN now falls
+    back to the severity band like None (and to 0.0 / unknown-last when the
+    band is unknown too)."""
+    nan = float("nan")
+    items = [_Item("nan-unknown", nan, "bogus"), _Item("hi", 9.5),
+             _Item("nan-band", nan, "HIGH"), _Item("lo", 1.0)]
+    out = select_top_by_cvss(items, 4, score_of=lambda it: it.score)
+    # hi=9.5, nan-band→7.0 (band fallback), lo=1.0, nan-unknown→0.0 (last).
+    assert [it.id for it in out] == ["hi", "nan-band", "lo", "nan-unknown"]
+
+
 def test_select_uses_severity_attr_by_default():
     # No explicit severity_of → falls back to the item's `.severity` attribute.
     items = [_Item("lo", None, "LOW"), _Item("hi", None, "CRITICAL")]

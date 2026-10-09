@@ -15,15 +15,18 @@
 """Load known CVEs from a JSON file. Format is intentionally simple — adapt
 to your tracker (NVD export, internal DB dump, etc.)."""
 from __future__ import annotations
+from vvaharness.util import logs
 
 import json
-import sys
 from pathlib import Path
 
 from pydantic import ValidationError
 
 from vvaharness.models import CVE
 from vvaharness.util import errlog as _errlog
+from vvaharness.util.events import Event
+
+log = logs.get_logger(__name__)
 
 
 def load_cves(path: str | Path) -> list[CVE]:
@@ -55,8 +58,7 @@ def load_cves(path: str | Path) -> list[CVE]:
             raise TypeError(
                 f"CVE feed payload must be a list, got {type(items).__name__}")
     except (OSError, ValueError, TypeError) as e:
-        print(f"  [inject] WARN: could not load CVE feed {p} ({type(e).__name__}: "
-              f"{e}); continuing with no injected CVEs.", file=sys.stderr)
+        log.warning(Event.CVE_FEED_UNREADABLE, path=p, error=type(e).__name__, detail=str(e))
         _errlog.log("inject.cves", str(p), e)
         return []
 
@@ -74,6 +76,5 @@ def load_cves(path: str | Path) -> list[CVE]:
             unit = f"{p}#{idx}" + (f" ({cid})" if cid else "")
             _errlog.log("inject.cves.item", unit, e)
     if skipped:
-        print(f"  [inject] WARN: skipped {skipped} malformed CVE record(s) in "
-              f"{p}; loaded {len(out)} valid record(s).", file=sys.stderr)
+        log.warning(Event.CVE_FEED_RECORDS_SKIPPED, path=p, skipped=skipped, loaded=len(out))
     return out

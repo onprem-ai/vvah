@@ -160,6 +160,7 @@ def test_aggregate_normalizes_fresh_input_from_total():
         "cache_read_input_tokens": 30,
         "cache_creation_input_tokens": 10,
         "calls": 1,
+        "turns": 1,
     }
 
 
@@ -178,6 +179,7 @@ def test_aggregate_sums_across_messages_and_ignores_non_ai():
         "cache_read_input_tokens": 5,
         "cache_creation_input_tokens": 0,
         "calls": 2,
+        "turns": 2,
     }
 
 
@@ -199,6 +201,7 @@ def test_aggregate_handles_missing_cache_details():
         "cache_read_input_tokens": 0,
         "cache_creation_input_tokens": 0,
         "calls": 1,
+        "turns": 1,
     }
 
 
@@ -218,6 +221,7 @@ def test_aggregate_counts_ephemeral_cache_writes():
         "cache_read_input_tokens": 30,
         "cache_creation_input_tokens": 150,
         "calls": 1,
+        "turns": 1,
     }
 
 
@@ -391,6 +395,28 @@ def test_session_record_advances_calls_and_calls_with_usage_together():
     assert sum(b["calls"] for b in snap["by_phase"].values()) == 3
 
 
+def test_session_record_reports_turns_on_the_reported_turns_channel():
+    """`turns=` must reach TOKENS.add explicitly — snapshot()["turns"] is the
+    reported-turns channel `cli.py`'s num_turns already feeds, and it stayed
+    permanently None on this route (no caller ever passed turns=) even though
+    SessionUsage carried a per-request count under `calls` all along."""
+    make_terminal_result(
+        {"messages": [
+            _ai("a", _usage(input_tokens=10, output_tokens=1)),
+            _ai("b", _usage(input_tokens=20, output_tokens=2)),
+        ]}
+    )
+    snap = TOKENS.snapshot()
+    assert snap["turns"] == 2
+
+
+def test_translate_final_state_also_reports_turns():
+    translate_final_state(
+        {"messages": [_ai("a", _usage(input_tokens=5, output_tokens=1))]}
+    )
+    assert TOKENS.snapshot()["turns"] == 1
+
+
 def test_accumulator_snapshot_none_when_empty():
     acc = UsageAccumulator()
     acc.add_event(_event((), _ai()))
@@ -437,6 +463,7 @@ def test_terminal_result_aggregates_state_messages_without_stream():
         "cache_read_input_tokens": 0,
         "cache_creation_input_tokens": 8,
         "calls": 1,
+        "turns": 1,
     }
     snap = TOKENS.snapshot()
     assert snap["prompt"] == 30 and snap["completion"] == 7
@@ -456,6 +483,7 @@ def test_terminal_result_ephemeral_cache_write_reaches_billable_counters():
         "cache_read_input_tokens": 0,
         "cache_creation_input_tokens": 75,
         "calls": 1,
+        "turns": 1,
     }
     snap = TOKENS.snapshot()
     assert snap["prompt"] == 100  # fresh 25 + cache-write 75, both billable
@@ -481,6 +509,7 @@ def test_oneshot_result_carries_aggregated_usage():
         "cache_read_input_tokens": 0,
         "cache_creation_input_tokens": 0,
         "calls": 1,
+        "turns": 1,
     }
     assert TOKENS.snapshot()["prompt"] == 12
 
@@ -524,6 +553,7 @@ def test_session_log_terminal_record_has_non_null_usage(tmp_path: Path):
         "cache_read_input_tokens": 40,
         "cache_creation_input_tokens": 0,
         "calls": 1,
+        "turns": 1,
     }
 
 

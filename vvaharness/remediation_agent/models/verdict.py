@@ -64,7 +64,7 @@ class RemediationVerdict(BaseModel):
         return json.dumps(cls.model_json_schema(), separators=(",", ":"))
 
     @classmethod
-    def coerce(cls, data, *, finding_index: int) -> "RemediationVerdict":
+    def coerce(cls, data, *, finding_index: int) -> RemediationVerdict:
         """Build a verdict from a possibly-imperfect agent payload, salvaging recognised fields rather than raising."""
         if not isinstance(data, dict):
             return cls(finding_index=finding_index, verdict="Needs Review",

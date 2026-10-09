@@ -14,16 +14,17 @@
 
 
 from __future__ import annotations
+from vvaharness.util import logs
 
 """Checkpoint/resume key derivation and JSON-backed storage in the SQLite state store."""
 import hashlib
 import json
-import sys
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 from pydantic import TypeAdapter, ValidationError
-from typing_extensions import TypedDict
+from typing import Literal
+from typing_extensions import NotRequired, TypedDict
 
 from vvaharness.models import (
     ContextPackage,
@@ -33,13 +34,30 @@ from vvaharness.models import (
     TaskManifest,
     ThreatModel,
 )
+from vvaharness.models.scan import SeedPackage
 from vvaharness.orchestrator import store
+from vvaharness.util import console
+from vvaharness.util.events import Event
+
+log = logs.get_logger(__name__)
 
 
 # TypeAdapter both serialises (dump_json) and validates on load (validate_json), rejecting a tampered value instead of smuggling it into the pipeline.
 class _S4Ckpt(TypedDict):
     findings: list[Finding]
     outcomes: dict[str, str]
+    input_kind: NotRequired[Literal["deepdive", "external"]]
+
+
+def s4_input_kind(checkpoint: dict) -> str:
+    if "input_kind" in checkpoint:
+        return checkpoint["input_kind"]
+    findings = checkpoint.get("findings", [])
+    outcomes = checkpoint.get("outcomes", {})
+    origins = {str(getattr(finding, "origin", None) or "external") for finding in findings}
+    if findings and outcomes == dict.fromkeys(origins, "confirmed"):
+        return "external"
+    return "deepdive"
 
 
 class _S5Ckpt(TypedDict):
@@ -52,14 +70,55 @@ class _S6Ckpt(TypedDict):
     dropped: list[DroppedFinding]
 
 
-_S7Ckpt = tuple[list[DroppedFinding],   # pre_dropped
-                list[Finding],          # verified
-                list[DroppedFinding],   # dropped
-                list[Finding],          # canonical
-                list[DroppedFinding]]   # dup_dropped
+# 6-tuple current (trailing int = post-s5 count for --resume); 5-tuple stays for scan.py legacy arm
+_S7Ckpt = (
+    tuple[list[DroppedFinding],   # pre_dropped
+         list[Finding],          # verified
+         list[DroppedFinding],   # dropped
+         list[Finding],          # canonical
+         list[DroppedFinding],   # dup_dropped
+         int]                    # s5_out_count
+    | tuple[list[DroppedFinding], list[Finding], list[DroppedFinding],
+           list[Finding], list[DroppedFinding]]
+)
 
 
-from vvaharness.pipeline.stages.s0_seed import SeedPackage
+#: Step key holding the scanned tree's git HEAD at scan start; identifies the TARGET, not a stage.
+REPO_IDENTITY_STEP = "repo_identity"
+
+
+class StageProvenance(TypedDict):
+    """The model/via/config a detection stage's checkpoint was ACTUALLY produced
+    under, plus that stage's own token bucket (E4).
+
+    Checkpoints are keyed ``(run_id, step)`` with no model/via/config column
+    (``store.py``'s ``checkpoints`` table), so resuming stage N under a
+    DIFFERENT ``--config`` than produced it left the manifest attributing N's
+    model/tokens to whatever the CURRENT config's role_models/TOKENS say —
+    misattributing route and dropping the original spend. Saved as a SECOND
+    checkpoint row per stage (``<step>_prov``, via ``save_ckpt``/``load_ckpt``
+    themselves — same pattern as :data:`REPO_IDENTITY_STEP`, no new storage
+    mechanism and no ``store.py`` schema change) so a cached stage's manifest
+    row can report the truth it was actually computed under. A stage with no
+    ``_prov`` row (written before this existed) has no envelope to read and
+    falls back to today's behaviour — see ``load_stage_provenance``.
+    """
+
+    model: str | None
+    via: str | None
+    config_sha256: str | None
+    tokens: dict[str, int | float | None]
+
+
+#: Provenance-envelope row suffix (``"s2_prov"``); NOT a ``_DYNAMIC_PREFIXES`` family, an extra row
+_PROVENANCE_SUFFIX = "_prov"
+
+_PROVENANCE_SCHEMA: TypeAdapter = TypeAdapter(StageProvenance)
+
+
+def _provenance_step(step: str) -> str:
+    return f"{step}{_PROVENANCE_SUFFIX}"
+
 
 _STEP_SCHEMA: dict[str, TypeAdapter] = {
     # s0 is a plain @dataclass; TypeAdapter serialises/rebuilds it too, Path field included.
@@ -73,6 +132,10 @@ _STEP_SCHEMA: dict[str, TypeAdapter] = {
     "s7": TypeAdapter(_S7Ckpt),
     "s8": TypeAdapter(FinalReport),
     "s9": TypeAdapter(str),
+    # Not a pipeline stage: records that the S9 artifacts were uploaded, so --resume never re-uploads.
+    "ingest": TypeAdapter(bool),
+    # Not a stage: git HEAD at start; run_id keys on PATH alone, so a re-clone publishes stale rows
+    REPO_IDENTITY_STEP: TypeAdapter(str),
 }
 
 # Step 10 checkpoints one dict per finding under a dynamic remediate_<digest> key, so it can't live in the fixed table above.
@@ -93,45 +156,37 @@ _VALIDATE_STEP_SCHEMA: TypeAdapter | None = None
 
 def _validate_schema() -> TypeAdapter:
     """Lazily build and cache the TypeAdapter for ``validate_<id>`` checkpoint steps."""
-    global _VALIDATE_STEP_SCHEMA  # cached adapter — intentional module-level state
+    global _VALIDATE_STEP_SCHEMA
     if _VALIDATE_STEP_SCHEMA is None:
         from vvaharness.validation.models import ValidationResult
         _VALIDATE_STEP_SCHEMA = TypeAdapter(ValidationResult)
     return _VALIDATE_STEP_SCHEMA
 
 
-#: Step key holding the normalized exploit-verification collection. Checkpointed so
-#: a ``--resume`` run can re-enable EV without the operator re-supplying
-#: ``EV_API_COLLECTION``; the variable, when set, overwrites it. Named (not an
-#: ``s<n>`` step) because it is an *input* to S6 rather than one stage's output.
+#: Normalized EV collection; --resume needs no ``EV_API_COLLECTION`` (set, it wins); named: S6 input
 EV_COLLECTION_STEP = "ev_collection"
 
 _EV_COLLECTION_SCHEMA: TypeAdapter | None = None
 
 
 def _ev_collection_schema() -> TypeAdapter:
-    """Lazily build and cache the TypeAdapter for the ``ev_collection`` step.
-
-    Lazy for the same reason as :func:`_validate_schema`: exploit verification is an
-    additive feature, and a module-level import would put its package in the import
-    graph of every checkpoint save/load, including SAST-only runs.
-    """
-    global _EV_COLLECTION_SCHEMA  # cached adapter — intentional module-level state
+    """Lazily build and cache the TypeAdapter for the ``ev_collection`` step."""
+    global _EV_COLLECTION_SCHEMA
     if _EV_COLLECTION_SCHEMA is None:
-        from vvaharness.exploit_verification.collection.model import \
-            NormalizedCollection
+        from vvaharness.exploit_verification.collection.model import (
+            NormalizedCollection,
+        )
         _EV_COLLECTION_SCHEMA = TypeAdapter(NormalizedCollection)
     return _EV_COLLECTION_SCHEMA
 
 
 def _schema_for(step: str) -> TypeAdapter:
-    """Resolve the TypeAdapter for a checkpoint step. Fixed pipeline steps come
-    from ``_STEP_SCHEMA``; the exploit-verification collection, the Remediation
-    Agent's dynamic ``remediate_<N>`` steps and the validator's ``validate_<id>``
-    steps use their own adapters."""
     """Resolve the TypeAdapter for a checkpoint step, fixed or dynamic."""
     if step in _STEP_SCHEMA:
         return _STEP_SCHEMA[step]
+    if (step.endswith(_PROVENANCE_SUFFIX)
+            and step[: -len(_PROVENANCE_SUFFIX)] in _STEP_SCHEMA):
+        return _PROVENANCE_SCHEMA
     if step == EV_COLLECTION_STEP:
         return _ev_collection_schema()
     if step.startswith(REMEDIATE_PREFIX):
@@ -164,9 +219,8 @@ def prune_stale_steps(run_id: str, prefix: str, live_keys: Iterable[str]) -> lis
     _PRUNED.add(once)
     removed = store.delete_steps(run_id, prefix, set(live_keys))
     if removed:
-        print(f"  [ckpt] pruned {len(removed)} stale {prefix}* checkpoint row(s) for "
-              f"{run_id[:12]}… — written by an earlier engine or finding set",
-              file=sys.stderr)
+        console.write(f"  [ckpt] pruned {len(removed)} stale {prefix}* checkpoint row(s) "
+                      f"for {run_id[:12]}… — written by an earlier engine or finding set")
     return removed
 
 
@@ -179,12 +233,11 @@ def save_ckpt(ckpt_dir: Path, run_id: str, step: str, obj) -> None:
     del ckpt_dir
     blob = _schema_for(step).dump_json(obj)  # JSON, never pickle — avoids CWE-502 RCE on a hostile checkpoint
     if len(blob) > _CKPT_MAX_BYTES:
-        print(f"  [ckpt] WARN: {step} payload {len(blob)} bytes exceeds "
-              f"{_CKPT_MAX_BYTES}; not persisted", file=sys.stderr)
+        log.warning(Event.CKPT_TOO_LARGE, step=step, size=len(blob), cap=_CKPT_MAX_BYTES)
         return
     con = store.connect()
     try:
-        with con:   # one transaction == atomic; replaces .tmp + os.replace()
+        with con:   # one transaction == atomic
             # Ensure a parent runs row exists even when register_run() was skipped (tests, ad-hoc callers), so the FK + ON DELETE CASCADE hold.
             con.execute("INSERT OR IGNORE INTO runs(run_id, repo_root) "
                         "VALUES (?, '')", (run_id,))
@@ -197,7 +250,7 @@ def save_ckpt(ckpt_dir: Path, run_id: str, step: str, obj) -> None:
             )
     finally:
         con.close()
-    print(f"  [ckpt] saved {step}", file=sys.stderr)
+    console.write(f"  [ckpt] saved {step}")
 
 
 def load_ckpt(ckpt_dir: Path, run_id: str, step: str):
@@ -213,34 +266,44 @@ def load_ckpt(ckpt_dir: Path, run_id: str, step: str):
         con.close()
     if row is None:
         if step == "s1":
-            print(f"  [ckpt] no checkpoints for {run_id[:12]}… in "
-                  f"{store.db_path()} — if you expected resume, check "
-                  f"$VVAHARNESS_STATE_DIR", file=sys.stderr)
+            console.write(f"  [ckpt] no checkpoints for {run_id[:12]}… in "
+                          f"{store.db_path()} — if you expected resume, check "
+                          f"$VVAHARNESS_STATE_DIR")
         return None
     payload, size = row
     if size > _CKPT_MAX_BYTES:   # belt-and-braces; CHECK already enforces
-        print(f"  [ckpt] WARN: {step} exceeds {_CKPT_MAX_BYTES} bytes; "
-              f"ignoring and re-running", file=sys.stderr)
+        log.warning(Event.CKPT_STORED_TOO_LARGE, step=step, cap=_CKPT_MAX_BYTES)
         return None
     try:
         obj = _schema_for(step).validate_json(payload)
     except (ValidationError, ValueError) as e:
-        # Both branches re-run the step; only distinction the bytes support is "is this valid JSON at all?".
+        # Both branches re-run the step; the only distinction the bytes support is "valid JSON?".
         try:
             json.loads(payload)
         except (ValueError, TypeError):
             # Not even well-formed JSON: truncated, corrupt, or a substituted non-checkpoint blob.
-            print(f"  [ckpt] WARN: {step} unreadable — payload is not valid "
-                  f"JSON (corrupt or untrusted) ({e}); ignoring and "
-                  f"re-running", file=sys.stderr)
+            log.warning(Event.CKPT_UNREADABLE, step=step, detail=str(e))
         else:
-            # Well-formed JSON failing the pydantic schema is usually a checkpoint from a different tool version, not a tampering signal.
-            print(f"  [ckpt] WARN: {step} schema mismatch — likely written by "
-                  f"an incompatible tool version ({e}); discarding and "
-                  f"re-running", file=sys.stderr)
+            # Well-formed JSON failing the schema is usually a different tool version, not tampering.
+            log.warning(Event.CKPT_SCHEMA_MISMATCH, step=step, detail=str(e))
         return None
-    print(f"  [ckpt] resumed {step} from db", file=sys.stderr)
+    console.write(f"  [ckpt] resumed {step} from db")
     return obj
+
+
+def save_stage_provenance(ckpt_dir: Path, run_id: str, step: str, *,
+                          model: str | None, via: str | None,
+                          config_sha256: str | None,
+                          tokens: Mapping[str, object]) -> None:
+    """Save *step*'s :class:`StageProvenance` envelope alongside its normal checkpoint row (E4) — a second ``sav..."""
+    save_ckpt(ckpt_dir, run_id, _provenance_step(step), StageProvenance(
+        model=model, via=via, config_sha256=config_sha256,
+        tokens=dict(tokens)))
+
+
+def load_stage_provenance(ckpt_dir: Path, run_id: str, step: str) -> StageProvenance | None:
+    """Load *step*'s provenance envelope, or ``None`` when absent — either it was never saved (a legacy checkpoi..."""
+    return load_ckpt(ckpt_dir, run_id, _provenance_step(step))
 
 
 def run_id_for(repo: str | Path) -> str:
@@ -250,7 +313,11 @@ def run_id_for(repo: str | Path) -> str:
 
 def prune_checkpoints(*, keep_runs: int = 100, max_age_days: int = 5,
                       dry_run: bool = False) -> dict:
-    """Delete ``runs`` rows (and their checkpoints, via ON DELETE CASCADE) older than ``max_age_days`` or beyond the ``keep_runs`` most-recent; ``dry_run`` reports without touching the DB."""
+    """Delete ``runs`` rows (and their checkpoints, via ON DELETE CASCADE) and code-graph workspaces older than ``max_age_days`` or beyond the ``keep_runs`` most-recent; ``dry_run`` reports without touching anything."""
+    # No DB = nothing to prune, BOTH modes: `store.connect()` would CREATE it, `db_location()` won't
+    db = store.db_location()
+    if not db.exists():
+        return {"root": str(db), "kept": 0, "deleted": []}
     con = store.connect()
     try:
         total = con.execute("SELECT COUNT(*) FROM runs").fetchone()[0]
@@ -268,9 +335,13 @@ def prune_checkpoints(*, keep_runs: int = 100, max_age_days: int = 5,
                 con.executemany("DELETE FROM runs WHERE run_id = ?",
                                 [(v,) for v in victims])
             # Truncate the -wal file too, or it can sit at the high-water-mark of the largest deleted blob.
-            con.execute("PRAGMA incremental_vacuum")
+            # incremental_vacuum frees one page per fetched row: unfetched, it frees one page
+            con.execute("PRAGMA incremental_vacuum").fetchall()
             con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            for v in victims:
+                store.delete_run_graphs(v)
     finally:
         con.close()
-    return {"root": str(store.db_path()),
+    # `db`, not `db_path()`: re-resolving would run the state-dir mode check and creation again.
+    return {"root": str(db),
             "kept": total - len(victims), "deleted": victims}

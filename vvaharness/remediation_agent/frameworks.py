@@ -12,18 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""remediation_agent.frameworks — per-file language + per-repo framework detection.
-
-The playbook resolves a fix strategy on (CWE, language, framework). The language
-must come from the *finding's file extension* (a repo's primary language is wrong
-for polyglot repos), and frameworks are inferred once per repo from manifest
-files. Both are cheap, deterministic, and dependency-light."""
+"""Per-file language + per-repo framework detection — the keys the playbook resolves a strategy on."""
 from __future__ import annotations
 
 from pathlib import Path
 
-# Extension → playbook language key (the playbook's coarser keys: no separate
-# ts/js; kotlin/scala/groovy fold into java for strategy purposes).
+# Language comes from the FINDING'S OWN extension: a repo's primary language fails polyglot repos
 _EXT_LANG: dict[str, str] = {
     ".py": "python", ".pyi": "python",
     ".java": "java", ".kt": "java", ".scala": "java", ".groovy": "java",
@@ -73,8 +67,7 @@ def language_for(file_path: str) -> str:
 
 
 def detect_frameworks(repo_root: str | Path) -> set[str]:
-    """Cheap manifest grep over the repo root and its immediate children. The
-    caller should cache the result for the run (it never changes mid-run)."""
+    """Cheap manifest grep over the repo root and its immediate children."""
     root = Path(repo_root)
     found: set[str] = set()
     for fname, markers in _MANIFESTS.items():

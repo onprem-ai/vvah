@@ -16,10 +16,10 @@
 
 from __future__ import annotations
 
-import logging
 from pathlib import Path
 
 from vvaharness.models import FindingCase, Provenance, ScoringPolicy, Verdict
+from vvaharness.util import logs
 from vvaharness.validation.constants.artifacts import VALIDATION_REPORT_FILENAME
 from vvaharness.validation.io._host_score import (
     conformant,
@@ -28,7 +28,7 @@ from vvaharness.validation.io._host_score import (
 )
 from vvaharness.validation.models.output import OutputFinding, ValidationReport
 
-log = logging.getLogger(__name__)
+log = logs.get_logger(__name__)
 
 __all__ = ["write_back_verdict"]
 

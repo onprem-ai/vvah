@@ -188,16 +188,13 @@ def _scan_workspace(
 
 
 def pattern_scan(workspace: Path, pattern_set: str) -> list[dict]:
-    """Return bounded, secret-free match metadata followed by one scan summary.
-
-    Builtin sets: ``secret_exposure``, ``insecure_value``. An unknown set raises
-    ValueError so the caller gets a signal rather than a clean-looking empty list.
-    Candidate text is deliberately omitted because tool results can enter transcripts.
-    """
+    """Return bounded, secret-free match metadata followed by one scan summary; an unknown ``pattern_set`` returns a ``kind: "error"`` entry instead of raising."""
     if pattern_set not in DEFAULT_PATTERN_SETS:
-        raise ValueError(
-            f"unknown pattern_set {pattern_set!r}; available: {sorted(DEFAULT_PATTERN_SETS)}"
-        )
+        return [{
+            "kind": "error",
+            "error": (f"unknown pattern_set {pattern_set!r}; "
+                      f"available: {sorted(DEFAULT_PATTERN_SETS)}"),
+        }]
 
     description, regex = DEFAULT_PATTERN_SETS[pattern_set]
     pattern = _ScanPattern(pattern_set, description, regex)

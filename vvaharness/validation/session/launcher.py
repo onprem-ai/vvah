@@ -18,12 +18,13 @@ from __future__ import annotations
 
 import contextlib
 import json
-import logging
 import os
 import shutil
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any, cast
+
+from pydantic import BaseModel
 
 from vvaharness.backends.harness import (
     Harness,
@@ -35,7 +36,11 @@ from vvaharness.backends.harness import (
     get_harness,
 )
 from vvaharness.backends.harness.capabilities import capabilities_for
+from vvaharness.backends.harness.claude.facts import SUBMIT_PROMPT_SUFFIX
+from vvaharness.backends.llm.deepagents import raise_if_refused
+from vvaharness.backends.llm.models import ModelRefusal
 from vvaharness.report.redact import redact_tree
+from vvaharness.util import logs
 from vvaharness.validation.config import Config
 from vvaharness.validation.constants.artifacts import (
     ANTHROPIC_API_KEY,
@@ -59,7 +64,7 @@ from vvaharness.validation.constants.artifacts import (
 from vvaharness.validation.constants.paths import FIX_VALIDATION
 from vvaharness.validation.io.message_logger import stream_and_log
 from vvaharness.validation.io.persona_report_stash import extract_subagent_reports
-from vvaharness.validation.models import HarnessTerminalState, Manifest
+from vvaharness.validation.models import HarnessTerminalState, Manifest, PersonaReport
 from vvaharness.validation.session.config_inject import inject_claude_config
 from vvaharness.validation.session.errors import ValidationSessionError
 from vvaharness.validation.session.launch_prompt import build_launch_prompt
@@ -78,8 +83,9 @@ from vvaharness.validation.session.setup import (
 )
 from vvaharness.validation.subagents import load_agents
 from vvaharness.validation.synthesis._consensus import synthesize_gates_for_finding
+from vvaharness.validation.tools.fact_specs import build_validation_fact_specs
 
-log = logging.getLogger(__name__)
+log = logs.get_logger(__name__)
 
 # Environment variables propagated into validation sessions when the profile does not override them.
 _DEFAULT_VALIDATE_ENV_VARS: tuple[str, ...] = (
@@ -138,14 +144,28 @@ def _persona_overrides(config: Config) -> dict[str, str]:
 
 
 def _resolve_binary(binary: str) -> str:
-    """Resolve agent binary to an absolute, pinned path; else SDK resolves a bare name via PATH."""
-    if Path(binary).is_file():
-        return str(binary)
-    found = shutil.which(binary)
-    if found:
-        return found
-    log.warning("claude binary %r not found on PATH; SDK will resolve it", binary)
-    return binary
+    """Pin an explicit absolute binary or discover one without searching cwd."""
+    configured = Path(binary)
+    if configured.is_absolute():
+        if configured.is_file():
+            return str(configured.resolve())
+        raise HarnessCLINotFoundError(f"Claude binary does not exist: {binary}")
+    if not binary or configured.name != binary or "\\" in binary or ":" in binary:
+        raise HarnessCLINotFoundError(
+            f"Claude binary must be an absolute path or a bare executable name: {binary!r}")
+    cwd = Path.cwd().resolve()
+    for entry in os.environ.get("PATH", os.defpath).split(os.pathsep):
+        directory = Path(entry)
+        if not directory.is_absolute() or directory.resolve().is_relative_to(cwd):
+            continue
+        found = shutil.which(str(directory / binary))
+        if found:
+            resolved = Path(found)
+            if resolved.is_absolute() and not resolved.resolve().is_relative_to(cwd):
+                return str(resolved.resolve())
+    raise HarnessCLINotFoundError(
+        f"Claude binary {binary!r} not found on an absolute, non-cwd PATH entry; "
+        "configure agent.binary with an absolute installed executable path")
 
 
 def _write_workspace_json(workspace: Path, filename: str, payload: Any) -> None:
@@ -164,6 +184,8 @@ def _write_workspace_json(workspace: Path, filename: str, payload: Any) -> None:
 
 def _write_validation_outputs(workspace: Path, structured: Any) -> None:
     """Persist structured validation output to the workspace JSON artifacts."""
+    if isinstance(structured, BaseModel):
+        structured = structured.model_dump(mode="json")
     if not isinstance(structured, dict):
         log.warning("structured validation output is not a dict; skipping host write")
         return
@@ -180,6 +202,21 @@ def _write_validation_outputs(workspace: Path, structured: Any) -> None:
         _write_workspace_json(workspace, SYNTHESIZED_GATES_FILENAME, gates)
 
 
+def _synthesize_gates(
+    reports: list[PersonaReport], tracking_ids: list[str],
+) -> list[dict]:
+    """One entry per tracking id the personas actually reported gates for."""
+    synthesized: list[dict] = []
+    for tracking_id in tracking_ids:
+        gates = synthesize_gates_for_finding(reports, tracking_id)
+        if gates:
+            synthesized.append({
+                "tracking_id": tracking_id,
+                "gates": [gate.model_dump() for gate in gates],
+            })
+    return synthesized
+
+
 def _write_host_synthesized_gates(
     workspace: Path,
     terminal_state: HarnessTerminalState,
@@ -194,15 +231,7 @@ def _write_host_synthesized_gates(
         log.warning("no valid persona reports extracted; skipping host synthesis")
         return
 
-    synthesized: list[dict] = []
-    for tracking_id in tracking_ids:
-        gates = synthesize_gates_for_finding(reports, tracking_id)
-        if gates:
-            synthesized.append({
-                "tracking_id": tracking_id,
-                "gates": [gate.model_dump() for gate in gates],
-            })
-
+    synthesized = _synthesize_gates(reports, tracking_ids)
     if synthesized:
         _write_workspace_json(workspace, SYNTHESIZED_GATES_FILENAME, synthesized)
 
@@ -228,19 +257,23 @@ def build_validation_options(
         max_budget_usd=config.agent.max_budget_usd,
         system_prompt=system_prompt,
         setting_sources=("project",),
-        cli_path=_resolve_binary(config.agent.binary),
+        cli_path=_resolve_binary(config.agent.binary) if injects_claude else None,
         tool_policy=VALIDATION_POLICY,
         permissions=validation_write_gate(workspace),
         response_model=ValidationOutput,
         tool_builder=build_validation_tools,
         fact_tools=DEFAULT_FACT_TOOLS,
+        # deepagents ignores these; Claude cli/sdk lacks langchain, needs them for any fact tools
+        fact_tool_specs=build_validation_fact_specs(workspace),
         skill_root=validation_skill_root(workspace) if injects_claude else None,
         graph_name=VALIDATION_GRAPH_NAME,
         agents=load_agents(
             path_cfg.agent_names,
             model_overrides=_persona_overrides(config),
             tools_override=config.agent.validate_tools,
-            prompt_suffix=None if injects_claude else persona_rules_text(),
+            # Claude reads rules from injected .claude/; the suffix carries mcp__facts__ tool names
+            prompt_suffix=(SUBMIT_PROMPT_SUFFIX if injects_claude
+                           else persona_rules_text()),
         ),
         cache_markers=config.agent.cache_markers,
     )
@@ -329,17 +362,14 @@ def _failure_reason(terminal: HarnessResult | None, exit_code: int) -> str:
     return " -- ".join(parts)
 
 
-async def _run_and_check(
+async def _stream_session(
     harness: Harness,
     prompt: str,
     options: StreamingOptions,
     session_id: str,
     log_dir: Path,
-    workspace: Path,
-    tracking_ids: list[str],
-    host_gate_synthesis: bool = True,
-) -> int:
-    """Stream the session, log it, and raise ValidationSessionError on failure."""
+) -> tuple[int, str | None, list[HarnessMessage]]:
+    """Stream and log one session, returning its exit code, observed sid and messages."""
     # Collect every message alongside the flushed live log to recover the terminal HarnessResult.
     messages: list[HarnessMessage] = []
     try:
@@ -357,6 +387,36 @@ async def _run_and_check(
             cause=e,
             exit_code=getattr(e, "exit_code", None),
         ) from e
+    return exit_code, observed_sid, messages
+
+
+def _raise_if_session_refused(terminal: HarnessResult | None, exit_code: int) -> None:
+    """Name a refused terminal as the session's failure; only deepagents marks ``refused``."""
+    try:
+        raise_if_refused(terminal, tag="s11")
+    except ModelRefusal as exc:
+        raise ValidationSessionError(
+            f"validation session ended on a refused turn: {exc}",
+            cause=exc, exit_code=exit_code,
+        ) from exc
+
+
+# PLR0913 noqa: args are independent session inputs; keyword-only covers PLR0917 at 2 call sites
+async def _run_and_check(  # noqa: PLR0913
+    *,
+    harness: Harness,
+    prompt: str,
+    options: StreamingOptions,
+    session_id: str,
+    log_dir: Path,
+    workspace: Path,
+    tracking_ids: list[str],
+    host_gate_synthesis: bool = True,
+) -> int:
+    """Stream the session, log it, and raise ValidationSessionError on failure."""
+    exit_code, observed_sid, messages = await _stream_session(
+        harness, prompt, options, session_id, log_dir,
+    )
     terminal = next(
         (m for m in reversed(messages) if isinstance(m, HarnessResult)), None
     )
@@ -367,6 +427,8 @@ async def _run_and_check(
             _failure_reason(terminal, exit_code),
             exit_code=exit_code,
         )
+    # Before both writes: a refused turn's partial state must not become gates
+    _raise_if_session_refused(terminal, exit_code)
     if terminal is not None and terminal.structured is not None:
         _write_validation_outputs(workspace, terminal.structured)
     # Backends whose subagents return schema-validated reports get deterministic host synthesis.

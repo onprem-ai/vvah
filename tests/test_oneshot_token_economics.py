@@ -41,8 +41,11 @@ import asyncio
 from pathlib import Path
 
 from fixtures.deepagents_scaffolding import patch_models
+from langchain.agents.middleware.types import ModelRequest
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, HumanMessage
+
+from vvaharness.util.tokens import TOKENS
 
 from vvaharness.backends.harness import (
     OneShotOptions,
@@ -204,3 +207,368 @@ def test_cap_middleware_preserves_existing_model_settings() -> None:
     seen: list[dict] = []
     middleware.wrap_model_call(request, lambda req: seen.append(req.model_settings))
     assert seen == [{"stop": ["END"], "max_tokens": 8000}]
+
+
+# ── CapOutputTokens retries once, doubled, on a clipped reply ────────────────
+# Unit-level: exercises the retry mechanics directly against a fake
+# `handler`, without a real graph invocation.
+
+def test_cap_middleware_retries_once_doubled_on_a_truncated_reply() -> None:
+    request = ModelRequest(model=object(), messages=[], model_settings={})
+    calls: list[dict] = []
+
+    def handler(req):
+        calls.append(dict(req.model_settings))
+        if len(calls) == 1:
+            return AIMessage(content="clip",
+                             response_metadata={"stop_reason": "max_tokens"})
+        return AIMessage(content="ok")
+
+    middleware = _da_graph_builder.CapOutputTokens(1000)
+    result = middleware.wrap_model_call(request, handler)
+    assert result.content == "ok"
+    assert len(calls) == 2
+    assert calls[0]["max_tokens"] == 1000
+    assert calls[1]["max_tokens"] == 2000
+
+
+def test_cap_middleware_retry_bounded_by_an_explicit_cap_below_the_harness_ceiling() -> None:
+    """A1: a model's own declared cap (models.<role>.max_tokens), passed as
+    `cap=`, must bound the doubled retry even when it sits well below
+    MODEL_MAX_OUTPUT_TOKENS -- doubling all the way to the harness's generic
+    64k ceiling would exceed a real, tighter provider cap."""
+    request = ModelRequest(model=object(), messages=[], model_settings={})
+    calls: list[dict] = []
+
+    def handler(req):
+        calls.append(dict(req.model_settings))
+        return AIMessage(content="clip",
+                         response_metadata={"stop_reason": "max_tokens"})
+
+    # max_tokens already clamped to the declared cap (32768) by the caller;
+    # doubling would reach 65536 -- must stay capped at 32768, not 64000.
+    middleware = _da_graph_builder.CapOutputTokens(32768, cap=32768)
+    result = middleware.wrap_model_call(request, handler)
+    assert result.content == "clip"
+    assert len(calls) == 1  # no retry: already at the declared cap
+
+
+def test_cap_middleware_retry_uses_the_explicit_cap_when_below_requested_doubling() -> None:
+    """requested < cap: doubling is bounded by the explicit cap, not by
+    MODEL_MAX_OUTPUT_TOKENS, when the two differ."""
+    request = ModelRequest(model=object(), messages=[], model_settings={})
+    calls: list[dict] = []
+
+    def handler(req):
+        calls.append(dict(req.model_settings))
+        if len(calls) == 1:
+            return AIMessage(content="clip",
+                             response_metadata={"stop_reason": "max_tokens"})
+        return AIMessage(content="ok")
+
+    middleware = _da_graph_builder.CapOutputTokens(20000, cap=30000)
+    result = middleware.wrap_model_call(request, handler)
+    assert result.content == "ok"
+    assert len(calls) == 2
+    assert calls[1]["max_tokens"] == 30000  # min(40000, 30000), not 40000
+
+
+def test_cap_middleware_still_truncated_after_retry_returns_it_untouched() -> None:
+    """No raise here — this middleware only retries; agentic()'s own post-hoc
+    check on the final graph state is what raises VVAH-E005."""
+    request = ModelRequest(model=object(), messages=[], model_settings={})
+    calls: list[dict] = []
+
+    def handler(req):
+        calls.append(dict(req.model_settings))
+        return AIMessage(content="still clipped",
+                         response_metadata={"stop_reason": "max_tokens"})
+
+    middleware = _da_graph_builder.CapOutputTokens(1000)
+    result = middleware.wrap_model_call(request, handler)
+    assert result.content == "still clipped"
+    assert result.response_metadata["stop_reason"] == "max_tokens"
+    assert len(calls) == 2  # one retry, not a loop
+
+
+def test_cap_middleware_at_the_model_cap_gets_no_retry() -> None:
+    """No useful doubling left at the model's own output ceiling -> no retry call."""
+    from vvaharness.backends.harness.deepagents.limits import MODEL_MAX_OUTPUT_TOKENS
+
+    request = ModelRequest(model=object(), messages=[], model_settings={})
+    calls: list[dict] = []
+
+    def handler(req):
+        calls.append(dict(req.model_settings))
+        return AIMessage(content="clip",
+                         response_metadata={"stop_reason": "max_tokens"})
+
+    middleware = _da_graph_builder.CapOutputTokens(MODEL_MAX_OUTPUT_TOKENS)
+    result = middleware.wrap_model_call(request, handler)
+    assert result.content == "clip"
+    assert len(calls) == 1
+
+
+def test_cap_middleware_counts_the_discarded_truncated_attempts_usage() -> None:
+    """The truncated attempt's spend is real even though its message never
+    reaches the graph's final state (only the retried result does) — so the
+    one-shot route's usage recovery (which reads the final state's messages)
+    can never see it unless this middleware records it directly, the moment
+    it decides to discard that attempt."""
+    request = ModelRequest(model=object(), messages=[], model_settings={})
+
+    def handler(req):
+        return AIMessage(
+            content="clip", response_metadata={"stop_reason": "max_tokens"},
+            usage_metadata={"input_tokens": 100, "output_tokens": 50,
+                            "total_tokens": 150})
+
+    middleware = _da_graph_builder.CapOutputTokens(1000)
+    before = TOKENS.calls
+    middleware.wrap_model_call(request, handler)
+    assert TOKENS.calls == before + 1
+
+
+def test_cap_middleware_retry_log_names_the_discarded_attempts_produced_tokens() -> None:
+    """A2: the recovered VVAH-E005 retry warning this middleware logs must
+    name what the discarded attempt actually produced (50 output tokens),
+    not only the requested max_tokens=1000 it was capped at -- otherwise a
+    reasoning model that spent its whole budget on hidden reasoning and a
+    model that genuinely wrote up to the cap log the identical line."""
+    import json
+
+    from vvaharness.util import errlog as _errlog
+
+    request = ModelRequest(model=object(), messages=[], model_settings={})
+
+    def handler(req):
+        return AIMessage(
+            content="clip", response_metadata={"stop_reason": "max_tokens"},
+            usage_metadata={"input_tokens": 100, "output_tokens": 50,
+                            "total_tokens": 150})
+
+    middleware = _da_graph_builder.CapOutputTokens(1000)
+    middleware.wrap_model_call(request, handler)
+
+    recs = [json.loads(line) for line in
+            _errlog.current_path().read_text().splitlines() if line.strip()]
+    retry_recs = [r for r in recs if r.get("error_code") == "VVAH-E005"
+                  and r.get("recovered") is True]
+    assert any(r.get("produced") == 50 for r in retry_recs)
+
+
+def test_cap_middleware_ordinary_reply_is_not_retried() -> None:
+    request = ModelRequest(model=object(), messages=[], model_settings={})
+    calls: list[dict] = []
+
+    def handler(req):
+        calls.append(dict(req.model_settings))
+        return AIMessage(content="fine")
+
+    middleware = _da_graph_builder.CapOutputTokens(1000)
+    result = middleware.wrap_model_call(request, handler)
+    assert result.content == "fine"
+    assert len(calls) == 1
+
+
+def test_oneshot_truncated_call_retries_once_at_doubled_cap(monkeypatch, tmp_path) -> None:
+    """End-to-end through the REAL one-shot graph, not just the middleware unit."""
+    captured: dict = {}
+    spy = _spy_model(captured)
+    spy.messages = iter([
+        AIMessage(content="clip", response_metadata={"stop_reason": "max_tokens"}),
+        AIMessage(content="ok"),
+    ])
+    patch_models(monkeypatch, spy)
+    options = OneShotOptions(
+        model="claude-sonnet-4-6", cwd=tmp_path, tool_policy=ToolPolicy(),
+        system_prompt="SYS", max_output_tokens=1000,
+    )
+    graph, config = build_oneshot_options(options)
+    asyncio.run(
+        graph.ainvoke({"messages": [HumanMessage(content="hi")]}, config=config))
+    assert len(captured["gen_kwargs"]) == 2
+    assert captured["gen_kwargs"][0]["max_tokens"] == 1000
+    assert captured["gen_kwargs"][1]["max_tokens"] == 2000
+
+
+# ── CapOutputTokens: a native structured final cut off by the cap is a truncation ───
+# Native (ProviderStrategy) output is parsed INSIDE the model handler, so the cut-off
+# surfaces as StructuredOutputValidationError, never as a clipped result (F11).
+
+def _cut_off_native_final(meta: dict, out: int = 0):
+    from langchain.agents.structured_output import StructuredOutputValidationError
+
+    return StructuredOutputValidationError(
+        "Verdict", ValueError("Unterminated string"),
+        AIMessage(content='{"a": "', response_metadata=meta,
+                  usage_metadata={"input_tokens": 100, "output_tokens": out,
+                                  "total_tokens": 100 + out}))
+
+
+def test_cap_middleware_retries_once_doubled_when_a_native_structured_final_was_cut_off():
+    request = ModelRequest(model=object(), messages=[], model_settings={})
+    calls: list[dict] = []
+
+    def handler(req):
+        calls.append(dict(req.model_settings))
+        if len(calls) == 1:
+            raise _cut_off_native_final({"stop_reason": "max_tokens"})
+        return AIMessage(content="ok")
+
+    result = _da_graph_builder.CapOutputTokens(1000).wrap_model_call(request, handler)
+    assert result.content == "ok"
+    assert len(calls) == 2
+    assert calls[1]["max_tokens"] == 2000
+
+
+def test_cap_middleware_reraises_a_native_structured_failure_that_was_not_cut_off():
+    import pytest
+    from langchain.agents.structured_output import StructuredOutputValidationError
+
+    request = ModelRequest(model=object(), messages=[], model_settings={})
+    calls: list[dict] = []
+
+    def handler(req):
+        calls.append(dict(req.model_settings))
+        raise _cut_off_native_final({"stop_reason": "end_turn"})
+
+    with pytest.raises(StructuredOutputValidationError):
+        _da_graph_builder.CapOutputTokens(1000).wrap_model_call(request, handler)
+    assert len(calls) == 1
+
+
+def test_cap_middleware_async_twin_retries_a_cut_off_native_final():
+    request = ModelRequest(model=object(), messages=[], model_settings={})
+    calls: list[dict] = []
+
+    async def handler(req):
+        calls.append(dict(req.model_settings))
+        if len(calls) == 1:
+            raise _cut_off_native_final({"finish_reason": "length"})
+        return AIMessage(content="ok")
+
+    result = asyncio.run(
+        _da_graph_builder.CapOutputTokens(1000).awrap_model_call(request, handler))
+    assert result.content == "ok"
+    assert len(calls) == 2
+    assert calls[1]["max_tokens"] == 2000
+
+
+def test_cap_middleware_at_the_model_cap_reraises_a_cut_off_native_final():
+    import pytest
+    from langchain.agents.structured_output import StructuredOutputValidationError
+
+    from vvaharness.backends.harness.deepagents.limits import MODEL_MAX_OUTPUT_TOKENS
+
+    request = ModelRequest(model=object(), messages=[], model_settings={})
+    calls: list[dict] = []
+
+    def handler(req):
+        calls.append(dict(req.model_settings))
+        raise _cut_off_native_final({"stop_reason": "max_tokens"})
+
+    with pytest.raises(StructuredOutputValidationError):
+        _da_graph_builder.CapOutputTokens(MODEL_MAX_OUTPUT_TOKENS).wrap_model_call(
+            request, handler)
+    assert len(calls) == 1
+
+
+# ── CapOutputTokens: a rejected native final was billed even though it never reaches
+# graph state (langchain raises inside the model node), so the middleware must bank it
+# on EVERY StructuredOutputValidationError arm, not only when it schedules a retry (LG3).
+
+def test_cap_middleware_banks_both_cut_off_native_finals_when_the_retry_is_rejected_too():
+    import pytest
+    from langchain.agents.structured_output import StructuredOutputValidationError
+
+    TOKENS.reset()
+    request = ModelRequest(model=object(), messages=[], model_settings={})
+    calls: list[dict] = []
+
+    def handler(req):
+        calls.append(dict(req.model_settings))
+        raise _cut_off_native_final({"stop_reason": "max_tokens"}, 1000 * len(calls))
+
+    with pytest.raises(StructuredOutputValidationError):
+        _da_graph_builder.CapOutputTokens(1000).wrap_model_call(request, handler)
+    assert len(calls) == 2
+    snap = TOKENS.snapshot()
+    assert (snap["completion"], snap["calls"]) == (3000, 2)
+
+
+def test_cap_middleware_banks_a_rejected_native_final_that_was_not_cut_off():
+    import pytest
+    from langchain.agents.structured_output import StructuredOutputValidationError
+
+    TOKENS.reset()
+    request = ModelRequest(model=object(), messages=[], model_settings={})
+
+    def handler(req):
+        raise _cut_off_native_final({"stop_reason": "end_turn"}, 500)
+
+    with pytest.raises(StructuredOutputValidationError):
+        _da_graph_builder.CapOutputTokens(1000).wrap_model_call(request, handler)
+    snap = TOKENS.snapshot()
+    assert (snap["completion"], snap["calls"]) == (500, 1)
+
+
+def test_cap_middleware_banks_the_rejected_retry_after_a_clipped_result():
+    import pytest
+    from langchain.agents.structured_output import StructuredOutputValidationError
+
+    TOKENS.reset()
+    request = ModelRequest(model=object(), messages=[], model_settings={})
+    calls: list[dict] = []
+
+    def handler(req):
+        calls.append(dict(req.model_settings))
+        if len(calls) == 1:
+            return AIMessage(content="partial",
+                             response_metadata={"stop_reason": "max_tokens"},
+                             usage_metadata={"input_tokens": 100, "output_tokens": 1000,
+                                             "total_tokens": 1100})
+        raise _cut_off_native_final({"stop_reason": "max_tokens"}, 2000)
+
+    with pytest.raises(StructuredOutputValidationError):
+        _da_graph_builder.CapOutputTokens(1000).wrap_model_call(request, handler)
+    assert len(calls) == 2
+    snap = TOKENS.snapshot()
+    assert (snap["completion"], snap["calls"]) == (3000, 2)
+
+
+def test_cap_middleware_async_twin_banks_both_rejected_native_finals():
+    import pytest
+    from langchain.agents.structured_output import StructuredOutputValidationError
+
+    TOKENS.reset()
+    request = ModelRequest(model=object(), messages=[], model_settings={})
+    calls: list[dict] = []
+
+    async def handler(req):
+        calls.append(dict(req.model_settings))
+        raise _cut_off_native_final({"finish_reason": "length"}, 1000 * len(calls))
+
+    with pytest.raises(StructuredOutputValidationError):
+        asyncio.run(_da_graph_builder.CapOutputTokens(1000).awrap_model_call(request, handler))
+    assert len(calls) == 2
+    snap = TOKENS.snapshot()
+    assert (snap["completion"], snap["calls"]) == (3000, 2)
+
+
+def test_cap_middleware_banks_a_cut_off_native_final_exactly_once_when_the_retry_succeeds():
+    TOKENS.reset()
+    request = ModelRequest(model=object(), messages=[], model_settings={})
+    calls: list[dict] = []
+
+    def handler(req):
+        calls.append(dict(req.model_settings))
+        if len(calls) == 1:
+            raise _cut_off_native_final({"stop_reason": "max_tokens"}, 1000)
+        return AIMessage(content="ok")
+
+    result = _da_graph_builder.CapOutputTokens(1000).wrap_model_call(request, handler)
+    assert result.content == "ok"
+    snap = TOKENS.snapshot()
+    # Only attempt 1 is banked here; attempt 2 reaches graph state and is counted there
+    assert (snap["completion"], snap["calls"]) == (1000, 1)

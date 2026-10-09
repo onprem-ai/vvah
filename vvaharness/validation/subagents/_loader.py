@@ -26,12 +26,6 @@ from vvaharness.validation.models.persona_report import PersonaReport
 from vvaharness.validation.subagents._frontmatter import parse_frontmatter
 from vvaharness.validation.subagents.models import SubagentFrontmatterMeta
 
-FIX_PATH_AGENTS: tuple[str, ...] = (
-    "security-architect",
-    "penetration-tester",
-    "cross-repo-analyzer",
-)
-
 
 def _optional_str_tuple(value: list[str] | None) -> tuple[str, ...] | None:
     """Convert a frontmatter list value to a tuple, or None if empty or absent."""
@@ -58,7 +52,6 @@ def _build_subagent_definition(
         disallowed_tools=_optional_str_tuple(meta.get("deniedTools")),
         model=model if isinstance(model, str) else None,
         skills=_optional_str_tuple(meta.get("skills")),
-        # Every validation persona returns a structured PersonaReport.
         response_model=PersonaReport,
     )
 

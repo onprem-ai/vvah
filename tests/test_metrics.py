@@ -22,16 +22,21 @@ from __future__ import annotations
 
 import re
 
+import pytest
+
 from vvaharness.models import (
-    Chunk,
     ContextPackage,
     FinalReport,
+    InvestigationUnit,
     ScanMetrics,
     ScopeEntry,
     TaskManifest,
+    Threat,
+    ThreatModel,
 )
 from vvaharness.util import metrics
 from vvaharness.util.counters import COUNTERS
+from vvaharness.util.pricing import ModelPricing, PricingTable
 from vvaharness.util.tokens import TOKENS
 
 # Global-state isolation: TOKENS and COUNTERS are process-wide singletons.
@@ -95,24 +100,28 @@ def _ctx(repo_root, all_files, excluded=None):
     )
 
 
-# build — chunk classification (risk / catchall / specialist / taint /
-# threat_fallback / other), keyed on the chunk id's prefix.
+def _unit(unit_id, files, **kw):
+    """A minimally-valid InvestigationUnit: only `id`/`files` vary across
+    these tests, so the required threat-surface fields get fixed filler."""
+    return InvestigationUnit(
+        id=unit_id, threat="t", surface="s", actor="external", asset="a",
+        impact="low", likelihood="low", files=files, **kw,
+    )
+
+
+# build — unit classification (risk / catchall / specialist / taint /
+# threat / other), keyed on the unit id's prefix.
 def test_build_classifies_chunk_kinds(tmp_path):
     repo = tmp_path / "repo"
     f_risk = _write(repo, "src/a.py", "x = 1\n")
     f_catch = _write(repo, "src/b.py", "y = 2\n")
     f_spec = _write(repo, "src/c.py", "z = 3\n")
 
-    manifest = TaskManifest(
-        chunks=[
-            Chunk(id="chunk-01", files=[f_risk]),
-            Chunk(id="catchall-1", files=[f_catch]),
-            # A real specialist shard's id and `specialist` attribute are
-            # always set together (see s3_decompose.py's shard construction).
-            Chunk(id="spec-crypto-01", files=[f_spec], specialist="crypto"),
-        ],
-        rationale="r",
-    )
+    manifest = TaskManifest(units=[
+        _unit("chunk-01", [f_risk]),
+        _unit("catchall-1", [f_catch]),
+        _unit("spec-crypto-01", [f_spec]),
+    ])
     ctx = _ctx(repo, [f_risk, f_catch, f_spec])
 
     m = metrics.build(
@@ -136,66 +145,37 @@ def test_build_classifies_chunk_kinds(tmp_path):
     assert all(isinstance(e, ScopeEntry) for e in m.scope)
 
 
-def test_build_id_prefix_wins_over_specialist_attribute_on_disagreement(tmp_path):
-    # A chunk whose id starts with "catchall-" but ALSO carries a `specialist`
-    # attribute is classified by the ID PREFIX (catchall), not the attribute.
-    # Every real specialist shard sets id and attribute together, so this
-    # only matters for a chunk where the two disagree; the id prefix wins
-    # because it is the stable, inspectable per-chunk contract the rest of
-    # the pipeline already keys off, while `specialist` is incidental state a
-    # future code path could set without renaming the chunk.
-    repo = tmp_path / "repo"
-    f = _write(repo, "a.py", "x = 1\n")
-    manifest = TaskManifest(
-        chunks=[Chunk(id="catchall-x", files=[f], specialist="logic-bug")],
-        rationale="r",
-    )
-    ctx = _ctx(repo, [f])
-    m = metrics.build(
-        ctx, manifest, repo_name="r",
-        start_ts="2026-01-01T00:00:00Z", end_ts="2026-01-01T00:00:00Z",
-        raw_findings=0, true_pos=0, false_pos=0, duplicates=0,
-    )
-    assert m.chunks_specialist == 0
-    assert m.chunks_catchall == 1
-    assert m.chunks_risk == 0
-    assert m.scope[0].kind == "catchall"
-
-
-def test_build_taint_and_threat_fallback_chunks_are_not_counted_as_risk(tmp_path):
+def test_build_taint_and_threat_chunks_are_not_counted_as_risk(tmp_path):
     # This is the defect the reclassification fixes: taint-derived and
-    # threat-model-fallback chunks never set `specialist` and do not start
-    # with "catchall-", so the old logic counted them as "risk" -- meaning a
-    # report could not tell an operator whether the risk-ranking model call
-    # (the actual "chunk-*" chunks) had run at all.
+    # per-threat units never start with "catchall-", so the old
+    # logic counted them as "risk" -- meaning a report could not tell an
+    # operator whether the risk-ranking model call (the actual "chunk-*"
+    # units) had run at all.
     repo = tmp_path / "repo"
     f_taint = _write(repo, "app/handlers.py", "x = 1\n")
-    f_fallback = _write(repo, "app/routes.py", "y = 2\n")
+    f_threat = _write(repo, "app/routes.py", "y = 2\n")
     f_risk = _write(repo, "app/util.py", "z = 3\n")
 
-    manifest = TaskManifest(
-        chunks=[
-            Chunk(id="taint-01", files=[f_taint]),
-            Chunk(id="threat-t1-fallback", files=[f_fallback]),
-            Chunk(id="chunk-01", files=[f_risk]),
-        ],
-        rationale="r",
-    )
-    ctx = _ctx(repo, [f_taint, f_fallback, f_risk])
+    manifest = TaskManifest(units=[
+        _unit("taint-01", [f_taint]),
+        _unit("threat-t1", [f_threat]),
+        _unit("chunk-01", [f_risk]),
+    ])
+    ctx = _ctx(repo, [f_taint, f_threat, f_risk])
     m = metrics.build(
         ctx, manifest, repo_name="r",
         start_ts="2026-01-01T00:00:00Z", end_ts="2026-01-01T00:00:00Z",
         raw_findings=0, true_pos=0, false_pos=0, duplicates=0,
     )
-    # Only the "chunk-01" chunk is "risk" now.
+    # Only the "chunk-01" unit is "risk" now.
     assert m.chunks_risk == 1
     kinds = {e.name: e.kind for e in m.scope}
     assert kinds == {
         "taint-01": "taint",
-        "threat-t1-fallback": "threat_fallback",
+        "threat-t1": "threat",
         "chunk-01": "risk",
     }
-    assert m.chunks_by_kind == {"taint": 1, "threat_fallback": 1, "risk": 1}
+    assert m.chunks_by_kind == {"taint": 1, "threat": 1, "risk": 1}
 
 
 def test_build_classifies_one_chunk_of_each_five_kinds_into_five_buckets(tmp_path):
@@ -204,16 +184,13 @@ def test_build_classifies_one_chunk_of_each_five_kinds_into_five_buckets(tmp_pat
         name: _write(repo, f"{name}.py", "x = 1\n")
         for name in ("taint", "catchall", "spec", "threat", "chunk")
     }
-    manifest = TaskManifest(
-        chunks=[
-            Chunk(id="taint-01", files=[files["taint"]]),
-            Chunk(id="catchall-1", files=[files["catchall"]]),
-            Chunk(id="spec-crypto-01", files=[files["spec"]], specialist="crypto"),
-            Chunk(id="threat-t9-fallback", files=[files["threat"]]),
-            Chunk(id="chunk-01", files=[files["chunk"]]),
-        ],
-        rationale="r",
-    )
+    manifest = TaskManifest(units=[
+        _unit("taint-01", [files["taint"]]),
+        _unit("catchall-1", [files["catchall"]]),
+        _unit("spec-crypto-01", [files["spec"]]),
+        _unit("threat-t9", [files["threat"]]),
+        _unit("chunk-01", [files["chunk"]]),
+    ])
     ctx = _ctx(repo, list(files.values()))
     m = metrics.build(
         ctx, manifest, repo_name="r",
@@ -221,21 +198,18 @@ def test_build_classifies_one_chunk_of_each_five_kinds_into_five_buckets(tmp_pat
         raw_findings=0, true_pos=0, false_pos=0, duplicates=0,
     )
     assert m.chunks_by_kind == {
-        "taint": 1, "catchall": 1, "specialist": 1, "threat_fallback": 1, "risk": 1,
+        "taint": 1, "catchall": 1, "specialist": 1, "threat": 1, "risk": 1,
     }
-    assert m.chunks_risk == 1  # counts exactly the "chunk-" chunk
+    assert m.chunks_risk == 1  # counts exactly the "chunk-" unit
     assert len({e.kind for e in m.scope}) == 5
 
 
 def test_build_classifies_unrecognised_id_prefix_as_other_and_counts_it(tmp_path):
-    # A chunk id that matches none of the five known prefixes must be visible
+    # A unit id that matches none of the five known prefixes must be visible
     # as its own bucket rather than silently folded into "risk".
     repo = tmp_path / "repo"
     f = _write(repo, "a.py", "x = 1\n")
-    manifest = TaskManifest(
-        chunks=[Chunk(id="weird-shape-01", files=[f])],
-        rationale="r",
-    )
+    manifest = TaskManifest(units=[_unit("weird-shape-01", [f])])
     ctx = _ctx(repo, [f])
     m = metrics.build(
         ctx, manifest, repo_name="r",
@@ -254,11 +228,8 @@ def test_build_analyzed_unique_intersects_scope(tmp_path):
     repo = tmp_path / "repo"
     a = _write(repo, "a.py", "x=1\n")
     b = _write(repo, "b.py", "y=2\n")
-    # "ghost.py" is referenced by a chunk but NOT in all_files -> excluded.
-    manifest = TaskManifest(
-        chunks=[Chunk(id="c1", files=[a, b, "ghost.py"])],
-        rationale="r",
-    )
+    # "ghost.py" is referenced by a unit but NOT in all_files -> excluded.
+    manifest = TaskManifest(units=[_unit("c1", [a, b, "ghost.py"])])
     ctx = _ctx(repo, [a, b])
     m = metrics.build(
         ctx, manifest, repo_name="r",
@@ -274,10 +245,7 @@ def test_build_folders_scanned_includes_dot_and_dirs(tmp_path):
     repo = tmp_path / "repo"
     top = _write(repo, "top.py", "a=1\n")          # no slash -> not a folder
     nested = _write(repo, "pkg/sub/mod.py", "b=2\n")
-    manifest = TaskManifest(
-        chunks=[Chunk(id="c1", files=[top, nested])],
-        rationale="r",
-    )
+    manifest = TaskManifest(units=[_unit("c1", [top, nested])])
     ctx = _ctx(repo, [top, nested])
     m = metrics.build(
         ctx, manifest, repo_name="r",
@@ -298,10 +266,7 @@ def test_build_loc_by_language_scope_vs_scanned(tmp_path):
     py_unscanned = _write(repo, "skipped.py", "x\ny\n")      # 2 loc
     other = _write(repo, "data.unknownext", "k\n")           # 1 loc -> other
 
-    manifest = TaskManifest(
-        chunks=[Chunk(id="c1", files=[py_scanned])],
-        rationale="r",
-    )
+    manifest = TaskManifest(units=[_unit("c1", [py_scanned])])
     ctx = _ctx(repo, [py_scanned, py_unscanned, other])
     m = metrics.build(
         ctx, manifest, repo_name="r",
@@ -319,7 +284,7 @@ def test_build_loc_by_language_scope_vs_scanned(tmp_path):
 def test_build_duration_from_valid_timestamps(tmp_path):
     repo = tmp_path / "repo"
     f = _write(repo, "a.py", "x=1\n")
-    manifest = TaskManifest(chunks=[Chunk(id="c1", files=[f])], rationale="r")
+    manifest = TaskManifest(units=[_unit("c1", [f])])
     ctx = _ctx(repo, [f])
     m = metrics.build(
         ctx, manifest, repo_name="r",
@@ -332,7 +297,7 @@ def test_build_duration_from_valid_timestamps(tmp_path):
 def test_build_duration_zero_on_malformed_timestamp(tmp_path):
     repo = tmp_path / "repo"
     f = _write(repo, "a.py", "x=1\n")
-    manifest = TaskManifest(chunks=[Chunk(id="c1", files=[f])], rationale="r")
+    manifest = TaskManifest(units=[_unit("c1", [f])])
     ctx = _ctx(repo, [f])
     m = metrics.build(
         ctx, manifest, repo_name="r",
@@ -347,7 +312,7 @@ def test_build_tokens_unavailable_when_no_usage(tmp_path):
     # No TOKENS.add(dict) call -> calls_with_usage == 0 -> token fields None.
     repo = tmp_path / "repo"
     f = _write(repo, "a.py", "x=1\n")
-    manifest = TaskManifest(chunks=[Chunk(id="c1", files=[f])], rationale="r")
+    manifest = TaskManifest(units=[_unit("c1", [f])])
     ctx = _ctx(repo, [f])
     m = metrics.build(
         ctx, manifest, repo_name="r",
@@ -363,7 +328,7 @@ def test_build_tokens_unavailable_when_no_usage(tmp_path):
 def test_build_tokens_populated_from_usage(tmp_path):
     repo = tmp_path / "repo"
     f = _write(repo, "a.py", "x=1\n")
-    manifest = TaskManifest(chunks=[Chunk(id="c1", files=[f])], rationale="r")
+    manifest = TaskManifest(units=[_unit("c1", [f])])
     ctx = _ctx(repo, [f])
 
     # Record real usage on the global counter under a labelled phase.
@@ -390,12 +355,103 @@ def test_build_tokens_populated_from_usage(tmp_path):
     assert m.tokens_by_phase["s4"]["cache_read"] == 5
 
 
+def test_build_priced_cost_uses_the_role_models_and_price_table(tmp_path):
+    """The token counts stage_telemetry already prices for the run manifest
+    must reach ScanMetrics too — previously computed nowhere but the manifest
+    section, so a report/findings.json consumer had no way to see run cost at
+    all on a route that reports no cost of its own (openai/sdk/deepagents)."""
+    repo = tmp_path / "repo"
+    f = _write(repo, "a.py", "x=1\n")
+    manifest = TaskManifest(units=[_unit("c1", [f])])
+    ctx = _ctx(repo, [f])
+
+    with TOKENS.phase("s4-deepdive"):
+        TOKENS.add({"input_tokens": 1_000_000, "output_tokens": 0})
+
+    pricing = PricingTable(
+        models={"gpt-x": ModelPricing(input_per_mtok=3.0, output_per_mtok=15.0)},
+        path="p.yaml", sha256="x", source="config",
+    )
+    m = metrics.build(
+        ctx, manifest, repo_name="r",
+        start_ts="2026-01-01T00:00:00Z", end_ts="2026-01-01T00:00:00Z",
+        raw_findings=0, true_pos=0, false_pos=0, duplicates=0,
+        role_models={"deepdive": "gpt-x"}, pricing=pricing,
+    )
+    assert m.priced_cost_usd == pytest.approx(3.0)
+
+
+def test_build_priced_cost_is_none_without_a_price_table(tmp_path):
+    repo = tmp_path / "repo"
+    f = _write(repo, "a.py", "x=1\n")
+    manifest = TaskManifest(units=[_unit("c1", [f])])
+    ctx = _ctx(repo, [f])
+
+    with TOKENS.phase("s4-deepdive"):
+        TOKENS.add({"input_tokens": 100, "output_tokens": 40})
+    m = metrics.build(
+        ctx, manifest, repo_name="r",
+        start_ts="2026-01-01T00:00:00Z", end_ts="2026-01-01T00:00:00Z",
+        raw_findings=0, true_pos=0, false_pos=0, duplicates=0,
+    )
+    assert m.priced_cost_usd is None
+
+
+def test_build_priced_cost_is_none_when_pricing_is_configured_but_no_call_reported_usage(
+        tmp_path):
+    """A price table alone must not synthesize a $0.00 cost: a run where
+    every model call returned no usage (a gateway that strips it, or every
+    call failing) has to read as "unknown", not "definitely zero" — the
+    same None-vs-zero distinction reported_cost_usd already gets."""
+    repo = tmp_path / "repo"
+    f = _write(repo, "a.py", "x=1\n")
+    manifest = TaskManifest(units=[_unit("c1", [f])])
+    ctx = _ctx(repo, [f])
+
+    pricing = PricingTable(
+        models={"gpt-x": ModelPricing(input_per_mtok=3.0, output_per_mtok=15.0)},
+        path="p.yaml", sha256="x", source="config",
+    )
+    m = metrics.build(
+        ctx, manifest, repo_name="r",
+        start_ts="2026-01-01T00:00:00Z", end_ts="2026-01-01T00:00:00Z",
+        raw_findings=0, true_pos=0, false_pos=0, duplicates=0,
+        role_models={"deepdive": "gpt-x"}, pricing=pricing,
+    )
+    assert m.priced_cost_usd is None
+    assert m.reported_cost_usd is None
+
+
+def test_build_reported_cost_reads_the_usd_channel_not_a_zero(tmp_path):
+    """`reported_cost_usd` must stay None when no backend reported a cost —
+    unreported and a genuine $0 must never collapse into the same value."""
+    repo = tmp_path / "repo"
+    f = _write(repo, "a.py", "x=1\n")
+    manifest = TaskManifest(units=[_unit("c1", [f])])
+    ctx = _ctx(repo, [f])
+
+    m_unreported = metrics.build(
+        ctx, manifest, repo_name="r",
+        start_ts="2026-01-01T00:00:00Z", end_ts="2026-01-01T00:00:00Z",
+        raw_findings=0, true_pos=0, false_pos=0, duplicates=0,
+    )
+    assert m_unreported.reported_cost_usd is None
+
+    TOKENS.add({"input_tokens": 1}, usd=0.0, turns=1)
+    m_reported = metrics.build(
+        ctx, manifest, repo_name="r",
+        start_ts="2026-01-01T00:00:00Z", end_ts="2026-01-01T00:00:00Z",
+        raw_findings=0, true_pos=0, false_pos=0, duplicates=0,
+    )
+    assert m_reported.reported_cost_usd == 0.0
+
+
 # refresh_tokens — the post-s8 re-snapshot
 def test_refresh_tokens_picks_up_spend_after_build(tmp_path):
     """build() runs before s8, so s8's own phase must land via refresh."""
     repo = tmp_path / "repo"
     f = _write(repo, "a.py", "x=1\n")
-    manifest = TaskManifest(chunks=[Chunk(id="c1", files=[f])], rationale="r")
+    manifest = TaskManifest(units=[_unit("c1", [f])])
     ctx = _ctx(repo, [f])
 
     with TOKENS.phase("s4-deepdive"):
@@ -423,7 +479,7 @@ def test_refresh_tokens_picks_up_spend_after_build(tmp_path):
 def test_refresh_tokens_keeps_end_ts_when_not_supplied(tmp_path):
     repo = tmp_path / "repo"
     f = _write(repo, "a.py", "x=1\n")
-    manifest = TaskManifest(chunks=[Chunk(id="c1", files=[f])], rationale="r")
+    manifest = TaskManifest(units=[_unit("c1", [f])])
     m = metrics.build(
         _ctx(repo, [f]), manifest, repo_name="r",
         start_ts="2026-01-01T00:00:00Z", end_ts="2026-01-01T00:00:10Z",
@@ -438,7 +494,7 @@ def test_refresh_tokens_leaves_unavailable_tokens_as_none(tmp_path):
     """No call reported usage: "unavailable" must not become 0."""
     repo = tmp_path / "repo"
     f = _write(repo, "a.py", "x=1\n")
-    manifest = TaskManifest(chunks=[Chunk(id="c1", files=[f])], rationale="r")
+    manifest = TaskManifest(units=[_unit("c1", [f])])
     m = metrics.build(
         _ctx(repo, [f]), manifest, repo_name="r",
         start_ts="2026-01-01T00:00:00Z", end_ts="2026-01-01T00:00:10Z",
@@ -456,11 +512,73 @@ def test_refresh_tokens_on_none_metrics_is_a_noop():
     metrics.refresh_tokens(None, end_ts="2026-01-01T00:00:00Z")
 
 
+def test_refresh_tokens_picks_up_an_error_logged_after_build(tmp_path, monkeypatch):
+    """build() runs before the last stage that can fail, so a failure logged
+    strictly between build() and refresh_tokens() must still reach the
+    persisted metrics — mirrors the token-refresh case one screen up, for
+    the error-log fields instead of the token fields."""
+    from vvaharness.util import errlog
+    target = tmp_path / "errors.jsonl"
+    monkeypatch.setattr(errlog, "_path", target)
+    repo = tmp_path / "repo"
+    f = _write(repo, "a.py", "x=1\n")
+    manifest = TaskManifest(units=[_unit("c1", [f])])
+    ctx = _ctx(repo, [f], excluded={})
+    m = metrics.build(
+        ctx, manifest, repo_name="r",
+        start_ts="2026-01-01T00:00:00Z", end_ts="2026-01-01T00:00:10Z",
+        raw_findings=0, true_pos=0, false_pos=0, duplicates=0,
+    )
+    assert m.errors_log_path == ""
+    assert "late-stage" not in m.errors_by_stage
+
+    errlog.log("late-stage", "unit", "a failure logged after build() ran")
+    metrics.refresh_tokens(m, end_ts="2026-01-01T00:00:20Z")
+
+    assert m.errors_log_path == str(target)
+    assert m.errors_by_stage.get("late-stage") == 1
+
+
+def test_refresh_tokens_picks_up_a_counter_bumped_after_build(tmp_path):
+    """An s8 bump after build() reaches the metrics, except the turn-cap counter,
+    which would flip coverage_degraded() on a healthy scan."""
+    repo = tmp_path / "repo"
+    f = _write(repo, "a.py", "x=1\n")
+    manifest = TaskManifest(units=[_unit("c1", [f])])
+    m = metrics.build(
+        _ctx(repo, [f]), manifest, repo_name="r",
+        start_ts="2026-01-01T00:00:00Z", end_ts="2026-01-01T00:00:10Z",
+        raw_findings=0, true_pos=0, false_pos=0, duplicates=0,
+    )
+    COUNTERS.bump("llm_model_refusals")
+    COUNTERS.bump("llm_turn_cap_exhausted")
+    metrics.refresh_tokens(m)
+    assert m.llm_model_refusals == 1
+    assert m.llm_turn_cap_exhausted == 0
+
+
+def test_refresh_tokens_on_a_clean_run_leaves_errors_log_path_empty(tmp_path,
+                                                                    monkeypatch):
+    from vvaharness.util import errlog
+    monkeypatch.setattr(errlog, "_path", tmp_path / "never-written.jsonl")
+    repo = tmp_path / "repo"
+    f = _write(repo, "a.py", "x=1\n")
+    manifest = TaskManifest(units=[_unit("c1", [f])])
+    ctx = _ctx(repo, [f], excluded={})
+    m = metrics.build(
+        ctx, manifest, repo_name="r",
+        start_ts="2026-01-01T00:00:00Z", end_ts="2026-01-01T00:00:10Z",
+        raw_findings=0, true_pos=0, false_pos=0, duplicates=0,
+    )
+    metrics.refresh_tokens(m, end_ts="2026-01-01T00:00:20Z")
+    assert m.errors_log_path == ""
+
+
 # build — identity / passthrough fields
 def test_build_scan_id_and_counts_and_excluded(tmp_path):
     repo = tmp_path / "repo"
     f = _write(repo, "a.py", "x=1\n")
-    manifest = TaskManifest(chunks=[Chunk(id="c1", files=[f])], rationale="r")
+    manifest = TaskManifest(units=[_unit("c1", [f])])
     excluded = {"dirs": {"vendor": 12}, "oversize": 3}
     ctx = _ctx(repo, [f], excluded=excluded)
     m = metrics.build(
@@ -481,7 +599,7 @@ def test_build_excluded_none_coerced_to_empty_dict(tmp_path):
     # ctx.excluded falsy -> `ctx.excluded or {}` yields {}.
     repo = tmp_path / "repo"
     f = _write(repo, "a.py", "x=1\n")
-    manifest = TaskManifest(chunks=[Chunk(id="c1", files=[f])], rationale="r")
+    manifest = TaskManifest(units=[_unit("c1", [f])])
     ctx = _ctx(repo, [f], excluded={})
     m = metrics.build(
         ctx, manifest, repo_name="r",
@@ -491,10 +609,45 @@ def test_build_excluded_none_coerced_to_empty_dict(tmp_path):
     assert m.excluded == {}
 
 
+def test_build_errors_log_path_empty_when_nothing_was_written(tmp_path, monkeypatch):
+    """`errlog.current_path()` returns the configured path unconditionally,
+    even when errlog.log() was never called on a clean run — the field must
+    not point at a file that does not exist on disk."""
+    from vvaharness.util import errlog
+    monkeypatch.setattr(errlog, "_path", tmp_path / "never-written.jsonl")
+    repo = tmp_path / "repo"
+    f = _write(repo, "a.py", "x=1\n")
+    manifest = TaskManifest(units=[_unit("c1", [f])])
+    ctx = _ctx(repo, [f], excluded={})
+    m = metrics.build(
+        ctx, manifest, repo_name="r",
+        start_ts="2026-01-01T00:00:00Z", end_ts="2026-01-01T00:00:00Z",
+        raw_findings=0, true_pos=0, false_pos=0, duplicates=0,
+    )
+    assert m.errors_log_path == ""
+
+
+def test_build_errors_log_path_set_once_something_was_logged(tmp_path, monkeypatch):
+    from vvaharness.util import errlog
+    target = tmp_path / "errors.jsonl"
+    monkeypatch.setattr(errlog, "_path", target)
+    errlog.log("s2", "repo", "a genuine loss")
+    repo = tmp_path / "repo"
+    f = _write(repo, "a.py", "x=1\n")
+    manifest = TaskManifest(units=[_unit("c1", [f])])
+    ctx = _ctx(repo, [f], excluded={})
+    m = metrics.build(
+        ctx, manifest, repo_name="r",
+        start_ts="2026-01-01T00:00:00Z", end_ts="2026-01-01T00:00:00Z",
+        raw_findings=0, true_pos=0, false_pos=0, duplicates=0,
+    )
+    assert m.errors_log_path == str(target)
+
+
 def test_build_empty_manifest_no_chunks(tmp_path):
     repo = tmp_path / "repo"
     f = _write(repo, "a.py", "x=1\n")
-    manifest = TaskManifest(chunks=[], rationale="r")
+    manifest = TaskManifest(units=[])
     ctx = _ctx(repo, [f])
     m = metrics.build(
         ctx, manifest, repo_name="r",
@@ -509,21 +662,60 @@ def test_build_empty_manifest_no_chunks(tmp_path):
     assert m.scope == []
 
 
-# build — chunk-outcome health tally (a failed/timed-out chunk must surface)
+# build — unit-outcome health tally (a failed/timed-out unit must surface)
+@pytest.mark.parametrize("with_units", [False, True])
+@pytest.mark.parametrize("outcome", ["injected", "confirmed"])
+def test_external_input_never_claims_deepdive_coverage(tmp_path, with_units, outcome):
+    from vvaharness.pipeline.stages.s9.health import scan_health
+
+    repo = tmp_path / "repo"
+    source = _write(repo, "a.py", "x=1\n")
+    manifest = TaskManifest(units=[_unit("supplier", [source])] if with_units else [])
+    result = metrics.build(
+        _ctx(repo, [source]), manifest, repo_name="repo",
+        start_ts="2026-01-01T00:00:00Z", end_ts="2026-01-01T00:00:00Z",
+        raw_findings=1, true_pos=0, false_pos=0, duplicates=0,
+        unit_outcomes={"supplier": outcome}, external_input=True)
+    assert result.chunks_failed == result.chunks_attempted == result.analyzed_files_unique == 0
+    assert not result.loc_scanned_by_language
+    assert result.deepdive_skipped
+    report = FinalReport(repo_root=str(repo), findings=[], chains=[], metrics=result, summary="s")
+    rendered = report.to_markdown()
+    assert "S4 deep-dive intentionally skipped" in rendered
+    assert "failed or timed out" not in rendered
+    assert "zero_analysis" in report.coverage_degraded()
+    assert scan_health(report)["deepdive_skipped"] is True
+    assert ScanMetrics.model_validate_json(result.model_dump_json()).deepdive_skipped
+
+
+def test_external_input_does_not_hide_real_unit_failures(tmp_path):
+    repo = tmp_path / "repo"
+    source = _write(repo, "a.py", "x=1\n")
+    result = metrics.build(
+        _ctx(repo, [source]), TaskManifest(units=[_unit("unit", [source]),
+                                               _unit("unreported", [source])]), repo_name="repo",
+        start_ts="2026-01-01T00:00:00Z", end_ts="2026-01-01T00:00:00Z",
+        raw_findings=1, true_pos=0, false_pos=0, duplicates=0,
+        unit_outcomes={"supplier": "injected", "unit": "error"}, external_input=True)
+    assert result.chunks_failed == 1
+    assert result.analyzed_files_unique == 0
+    assert not result.deepdive_skipped
+
+
 def test_build_chunk_outcomes_tally_and_health_render(tmp_path):
     repo = tmp_path / "repo"
     fa = _write(repo, "a.py", "x=1\n")
     fb = _write(repo, "b.py", "y=2\n")
-    manifest = TaskManifest(
-        chunks=[Chunk(id="chunk-01", files=[fa]),
-                Chunk(id="chunk-02", files=[fb])],
-        rationale="r")
+    manifest = TaskManifest(units=[
+        _unit("chunk-01", [fa]),
+        _unit("chunk-02", [fb]),
+    ])
     ctx = _ctx(repo, [fa, fb])
     m = metrics.build(
         ctx, manifest, repo_name="repo",
         start_ts="2026-01-01T00:00:00Z", end_ts="2026-01-01T00:00:00Z",
         raw_findings=0, true_pos=0, false_pos=0, duplicates=0,
-        chunk_outcomes={"chunk-01": "completed", "chunk-02": "error"},
+        unit_outcomes={"chunk-01": "completed", "chunk-02": "error"},
     )
     assert m.chunks_attempted == 2
     assert m.chunks_failed == 1
@@ -574,7 +766,7 @@ def test_build_no_outcomes_reports_zero_failures(tmp_path):
     # A legacy --resume with no outcome data must not raise a false alarm.
     repo = tmp_path / "repo"
     fa = _write(repo, "a.py", "x=1\n")
-    manifest = TaskManifest(chunks=[Chunk(id="chunk-01", files=[fa])], rationale="r")
+    manifest = TaskManifest(units=[_unit("chunk-01", [fa])])
     ctx = _ctx(repo, [fa])
     m = metrics.build(
         ctx, manifest, repo_name="repo",
@@ -585,26 +777,26 @@ def test_build_no_outcomes_reports_zero_failures(tmp_path):
 
 
 # build — file-level coverage must not vouch for files whose every hosting
-# chunk failed: a failed chunk produced NO findings for its files, so counting
+# unit failed: a failed unit produced NO findings for its files, so counting
 # them as analyzed overstates assurance while chunks_failed discloses the loss.
 def test_build_failed_chunk_files_are_not_counted_as_analyzed(tmp_path):
     repo = tmp_path / "repo"
     fa = _write(repo, "a.py", "x=1\n")
     fb = _write(repo, "b.py", "y=2\n")
     shared = _write(repo, "shared.py", "z=3\n")
-    manifest = TaskManifest(
-        chunks=[Chunk(id="chunk-01", files=[fa, shared]),
-                Chunk(id="chunk-02", files=[fb, shared])],
-        rationale="r")
+    manifest = TaskManifest(units=[
+        _unit("chunk-01", [fa, shared]),
+        _unit("chunk-02", [fb, shared]),
+    ])
     ctx = _ctx(repo, [fa, fb, shared])
     m = metrics.build(
         ctx, manifest, repo_name="repo",
         start_ts="2026-01-01T00:00:00Z", end_ts="2026-01-01T00:00:00Z",
         raw_findings=0, true_pos=0, false_pos=0, duplicates=0,
-        chunk_outcomes={"chunk-01": "completed", "chunk-02": "error"},
+        unit_outcomes={"chunk-01": "completed", "chunk-02": "error"},
     )
-    # b.py lived ONLY in the failed chunk -> not analyzed; shared.py is still
-    # covered because a completed chunk also carried it.
+    # b.py lived ONLY in the failed unit -> not analyzed; shared.py is still
+    # covered because a completed unit also carried it.
     assert m.analyzed_files_unique == 2
     assert m.chunks_failed == 1
     # Derived views follow the honest set: only a.py + shared.py were scanned.
@@ -613,21 +805,21 @@ def test_build_failed_chunk_files_are_not_counted_as_analyzed(tmp_path):
 
 
 def test_build_skipped_chunk_files_not_analyzed_but_not_failed(tmp_path):
-    # "skipped" is a designed outcome (chunk deliberately never sent): it must
+    # "skipped" is a designed outcome (unit deliberately never sent): it must
     # not count as a failure, but it vouches for no file either.
     repo = tmp_path / "repo"
     fa = _write(repo, "a.py", "x=1\n")
     fb = _write(repo, "b.py", "y=2\n")
-    manifest = TaskManifest(
-        chunks=[Chunk(id="chunk-01", files=[fa]),
-                Chunk(id="chunk-02", files=[fb])],
-        rationale="r")
+    manifest = TaskManifest(units=[
+        _unit("chunk-01", [fa]),
+        _unit("chunk-02", [fb]),
+    ])
     ctx = _ctx(repo, [fa, fb])
     m = metrics.build(
         ctx, manifest, repo_name="repo",
         start_ts="2026-01-01T00:00:00Z", end_ts="2026-01-01T00:00:00Z",
         raw_findings=0, true_pos=0, false_pos=0, duplicates=0,
-        chunk_outcomes={"chunk-01": "completed", "chunk-02": "skipped"},
+        unit_outcomes={"chunk-01": "completed", "chunk-02": "skipped"},
     )
     assert m.chunks_failed == 0
     assert m.analyzed_files_unique == 1
@@ -635,20 +827,20 @@ def test_build_skipped_chunk_files_not_analyzed_but_not_failed(tmp_path):
 
 def test_build_chunk_without_recorded_outcome_still_counts_its_files(tmp_path):
     # Treat-as-clean parity with chunks_failed: an outcome dict that simply
-    # lacks a chunk id (legacy checkpoint) must not shrink coverage.
+    # lacks a unit id (legacy checkpoint) must not shrink coverage.
     repo = tmp_path / "repo"
     fa = _write(repo, "a.py", "x=1\n")
     fb = _write(repo, "b.py", "y=2\n")
-    manifest = TaskManifest(
-        chunks=[Chunk(id="chunk-01", files=[fa]),
-                Chunk(id="chunk-02", files=[fb])],
-        rationale="r")
+    manifest = TaskManifest(units=[
+        _unit("chunk-01", [fa]),
+        _unit("chunk-02", [fb]),
+    ])
     ctx = _ctx(repo, [fa, fb])
     m = metrics.build(
         ctx, manifest, repo_name="repo",
         start_ts="2026-01-01T00:00:00Z", end_ts="2026-01-01T00:00:00Z",
         raw_findings=0, true_pos=0, false_pos=0, duplicates=0,
-        chunk_outcomes={"chunk-01": "error"},   # chunk-02 unrecorded
+        unit_outcomes={"chunk-01": "error"},   # chunk-02 unrecorded
     )
     assert m.analyzed_files_unique == 1          # b.py counted, a.py not
     assert m.chunks_failed == 1
@@ -659,7 +851,7 @@ def test_build_chunk_without_recorded_outcome_still_counts_its_files(tmp_path):
 def _min_build(tmp_path, **kw):
     repo = tmp_path / "repo"
     f = _write(repo, "a.py", "x=1\n")
-    manifest = TaskManifest(chunks=[Chunk(id="chunk-01", files=[f])], rationale="r")
+    manifest = TaskManifest(units=[_unit("chunk-01", [f])])
     ctx = _ctx(repo, [f])
     return metrics.build(
         ctx, manifest, repo_name="r",
@@ -679,11 +871,9 @@ def test_build_populates_plain_int_counters_when_stages_reported_them(tmp_path):
 
 
 def test_build_leaves_int_counters_at_their_default_when_stage_never_ran(tmp_path):
-    # Nothing bumped "s3_cohesion_groups" -> the field keeps its declared
+    # Nothing bumped "s3_unknown_file_ids" -> the field keeps its declared
     # default (0), which must not be confused with "ran and found none".
     m = _min_build(tmp_path)
-    assert m.s3_cohesion_groups == 0
-    assert m.s3_buckets == 0
     assert m.s3_unknown_file_ids == 0
 
 
@@ -699,6 +889,32 @@ def test_build_s4_findings_truncated_defaults_zero_when_never_bumped(tmp_path):
     assert m.s4_findings_truncated == 0
 
 
+def test_build_populates_s4_unit_key_deduped_from_counter(tmp_path):
+    # investigate_unit's canonical_key dedup (s4/session.py) bumps this once
+    # per unit that collapsed >0 raw findings into an existing row.
+    COUNTERS.bump("s4_unit_key_deduped", 2)
+    COUNTERS.bump("s4_unit_key_deduped", 1)  # additive across units
+    m = _min_build(tmp_path)
+    assert m.s4_unit_key_deduped == 3
+
+
+def test_build_populates_s4_batch_member_counters_from_counter(tmp_path):
+    # reduce_outcomes/investigate_batch bump these for a batch member the
+    # shared reply omitted or whose entry didn't parse.
+    COUNTERS.bump("s4_unit_no_outcome", 2)
+    COUNTERS.bump("s4_batch_member_uninvestigated", 2)
+    COUNTERS.bump("s4_batch_member_failed", 1)
+    m = _min_build(tmp_path)
+    assert m.s4_unit_no_outcome == 2
+    assert m.s4_batch_member_uninvestigated == 2
+    assert m.s4_batch_member_failed == 1
+
+
+def test_build_s4_unit_key_deduped_defaults_zero_when_never_bumped(tmp_path):
+    m = _min_build(tmp_path)
+    assert m.s4_unit_key_deduped == 0
+
+
 def test_build_populates_deepagents_oversize_prompts_from_counter(tmp_path):
     COUNTERS.bump("deepagents_oversize_prompts", 2)
     COUNTERS.bump("deepagents_oversize_prompts")  # additive across refusals
@@ -711,6 +927,20 @@ def test_build_deepagents_oversize_prompts_defaults_zero_when_never_bumped(tmp_p
     assert m.deepagents_oversize_prompts == 0
 
 
+def test_build_populates_deepagents_tool_state_not_roundtripped_from_counter(tmp_path):
+    COUNTERS.bump("deepagents_tool_state_not_roundtripped", 2)
+    COUNTERS.bump("deepagents_tool_state_not_roundtripped")  # additive
+    m = _min_build(tmp_path)
+    assert m.deepagents_tool_state_not_roundtripped == 3
+
+
+def test_build_deepagents_tool_state_not_roundtripped_defaults_zero_when_never_bumped(
+    tmp_path,
+):
+    m = _min_build(tmp_path)
+    assert m.deepagents_tool_state_not_roundtripped == 0
+
+
 def test_build_populates_llm_truncated_replies_from_counter(tmp_path):
     COUNTERS.bump("llm_truncated_replies", 2)
     COUNTERS.bump("llm_truncated_replies")  # additive across truncations
@@ -721,6 +951,90 @@ def test_build_populates_llm_truncated_replies_from_counter(tmp_path):
 def test_build_llm_truncated_replies_defaults_zero_when_never_bumped(tmp_path):
     m = _min_build(tmp_path)
     assert m.llm_truncated_replies == 0
+
+
+def test_build_populates_s3_unreachable_files_from_the_checkpointed_manifest_field(tmp_path):
+    """Read off `TaskManifest.unreachable_files` directly, NOT a COUNTERS
+    snapshot — build() runs on every scan.py path, including a --resume
+    past s3 where s3_decompose.run (the only bump site a counter-based
+    version would have) never executes again; the manifest field survives
+    that resume unchanged, the same resume-safe pattern
+    analyzed_files_unique already uses."""
+    repo = tmp_path / "repo"
+    f = _write(repo, "a.py", "x=1\n")
+    manifest = TaskManifest(units=[_unit("chunk-01", [f])],
+                            unreachable_files=["b.py", "c.py"])
+    ctx = _ctx(repo, [f])
+    m = metrics.build(
+        ctx, manifest, repo_name="r",
+        start_ts="2026-01-01T00:00:00Z", end_ts="2026-01-01T00:00:00Z",
+        raw_findings=0, true_pos=0, false_pos=0, duplicates=0)
+    assert m.s3_unreachable_files == 2
+    # Never a COUNTERS-driven field: bumping the old counter name must have
+    # no effect, proving the two mechanisms are fully decoupled.
+    COUNTERS.bump("s3_unreachable_files", 99)
+    m2 = metrics.build(
+        ctx, manifest, repo_name="r",
+        start_ts="2026-01-01T00:00:00Z", end_ts="2026-01-01T00:00:00Z",
+        raw_findings=0, true_pos=0, false_pos=0, duplicates=0)
+    assert m2.s3_unreachable_files == 2
+
+
+def test_build_s3_unreachable_files_defaults_zero_when_manifest_field_empty(tmp_path):
+    m = _min_build(tmp_path)   # _min_build's manifest carries no unreachable_files
+    assert m.s3_unreachable_files == 0
+
+
+def test_build_populates_s3_threats_without_unit_from_the_checkpointed_manifest_field(
+    tmp_path,
+):
+    """Same resume-safe pattern as s3_unreachable_files just above: read off
+    `TaskManifest.threats_without_unit` directly, NOT a COUNTERS snapshot, so
+    the count survives a --resume past s3 where s3_decompose.run never
+    executes again."""
+    repo = tmp_path / "repo"
+    f = _write(repo, "a.py", "x=1\n")
+    manifest = TaskManifest(units=[_unit("chunk-01", [f])],
+                            threats_without_unit=["T2", "T3"])
+    ctx = _ctx(repo, [f])
+    m = metrics.build(
+        ctx, manifest, repo_name="r",
+        start_ts="2026-01-01T00:00:00Z", end_ts="2026-01-01T00:00:00Z",
+        raw_findings=0, true_pos=0, false_pos=0, duplicates=0)
+    assert m.s3_threats_without_unit == 2
+    # Never a COUNTERS-driven field: bumping the old (now-dead) counter name
+    # must have no effect, proving the two mechanisms are fully decoupled.
+    COUNTERS.bump("s3_unit_no_validated_surface", 99)
+    m2 = metrics.build(
+        ctx, manifest, repo_name="r",
+        start_ts="2026-01-01T00:00:00Z", end_ts="2026-01-01T00:00:00Z",
+        raw_findings=0, true_pos=0, false_pos=0, duplicates=0)
+    assert m2.s3_threats_without_unit == 2
+
+
+def test_build_s3_threats_without_unit_defaults_zero_when_manifest_field_empty(tmp_path):
+    m = _min_build(tmp_path)  # _min_build's manifest carries no threats_without_unit
+    assert m.s3_threats_without_unit == 0
+
+
+def test_build_s3_threats_without_unit_counts_threats_the_manifest_holds_no_unit_for(
+    tmp_path,
+):
+    """Reconciled against the threat model ctx carries, not read off s3's recorded
+    list: on --resume a re-run s2 can pair with a cached manifest that predates it."""
+    repo = tmp_path / "repo"
+    f = _write(repo, "a.py", "x=1\n")
+    tm = ThreatModel(threats=[
+        Threat(id=tid, threat=f"threat {tid}", actor="remote_unauth", surface="s",
+               surface_files=[f], asset="a", impact="high", likelihood="likely")
+        for tid in ("T1", "T2")])
+    ctx = _ctx(repo, [f]).model_copy(update={"threat_model": tm})
+    manifest = TaskManifest(units=[_unit("chunk-01", [f])])  # no threat-* unit, no record
+    m = metrics.build(
+        ctx, manifest, repo_name="r",
+        start_ts="2026-01-01T00:00:00Z", end_ts="2026-01-01T00:00:00Z",
+        raw_findings=0, true_pos=0, false_pos=0, duplicates=0)
+    assert m.s3_threats_without_unit == 2
 
 
 def test_build_s2_degraded_is_bool_from_a_nonzero_bump_count(tmp_path):
@@ -755,24 +1069,66 @@ def test_build_list_str_counters_default_empty_when_stage_never_ran(tmp_path):
     assert m.s2_repo_kinds == []
 
 
-def test_build_populates_s3_output_shape_string_note(tmp_path):
-    COUNTERS.note("s3_output_shape", "ids")
-    m = _min_build(tmp_path)
-    assert m.s3_output_shape == "ids"
-
-
-def test_build_s3_output_shape_defaults_empty_string_when_stage_never_ran(tmp_path):
-    m = _min_build(tmp_path)
-    assert m.s3_output_shape == ""
-
-
 def test_build_chunks_by_kind_is_computed_from_chunks_not_from_counters(tmp_path):
-    # chunks_by_kind is a property of the manifest's own chunks, not an event
+    # chunks_by_kind is a property of the manifest's own units, not an event
     # a stage reports through COUNTERS -- bumping an unrelated counter must
     # not affect it.
     COUNTERS.bump("s3_dropped_paths", 7)
-    m = _min_build(tmp_path)  # single "chunk-01" chunk
+    m = _min_build(tmp_path)  # single "chunk-01" unit
     assert m.chunks_by_kind == {"risk": 1}
+
+
+def test_int_counter_names_are_all_registered_scanmetrics_fields():
+    # The tripwire: a name in _INT_COUNTER_NAMES with no matching ScanMetrics
+    # field is a silent drop -- COUNTERS.snapshot() has the count, build()
+    # reads it into counter_fields, and pydantic's extra-ignored constructor
+    # discards it with no error anywhere. Land this before adding any new name.
+    assert set(metrics._INT_COUNTER_NAMES) <= set(ScanMetrics.model_fields)
+
+
+def test_build_populates_llm_adapter_evidence_gate_unenforced_from_counter(tmp_path):
+    COUNTERS.bump("llm_adapter_evidence_gate_unenforced", 2)
+    COUNTERS.bump("llm_adapter_evidence_gate_unenforced")  # additive
+    m = _min_build(tmp_path)
+    assert m.llm_adapter_evidence_gate_unenforced == 3
+
+
+def test_build_populates_s6_confidence_counters(tmp_path):
+    COUNTERS.bump("s6_confidence_clamped", 7)
+    COUNTERS.bump("s6_confidence_uniform", 12)
+    m = _min_build(tmp_path)
+    assert m.s6_confidence_clamped == 7
+    assert m.s6_confidence_uniform == 12
+
+
+def test_build_llm_adapter_evidence_gate_unenforced_defaults_zero_when_never_bumped(
+        tmp_path):
+    m = _min_build(tmp_path)
+    assert m.llm_adapter_evidence_gate_unenforced == 0
+
+
+def test_build_populates_cli_mcp_evidence_gate_unenforced_from_counter(tmp_path):
+    COUNTERS.bump("cli_mcp_evidence_gate_unenforced", 4)
+    m = _min_build(tmp_path)
+    assert m.cli_mcp_evidence_gate_unenforced == 4
+
+
+def test_build_cli_mcp_evidence_gate_unenforced_defaults_zero_when_never_bumped(
+        tmp_path):
+    m = _min_build(tmp_path)
+    assert m.cli_mcp_evidence_gate_unenforced == 0
+
+
+def test_build_populates_llm_turn_cap_exhausted_from_counter(tmp_path):
+    COUNTERS.bump("llm_turn_cap_exhausted", 1)
+    COUNTERS.bump("llm_turn_cap_exhausted")  # additive across sessions
+    m = _min_build(tmp_path)
+    assert m.llm_turn_cap_exhausted == 2
+
+
+def test_build_llm_turn_cap_exhausted_defaults_zero_when_never_bumped(tmp_path):
+    m = _min_build(tmp_path)
+    assert m.llm_turn_cap_exhausted == 0
 
 
 # ScanMetrics derived properties (pure aggregations)
@@ -786,11 +1142,54 @@ def test_coverage_pct_zero_scope_guard():
     assert m.coverage_pct == 0.0
 
 
-def test_verification_precision_pct_normal():
-    m = ScanMetrics(raw_findings_count=10, true_positive_count=7)
-    assert m.verification_precision_pct == 70.0
+def test_scope_appendix_lists_symlinks_with_excluded_targets(tmp_path):
+    m = ScanMetrics(excluded={"symlink_targets": {"src/looks_normal.js": 1}})
+    md = FinalReport(repo_root=str(tmp_path), findings=[], chains=[],
+                     metrics=m, summary="s").to_markdown()
+    assert "### Excluded from scan (1 files)" in md
+    assert "**Symlinks** (target is excluded from scope):" in md
+    assert "- `src/looks_normal.js`" in md
 
 
-def test_verification_precision_pct_zero_raw_guard():
-    m = ScanMetrics(raw_findings_count=0, true_positive_count=0)
-    assert m.verification_precision_pct == 0.0
+def test_s6_truncated_retry_counters_reach_metrics():
+    """The S6 pair sits beside its _structured_retry_* sibling in the findings.json metrics."""
+    pair = {"s6_truncated_retry_attempted", "s6_truncated_retry_recovered"}
+    assert pair <= set(metrics._INT_COUNTER_NAMES)
+    assert pair <= set(ScanMetrics.model_fields)
+
+
+def test_build_populates_stage_structured_retry_and_repair_counters(tmp_path):
+    """F11: every counter dispatch_or_retry_unforced and the stages' repair seams bump reaches
+    ScanMetrics, not only run_manifest.counters."""
+    COUNTERS.bump("s4_structured_retry_attempted", 3)
+    COUNTERS.bump("s7_structured_retry_recovered")
+    COUNTERS.bump("s4_truncated_retry_attempted", 2)
+    COUNTERS.bump("ev_classify_truncated_retry_recovered")
+    COUNTERS.bump("s4_outcome_repaired_attempt", 2)
+    COUNTERS.bump("s2_parse_repair_recovered")
+    COUNTERS.bump("s2_empty_retry_attempted")
+    COUNTERS.bump("llm_structured_retry_truncated", 2)
+    m = _min_build(tmp_path)
+    assert (m.s4_structured_retry_attempted, m.s7_structured_retry_recovered,
+            m.s4_truncated_retry_attempted, m.ev_classify_truncated_retry_recovered,
+            m.s4_outcome_repaired_attempt, m.s2_parse_repair_recovered,
+            m.s2_empty_retry_attempted, m.llm_structured_retry_truncated) == (3, 1, 2, 1, 2, 1, 1, 2)
+
+
+def test_build_reads_s2_surface_files_dropped_counter(tmp_path):
+    COUNTERS.bump("s2_surface_files_dropped", 2)
+    assert _min_build(tmp_path).s2_surface_files_dropped == 2
+def test_build_copies_verifier_minted_and_rescued_counts(tmp_path):
+    # F8: the ## Verification block's reconciling terms travel with the other
+    # funnel numbers, computed in scan.py from typed fields (never COUNTERS).
+    m = _min_build(tmp_path, discovered_tp=3, clone_tp=2, ev_rescued=1)
+    assert m.discovered_true_positive_count == 3
+    assert m.repeat_clone_true_positive_count == 2
+    assert m.ev_rescued_count == 1
+
+
+def test_build_verifier_minted_and_rescued_counts_default_to_zero(tmp_path):
+    m = _min_build(tmp_path)
+    assert m.discovered_true_positive_count == 0
+    assert m.repeat_clone_true_positive_count == 0
+    assert m.ev_rescued_count == 0

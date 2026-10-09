@@ -12,20 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Re-export of the harness exception hierarchy, which is defined in ``models``.
+"""Re-export of the harness exception hierarchy, which is defined in ``models``."""
 
-This module deliberately holds no class of its own. It briefly did: a merge
-landed a second, byte-similar copy of the hierarchy here, and because Python
-compares exception classes by identity the copies did not interoperate —
-``is_halt_error(models.AuthenticationError(...))`` returned ``False``, so the
-one caller's halt guard (``callgraph_engine``, which re-raises VVAH-E001/E002
-instead of degrading to rules mode) silently became a no-op that still read as
-protection. Anything importing from here therefore gets the same objects the
-backends actually raise.
-
-New code should import from ``vvaharness.backends.harness.models`` directly;
-this shim exists so the existing import site keeps working.
-"""
+# NEVER define a class here: a copy compares by identity, voiding the VVAH-E001/E002 halt guards
 
 from vvaharness.backends.harness.models import (
     AuthenticationError,

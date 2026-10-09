@@ -27,6 +27,10 @@ from langchain_core.tools import BaseTool
 
 from vvaharness.backends.harness.deepagents.exclude_tools import ExcludeTools
 from vvaharness.backends.harness.deepagents.models import DELETE_TOOL_NAME, SubagentSpec
+from vvaharness.backends.harness.deepagents.options.filesystem import _skill_sources
+from vvaharness.backends.harness.deepagents.options.graph_builder import (
+    _CONNECTION_RETRY_MIDDLEWARE,
+)
 from vvaharness.backends.harness.deepagents.options.model_building import build_model_cached
 from vvaharness.backends.harness.deepagents.options.response_format import _strategy_for
 from vvaharness.backends.harness.deepagents.permit_tools import PermitTools
@@ -35,7 +39,9 @@ from vvaharness.backends.harness.deepagents.redaction import read_only_middlewar
 from vvaharness.backends.harness.deepagents.tools import build_tools
 from vvaharness.backends.harness.models import (
     LEGACY_AGENT_TOOL,
+    LOGICAL_TO_NATIVE,
     MUTATING_TOOLS,
+    NATIVE_IMPLIED_READS,
     READ_TOOLS,
     OneShotOptions,
     StreamingOptions,
@@ -43,9 +49,7 @@ from vvaharness.backends.harness.models import (
     ToolPolicy,
 )
 
-# DeepAgents auto-adds a builtin subagent under this name with the parent's
-# full toolset and none of this package's gate middleware; supplying our own
-# spec under the same name suppresses it (deepagents graph.py).
+# DeepAgents auto-adds an ungated builtin under this name; our own spec of that name suppresses it
 GENERAL_PURPOSE_NAME = "general-purpose"
 
 
@@ -84,13 +88,7 @@ def _subagent_tool_names(
 
 
 def _general_purpose_agent(options: StreamingOptions) -> SubagentDefinition:
-    """Shadow the builtin general-purpose subagent with a gated equivalent.
-
-    The builtin dispatches with the parent's full toolset, no read redaction,
-    and the delete tool. The shadow keeps the builtin's advertised role but is
-    read-only even in write sessions; only an explicitly configured writer
-    subagent holds write tools.
-    """
+    """Shadow the builtin general-purpose subagent with a gated equivalent."""
     read_tools = tuple(t for t in _tool_policy(options).allowed_tools if t in READ_TOOLS)
     return SubagentDefinition(
         name=GENERAL_PURPOSE_NAME,
@@ -100,41 +98,33 @@ def _general_purpose_agent(options: StreamingOptions) -> SubagentDefinition:
     )
 
 
-def _spec_middleware(tool_names: Sequence[str], options: object) -> list[AgentMiddleware]:
-    """Middleware for one sub-agent spec: redaction/exclusion plus the executor gate.
+def _permitted_for_spec(
+    tool_names: Sequence[str], tools: Sequence[BaseTool]
+) -> frozenset[str]:
+    """Executor-permitted names for one sub-agent: its NATIVE tool names, not its logical ones."""
+    native = {LOGICAL_TO_NATIVE.get(t, t) for t in tool_names}
+    if native & {LOGICAL_TO_NATIVE[r] for r in READ_TOOLS}:
+        native |= NATIVE_IMPLIED_READS
+    return frozenset(native | {t.name for t in tools})
 
-    Redaction is narrowed to sub-agents that actually hold write tools. The gate
-    used to be the session-level allow_writes flag, which silently lifted
-    redaction from EVERY sub-agent in fix mode; analyzer/planner sub-agents that
-    only read do not need byte-exact content for edit_file and must have their
-    reads masked regardless of session mode.
 
-    `PermitTools` extends the executor-seam gate to the sub-agent tier.
-    `ExcludeTools` only un-advertises, which fails open against a forged or
-    hallucinated tool call, so without this the fail-closed guarantee stopped at
-    the parent graph and a call inside a dispatched sub-agent met no executor
-    check. Unreachable today — `task` is never permitted on either gated
-    detection path, so no sub-agent can be dispatched — but the layer must not
-    depend on that staying true.
-
-    Gated by the SAME per-construction-site opt-in as the parent graph: `None`
-    installs nothing, which is what keeps S10 fix mode and S11 validation inert.
-    The permitted set is this sub-agent's OWN tools, so the gate can never widen
-    what the spec already grants. `getattr` because the one-shot path passes a
-    SessionOptions shape that need not carry the field at all.
-    """
+def _spec_middleware(
+    tool_names: Sequence[str], tools: Sequence[BaseTool], options: object
+) -> list[AgentMiddleware]:
+    """Middleware for one sub-agent spec: redaction/exclusion plus the executor gate."""
+    # Redaction keyed per sub-agent, never on session allow_writes; PermitTools gates this tier too
     middleware: list[AgentMiddleware]
     if set(tool_names) & MUTATING_TOOLS:
         middleware = [ExcludeTools(frozenset({DELETE_TOOL_NAME}))]
     else:
         middleware = read_only_middleware()
     if getattr(options, "permitted_tool_calls", None) is not None:
-        middleware.append(PermitTools(frozenset(tool_names)))
-    # Per-spec middleware is merged into each sub-agent's own stack, so every
-    # persona (and the general-purpose shadow) gets the block-marker replacement.
+        middleware.append(PermitTools(_permitted_for_spec(tool_names, tools)))
+    # Per-spec middleware merges into each sub-agent's stack, so every persona gets the markers
     middleware.append(
         BlockMarkerPromptCaching(enabled=bool(getattr(options, "cache_markers", True)))
     )
+    middleware.append(_CONNECTION_RETRY_MIDDLEWARE)
     return middleware
 
 
@@ -143,14 +133,8 @@ def get_subagent_specs(
     *,
     agents: Mapping[str, SubagentDefinition] | None = None,
 ) -> list[SubagentSpec]:
-    """Build native DeepAgents subagent specs, one per configured persona.
-
-    Always includes a ``general-purpose`` spec so the builtin never dispatches
-    ungated (a caller-supplied definition of that name wins). *agents* overrides
-    ``options.agents`` as the configured-persona source; the one-shot path — a
-    ``SessionOptions`` shape with no ``agents`` field — passes ``{}`` to get
-    exactly the gated ``general-purpose`` shadow and nothing else.
-    """
+    """Build native DeepAgents subagent specs, one per configured persona."""
+    # Always includes a general-purpose spec so the builtin never dispatches ungated
     configured: dict[str, SubagentDefinition] = dict(
         options.agents if agents is None else agents
     )
@@ -166,6 +150,7 @@ def get_subagent_specs(
             options.env,
             options.model_provider,
             use_responses_api=options.use_responses_api,
+            think_in_prompt=options.think_in_prompt,
         )
         spec: SubagentSpec = {
             "name": name,
@@ -174,7 +159,10 @@ def get_subagent_specs(
             "model": subagent_model,
             "tools": tools,
         }
-        spec["middleware"] = _spec_middleware(tool_names, options)
+        spec["middleware"] = _spec_middleware(tool_names, tools, options)
+        sources = _skill_sources(getattr(options, "skill_root", None), options.cwd)
+        if sources:
+            spec["skills"] = sources
         if subagent.response_model is not None:
             spec["response_format"] = _strategy_for(
                 subagent.response_model, subagent_model_id, options.model_provider

@@ -28,9 +28,9 @@ three canonical shapes can call it directly instead of hand-rolling a whole
 
 Every field used below exists on ``vvaharness.models`` as verified by reading
 the class bodies before writing this module. Some fields that a future file-id
-inventory or sharded-chunk feature would need — a path-to-id map on
-``ContextPackage``, an id-based files list or a shard identifier on ``Chunk``
-— do not exist on those classes yet. None of these three fixtures need them.
+inventory feature would need — a path-to-id map on ``ContextPackage`` or an
+id-based files list on ``InvestigationUnit`` — do not exist on those classes
+yet. None of these three fixtures need them.
 """
 from __future__ import annotations
 
@@ -38,7 +38,6 @@ from vvaharness.models import (
     ContextPackage,
     EntryPoint,
     Sink,
-    TaintEvidencePath,
 )
 
 DEFAULT_REPO_ROOT = "/nonexistent-repo"
@@ -66,14 +65,14 @@ def make_ctx(**overrides) -> ContextPackage:
 def make_framework_eps_ctx(n: int = 300) -> ContextPackage:
     """300 ``framework``-kind, unauthenticated-reachable entry points.
 
-    ``s2_threatmodel._repo_kind`` (def at `~s2_threatmodel.py:562`) decides
-    whether a repository is a web API from its entry-point kinds. It used to
-    test ``kind == "network"`` only, so a repository whose entry points are
+    ``vvaharness.rules.repo_kinds.repo_kind`` decides whether a repository is
+    a web API from its entry-point kinds. It used to test
+    ``kind == "network"`` only, so a repository whose entry points are
     all agent-classified ``framework`` (e.g. Spring
     ``@RequestMapping``/Django URL-conf handlers reported by an LLM-driven
     callgraph mapper rather than the deterministic ``network`` heuristic)
     got zero web-api signal from entry points at all, even though every one
-    of them is reachable from an unauthenticated actor. ``_repo_kind`` now
+    of them is reachable from an unauthenticated actor. ``repo_kind`` now
     accepts both kinds (``any(k in ("network", "framework") ...)``); this
     fixture is the shape that regresses if that ever narrows back. Combine
     with ``repo_nested_manifests`` (manifest one directory down, so the
@@ -95,23 +94,7 @@ def make_framework_eps_ctx(n: int = 300) -> ContextPackage:
 
 
 def make_taint_multi_ctx() -> ContextPackage:
-    """One file, three seeded functions, as ``TaintEvidencePath`` entries.
-
-    ``_seed_paths_for_entry`` (def at `~s3_decompose.py:1054`) used to match
-    seed evidence to an entry point by FILE only —
-    ``if source_file != ep.file: continue`` was the sole gate, never the
-    function. With three entry points in the same file and three evidence
-    entries also anchored to that file (one per function), every entry point
-    pulled in every evidence entry — up to 3x more taint hits than the 3
-    distinct (function, sink) pairs actually seeded, i.e. near-duplicate
-    chunks instead of one chunk per function. The match is now also keyed on
-    the function when the evidence's qnode-shaped source ref
-    (``"file::func"``) names one, which collapses this fixture back down to
-    exactly one chunk per seeded function — the fixture's refs are all
-    qnode-shaped precisely so that dropping the function key regresses to
-    the 3x duplication. (Legacy ``"file:line"`` refs carry no function name
-    and still fall back to file-only matching.)
-    """
+    """One file, three seeded entry-point functions, all sinking in another file."""
     file = "app/handlers.py"
     sink_file = "app/db.py"
     functions = ["func_a", "func_b", "func_c"]
@@ -124,62 +107,13 @@ def make_taint_multi_ctx() -> ContextPackage:
         Sink(file=sink_file, line=(i + 1) * 10, function=f"sink_{fn}", cwe=["CWE-89"])
         for i, fn in enumerate(functions)
     ]
-    seed_taint_evidence = [
-        TaintEvidencePath(
-            source_ref=f"{file}::{fn}",
-            sink_ref=f"{sink_file}:{(i + 1) * 10}",
-            path_funcs=[f"{file}::{fn}", f"{sink_file}::sink_{fn}"],
-            sink_cwe=["CWE-89"],
-        )
-        for i, fn in enumerate(functions)
-    ]
     return make_ctx(
         all_files=[file, sink_file],
         entry_points=entry_points,
         unsafe_sinks=unsafe_sinks,
-        seed_taint_evidence=seed_taint_evidence,
     )
 
 
-def make_taint_distinct_sinks_ctx() -> ContextPackage:
-    """Two seeded functions in one file, each sinking in a DIFFERENT file.
-
-    The companion fixture above puts every sink in one shared file, so every
-    evidence entry resolves to the same file set and the file-set merge collapses
-    the duplicates whether or not seed matching is keyed on the function. That
-    makes it unable to distinguish the fix from the merge.
-
-    Here the two evidence entries have disjoint file sets, so a match keyed on
-    the file alone cross-attributes: BOTH chunks end up carrying BOTH functions,
-    where the correct output is one function each. That is the silent
-    wrong-attribution this keying is meant to prevent, and it is only observable
-    when the sinks do not share a file.
-    """
-    src = "app/handlers.py"
-    pairs = [("func_a", "app/db.py", "sink_sql", "CWE-89"),
-             ("func_b", "app/shell.py", "sink_cmd", "CWE-78")]
-
-    return make_ctx(
-        all_files=[src] + [sf for _, sf, _, _ in pairs],
-        entry_points=[
-            EntryPoint(file=src, function=fn, kind="network",
-                       reachable_from_unauth=True)
-            for fn, _, _, _ in pairs
-        ],
-        unsafe_sinks=[
-            Sink(file=sf, line=10, function=sfn, cwe=[cwe])
-            for _, sf, sfn, cwe in pairs
-        ],
-        seed_taint_evidence=[
-            TaintEvidencePath(
-                source_ref=f"{src}::{fn}",
-                sink_ref=f"{sf}:10",
-                path_funcs=[f"{src}::{fn}", f"{sf}::{sfn}"],
-                sink_cwe=[cwe],
-            )
-            for fn, sf, sfn, cwe in pairs
-        ],
-    )
 
 
 def make_frontier_ne_full_ctx(full_n: int = 50) -> ContextPackage:

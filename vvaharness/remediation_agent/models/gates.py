@@ -12,30 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""remediation_agent.models.gates — the 3-gate evidence status block.
-
-The remediation agent assesses three evidence gates before fixing (source,
-sink, missing-control). This module owns ONLY that sub-model so it can be reused
-and tested in isolation from the full verdict."""
+"""The 3-gate evidence status block (source, sink, missing-control) as its own reusable sub-model."""
 from __future__ import annotations
 
 from typing import Literal
 
 from pydantic import BaseModel, Field
 
-# Domain-qualified name (F23): this remediation-side status is intentionally a
-# DISTINCT type from the s11 ``validation.enums.gates.GateStatus`` enum — they
-# live in never-co-imported packages. The qualified name disambiguates for a
-# human reader / avoids a copy-paste mixup of the two same-named symbols.
+# Deliberately DISTINCT from s11's validation.enums.gates.GateStatus; never co-imported
 EvidenceGateStatus = Literal["pass", "partial", "fail"]
-# Back-compat alias (kept because it is re-exported in models.__all__). Prefer
-# ``EvidenceGateStatus`` in new code.
+# Back-compat alias, re-exported in models.__all__; prefer ``EvidenceGateStatus`` in new code.
 GateStatus = EvidenceGateStatus
 
 
 class Gates(BaseModel):
-    # Default to "fail" (conservative) so a verdict that omits a gate still
-    # validates rather than being discarded wholesale.
+    # Default "fail" is conservative: a verdict omitting a gate still validates, not discarded
     source: EvidenceGateStatus = Field(default="fail", description="Gate A — attacker-controlled source identified")
     sink: EvidenceGateStatus = Field(default="fail", description="Gate B — security-relevant sink reachable from source")
     missing_control: EvidenceGateStatus = Field(default="fail", description="Gate C — missing/insufficient validation")

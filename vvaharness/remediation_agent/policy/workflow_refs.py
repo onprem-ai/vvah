@@ -50,18 +50,8 @@ def workflow_snapshot_paths(repo: Path) -> list[str]:
 def introduced_unsafe_workflow_refs(
     repo: Path, before: Mapping[str, str | None] | None
 ) -> dict[str, list[str]]:
-    """Find unsafe reusable-workflow refs introduced by the current attempt.
-
-    A new remote reusable-workflow reference is accepted only when it uses a
-    non-placeholder 40-hex commit already established for that exact workflow
-    elsewhere in the pre-edit repository snapshot. S10 has no network resolver,
-    so an otherwise plausible new hash is not evidence that the commit exists;
-    it must decline instead of guessing.
-
-    Pre-existing unsafe refs are ignored: this guard prevents S10 from making a
-    bad edit, but does not reinterpret unrelated edits as having introduced the
-    repository's existing debt.
-    """
+    """Find unsafe reusable-workflow refs introduced by the current attempt."""
+    # Accept only a 40-hex sha already in the PRE-EDIT snapshot; pre-existing unsafe refs ignored
     snapshot = before or {}
     trusted: dict[str, set[str]] = defaultdict(set)
     prior: dict[str, Counter[tuple[str, str]]] = {}

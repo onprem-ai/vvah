@@ -21,14 +21,12 @@ from typing import Final
 from vvaharness.models import CaseState
 from vvaharness.validation.enums import EffortLevel, Provider
 
-# Workspace artifacts (written to / read from the staged workspace root).
 MANIFEST_FILENAME: Final = "manifest.json"
 # Shares "diff.patch" with remediation_agent's DIFF_PATCH by design; deliberately decoupled.
 DIFF_FILENAME: Final = "diff.patch"
 VALIDATION_REPORT_FILENAME: Final = "validation_report.json"
 SYNTHESIZED_GATES_FILENAME: Final = "synthesized_gates.json"
 
-# Case-file layout inside the target repository: one directory per case, holding its record.
 APP_DIRNAME: Final = "app"
 REMEDIATION_DIRNAME: Final = "security-remediation"
 FINDING_CASE_FILENAME: Final = "finding_case.json"
@@ -45,19 +43,14 @@ VALIDATABLE_STATES: Final[frozenset[CaseState]] = frozenset({
 SCAN_DIRNAME: Final = "security-scan"
 # Ephemeral staged-workspace dir, joined under <repo>/security-remediation/validation.
 WORKSPACE_DIRNAME: Final = "validation"
-# Scan report artifacts under <repo>/security-scan/ (SARIF + sibling .md, timestamped).
 SCAN_REPORT_GLOB: Final = "*_report.sarif"
 
-# Injected agent-config layout inside the workspace.
 CLAUDE_DIRNAME: Final = ".claude"
 LOGGING_DIRNAME: Final = "logging"
 ORCHESTRATOR_LOG_DIRNAME: Final = "orchestrator"
 SUBAGENTS_LOG_DIRNAME: Final = "subagents"
 
-# VVAHARNESS_* environment names. Only ENV_MAX_RETRIES, ENV_CLAUDE_BINARY, ENV_GHE_TOKEN, and
-# ENV_GHE_ARCHIVED_TOKEN are read (by config.settings._EnvScalars); the rest are inert names
-# kept for back-compat, read by no production code. Tunables flow YAML → overrides dict in
-# cli._model — no os.environ involved.
+# Only ENV_CLAUDE_BINARY/ENV_GHE_* are read (config.settings._EnvScalars); the rest are inert names
 ENV_MODEL: Final = "VVAHARNESS_MODEL"
 ENV_EFFORT: Final = "VVAHARNESS_EFFORT"
 ENV_MAX_TURNS: Final = "VVAHARNESS_MAX_TURNS"
@@ -71,8 +64,7 @@ ENV_MAX_BUDGET_USD: Final = "VVAHARNESS_MAX_BUDGET_USD"
 ENV_MAX_FINDINGS: Final = "VVAHARNESS_MAX_FINDINGS"
 # Comma-separated reviewer-persona tool allow-list (step_validate.allowed_tools); unset → default.
 ENV_VALIDATE_TOOLS: Final = "VVAHARNESS_VALIDATE_TOOLS"
-# Inert per-persona model env names: read by no production code; the overrides dict is the only
-# path (pinned by test_validate_persona_models.py::test_env_vars_no_longer_set_persona_models).
+# Inert: overrides dict is the only path (test_validate_persona_models.py pins this)
 ENV_SECURITY_ARCHITECT_MODEL: Final = "VVAHARNESS_SECURITY_ARCHITECT_MODEL"
 ENV_PENETRATION_TESTER_MODEL: Final = "VVAHARNESS_PENETRATION_TESTER_MODEL"
 ENV_CROSS_REPO_ANALYZER_MODEL: Final = "VVAHARNESS_CROSS_REPO_ANALYZER_MODEL"
@@ -98,7 +90,6 @@ BACKEND_DEEPAGENTS: Final = "deepagents"
 PROVIDER_OPENAI: Final = Provider.OPENAI.value
 PROVIDER_ANTHROPIC: Final = Provider.ANTHROPIC.value
 
-# vvaharness CLI command token for the validation subcommand.
 VALIDATE_COMMAND: Final = "validate"
 # `s11` is a CLI alias for `validate`: the agentic validation agent is the s11 pipeline stage.
 VALIDATE_ALIAS_S11: Final = "s11"
@@ -114,7 +105,6 @@ SESSION_LOG_FILENAME: Final = "session.jsonl"
 # Redacted session transcript filename prefix: <prefix><safe_finding_id>.jsonl.
 VALIDATION_SESSION_LOG_PREFIX: Final = "validation_session_"
 
-# Bash command preview and stderr tail lengths for diagnostic messages.
 CMD_PREVIEW_LEN: Final = 80
 STDERR_TAIL_LINES: Final = 3
 
@@ -122,13 +112,11 @@ STDERR_TAIL_LINES: Final = 3
 DEFAULT_CLAUDE_BINARY: Final = "claude"
 DEFAULT_MODEL: Final = "claude-opus-4-8[1m]"
 DEFAULT_MAX_TURNS: Final = 50
-DEFAULT_MAX_RETRIES: Final = 2
 DEFAULT_VALIDATION_VIA: Final = "deepagents"
 DEFAULT_MAX_BUDGET_USD: Final = 15.0
 DEFAULT_MAX_FINDINGS: Final = 20
 DEFAULT_EFFORT: Final = EffortLevel.HIGH
 
-# Default workspace sub-directory names under the project root.
 TARGETS_DIRNAME: Final = "targets"
 OUTPUTS_DIRNAME: Final = "outputs"
 PROMPTS_DIRNAME: Final = "prompts"
@@ -137,8 +125,6 @@ PROMPTS_DIRNAME: Final = "prompts"
 INPUTS_DIRNAME: Final = "inputs"
 VALIDATOR_HINTS_FILENAME: Final = "validator_hints.yaml"
 
-# Subagent system-prompt filename (resolved from the prompts dir per validation path).
 SYSTEM_PROMPT_FILENAME: Final = "system.md"
 
-# Placeholder used when a manifest/finding field is absent or unset.
 MISSING_FIELD_PLACEHOLDER: Final = "N/A"

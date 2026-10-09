@@ -47,7 +47,7 @@ def _key(f):
 def _f(vuln_class=VulnClass.INJECTION, cwe="CWE-89", title="SQLi via id"):
     return Finding(chunk_id="c", file="app.py", line_start=1, line_end=2,
                    vuln_class=vuln_class, cwe=cwe, title=title, description="d",
-                   code_snippet="x", confidence=1.0)
+                   code_snippet="x")
 
 
 def _ctx(collection=True):
@@ -83,8 +83,9 @@ def spy_static(monkeypatch):
     """Fake s6_verify.run that records the static bucket and 'verifies' it."""
     seen = {}
 
-    def fake(findings, ctx, cfg):
+    def fake(findings, ctx, cfg, run_id=""):
         seen["bucket"] = list(findings)
+        seen["run_id"] = run_id
         return list(findings), []
     monkeypatch.setattr(s6_verify, "run", fake)
     return seen
@@ -341,10 +342,26 @@ def test_host_posture_is_not_scored_high():
     assert R._CVSS_BY_SUBTYPE["cmd"] >= 9.0        # ...and RCE is not a 7.5
 
 
+def test_run_id_reaches_the_static_verifier(monkeypatch, spy_static):
+    """Without this, S6's progress file falls back to the shared "current"
+    namespace and concurrent EV-armed scans overwrite each other."""
+    R.run([_f()], _ctx(collection=False), _cfg(), run_id="rid-123")
+    assert spy_static["run_id"] == "rid-123"
+
+
+def test_run_id_reaches_static_on_the_main_path(monkeypatch, spy_static):
+    """Same guarantee at the post-EV call site, not just the EV-off early-out."""
+    _fake_map(monkeypatch, _MATCH)
+    _fake_verify(monkeypatch, Verdict(status="NOT_CONFIRMED", subtype="sqli",
+                                      evidence="no tell"))
+    R.run([_f()], _ctx(), _cfg(), run_id="rid-main")
+    assert spy_static["run_id"] == "rid-main"
+
+
 def test_no_collection_is_plain_static(monkeypatch):
     called = {}
 
-    def fake(findings, ctx, cfg):
+    def fake(findings, ctx, cfg, run_id=""):
         called["yes"] = True
         return list(findings), []
     monkeypatch.setattr(s6_verify, "run", fake)
@@ -503,9 +520,18 @@ def test_one_failing_finding_does_not_sink_the_others(monkeypatch, spy_static):
 
     findings = [_f(title=f"SQLi {i}") for i in range(4)]
     verified, _ = R.run(findings, _ctx(), _cfg_par(4, ev_overrides_static=True))
-    # the raising finding fell to static (as itself); the other 3 are hard-proof confirmed.
+    # the raising finding fell to static; the other 3 are hard-proof confirmed.
     assert [b.title for b in spy_static["bucket"]] == ["SQLi 1"]
     assert len(verified) == 4                     # 3 stamped + the 1 static
+    _assert_error_stamped(spy_static["bucket"][0])
+
+
+def _assert_error_stamped(f):
+    """An EV error is stamped, so it never reads as a finding EV did not attempt."""
+    assert f.ev_status == "INCONCLUSIVE" and f.ev_reason_source == "rule"
+    assert f.ev_confidence_score == 3             # the low tier, like a judge with no ruling
+    assert "RuntimeError" in f.ev_evidence
+    assert "blew up" not in f.ev_evidence         # exception text never reaches the report
 
 
 def test_serial_confirm_isolates_a_raising_finding_to_static(monkeypatch, spy_static):
@@ -527,6 +553,7 @@ def test_serial_confirm_isolates_a_raising_finding_to_static(monkeypatch, spy_st
     verified, _ = R.run(findings, _ctx(), _cfg_par(1, ev_overrides_static=True))
     assert [b.title for b in spy_static["bucket"]] == ["SQLi 1"]
     assert len(verified) == 4                     # 3 stamped + the 1 static, none lost
+    _assert_error_stamped(spy_static["bucket"][0])
 
 
 # ── credential-freshness gate (S6 pre-check) ─────────────────────────────────
@@ -614,7 +641,7 @@ def test_ev_confirmed_finding_static_rejects_is_rescued(monkeypatch):
                                       evidence="SQL error", confidence="high",
                                       method="deterministic-backed"))
 
-    def fake_static(findings, ctx, cfg):
+    def fake_static(findings, ctx, cfg, run_id=""):
         dropped = [DroppedFinding(file=f.file, line=f.line_start, vuln_class=f.vuln_class,
                                   title=f.title, chunk_id=f.chunk_id,
                                   reason="FALSE_POSITIVE", detail="looks benign to static")
@@ -639,7 +666,7 @@ def test_legacy_mode_does_not_rescue(monkeypatch):
     _fake_verify(monkeypatch, Verdict(status="CONFIRMED", subtype="sqli", evidence="judged",
                                       confidence="medium", method="agent-judged"))
 
-    def fake_static(findings, ctx, cfg):
+    def fake_static(findings, ctx, cfg, run_id=""):
         return [], [DroppedFinding(file=f.file, line=f.line_start, vuln_class=f.vuln_class,
                                    title=f.title, chunk_id=f.chunk_id,
                                    reason="FALSE_POSITIVE", detail="x") for f in findings]
@@ -664,7 +691,7 @@ def test_ev_and_static_calls_land_in_separate_phase_buckets(monkeypatch):
         return Verdict(status="NOT_CONFIRMED", subtype="sqli", evidence="no tell")
     monkeypatch.setattr(R, "verify_candidate", fake_verify_candidate)
 
-    def fake_static(findings, ctx, cfg):
+    def fake_static(findings, ctx, cfg, run_id=""):
         TOKENS.add({"input_tokens": 20, "output_tokens": 3})
         return list(findings), []
     monkeypatch.setattr(s6_verify, "run", fake_static)
@@ -688,7 +715,7 @@ def test_stand_down_bills_only_to_the_static_phase(monkeypatch):
     monkeypatch.setattr(R, "_ev_model", lambda cfg, purpose: None)   # no classify role
     _fake_map(monkeypatch, _MATCH)
 
-    def fake_static(findings, ctx, cfg):
+    def fake_static(findings, ctx, cfg, run_id=""):
         TOKENS.add({"input_tokens": 7, "output_tokens": 1})
         return list(findings), []
     monkeypatch.setattr(s6_verify, "run", fake_static)

@@ -19,25 +19,38 @@ limitations under the License.
 operating manual for running vvaharness.
 
 vvaharness is a *released* CLI security-scanning product — operate it, don't
-develop or repair it.
+develop or repair it. A hand-edited tool gives unsupported, non-reproducible results.
 
 Critical rules (full details in AGENTS.md):
 1. Never edit files under `vvaharness/` to make a scan run.
-2. Never hand-write config — use a shipped profile via `--config`.
+2. Never hand-write config — use a shipped profile via `--config`. The one
+   sanctioned exception is a git-ignored `config.local.yaml` overlay.
 3. On any failure run `vvaharness setup` / `vvaharness doctor`, fix the
    environment it points to, and re-run. Report bugs; don't patch around them.
+4. Scan only code the user is authorized to scan. Never arm exploit
+   verification or fix mode unless the user asks: exploit verification sends
+   live attack traffic, and fix mode edits the user's source.
 
-Detection-only quick start: `pipx install .` → `vvaharness setup` →
-`vvaharness scan --repo <path> --stop-after s9`.
+Before you scan: prompts send target source to the configured model provider;
+scans spend real tokens, so run `vvaharness estimate --repo <path>` first (no
+spend).
 
-The packaged default sets `step_remediate.enabled: false` and
-`step_validate.enabled: false`, so a plain scan using it skips S10/S11.
-Other configs or a local overlay can enable them (`sdk`/`full` still do).
-`--remediate` enables S10 only and can edit target source; in-scan S11 requires
-its own config opt-in. Standalone `remediate` and `validate` remain available.
-Keep `--stop-after s9` to explicitly skip both stages with any profile.
+Detection-only quick start: `uv sync` → `uv run vvaharness setup` →
+`uv run vvaharness scan --repo <path> --stop-after s9`. `pipx install .` /
+`pip install .` also work and need no extra index, because the vendored
+code-graph SDK ships inside the `vvaharness` distribution.
 
-- **Beta — API only.** Exploit verification needs a Postman/OpenAPI/Swagger
-  collection and can only verify findings that map to an HTTP endpoint;
-  everything else stays SAST-only. It is localhost-only, sends live attack
-  traffic, and is off unless `EV_API_COLLECTION` is set.
+> [!WARNING]
+> **S10 remediation can edit the target's source.** The packaged default
+> profile disables S10 remediation and S11 validation; `sdk` and `full` enable
+> both. `--remediate` enables S10 only; in-scan S11 needs
+> `step_validate.enabled: true`. `--stop-after s9` skips both with any profile.
+
+> [!WARNING]
+> **Exploit verification (Beta, API only) sends live attack traffic**, including
+> state-changing requests, to a localhost target. It needs a
+> Postman/OpenAPI/Swagger collection and checks only findings that map to an HTTP
+> endpoint; all others stay static-analysis only. It turns on when
+> `EV_API_COLLECTION` is set — a stale value in `.env` counts — and `--resume`
+> turns it back on for a run that had it, even with the variable unset. To send no
+> traffic, unset `EV_API_COLLECTION` and start a fresh run without `--resume`.

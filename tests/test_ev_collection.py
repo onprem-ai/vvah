@@ -679,7 +679,7 @@ def test_ev_switched_off_in_the_profile_resolves_nothing(tmp_path, state_dir, mo
 def _f(line_start, **kw):
     base = dict(chunk_id="c", file="app.py", line_start=line_start, line_end=line_start + 1,
                 vuln_class=VulnClass.INJECTION, cwe="CWE-89", title="SQLi", description="d",
-                code_snippet="x", confidence=1.0)
+                code_snippet="x")
     base.update(kw)
     return Finding(**base)
 

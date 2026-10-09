@@ -26,19 +26,20 @@ from pydantic import ValidationError
 from vvaharness.models import (
     Asset,
     Chain,
-    Chunk,
-    ChunkSize,
     Control,
     ContextPackage,
     DroppedFinding,
     DupLocation,
+    EntryPoint,
     Finding,
+    InvestigationUnit,
     ScanMetrics,
     ScopeEntry,
     Severity,
     Sink,
     TaskManifest,
     Threat,
+    UnitSize,
     VulnClass,
 )
 
@@ -54,7 +55,6 @@ def _minimal_finding(**overrides):
         title="heap overflow in parse",
         description="An attacker-controlled length leads to heap overflow.",
         code_snippet="memcpy(dst, src, len);",
-        confidence=0.9,
     )
     base.update(overrides)
     return Finding(**base)
@@ -79,8 +79,7 @@ def test_finding_requires_line_start_and_line_end():
             title="t",
             description="d",
             code_snippet="s",
-            confidence=0.5,
-        )
+            )
 
 
 def test_finding_defaults():
@@ -93,7 +92,6 @@ def test_finding_defaults():
     assert f.recommendation == ""
     assert f.source_ref is None
     assert f.sink_ref is None
-    assert f.votes == 1
     assert f.duplicates == []
     # Step-6 verification fields default unset.
     assert f.verdict is None
@@ -105,67 +103,28 @@ def test_finding_defaults():
     assert f.offensive_priority is None
 
 
-def test_confidence_fraction_passthrough():
-    assert _minimal_finding(confidence=0.73).confidence == pytest.approx(0.73)
-
-
-def test_confidence_percent_scale_div_100():
-    # 95 (a percent) maps to 0.95 — survives instead of failing le=1.0.
-    assert _minimal_finding(confidence=95).confidence == pytest.approx(0.95)
-    assert _minimal_finding(confidence="95%").confidence == pytest.approx(0.95)
-
-
-def test_confidence_whole_number_2_to_10_uses_ten_point_scale():
-    assert _minimal_finding(confidence=8).confidence == pytest.approx(0.8)
-    assert _minimal_finding(confidence=10).confidence == pytest.approx(1.0)
-    assert _minimal_finding(confidence="8").confidence == pytest.approx(0.8)
-
-
-def test_confidence_slight_overshoot_clamped_not_scaled():
-    # 1.5 is a near-1 fraction overshoot, clamped to 1.0 (NOT /100).
-    assert _minimal_finding(confidence=1.5).confidence == pytest.approx(1.0)
-
-
-def test_confidence_uninterpretable_falls_back_to_default():
-    # "high" cannot be parsed → neutral 0.5 default; finding survives.
-    assert _minimal_finding(confidence="high").confidence == pytest.approx(0.5)
-    assert _minimal_finding(confidence=None).confidence == pytest.approx(0.5)
-
-
-def test_confidence_defaults_for_a_caller_that_has_none():
-    # An external caller has no vote count. 0.5 is this codebase's "no opinion" value, and
-    # keeping it a float (not None) is deliberate: nine call sites in s4/s5/s8/enrich compare
-    # or format it arithmetically.
-    omitted = Finding(title="t", file="f.py", line_start=1, vuln_class=VulnClass.INJECTION)
-    assert omitted.confidence == pytest.approx(0.5)
-
-
-def test_confidence_nan_and_inf_fall_back():
-    assert _minimal_finding(confidence=float("nan")).confidence == pytest.approx(0.5)
-    assert _minimal_finding(confidence=float("inf")).confidence == pytest.approx(0.5)
-
-
-def test_confidence_negative_clamped_to_zero():
-    assert _minimal_finding(confidence=-3).confidence == pytest.approx(0.0)
-
-
-def test_confidence_bool_treated_as_no_signal():
-    # bool is a subclass of int but must NOT be read as 0/1 confidence.
-    assert _minimal_finding(confidence=True).confidence == pytest.approx(0.5)
-
-
 def test_canonical_key_buckets_line_number():
     a = _minimal_finding(line_start=142)
     b = _minimal_finding(line_start=145)
-    # Same file + vuln_class + line bucket (//10) → identical identity.
+    # Same file + vuln_class + cwe + line bucket (//10) → identical identity.
     assert a.canonical_key() == b.canonical_key()
-    assert a.canonical_key() == ("src/app.c", 14, VulnClass.HEAP_OVERFLOW)
+    assert a.canonical_key() == ("src/app.c", 14, VulnClass.HEAP_OVERFLOW, a.cwe)
 
 
 def test_canonical_key_distinct_across_bucket_boundary():
     a = _minimal_finding(line_start=149)
     b = _minimal_finding(line_start=150)
     assert a.canonical_key() != b.canonical_key()
+
+
+def test_canonical_key_separates_co_located_distinct_cwes():
+    # A cookie set without HttpOnly (CWE-1004) and without Secure (CWE-614) is two
+    # defects at one line. VulnClass folds both onto the same member, so keying on
+    # vuln_class alone collapsed one of them away.
+    a = _minimal_finding(line_start=105, cwe="CWE-1004")
+    b = _minimal_finding(line_start=105, cwe="CWE-614")
+    assert a.vuln_class == b.vuln_class
+    assert a.canonical_key(5) != b.canonical_key(5)
 
 
 def test_severity_string_values():
@@ -216,7 +175,7 @@ def test_asset_sensitivity_default_and_alias():
 
 
 def test_threat_actor_alias_and_default():
-    t = Threat(
+    t = Threat(surface_files=[],
         id="T1", threat="RCE", actor="anonymous", surface="api",
         asset="db", impact="critical", likelihood="likely",
     )
@@ -224,7 +183,7 @@ def test_threat_actor_alias_and_default():
 
 
 def test_threat_actor_unknown_falls_back():
-    t = Threat(
+    t = Threat(surface_files=[],
         id="T2", threat="x", actor="martian", surface="s",
         asset="a", impact="high", likelihood="rare",
     )
@@ -232,7 +191,7 @@ def test_threat_actor_unknown_falls_back():
 
 
 def test_threat_impact_existential_alias():
-    t = Threat(
+    t = Threat(surface_files=[],
         id="T3", threat="x", actor="insider", surface="s",
         asset="a", impact="catastrophic", likelihood="possible",
     )
@@ -240,7 +199,7 @@ def test_threat_impact_existential_alias():
 
 
 def test_threat_likelihood_alias():
-    t = Threat(
+    t = Threat(surface_files=[],
         id="T4", threat="x", actor="insider", surface="s",
         asset="a", impact="low", likelihood="very_unlikely",
     )
@@ -257,120 +216,95 @@ def test_sink_line_bad_value_falls_back_zero():
     assert Sink(file="f.c", function="strcpy", line=None).line == 0
 
 
-def test_chunk_defaults():
-    c = Chunk(id="chunk-01")
-    assert c.size is ChunkSize.MEDIUM
-    assert c.risk_rank == 999
-    assert c.files == []
-    assert c.threat_id is None
-    assert c.specialist is None
+def _iu_kwargs(**overrides):
+    """Every InvestigationUnit field with no default, filled minimally."""
+    base = dict(id="threat-t1", threat="t", surface="s", actor="remote_unauth",
+               asset="a", impact="high", likelihood="likely")
+    base.update(overrides)
+    return base
 
 
-def test_chunk_size_alias_coercion():
-    assert Chunk(id="c", size="tiny").size is ChunkSize.SMALL
-    assert Chunk(id="c", size="xl").size is ChunkSize.LARGE
-    assert Chunk(id="c", size="bogus").size is ChunkSize.MEDIUM
+def _minimal_unit(**overrides) -> InvestigationUnit:
+    return InvestigationUnit(**_iu_kwargs(**overrides))
 
 
-def test_chunk_risk_rank_string_coercion():
-    assert Chunk(id="c", risk_rank="3").risk_rank == 3
-    assert Chunk(id="c", risk_rank="garbage").risk_rank == 999
+def test_investigation_unit_defaults():
+    u = _minimal_unit()
+    assert u.size is UnitSize.MEDIUM
+    assert u.risk_rank == 999
+    assert u.files == []
+    assert u.controls == ""
+    assert u.evidence == ""
+    assert u.sinks == []
+    assert u.entry_points == []
+    assert u.related_cves == []
+    assert u.cwes == []
+    assert u.communities == []
+    assert u.languages == []
 
 
-def test_chunk_threat_id_list_takes_first():
-    # A strategist told to cover every threat with few chunks reasonably
-    # groups several threat ids into one chunk; the schema holds one.
-    assert Chunk(id="c", threat_id=["T45", "T46", "T47"]).threat_id == "T45"
-    assert Chunk(id="c", threat_id=[]).threat_id is None
+def test_investigation_unit_size_alias_coercion():
+    assert _minimal_unit(size="tiny").size is UnitSize.SMALL
+    assert _minimal_unit(size="xl").size is UnitSize.LARGE
+    assert _minimal_unit(size="bogus").size is UnitSize.MEDIUM
 
 
-def test_task_manifest_survives_list_threat_id():
-    # The observed strategist payload shape: a list-valued threat_id used to
-    # fail the WHOLE manifest and discard the entire LLM ranking.
-    payload = {
-        "rationale": "r",
-        "chunks": [{
-            "id": "chunk-01",
-            "risk_rank": 1,
-            "file_ids": ["F001"],
-            "hypothesis": "h",
-            "threat_id": ["T45", "T46", "T47"],
-            "related_cves": [],
-        }],
-    }
-    m = TaskManifest.model_validate(payload)
-    assert len(m.chunks) == 1
-    assert m.chunks[0].threat_id == "T45"
+def test_investigation_unit_risk_rank_string_coercion():
+    assert _minimal_unit(risk_rank="3").risk_rank == 3
+    assert _minimal_unit(risk_rank="garbage").risk_rank == 999
+
+
+def test_investigation_unit_sinks_and_entry_points_are_typed_submodels():
+    sink = Sink(file="a.py", line=10, function="f", cwe=["CWE-89"])
+    ep = EntryPoint(file="a.py", function="handle", kind="network",
+                    reachable_from_unauth=True)
+    u = _minimal_unit(sinks=[sink], entry_points=[ep])
+    assert isinstance(u.sinks[0], Sink)
+    assert isinstance(u.entry_points[0], EntryPoint)
+    assert u.sinks[0].cwe == ["CWE-89"]
+    assert u.entry_points[0].reachable_from_unauth is True
 
 
 @pytest.mark.parametrize("field,value,expected", [
-    # list where a scalar string belongs → first element
-    ("threat_id", ["T45", "T46"], "T45"),
-    ("specialist", ["crypto"], "crypto"),
-    ("shard_id", ["s1", "s2"], "s1"),
-    # bare int where a string belongs → its string form
-    ("id", 7, "7"),
-    # explicit null where a defaulted string belongs → the default
-    ("hypothesis", None, ""),
-    ("source_ref", None, ""),
     # bare scalar where a list of strings belongs → wrapped
     ("files", "a.py", ["a.py"]),
-    ("focus_entry_points", "main", ["main"]),
     ("related_cves", "CVE-2024-1234", ["CVE-2024-1234"]),
     ("languages", "python", ["python"]),
-    ("sink_cwe", "CWE-79", ["CWE-79"]),
+    ("communities", "auth", ["auth"]),
+    ("cwes", "CWE-79", ["CWE-79"]),
 ])
-def test_chunk_off_schema_shape_coercion(field, value, expected):
-    kwargs = {"id": "c", field: value}
-    assert getattr(Chunk(**kwargs), field) == expected
+def test_investigation_unit_off_schema_shape_coercion(field, value, expected):
+    kwargs = _iu_kwargs(**{field: value})
+    assert getattr(InvestigationUnit(**kwargs), field) == expected
 
 
 def test_task_manifest_field_shape_coercion():
-    m = TaskManifest.model_validate(
-        {"chunks": [], "rationale": None, "unreachable_files": "a.py"})
-    assert m.rationale == ""
+    m = TaskManifest.model_validate({"units": [], "unreachable_files": "a.py"})
     assert m.unreachable_files == ["a.py"]
 
 
-def test_task_manifest_chunks_stays_strict():
-    # A missing/null "chunks" key is the marker of a genuinely malformed
+def test_task_manifest_threats_without_unit_field_shape_coercion():
+    m = TaskManifest.model_validate({"units": [], "threats_without_unit": "T1"})
+    assert m.threats_without_unit == ["T1"]
+
+
+def test_task_manifest_units_stays_strict():
+    # A missing/null "units" key is the marker of a genuinely malformed
     # reply and must keep raising — shape coercion must not soften it.
     with pytest.raises(ValidationError):
-        TaskManifest.model_validate({"rationale": "r"})
+        TaskManifest.model_validate({})
     with pytest.raises(ValidationError):
-        TaskManifest.model_validate({"chunks": None, "rationale": "r"})
+        TaskManifest.model_validate({"units": None})
 
 
-def test_chunk_coercion_rejects_unrecognisable_shapes():
-    # The manifest is untrusted model output: coercion normalises the
-    # recognisable off-schema shapes only, never arbitrary data.
+def test_investigation_unit_coercion_rejects_unrecognisable_shapes():
+    # The unit is assembled by S3 from already-validated data, but the
+    # off-schema-shape guard still normalises the recognisable shapes only,
+    # never arbitrary data.
     with pytest.raises(ValidationError):
-        Chunk(id="c", threat_id={"id": "T1"})
+        InvestigationUnit(**_iu_kwargs(files={"a": 1}))
     with pytest.raises(ValidationError):
-        Chunk(risk_rank=1)                    # id missing stays missing
-
-
-def test_manifest_salvage_keeps_good_chunks():
-    # Per-chunk salvage at the s3 parse choke point: one irreparably bad
-    # chunk loses that chunk, not the whole manifest.
-    from vvaharness.pipeline.stages.s3_decompose import _salvage_chunks
-
-    data = {
-        "rationale": "r",
-        "chunks": [
-            {"id": "chunk-01", "risk_rank": 1, "files": ["a.py"]},
-            {"risk_rank": 2, "files": ["b.py"]},   # no id — irreparable
-            {"id": "chunk-03", "risk_rank": 3, "files": ["c.py"]},
-        ],
-    }
-    kept, kept_idx, total = _salvage_chunks(data)
-    assert [c.id for c in kept] == ["chunk-01", "chunk-03"]
-    assert kept_idx == [0, 2]                 # shapes/raw_paths re-filter key
-    assert total == 3
-    # A reply with no usable "chunks" list salvages nothing — the caller's
-    # empty-manifest fallback (deterministic coverage) still applies.
-    assert _salvage_chunks({"rationale": "r"}) == ([], [], 0)
-    assert _salvage_chunks(None) == ([], [], 0)
+        InvestigationUnit(risk_rank=1)        # required fields missing
 
 
 def test_finding_round_trip_model_dump():
@@ -385,7 +319,6 @@ def test_finding_round_trip_model_dump():
     assert data["line_start"] == 42
     assert "line" not in data            # confirms field name, not legacy `line`
     assert data["cwe"] == "CWE-122"
-    assert data["confidence"] == pytest.approx(0.9)
 
     rebuilt = Finding(**data)
     assert rebuilt == f
@@ -440,13 +373,9 @@ def test_scan_metrics_coverage_pct_zero_scope():
     assert ScanMetrics().coverage_pct == 0.0
 
 
-def test_scan_metrics_verification_precision_pct():
-    m = ScanMetrics(raw_findings_count=10, true_positive_count=7)
-    assert m.verification_precision_pct == pytest.approx(70.0)
-
-
-def test_scan_metrics_precision_no_raw_findings():
-    assert ScanMetrics(true_positive_count=5).verification_precision_pct == 0.0
+def test_scan_metrics_has_no_precision_property():
+    """F7: the only TP/(TP+FP) site is _sections_metrics._render_verification, labelled a confirmation rate."""
+    assert not hasattr(ScanMetrics(), "verification_precision_pct")
 
 from vvaharness.models import (
     AppProfile,
@@ -526,19 +455,26 @@ def test_md_cell_non_string_and_whitespace():
     assert _md_cell("  padded  ") == "padded"
 
 
-def test_to_markdown_excludes_raw_verifier_reasoning():
+def test_md_cell_escapes_angles_and_ampersand():
+    # CWE-79: a model-authored title/field must not land raw HTML in report.md.
+    assert _md_cell("<img onerror=x>") == "&lt;img onerror=x&gt;"
+    assert _md_cell("a&b") == "a&amp;b"
+
+
+def test_md_cell_amp_not_double_escaped_via_angle_entities():
+    # "&" must be escaped before "<"/">" are translated, or the "&" the entities
+    # introduce (e.g. "&lt;") would itself be re-escaped into "&amp;lt;".
+    assert _md_cell("<&>") == "&lt;&amp;&gt;"
+
+
+def test_to_markdown_renders_the_one_verdict_prose_field():
     f = _minimal_finding(
-        verdict="TRUE_POSITIVE", verdict_confidence=8, verdict_reason="confirmed",
-        verifier_reasoning="Let me analyze\n## Fake Section\nraw working notes",
-    )
+        verdict="TRUE_POSITIVE", verdict_confidence=8, verdict_reason="confirmed")
     rf = RankedFinding(finding=f, severity=Severity.HIGH, exploitability_notes="n")
     rep = FinalReport(repo_root="/x", findings=[rf], chains=[], summary="s")
     md = rep.to_markdown()
     assert "#### Adversarial verification" in md
     assert "**Verdict:** TRUE_POSITIVE (confidence: 8/10) — confirmed" in md
-    assert "Let me analyze" not in md
-    assert "Fake Section" not in md
-    assert "raw working notes" not in md
 
 
 def test_to_markdown_neutralizes_injected_precondition_bullet():
@@ -553,7 +489,7 @@ def test_to_markdown_neutralizes_injected_precondition_bullet():
                    for ln in md.splitlines())
     assert "- ok ## Injected Heading" in md     # flattened onto one bullet
     # the undetermined-verification line is rendered (0 here, additive)
-    assert "Verifier errors (excluded" in md
+    assert "Verifier errors or inconclusive (excluded" in md
 
 
 def test_to_markdown_neutralizes_injected_cmdb_app_profile():
@@ -579,6 +515,26 @@ def test_to_markdown_neutralizes_injected_cmdb_app_profile():
         assert ln.strip() != "[click](http://evil)"
     # Newlines were collapsed (values flattened inline, not dropped).
     assert "## Pwned Name" in md          # present, but inline within the bullet
+
+
+def test_to_markdown_escapes_angle_brackets_in_title():
+    # CWE-79: a model-authored title must not land raw HTML in the
+    # "### N. [SEV] <title>" heading of report.md.
+    f = _minimal_finding(title="XSS <img src=x onerror=alert(1)>")
+    md = _report_with(f).to_markdown()
+    assert "<img src=x onerror=alert(1)>" not in md
+    assert "&lt;img src=x onerror=alert(1)&gt;" in md
+
+
+def test_to_markdown_escapes_angle_brackets_in_offensive_reason():
+    # CWE-79: offensive_reason was interpolated with no escaping at all.
+    f = _minimal_finding(
+        offensive_priority="P1",
+        offensive_reason="reachable via <script>alert(1)</script>",
+    )
+    md = _report_with(f).to_markdown()
+    assert "<script>alert(1)</script>" not in md
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in md
 
 
 def _report_with(finding):
@@ -643,23 +599,30 @@ def test_to_markdown_benign_file_path_renders_byte_identically():
     assert "**File:** `src/app.c:42-48`" in md
 
 
-def test_to_markdown_also_at_refs_fold_backticks_and_stay_parseable():
-    # Duplicate call-site paths take the same model-authored channel; a
-    # backtick there would corrupt the SARIF relatedLocations extraction.
+def test_to_markdown_also_at_refs_fold_backticks_and_sarif_keeps_the_real_path():
+    # Duplicate call-site paths take the same model-authored channel: the MD
+    # line folds a backtick to the U+02CB lookalike so it cannot close the
+    # code span, while the SARIF relatedLocations come straight from the
+    # typed duplicates \u2014 the REAL path, no folding, no re-parse.
     f = _minimal_finding(duplicates=[
         DupLocation(file="src/other.c", line_start=7,
                     vuln_class=VulnClass.RACE),
         DupLocation(file="bad`tick.c", line_start=3, line_end=9,
                     vuln_class=VulnClass.RACE),
     ])
-    md = _report_with(f).to_markdown()
-    also = next(ln for ln in md.splitlines() if ln.startswith("**Also at:**"))
+    report = _report_with(f)
+    also = next(ln for ln in report.to_markdown().splitlines()
+                if ln.startswith("**Also at:**"))
     assert "bad`" not in also
-    from vvaharness.report.enrich import ALSO_AT_REF_RX
-    refs = [(m.group(1), m.group(2), m.group(3))
-            for m in ALSO_AT_REF_RX.finditer(also)]
-    assert ("src/other.c", "7", None) in refs
-    assert ("bad\u02cbtick.c", "3", "9") in refs
+    assert "src/other.c:7" in also and "bad\u02cbtick.c:3-9" in also
+    from vvaharness.pipeline.stages.s9.typed_sarif import build_sarif
+    result = build_sarif(report, "app1", None)["runs"][0]["results"][0]
+    dup_locs = [(rl["physicalLocation"]["artifactLocation"]["uri"],
+                 rl["physicalLocation"]["region"]["startLine"])
+                for rl in result.get("relatedLocations", [])
+                if rl.get("properties", {}).get("role") not in ("source", "sink")]
+    assert ("src/other.c", 7) in dup_locs
+    assert ("bad`tick.c", 3) in dup_locs
 
 
 def test_to_markdown_adversarial_file_paths_are_neutralised():
@@ -676,52 +639,34 @@ def test_to_markdown_adversarial_file_paths_are_neutralised():
         assert not any(ln.startswith("### 99.") for ln in md.splitlines())
 
 
-# ── Chunk: file_ids alias, shard_id, size default survives a trimmed schema ────
+# ── InvestigationUnit: file_ids alias, size default survives a trimmed schema ─
 
-def test_chunk_file_ids_alias_populates_files():
-    c = Chunk(id="c1", file_ids=["a.py", "b.py"])
-    assert c.files == ["a.py", "b.py"]
+def test_investigation_unit_file_ids_alias_populates_files():
+    u = _minimal_unit(file_ids=["a.py", "b.py"])
+    assert u.files == ["a.py", "b.py"]
 
 
-def test_chunk_model_validate_file_ids_does_not_silently_empty_files():
+def test_investigation_unit_model_validate_file_ids_does_not_silently_empty_files():
     # Before the alias existed, a payload keyed "file_ids" validated
     # successfully with files left at its empty default — no ValidationError,
     # so a fallback path built for exactly this situation never fired.
-    c = Chunk.model_validate({"id": "c1", "file_ids": ["a.py"]})
-    assert c.files == ["a.py"]
+    u = InvestigationUnit.model_validate(_iu_kwargs(file_ids=["a.py"]))
+    assert u.files == ["a.py"]
 
 
-def test_chunk_files_keyword_still_works():
-    c = Chunk(id="c1", files=["x.py"])
-    assert c.files == ["x.py"]
+def test_investigation_unit_files_keyword_still_works():
+    u = _minimal_unit(files=["x.py"])
+    assert u.files == ["x.py"]
 
 
-def test_chunk_model_validate_files_key_still_works():
-    c = Chunk.model_validate({"id": "c1", "files": ["x.py"]})
-    assert c.files == ["x.py"]
+def test_investigation_unit_model_validate_files_key_still_works():
+    u = InvestigationUnit.model_validate(_iu_kwargs(files=["x.py"]))
+    assert u.files == ["x.py"]
 
 
-def test_chunk_shard_id_default_and_settable():
-    assert Chunk(id="c1").shard_id == ""
-    assert Chunk(id="c1", shard_id="shard-02").shard_id == "shard-02"
-
-
-def test_chunk_size_default_preserved_without_size_in_payload():
-    c = Chunk.model_validate({"id": "c1", "files": ["a.py"]})
-    assert c.size is ChunkSize.MEDIUM
-
-
-# ── TaskManifest.rationale defaults; chunks stays the required detector ───────
-
-def test_task_manifest_rationale_defaults_when_absent():
-    m = TaskManifest.model_validate({"chunks": [{"id": "c1"}]})
-    assert m.rationale == ""
-
-
-def test_task_manifest_still_requires_chunks():
-    # Regression pin: chunks is what actually distinguishes a malformed reply.
-    with pytest.raises(ValidationError):
-        TaskManifest.model_validate({})
+def test_investigation_unit_size_default_preserved_without_size_in_payload():
+    u = InvestigationUnit.model_validate(_iu_kwargs(files=["a.py"]))
+    assert u.size is UnitSize.MEDIUM
 
 
 # ── ScanMetrics: new fields default; older serialized reports still parse ─────
@@ -734,17 +679,12 @@ def test_scan_metrics_new_fields_all_defaulted():
     assert m.s2_threats_promoted == 0
     assert m.s2_baseline_undisposed == []
     assert m.s2_repo_kinds == []
-    assert m.s3_output_shape == ""
     assert m.s3_unknown_file_ids == 0
     assert m.s3_dropped_paths == 0
     assert m.s3_relocated_paths == 0
-    assert m.s3_dropped_empty_chunks == 0
-    assert m.s3_forced_coverage_files == 0
-    assert m.s3_fallback_chunks_dropped == 0
-    assert m.s3_cohesion_groups == 0
-    assert m.s3_buckets == 0
     assert m.s4_findings_truncated == 0
     assert m.chunks_by_kind == {}
+    assert m.s2_surface_files_dropped == 0
 
 
 def test_scan_metrics_legacy_payload_without_new_fields_still_validates():
@@ -763,7 +703,7 @@ def test_scan_metrics_legacy_payload_without_new_fields_still_validates():
 
 
 def test_scope_entry_kind_widened_to_five_kinds_plus_other():
-    for kind in ("risk", "catchall", "specialist", "taint", "threat_fallback", "other"):
+    for kind in ("risk", "catchall", "specialist", "taint", "threat", "other"):
         assert ScopeEntry(name="x", kind=kind, files=[]).kind == kind
 
 
@@ -772,21 +712,16 @@ def test_scope_entry_rejects_unknown_kind():
         ScopeEntry(name="x", kind="bogus", files=[])
 
 
-# ── ContextPackage.to_decompose_prompt_block: threat caps are forwarded ──
+# ── ThreatModel.to_compact_prompt_block: default caps ──
 
 def _threat(i: int) -> Threat:
-    return Threat(
+    return Threat(surface_files=[],
         id=f"T{i}", threat=f"threat number {i}", actor="remote_auth",
         surface="s", asset="a", impact="medium", likelihood="possible",
     )
 
 
 def test_compact_prompt_block_bare_call_still_yields_twelve():
-    # Default-pin, not an isolation proof: to_compact_prompt_block has exactly
-    # one caller in the whole tree (to_decompose_prompt_block, which now
-    # forwards explicit caps), so there is no second caller for this to
-    # isolate from. This only pins that the method's own defaults are
-    # unchanged.
     tm = ThreatModel(threats=[_threat(i) for i in range(50)])
     block = tm.to_compact_prompt_block()
     threat_lines = [ln for ln in block.splitlines() if re.match(r"^  - T\d+ ", ln)]
@@ -794,115 +729,46 @@ def test_compact_prompt_block_bare_call_still_yields_twelve():
     assert "…(truncated)" in block
 
 
-def test_to_decompose_prompt_block_forwards_max_threats():
-    tm = ThreatModel(threats=[_threat(i) for i in range(50)])
-    ctx = ContextPackage(repo_root="/nonexistent-repo", language="python",
-                         all_files=[], threat_model=tm)
-    block = ctx.to_decompose_prompt_block(max_threats=50)
-    threat_lines = [ln for ln in block.splitlines() if re.match(r"^  - T\d+ ", ln)]
-    assert len(threat_lines) == 50
-    assert "…(truncated)" not in block
+# ── ThreatModel.threat_ids / TaskManifest.threats_without_unit_for ──────────
+#    Reuses the int-keyed `_threat(i)` above (do not add a str-keyed twin).
+
+def test_threat_ids_fall_back_to_position_when_blank():
+    blank = _threat(2).model_copy(update={"id": ""})
+    tm = ThreatModel(threats=[_threat(1), blank, _threat(3)])
+    assert tm.threat_ids() == ["T1", "T2", "T3"]
 
 
-def test_to_decompose_prompt_block_forwards_asset_and_boundary_caps():
-    assets = [Asset(name=f"asset{i}", sensitivity="high") for i in range(100)]
-    tm = ThreatModel(assets=assets)
-    ctx = ContextPackage(repo_root="/nonexistent-repo", language="python",
-                         all_files=[], threat_model=tm)
-    block = ctx.to_decompose_prompt_block(max_assets=40)
-    assert "Assets (40/100):" in block
+def test_threats_without_unit_for_lists_threats_with_no_unit_in_the_manifest():
+    m = TaskManifest(units=[_minimal_unit(id="threat-t1")])
+    tm = ThreatModel(threats=[_threat(1), _threat(2), _threat(3)])
+    assert m.threats_without_unit_for(tm) == ["T2", "T3"]
 
 
-def test_to_decompose_prompt_block_default_caps_match_compact_defaults():
-    # A caller that passes none of the new keyword args renders exactly what
-    # this method rendered before they existed.
-    tm = ThreatModel(threats=[_threat(i) for i in range(50)])
-    ctx = ContextPackage(repo_root="/nonexistent-repo", language="python",
-                         all_files=[], threat_model=tm)
-    block = ctx.to_decompose_prompt_block()
-    threat_lines = [ln for ln in block.splitlines() if re.match(r"^  - T\d+ ", ln)]
-    assert len(threat_lines) == 12
+def test_threats_without_unit_for_is_empty_when_every_threat_has_a_unit():
+    m = TaskManifest(units=[_minimal_unit(id="threat-t1"),
+                            _minimal_unit(id="threat-t2")])
+    tm = ThreatModel(threats=[_threat(1), _threat(2)])
+    assert m.threats_without_unit_for(tm) == []
 
 
-# ── ContextPackage.id_inventory / FILE INVENTORY: ids resolve to the object
-#    they were rendered from, never a different (larger) file set ────────────
-
-def test_id_inventory_resolves_against_the_rendered_view_not_the_full_tree(
-        ctx_frontier_ne_full):
-    full = ctx_frontier_ne_full
-    view = full.ast_context_view(max_files=5)
-    # Fixture guarantee: the reduced view's sorted order genuinely diverges
-    # from the full tree's sorted order.
-    assert sorted(view.all_files)[1] != sorted(full.all_files)[1]
-
-    inv = view.id_inventory()
-    assert inv["files"]["F002"] == sorted(view.all_files)[1]
-    assert inv["files"]["F002"] != sorted(full.all_files)[1]
-    # Every id in the map addresses a file that is actually in the rendered
-    # view — not merely somewhere in the larger, un-rendered full tree.
-    assert set(inv["files"].values()) == set(view.all_files)
-
-
-def test_id_inventory_is_a_pure_function_of_self():
-    ctx = ContextPackage(repo_root="/x", language="python",
-                         all_files=["b.py", "a.py"])
-    assert ctx.id_inventory() == ctx.id_inventory()
-
-
-def test_id_inventory_covers_entry_points_and_sinks():
-    from vvaharness.models import EntryPoint
-    ctx = ContextPackage(
-        repo_root="/x", language="python",
-        all_files=["a.py", "b.py"],
-        entry_points=[EntryPoint(file="b.py", function="handle",
-                                 kind="network", reachable_from_unauth=True)],
-        unsafe_sinks=[Sink(file="a.py", line=10, function="exec", cwe=["CWE-78"])],
-    )
-    inv = ctx.id_inventory()
-    assert inv["files"] == {"F001": "a.py", "F002": "b.py"}
-    ((eid, ep),) = inv["entry_points"].items()
-    assert ep == {"file_id": "F002", "function": "handle",
-                 "kind": "network", "unauth": True}
-    ((kid, sink),) = inv["sinks"].items()
-    assert sink == {"file_id": "F001", "function": "exec",
-                    "line": 10, "cwe": ["CWE-78"]}
-
-
-def test_file_inventory_block_renders_ids_matching_id_inventory(
-        ctx_frontier_ne_full):
-    view = ctx_frontier_ne_full.ast_context_view(max_files=5)
-    block = view.to_decompose_prompt_block()
-    assert "FILE INVENTORY (authoritative" in block
-    inv = view.id_inventory()
-    for fid, path in inv["files"].items():
-        assert f"{fid}  {path}" in block
-
-
-def test_file_inventory_block_states_the_path_constraint():
-    ctx = ContextPackage(repo_root="/x", language="python", all_files=["a.py"])
-    block = ctx.to_decompose_prompt_block()
-    assert "MUST resolve to one of the F### ids" in block
-
-
-def test_to_decompose_prompt_block_docstring_no_longer_claims_no_inventory():
-    doc = ContextPackage.to_decompose_prompt_block.__doc__ or ""
-    assert "deliberately avoids repo-wide file inventories" not in doc
-
-
-def test_to_decompose_prompt_block_order_inventory_then_threat_model_first():
-    tm = ThreatModel(system_context="app context")
-    ctx = ContextPackage(repo_root="/x", language="python",
-                         all_files=["a.py"], threat_model=tm)
-    block = ctx.to_decompose_prompt_block()
-    assert block.index("FILE INVENTORY") < block.index("THREAT MODEL:")
-    assert block.index("THREAT MODEL:") < block.index("REPO:")
+def test_threats_without_unit_for_returns_the_recorded_drops_without_a_threat_model():
+    m = TaskManifest(units=[_minimal_unit(id="chunk-01")],
+                     threats_without_unit=["T2", "T3"])
+    assert m.threats_without_unit_for(None) == ["T2", "T3"]
 
 
 # ── Dead ContextPackage methods removed; AppProfile/ThreatModel keep theirs ─
+#    (to_decompose_prompt_block, id_inventory, _file_inventory_block and
+#    _signatures_block were the strategist's prompt renderers; S3 is now
+#    deterministic and never calls any of them.)
 
 def test_context_package_dead_prompt_methods_removed():
     assert not hasattr(ContextPackage, "to_prompt_block")
     assert not hasattr(ContextPackage, "_call_graph_block")
+    assert not hasattr(ContextPackage, "to_decompose_prompt_block")
+    assert not hasattr(ContextPackage, "id_inventory")
+    assert not hasattr(ContextPackage, "_file_inventory_block")
+    assert not hasattr(ContextPackage, "_signatures_block")
 
 
 def test_app_profile_and_threat_model_to_prompt_block_untouched():
@@ -911,33 +777,41 @@ def test_app_profile_and_threat_model_to_prompt_block_untouched():
     assert hasattr(ThreatModel, "to_prompt_block")
 
 
-# ── ast_context_view no longer prints; breakdown travels on the object ────
+# ── Unreachable-files appendix: current semantics, no dead-knob advice ──
 
-def test_ast_context_view_returns_edge_breakdown_without_printing(capsys):
-    ctx = ContextPackage(
-        repo_root="/x", language="python",
-        all_files=["a.py", "b.py"],
-        call_graph={"a.py::f": ["b.py::g"]},
-    )
-    view = ctx.ast_context_view(max_files=10)
-    captured = capsys.readouterr()
-    assert "[s3]" not in captured.err
-    assert "[s3]" not in captured.out
-    stats = view.ast_frontier_stats
-    assert stats["edges_kept"] == 1
-    assert stats["edges_total"] == 1
-    assert stats["hot"] + stats["cold"] == 1
-    assert stats["dropped_by_cap"] == 0
-
-
-def test_ast_frontier_stats_defaults_empty_on_an_unviewed_package():
-    ctx = ContextPackage(repo_root="/x", language="python", all_files=[])
-    assert ctx.ast_frontier_stats == {}
+def test_unreachable_files_defaults_to_null_not_empty_list():
+    """E6: unset must serialize as JSON null, not []. Both used to be the
+    same `[]`, so findings.json could not tell "the appendix knob was off,
+    this was never populated" apart from "the knob was on and s3 genuinely
+    found zero unreachable files" — despite metrics.s3_unreachable_files
+    sitting right next to it and possibly disagreeing."""
+    f = _minimal_finding()
+    rf = RankedFinding(finding=f, severity=Severity.HIGH, exploitability_notes="n")
+    rep = FinalReport(repo_root="/x", findings=[rf], chains=[], summary="s")
+    assert rep.unreachable_files is None
+    assert rep.model_dump(mode="json")["unreachable_files"] is None
+    # A genuinely empty list (appendix knob on, s3 found nothing) still
+    # round-trips as an empty list, distinguishable from the unset default.
+    rep.unreachable_files = []
+    assert rep.model_dump(mode="json")["unreachable_files"] == []
 
 
-# ── Unreachable-files appendix splits covered vs. not-reviewed-by-anyone ──
+def test_threats_without_unit_defaults_to_null_not_empty_list():
+    """Same null-vs-empty distinction as unreachable_files just above."""
+    f = _minimal_finding()
+    rf = RankedFinding(finding=f, severity=Severity.HIGH, exploitability_notes="n")
+    rep = FinalReport(repo_root="/x", findings=[rf], chains=[], summary="s")
+    assert rep.threats_without_unit is None
+    assert rep.model_dump(mode="json")["threats_without_unit"] is None
+    rep.threats_without_unit = []
+    assert rep.model_dump(mode="json")["threats_without_unit"] == []
 
-def test_unreachable_appendix_splits_source_from_non_source_files():
+
+def test_unreachable_appendix_states_nothing_reviewed_these_files():
+    """The appendix must describe today's producer (s3's "named by no
+    investigation unit" coverage report) — the old copy cited a deleted
+    step3.catchall_mode knob and claimed specialist passes still covered
+    source files (DOC-4)."""
     f = _minimal_finding()
     rf = RankedFinding(finding=f, severity=Severity.HIGH, exploitability_notes="n")
     rep = FinalReport(
@@ -945,14 +819,27 @@ def test_unreachable_appendix_splits_source_from_non_source_files():
         unreachable_files=["src/app.py", "Makefile"],
     )
     md = rep.to_markdown()
-    assert "### Still covered by specialist passes (1)" in md
-    assert "### Not reviewed by any pass (1)" in md
-    covered_idx = md.index("Still covered by specialist passes")
-    not_reviewed_idx = md.index("Not reviewed by any pass")
-    app_py_idx = md.index("src/app.py")
-    makefile_idx = md.index("Makefile")
-    assert covered_idx < app_py_idx < not_reviewed_idx
-    assert not_reviewed_idx < makefile_idx
+    assert "## Appendix — Files Named by No Investigation Unit (2)" in md
+    assert "no review pass read them" in md
+    assert "- `src/app.py`" in md and "- `Makefile`" in md
+    # The retired claims must be gone.
+    assert "catchall_mode" not in md
+    assert "specialist passes" not in md and "Still covered" not in md
+
+
+def test_unreachable_appendix_render_is_gated_by_its_parameter():
+    """to_markdown(unreachable_appendix=False) suppresses the appendix even
+    when a payload carries unreachable_files (DOC-6 render-side gate; the
+    scan.py call site threads cfg output.emit_unreachable_appendix)."""
+    f = _minimal_finding()
+    rf = RankedFinding(finding=f, severity=Severity.HIGH, exploitability_notes="n")
+    rep = FinalReport(
+        repo_root="/x", findings=[rf], chains=[], summary="s",
+        unreachable_files=["src/app.py"],
+    )
+    assert "Files Named by No Investigation Unit" in rep.to_markdown()
+    assert "Files Named by No Investigation Unit" not in rep.to_markdown(
+        unreachable_appendix=False)
 
 
 # ── _render_metrics: chunks_by_kind and the stage-counter diagnostics ─────────
@@ -986,11 +873,11 @@ def test_legacy_metrics_payload_still_renders_the_legacy_trio():
 def test_chunks_by_kind_renders_all_five_kinds_plus_other():
     m = ScanMetrics(chunks_total=6, chunks_by_kind={
         "risk": 1, "catchall": 1, "specialist": 1,
-        "taint": 1, "threat_fallback": 1, "other": 1,
+        "taint": 1, "threat": 1, "other": 1,
     })
     md = _report_with_metrics(m).to_markdown()
     assert ("- Chunks: 6 (risk=1, catch-all=1, specialist=1, taint=1, "
-            "threat-fallback=1, other=1)") in md
+            "threat=1, other=1)") in md
     # chunks_by_kind takes over from the legacy trio when populated, even
     # though the legacy fields still default to 0 alongside it.
     assert "chunks_risk" not in md
@@ -1002,12 +889,11 @@ def test_chunks_by_kind_empty_dict_falls_back_to_legacy_trio():
     assert "- Chunks: 2 (risk=1, catch-all=1, specialist=0)" in md
 
 
-def test_pipeline_diagnostics_degraded_and_output_shape():
-    m = ScanMetrics(s2_degraded=True, s3_output_shape="ids")
+def test_pipeline_diagnostics_degraded():
+    m = ScanMetrics(s2_degraded=True)
     md = _report_with_metrics(m).to_markdown()
     assert "### Pipeline Diagnostics" in md
     assert "Threat model: **degraded**" in md
-    assert "Chunk file references from the strategist: id-based" in md
 
 
 def test_pipeline_diagnostics_threat_counters():
@@ -1021,21 +907,39 @@ def test_pipeline_diagnostics_threat_counters():
     assert "Repository kind(s) detected: web-api" in md
 
 
+def test_pipeline_diagnostics_step2_cap_counters():
+    m = ScanMetrics(s2_frontier_files_excluded=238, s2_frontier_entry_points_excluded=8,
+                    s2_assets_truncated=3, s2_trust_boundaries_truncated=1,
+                    s2_inventory_files_truncated=40)
+    md = _report_with_metrics(m).to_markdown()
+    assert "Threat-model prompt truncated by step2 caps:** inventory files 40" in md
+    assert "Threat-model evidence excluded by step2 caps:** files 238, entry points 8" in md
+    assert "sinks" not in md.split("excluded by step2 caps")[1].splitlines()[0]
+    assert "Assets truncated by step2.max_assets: 3" in md
+    assert "Trust boundaries truncated by step2.max_trust_boundaries: 1" in md
+
+
 def test_pipeline_diagnostics_chunk_and_file_counters():
     m = ScanMetrics(
         s3_unknown_file_ids=2, s3_dropped_paths=1, s3_relocated_paths=4,
-        s3_dropped_empty_chunks=1, s3_forced_coverage_files=5,
-        s3_fallback_chunks_dropped=2, s3_cohesion_groups=8, s3_buckets=9,
     )
     md = _report_with_metrics(m).to_markdown()
     assert "matched no known file id: 2" in md
     assert "File references dropped (no matching file found): 1" in md
     assert "**File references repaired by a suffix match: 4**" in md
-    assert "Empty chunks dropped: 1" in md
-    assert "**Files added back by the coverage backstop: 5**" in md
-    assert "Fallback chunks skipped" in md and "2" in md
-    assert "Cohesion groups formed: 8" in md
-    assert "Chunks packed into: 9 bucket(s)" in md
+
+
+def test_coverage_and_degraded_coverage_lines_label_their_different_denominators():
+    """Coverage% is file-based; "Degraded coverage" is unit/chunk-based. A run
+    where completed units happen to cover most files (10/18 chunks failed,
+    but the 8 that succeeded cover 75% of files) must not render the two
+    numbers side by side with no indication they count different things."""
+    m = ScanMetrics(total_files_in_scope=20, analyzed_files_unique=15,  # 75.0%
+                    chunks_total=18, chunks_attempted=18, chunks_failed=10)
+    md = _report_with_metrics(m).to_markdown()
+    assert "- Coverage: 75.0% (files analyzed / files in scope)" in md
+    assert "Degraded coverage: 10/18 deep-dive chunk(s) failed" in md
+    assert "Unit count, not files" in md
 
 
 def test_pipeline_diagnostics_s4_truncation_renders_when_nonzero():
@@ -1048,6 +952,22 @@ def test_pipeline_diagnostics_s4_truncation_renders_when_nonzero():
 def test_pipeline_diagnostics_s4_truncation_absent_when_zero():
     md = _report_with_metrics(ScanMetrics()).to_markdown()
     assert "Deep-dive findings discarded" not in md
+
+
+def test_pipeline_diagnostics_s6_confidence_counters_render_when_nonzero():
+    m = ScanMetrics(s6_confidence_clamped=3, s6_confidence_uniform=12)
+    md = _report_with_metrics(m).to_markdown()
+    assert "### Pipeline Diagnostics" in md
+    assert "**Verifier confidence scores rewritten by the 0-10 clamp: 3**" in md
+    assert "`s6_confidence_clamped`" in md
+    assert "**Every verdict at one confidence: 12**" in md
+    assert "`s6_confidence_uniform`" in md
+
+
+def test_pipeline_diagnostics_s6_confidence_counters_absent_when_zero():
+    md = _report_with_metrics(ScanMetrics()).to_markdown()
+    assert "rewritten by the 0-10 clamp" not in md
+    assert "Every verdict at one confidence" not in md
 
 
 def test_pipeline_diagnostics_oversize_prompts_renders_when_nonzero():
@@ -1063,6 +983,20 @@ def test_pipeline_diagnostics_oversize_prompts_absent_when_zero():
     assert "over-ceiling on the deepagents route" not in md
 
 
+def test_pipeline_diagnostics_tool_state_not_roundtripped_renders_when_nonzero():
+    m = ScanMetrics(deepagents_tool_state_not_roundtripped=1)
+    md = _report_with_metrics(m).to_markdown()
+    assert "### Pipeline Diagnostics" in md
+    assert "Tool-call replays rejected for missing per-turn state on the "\
+        "deepagents route: 1**" in md
+    assert "VVAH-E006" in md
+
+
+def test_pipeline_diagnostics_tool_state_not_roundtripped_absent_when_zero():
+    md = _report_with_metrics(ScanMetrics()).to_markdown()
+    assert "Tool-call replays rejected for missing per-turn state" not in md
+
+
 def test_pipeline_diagnostics_truncated_replies_renders_when_nonzero():
     m = ScanMetrics(llm_truncated_replies=2)
     md = _report_with_metrics(m).to_markdown()
@@ -1074,6 +1008,190 @@ def test_pipeline_diagnostics_truncated_replies_renders_when_nonzero():
 def test_pipeline_diagnostics_truncated_replies_absent_when_zero():
     md = _report_with_metrics(ScanMetrics()).to_markdown()
     assert "cut off by the output-token budget" not in md
+
+
+def test_pipeline_diagnostics_truncated_replies_line_is_route_agnostic():
+    """Whether a doubled-budget retry was possible is per call (a budget at
+    the model cap, or a doubling that would overflow the context window,
+    raises without one), so the line must not assert that every counted reply
+    had a retry — and it points at the errors log for each call's case."""
+    md = _report_with_metrics(ScanMetrics(llm_truncated_replies=1)).to_markdown()
+    assert "retry both hit the completion cap" not in md
+    assert "Whether a doubled-budget retry was possible is per call" in md
+    assert "no headroom to retry with" in md
+    assert "The errors log names the stage and the case" in md
+
+
+def test_pipeline_diagnostics_llm_adapter_evidence_gate_renders_when_nonzero():
+    m = ScanMetrics(llm_adapter_evidence_gate_unenforced=3)
+    md = _report_with_metrics(m).to_markdown()
+    assert "### Pipeline Diagnostics" in md
+    assert ("**Verdicts reached without a required fact-tool call on "
+            "via: sdk / via: openai: 3**") in md
+    # The token the route's one-time WARN names, so the two can be matched.
+    assert "`llm_adapter_evidence_gate_unenforced`" in md
+    assert "via: deepagents if the gate must actually hold" in md
+
+
+def test_pipeline_diagnostics_cli_mcp_evidence_gate_renders_when_nonzero():
+    m = ScanMetrics(cli_mcp_evidence_gate_unenforced=2)
+    md = _report_with_metrics(m).to_markdown()
+    assert "### Pipeline Diagnostics" in md
+    assert ("**Verdicts reached without a required fact-tool call on "
+            "via: cli: 2**") in md
+    assert "`cli_mcp_evidence_gate_unenforced`" in md
+    assert "`llm_adapter_evidence_gate_unenforced`" not in md
+
+
+def test_pipeline_diagnostics_evidence_gates_absent_when_zero():
+    md = _report_with_metrics(ScanMetrics()).to_markdown()
+    assert "without a required fact-tool call" not in md
+
+
+def test_pipeline_diagnostics_unreachable_files_points_at_the_knob_when_off():
+    m = ScanMetrics(s3_unreachable_files=4, total_files_in_scope=10)
+    md = _report_with_metrics(m).to_markdown(unreachable_appendix=False)
+    assert "### Pipeline Diagnostics" in md
+    assert ("- Files named by no investigation unit: 4 of 10 in-scope "
+            "file(s) got no reviewer") in md
+    assert "set output.emit_unreachable_appendix: true to list them" in md
+
+
+def test_pipeline_diagnostics_unreachable_files_points_at_the_appendix_when_on():
+    m = ScanMetrics(s3_unreachable_files=2, total_files_in_scope=10)
+    rep = _report_with_metrics(m)
+    rep.unreachable_files = ["a.py", "b.py"]
+    md = rep.to_markdown(unreachable_appendix=True)
+    assert "2 of 10 in-scope file(s) got no reviewer" in md
+    assert "they are listed in the appendix below" in md
+    assert "emit_unreachable_appendix" not in md
+    # Knob on but a payload that never carried the list (populated only while
+    # the knob was on at scan time): still point at the knob.
+    bare = _report_with_metrics(m).to_markdown(unreachable_appendix=True)
+    assert "set output.emit_unreachable_appendix: true to list them" in bare
+
+
+def test_pipeline_diagnostics_unreachable_files_absent_when_zero():
+    md = _report_with_metrics(ScanMetrics()).to_markdown()
+    assert "Files named by no investigation unit" not in md
+
+
+def test_unreachable_files_count_never_feeds_coverage_degraded():
+    """Non-zero on most healthy whole-repo scans, so it stays a diagnostics
+    line and never becomes a coverage_degraded() reason."""
+    m = ScanMetrics(s3_unreachable_files=9, total_files_in_scope=10,
+                    analyzed_files_unique=1)
+    rep = _report_with_metrics(m)
+    assert rep.coverage_degraded() == ()
+    assert "## Scan Health" not in rep.to_markdown()
+
+
+def test_pipeline_diagnostics_threats_without_unit_renders_the_count():
+    m = ScanMetrics(s3_threats_without_unit=3)
+    md = _report_with_metrics(m).to_markdown()
+    assert "### Pipeline Diagnostics" in md
+    assert "- Threats with no investigation unit minted: 3 — never reviewed." in md
+
+
+def test_pipeline_diagnostics_threats_without_unit_lists_the_ids():
+    rep = _report_with_metrics(ScanMetrics(s3_threats_without_unit=2))
+    rep.threats_without_unit = ["T2", "T3"]
+    assert ("- Threats with no investigation unit minted: 2 (T2, T3) "
+            "— never reviewed.") in rep.to_markdown()
+
+
+def test_pipeline_diagnostics_threats_without_unit_absent_when_zero():
+    md = _report_with_metrics(ScanMetrics()).to_markdown()
+    assert "no investigation unit was minted" not in md
+
+
+def test_threats_without_unit_count_never_feeds_coverage_degraded():
+    """Same reasoning as s3_unreachable_files just above: this is reported
+    as a Pipeline Diagnostics line, never folded into coverage_degraded()."""
+    m = ScanMetrics(s3_threats_without_unit=2, total_files_in_scope=10,
+                    analyzed_files_unique=10)
+    rep = _report_with_metrics(m)
+    assert rep.coverage_degraded() == ()
+
+
+# ── _render_threat_model: the Ranked-threats `Investigation unit` column ─────
+
+_RANKED_HEADER_8 = ("| ID | Threat | Actor | Surface | Asset | Impact | Likelihood "
+                    "| Controls |")
+_RANKED_HEADER_9 = _RANKED_HEADER_8 + " Investigation unit |"
+
+
+def test_ranked_threats_table_marks_threats_that_minted_no_unit():
+    rep = _report_with_metrics(ScanMetrics())
+    rep.threat_model = ThreatModel(threats=[_threat(1), _threat(2)])
+    rep.threats_without_unit = ["T2"]
+    md = rep.to_markdown()
+    assert _RANKED_HEADER_9 in md
+    rows = {ln.split(" | ")[0]: ln for ln in md.splitlines() if ln.startswith("| T")}
+    assert rows["| T1"].endswith("| - | minted |")
+    assert rows["| T2"].endswith("| - | **none — never reviewed** |")
+
+
+def test_ranked_threats_table_all_minted_when_no_threat_was_dropped():
+    rep = _report_with_metrics(ScanMetrics())
+    rep.threat_model = ThreatModel(threats=[_threat(1), _threat(2)])
+    rep.threats_without_unit = []
+    md = rep.to_markdown()
+    assert _RANKED_HEADER_9 in md
+    assert all(ln.endswith("| minted |") for ln in md.splitlines() if ln.startswith("| T"))
+    assert "never reviewed" not in md
+
+
+def test_ranked_threats_table_omits_unit_column_when_coverage_is_unknown():
+    """None = the s8 row predates the field (report.py), so no column, not 'minted'."""
+    rep = _report_with_metrics(ScanMetrics())
+    rep.threat_model = ThreatModel(threats=[_threat(1), _threat(2)])
+    md = rep.to_markdown()
+    assert _RANKED_HEADER_8 in md
+    assert "Investigation unit" not in md
+
+
+def test_degraded_for_an_unrelated_reason_still_shows_the_exploit_chains_section():
+    """`degraded` now also covers a legacy-checkpoint gap or a full S2 failure,
+    neither of which means s8's own chains=[] is untrustworthy. Only
+    `enrichment_unavailable` (set by outcomes.py/s8_chain.py alongside `degraded`
+    for their own real chain-unavailable cases) may suppress the section."""
+    f = _minimal_finding()
+    rf = RankedFinding(finding=f, severity=Severity.HIGH, exploitability_notes="n")
+    rep = FinalReport(repo_root="/x", findings=[rf], chains=[], summary="s",
+                      degraded=True, degraded_reason="s2 failed: timeout")
+    md = rep.to_markdown()
+    assert "## Exploit Chains" in md
+    assert rep.enrichment_unavailable is False
+
+
+def test_enrichment_unavailable_suppresses_the_exploit_chains_section():
+    f = _minimal_finding()
+    rf = RankedFinding(finding=f, severity=Severity.HIGH, exploitability_notes="n")
+    rep = FinalReport(repo_root="/x", findings=[rf], chains=[], summary="s",
+                      degraded=True, enrichment_unavailable=True,
+                      degraded_reason="chain/narrative enrichment unavailable: x")
+    assert "## Exploit Chains" not in rep.to_markdown()
+
+
+def test_unranked_split_separates_by_design_from_feeder_misses():
+    """ranked/by_design/feeder_missed over a small fixture: f0 got a chain-pass entry (ranked);
+    f1 is a non-terminal chain step with no entry (a reply defect: the prompt's own rule says it
+    should have had one); f2 is the chain's terminal step with no entry (by design — the sparse-
+    ranking contract working as intended)."""
+    from vvaharness.models.scan.findings import NOT_RANKED_NOTE
+
+    findings = [_minimal_finding(title=t) for t in ("A", "B", "C")]
+    ranked = [
+        RankedFinding(finding=findings[0], severity=Severity.HIGH, exploitability_notes="n0"),
+        RankedFinding(finding=findings[1], severity=Severity.HIGH,
+                     exploitability_notes=NOT_RANKED_NOTE),
+        RankedFinding(finding=findings[2], severity=Severity.HIGH,
+                     exploitability_notes=NOT_RANKED_NOTE),
+    ]
+    chain = Chain(title="A chain", steps=[0, 1, 2], severity=Severity.HIGH, narrative="n")
+    rep = FinalReport(repo_root="/x", findings=ranked, chains=[chain], summary="s")
+    assert rep.unranked_split() == (1, 1, 1)
 
 
 def test_pipeline_diagnostics_omits_fields_left_at_default():
@@ -1092,17 +1210,43 @@ def test_pipeline_diagnostics_omits_fields_left_at_default():
         assert absent not in md
 
 
-def test_id_inventory_numbers_a_repeated_path_once():
-    """A duplicated entry must not consume two ids.
-
-    Numbering before deduplication left a gap: the second occurrence overwrote
-    the first in the forward map, so the reverse map omitted the lower id and an
-    id could appear in the rendered inventory yet resolve to nothing.
-    """
-    ctx = ContextPackage(repo_root="/r", language="python",
-                         all_files=["a.py", "a.py", "b.py"])
-    files = ctx.id_inventory()["files"]
-    assert files == {"F001": "a.py", "F002": "b.py"}
-    assert sorted(files) == [f"F{i:03d}" for i in range(1, len(files) + 1)], (
-        "ids must be a contiguous run with no gap"
+def test_pipeline_diagnostics_structured_retry_and_reask_lines():
+    """F11: the re-dispatch and re-ask counters render, with the cut-offs and drops as context."""
+    m = ScanMetrics(
+        s4_structured_retry_attempted=3, s4_structured_retry_recovered=2,
+        s2_truncated_retry_attempted=1, s2_truncated_retry_recovered=1,
+        llm_structured_retry_truncated=2, s2_empty_retry_attempted=1,
+        sdk_tool_choice_dropped_for_thinking=28,
+        s6_outcome_repaired_attempt=1, llm_structured_prose_reask=1,
+        llm_structured_submit_rejected=2,
     )
+    md = _report_with_metrics(m).to_markdown()
+    assert "### Pipeline Diagnostics" in md
+    assert "3 after a rejected structured reply (2 recovered)" in md
+    assert "1 after a reply clipped at a budget the route could not grow (1 recovered)" in md
+    assert "2 of the rejected finals had hit the output-token budget" in md
+    assert "Hollow threat model re-sampled: 1" in md
+    assert "28 structured call(s) carried no forced" in md
+    assert "1 json-repair call(s) (0 repaired), 1 prose re-ask(s), 2 rejected submit(s)" in md
+    for token in ("`llm_structured_retry_truncated`", "`s2_empty_retry_attempted`",
+                  "`sdk_tool_choice_dropped_for_thinking`", "`llm_structured_prose_reask`",
+                  "`llm_structured_submit_rejected`"):
+        assert token in md
+
+
+def test_tool_choice_drops_alone_render_no_diagnostics_line():
+    """A drop with no retry costs nothing: the drop counter is context, never a line."""
+    m = ScanMetrics(sdk_tool_choice_dropped_for_thinking=28)
+    assert "Pipeline Diagnostics" not in _report_with_metrics(m).to_markdown()
+
+
+def test_pipeline_diagnostics_surface_files_dropped_renders_the_count():
+    m = ScanMetrics(s2_surface_files_dropped=4)
+    md = _report_with_metrics(m).to_markdown()
+    assert "### Pipeline Diagnostics" in md
+    assert "- Threat-model surface paths dropped (no such in-scope file): 4" in md
+
+
+def test_pipeline_diagnostics_surface_files_dropped_absent_when_zero():
+    md = _report_with_metrics(ScanMetrics()).to_markdown()
+    assert "Threat-model surface paths dropped" not in md

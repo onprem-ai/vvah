@@ -18,10 +18,9 @@ from __future__ import annotations
 
 import hashlib
 import unicodedata
-from typing import TYPE_CHECKING, Final
+from typing import Final
 
-if TYPE_CHECKING:  # typing only -- keeps this module importable without the pipeline
-    from vvaharness.models import FinalReport, Finding
+from vvaharness.models import FinalReport, Finding
 
 __all__ = ["CASE_ID_PREFIX", "LINE_BUCKET", "mint_case_ids"]
 

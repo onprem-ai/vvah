@@ -12,168 +12,144 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""
-Step 6 — Adversarial verification.
-
-For every finding that survived the s4 vote, spawn a fresh agentic Claude
-session inside the target repo with Read/Grep tools. The verifier's job is to
-PROVE THE FINDING WRONG: re-read the source, trace callers, hunt for upstream
-protections, and emit a TRUE_POSITIVE / FALSE_POSITIVE verdict + CVSS 3.1
-vector.
-
-Only TRUE_POSITIVE findings continue to s7. FALSE_POSITIVEs are recorded as
-DroppedFinding entries for the audit trail.
-"""
+"""Step 6 — adversarial verification; only TRUE_POSITIVE findings continue to s7."""
 from __future__ import annotations
+from vvaharness.util import logs
 
-import fnmatch
+import contextlib
 import json
-import logging
 import os
+import queue
 import re
-import sys
 import tempfile
 import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+import time
+from collections import Counter
+from collections.abc import Callable, Collection
+from concurrent.futures import FIRST_COMPLETED, Executor, Future, wait
+from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 
+from vvaharness.backends.harness.models import TruncatedResponseError
 from vvaharness.backends.llm import cli
-from vvaharness.backends.llm import deepagents as _deepagents
 from vvaharness.backends.llm.cli import GuardrailBlocked
-from vvaharness.backends.llm.models import validate_detection_tools
+from vvaharness.backends.llm.models import (
+    ModelRefusal,
+    call_timeout_error,
+    guardrail_gate_hit,
+    refusal_resend_allowed,
+    validate_detection_tools,
+)
 from vvaharness.backends.llm.registry import resolve
+from vvaharness.evidence import _cap_int
 from vvaharness.models import ContextPackage, DroppedFinding, Finding
 from vvaharness.orchestrator.store import ensure_state_dir
-from vvaharness.pipeline.callgraph_consumer import graph_view, qnodes_at
-from vvaharness.pipeline.stages.s1_preprocess import q_file
-from vvaharness.report.cvss import rating as cvss_rating
-from vvaharness.report.cvss import score as cvss_score
+from vvaharness.pipeline.stages.replay import settle_future
+from vvaharness.pipeline.stages.s5.enrich import FileCache
+from vvaharness.pipeline.stages.s6.batching import (
+    Item,
+    filed_lines,
+    label,
+    plan_batches,
+    sweep_ceiling_secs,
+    sweep_effort,
+)
+from vvaharness.pipeline.stages.s6.outcomes import (
+    VerificationOutcome,
+    apply_outcome,
+    classify,
+    discovered,
+    remap_reason_ids,
+    unverified,
+)
+from vvaharness.pipeline.stages.s6.session import verify_batch
 from vvaharness.report.redact import redact
+from vvaharness.util import console
 from vvaharness.util import errlog as _errlog
-from vvaharness.util.prompts import EXCLUSION_RULES
-from vvaharness.util.response_quality import stage_floors
-
-log = logging.getLogger(__name__)
-
-_REPAIR_MIN_CHARS = 60
-_REPAIR_MIN_TOKENS = 10
-
-# VVAH-E003 floors for the PRIMARY verify dispatch. Derived, not guessed:
-#
-# The shortest reply this stage ACTS ON is a bare verdict line —
-#   VERDICT: TRUE_POSITIVE (confidence: N/10)
-# = 41 chars, ~13-15 visible-text tokens. The parser salvages that (CVSS simply
-# degrades to None), so it is a success, not a degenerate reply. A fully
-# contract-conforming answer is the 41-char VERDICT plus the ~50-char CVSS line
-# (~92 chars), and ~120-140 with the mandated one-line reason — all three sit
-# UNDER the 150-char global default, which is why a correct verdict was being
-# logged as a degenerate response.
-#
-# 40 / 10 sits just below the 41-char / ~13-token floor of the smallest reply
-# the parser accepts, and above every degenerate archetype: empty body (0),
-# one-word acknowledgement (~1-2 tokens), empty fenced block (~4 tokens), and —
-# on the token axis — the one-sentence refusal (~8-9 tokens) that
-# s1_autoexclude.py's derivation also deliberately clears.
-#
-# The char axis CANNOT separate the two here: a refusal is ~30-60 chars, longer
-# than the 41-char valid verdict, so no char floor distinguishes them. That
-# detection is carried structurally instead — _parse_verdict's failure sentinel
-# is reclassified to a visible VERIFY_ERROR drop rather than the FALSE_POSITIVE
-# bucket, so a verdict-free reply can never become a silent confirmed drop.
-#
-# Deliberately NOT reusing _REPAIR_MIN_* (60/10) even though the numbers look
-# close: the repair path's smallest conforming reply is the two-line footer
-# (~92-100 chars, safely above 60), while the primary's smallest acted-on reply
-# is the 41-char VERDICT line, which a 60-char floor would flag on the SUCCESS
-# path — the exact spurious warning the repair floors were added to end. One
-# pair of numbers cannot serve both shapes.
-#
-# Latent rather than firing today: check_response_quality runs on the agentic
-# path only for via:deepagents (sdk/openai/cli agentic() skip it entirely), so
-# this misfires only when `verify` resolves to that route.
-_PRIMARY_MIN_CHARS = 40
-_PRIMARY_MIN_TOKENS = 10
-
-_CVSS_RE = re.compile(
-    # Accept both CVSS:3.0 and CVSS:3.1 vectors — the downstream scorer
-    # (report/cvss.py _VECTOR_RE) accepts CVSS:3.[01], so requiring exactly
-    # 3.1 here silently dropped well-formed 3.0 vectors.
-    r"CVSS:3\.[01]/AV:[NALP]/AC:[LH]/PR:[NLH]/UI:[NR]/S:[UC]/"
-    r"C:[NLH]/I:[NLH]/A:[NLH]"
+from vvaharness.util.config import knob
+from vvaharness.util.counters import COUNTERS
+from vvaharness.util.response_quality import (
+    is_deterministic_failure,
+    is_structured_output_failure,
+    is_timeout_failure,
 )
-_VERDICT_RE = re.compile(
-    r"VERDICT:\s*(TRUE_POSITIVE|FALSE_POSITIVE)\s*"
-    r"\(confidence:\s*(\d{1,2})\s*/\s*10\)\s*[—\-–]?\s*(.*)",
-    re.IGNORECASE,
-)
+from vvaharness.util.warn_once import warn_once
+from vvaharness.util.events import Event
 
-SYSTEM = f"""You are the second-opinion reviewer in a SAST pipeline. A scanner
-has produced the finding below; assume it is WRONG until you have personally
-confirmed it in the source. Your only output that matters is a
-TRUE_POSITIVE / FALSE_POSITIVE verdict plus a CVSS vector.
+log = logs.get_logger(__name__)
 
-Tools available: Read, Glob, Grep. Use them — do not reason from the snippet
-alone.
+#: Heartbeat and ceiling-check wake interval; module-level so tests can shrink it, not a config knob
+_HEARTBEAT_SECS = 60.0
+# Verdicts needed before "all at one score" is a signal, not agreement; deliberately not tied to batch_size
+_UNIFORM_CONFIDENCE_MIN = 12
+#: Marks a verdict reached by replaying a deadline-killed session tool-free from its transcript
+_REPLAYED_LABEL = "[replayed] "
+# Listed in warn_once._REGISTRY_SITES: reset per repo in a batch run
+_WARNED_REPLAYED_DISCOVERIES: set[str] = set()
 
-WORKFLOW
-  A. Start from the CALL GRAPH CONTEXT section in the user prompt (it is
-      SQLite-backed graph metadata from prior stages). Validate those edges
-      in code with Grep/Read; do not assume they are perfect.
-  B. Open the cited file at the cited line. Establish what the code really
-      does (the scanner's description is a claim, not evidence).
-  C. Walk the call chain outward: follow callers/callees from graph context,
-      then verify each hop in source. Continue backward until you reach an
-      external entry point or run out of callers. No external entry point →
-      not exploitable.
-  D. Try to kill the finding. Look specifically for: input validation or
-     allow-lists earlier in the flow; framework-level encoding /
-     parameterisation; type or length constraints; auth/authz gates in front
-     of the route; feature flags or config that disable the path in prod;
-     the code being test-only or simply never invoked.
-  E. If you found a defence in (D), probe it: does it cover every route into
-     the sink, or only the one you happened to read? Can edge-case input
-     (encoding tricks, nulls, oversized values) slip past it?
 
-If the call graph is sparse/ambiguous for this finding, say that clearly and
-fall back to broader code-led verification (imports, router wiring, dispatch,
-and upstream callers discovered via Grep). Missing graph edges are NOT enough
-to refute a finding by themselves.
+class _DaemonPool(Executor):
+    """Up to *max_workers* daemon threads on a FIFO queue; a stalled batch never holds exit."""
 
-{EXCLUSION_RULES}
+    # Not ThreadPoolExecutor: its atexit hook joins every worker whatever the daemon flag.
+    # The bound is load-bearing: a captive batch keeps its slot, which _run_wave's sweep counts
+    def __init__(self, max_workers: int, thread_name_prefix: str = "s6-verify") -> None:
+        if max_workers <= 0:
+            raise ValueError("max_workers must be greater than 0")
+        self._max_workers = max_workers
+        self._prefix = thread_name_prefix
+        self._queue: queue.SimpleQueue = queue.SimpleQueue()
+        self._threads: list[threading.Thread] = []
+        self._lock = threading.Lock()
+        self._shutdown = False
 
-DECISION RULE
-  TRUE_POSITIVE  — only when (B) reached an external/lower-privileged entry
-                   point AND (C)/(D) found no defence that fully closes the
-                   path AND the impact is real, not hypothetical.
-  FALSE_POSITIVE — any one of: no external caller; an upstream control fully
-                   neutralises the input; the scanner mis-read the code
-                   (wrong sink, wrong class, wrong file).
+    def submit(self, fn, /, *args, **kwargs) -> Future:
+        with self._lock:
+            if self._shutdown:
+                raise RuntimeError("cannot schedule new futures after shutdown")
+            fut: Future = Future()
+            self._queue.put((fut, partial(fn, *args, **kwargs)))
+            # Limitation: a thread per submit up to the bound, no idle reuse
+            if len(self._threads) < self._max_workers:
+                t = threading.Thread(target=self._work, daemon=True,
+                                     name=f"{self._prefix}_{len(self._threads)}")
+                t.start()
+                self._threads.append(t)
+            return fut
 
-Confidence 8–10 means you actively searched for the opposite verdict and
-could not support it. Confidence ≤5 means you are guessing — say so.
+    def _work(self) -> None:
+        while (item := self._queue.get()) is not None:
+            settle_future(*item)
+            # An idle worker must not pin its last batch's closure and result while it blocks
+            del item
 
-═══════════════════════════════════════════════════════════════════════════
-CVSS 3.1 BASE VECTOR — required on the line directly after VERDICT
-═══════════════════════════════════════════════════════════════════════════
-  AV  N network · A adjacent · L local · P physical
-  AC  L trivial · H needs race/MITM/unusual state
-  PR  N none · L any authenticated user · H admin/operator
-  UI  N none · R victim must act
-  S   U same component · C crosses a security boundary
-  C/I/A  H full · L limited · N none
+    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+        with self._lock:
+            self._shutdown = True
+            while cancel_futures:
+                try:
+                    item = self._queue.get_nowait()
+                except queue.Empty:
+                    break
+                if item is not None:
+                    item[0].cancel()
+            for _ in self._threads:
+                self._queue.put(None)
+        if wait:
+            for t in self._threads:
+                t.join()
 
-Score the vector against the claimed impact even when returning
-FALSE_POSITIVE (it feeds severity calibration downstream).
 
-Last two lines of your reply MUST match exactly:
-VERDICT: TRUE_POSITIVE|FALSE_POSITIVE (confidence: N/10) — brief reason
-CVSS: CVSS:3.1/AV:_/AC:_/PR:_/UI:_/S:_/C:_/I:_/A:_"""
+def _file_cache(repo_root: str, cfg) -> FileCache:
+    """Return the per-stage cached file reader for repo-relative paths."""
+    # s5's FileCache, not s6 IO: inherits s5's max_file_kb cap and path-safety, and counts the same
+    return FileCache(repo_root, max_kb=int(knob(cfg, "step1.max_file_kb", 1024)))
 
 
 def run(findings: list[Finding], ctx: ContextPackage, cfg, *, run_id: str = ""
         ) -> tuple[list[Finding], list[DroppedFinding]]:
-    """Verify every finding. Returns (verified, dropped)."""
+    """Verify every finding, re-verify the first pass's own discoveries, and return (verified, dropped)."""
     log.info("s6/verify: starting verification - findings=%d", len(findings))
     progress = _S6Progress(len(findings), cfg, run_id)
     if not findings:
@@ -181,107 +157,390 @@ def run(findings: list[Finding], ctx: ContextPackage, cfg, *, run_id: str = ""
         log.info("s6/verify: no findings to verify")
         return [], []
 
-    parallel = getattr(cfg.step6_verify, "parallel", 4)
+    parallel = getattr(cfg.step6_verify, "parallel", 5)
     min_conf = getattr(cfg.step6_verify, "min_confidence", 7)
-    # Validate the allowlist HERE, before the pool spawns: s6 is a detection
-    # stage, and on `via: sdk` a mutating tool would silently delegate the
-    # whole agentic call to the Agent SDK backend (repo mutation). Raising
-    # inside _verify_one would be swallowed into per-finding VERIFY_ERROR
-    # drops below, so a bad profile must fail closed before any model call.
-    # The guard is via-aware: `via: cli` honours the allowlist verbatim
-    # (Bash there is a shipped capability), every other via stays read-only.
+    split_retry = bool(knob(cfg, "step6_verify.split_retry", True))
+    via = resolve(cfg.models.verify).via
+    tool_timeout_s = getattr(cfg.step6_verify, "tool_timeout_s", None)  # via: deepagents only
+    # Fail closed pre-pool: on via:sdk a mutating tool mutates the repo; only via:cli may keep Bash
     tools = validate_detection_tools(
         getattr(cfg.step6_verify, "allowed_tools", None),
-        config_key="step6_verify.allowed_tools",
-        via=resolve(cfg.models.verify).via)
-    print(f"  [s6-verify] verifying {len(findings)} findings "
-          f"({parallel} parallel, gate≥{min_conf}/10)...", file=sys.stderr)
+        config_key="step6_verify.allowed_tools", via=via)
+    console.write(f"  [s6-verify] verifying {len(findings)} findings "
+                  f"({parallel} parallel, gate≥{min_conf}/10)...")
 
     verified: list[Finding] = []
     dropped: list[DroppedFinding] = []
-    guardrail_hits = 0
-    guardrail_gate = max(3, parallel)
 
-    ex = ThreadPoolExecutor(max_workers=parallel)
-    futs = {ex.submit(_verify_one, i, f, ctx, cfg, tools): (i, f)
-            for i, f in enumerate(findings)}
-    try:
-        for fut in as_completed(futs):
-            i, f = futs[fut]
-            try:
-                f2 = fut.result()
-            except GuardrailBlocked as e:
-                guardrail_hits += 1
-                print(f"    [s6-verify] #{i} GUARDRAIL-BLOCKED "
-                      f"({guardrail_hits}/{guardrail_gate})", file=sys.stderr)
-                _errlog.log("s6-verify", f"guardrail#{i}", e,
-                            file=getattr(f, "file", None),
-                            line=getattr(f, "line_start", None))
-                # redact() before the [:200] cut: the detail ships in the
-                # report's Dropped Findings table, whose write-boundary
-                # redaction cannot re-match a secret this slice bisected.
-                dropped.append(_drop(f, "GUARDRAIL_BLOCKED",
-                                     redact(str(e))[:200]))
-                progress.record("GUARDRAIL_BLOCKED")
-                if guardrail_hits >= guardrail_gate and not verified:
-                    cli.abort()
-                    ex.shutdown(wait=False, cancel_futures=True)
-                    raise RuntimeError(
-                        f"s6-verify: {guardrail_hits} cumulative guardrail "
-                        "blocks with zero successes — aborting run.") from e
-                continue
-            except Exception as e:
-                print(f"    [s6-verify] #{i} verify ERROR: {redact(str(e))}", file=sys.stderr)
-                _errlog.log("s6-verify", f"#{i}", e,
-                            file=getattr(f, "file", None),
-                            line=getattr(f, "line_start", None),
-                            vuln_class=str(getattr(f, "vuln_class", "")))
-                # redact() before the [:200] cut — same report-bound trap as
-                # the GUARDRAIL_BLOCKED detail above.
-                dropped.append(_drop(f, "VERIFY_ERROR", redact(str(e))[:200]))
-                progress.record("VERIFY_ERROR")
-                continue
-            if f2.verdict == "TRUE_POSITIVE" and (f2.verdict_confidence or 0) >= min_conf:
-                verified.append(f2)
-                progress.record("TRUE_POSITIVE")
-            elif f2.verdict == "TRUE_POSITIVE":
-                dropped.append(_drop(f2, "UNCONFIRMED",
-                                     f"verifier confidence {f2.verdict_confidence}/10 "
-                                     f"below gate {min_conf}"))
-                progress.record("UNCONFIRMED")
-            elif (f2.verdict_reason == "verifier output unparseable"
-                  and (f2.verdict_confidence or 0) == 0):
-                # An unparseable verifier reply (no VERDICT line) is an
-                # *undetermined* result, not a confirmed FALSE_POSITIVE.
-                # Laundering it into the FP bucket understated true risk and
-                # skewed the precision metric — record it as VERIFY_ERROR so a
-                # flaky/truncated verification is visible, not silently "clean".
-                dropped.append(_drop(f2, "VERIFY_ERROR", f2.verdict_reason))
-                progress.record("VERIFY_ERROR")
-            else:
-                dropped.append(_drop(f2, "FALSE_POSITIVE", f2.verdict_reason))
-                progress.record("FALSE_POSITIVE")
-    except KeyboardInterrupt:
-        n = cli.abort()
-        print(f"  [s6-verify] interrupted — killed {n} running verifier "
-              f"process(es), cancelling {sum(1 for f in futs if not f.done())} "
-              f"pending", file=sys.stderr)
-        ex.shutdown(wait=False, cancel_futures=True)
-        raise
-    finally:
-        ex.shutdown(wait=True)
+    items = label(findings)
+    batches = plan_batches(items, _cap_int(cfg.step6_verify, "batch_size", 12))
+    if len(batches) < len(items):
+        console.write(f"  [s6-verify] {len(items)} findings grouped into {len(batches)} "
+                      f"batched session(s)")
+    cache = _file_cache(ctx.repo_root, cfg)
+    sink = _Sink(verified, dropped, progress, min_conf, filed_lines(items),
+                 {f.canonical_key() for f in findings}, repo_root=ctx.repo_root,
+                 # knob(): a bare `trait_stamps:` must use the default, as session.py's prompt does
+                 stamps=bool(knob(cfg, "step6_verify.trait_stamps", True)),
+                 reframe=bool(knob(cfg, "step6_verify.reframe_enabled", False)),
+                 inventory=(set(ctx.all_files)
+                            if getattr(ctx, "all_files", None) else None),
+                 line_count=cache.line_count, read_lines=cache.lines)
+
+    # Backstop, not a peer: must never fire before the backend clock it backs up (sweep_ceiling_secs)
+    cli_effort = cli._effective_effort(None)
+    ceiling = sweep_ceiling_secs(cfg.step6_verify, via=via, cli_effort=cli_effort)
+    tier = sweep_effort(cfg.step6_verify, via=via, cli_effort=cli_effort)
+    # Only import the vendor module when configured, so s6_verify stays importable without it otherwise.
+    if tool_timeout_s is None:
+        timeout_override = contextlib.nullcontext()
+    else:
+        from vvaharness.backends.harness.deepagents.options.filesystem import (
+            patched_read_timeouts,
+        )
+        timeout_override = patched_read_timeouts(tool_timeout_s)
+
+    # Scoped to the whole pool, not per-call: the patched names are process-global.
+    with timeout_override:
+        # One pool and one try/finally across both passes, so neither pass can leak it
+        ex = _DaemonPool(max_workers=parallel)
+        try:
+            # Wave 1's captives feed wave 2: with parallel=1 an empty set makes its sweep unreachable
+            captive = _run_wave(batches, ctx, cfg, tools, sink, ex,
+                                split_retry=split_retry, ceiling=ceiling,
+                                parallel=parallel, sweep_tier=tier)
+            _reverify_discoveries(ctx, cfg, tools, sink, ex, captive,
+                                  split_retry=split_retry, ceiling=ceiling,
+                                  parallel=parallel, sweep_tier=tier)
+        finally:
+            # wait=False: a ceiling-stalled worker must not block the stage; daemons can't block exit
+            ex.shutdown(wait=False, cancel_futures=True)
 
     tp = len(verified)
     fp = sum(1 for d in dropped if d.reason == "FALSE_POSITIVE")
     unc = sum(1 for d in dropped if d.reason == "UNCONFIRMED")
     gb = sum(1 for d in dropped if d.reason == "GUARDRAIL_BLOCKED")
-    errs = len(dropped) - fp - unc - gb
-    print(f"  [s6-verify] done: {tp} TRUE_POSITIVE, {fp} FALSE_POSITIVE, "
-          f"{unc} UNCONFIRMED, {gb} GUARDRAIL_BLOCKED, {errs} errors",
-          file=sys.stderr)
-    log.info("s6/verify: verification complete - tp=%d fp=%d unconfirmed=%d guardrail=%d errors=%d",
-             tp, fp, unc, gb, errs)
+    inc = sum(1 for d in dropped if d.reason == "INCONCLUSIVE")
+    # Counted explicitly, not by remainder: a remainder silently absorbs any future new reason
+    errs = sum(1 for d in dropped if d.reason == "VERIFY_ERROR")
+    console.write(f"  [s6-verify] done: {tp} TRUE_POSITIVE, {fp} FALSE_POSITIVE, "
+                  f"{unc} UNCONFIRMED, {gb} GUARDRAIL_BLOCKED, {inc} INCONCLUSIVE, "
+                  f"{errs} errors")
+    log.info("s6/verify: verification complete - "
+             "tp=%d fp=%d unconfirmed=%d guardrail=%d inconclusive=%d errors=%d",
+             tp, fp, unc, gb, inc, errs)
+    _flag_uniform_confidence(sink.confidences, min_conf)
     return verified, dropped
+
+
+def _flag_uniform_confidence(confidences: Counter[int], min_confidence: int) -> None:
+    """Count and warn when every verdict in the stage carried one confidence, so the scores carry no ranking."""
+    n = confidences.total()
+    if n < _UNIFORM_CONFIDENCE_MIN or len(confidences) != 1:
+        return
+    (value,) = confidences
+    COUNTERS.bump("s6_confidence_uniform", n)
+    clamped = COUNTERS.get("s6_confidence_clamped")
+    gate = ("admitted every TRUE_POSITIVE" if value >= min_confidence
+            else "dropped every TRUE_POSITIVE as UNCONFIRMED")
+    log.warning(Event.S6_UNIFORM_CONFIDENCE, verdicts=n, confidence=value, clamped=clamped,
+                min_confidence=min_confidence, gate=gate)
+
+
+def _reverify_discoveries(ctx: ContextPackage, cfg, tools, sink: _Sink,
+                          ex: _DaemonPool, captive: set, *,
+                          split_retry: bool, ceiling: int, parallel: int,
+                          sweep_tier: str | None
+                          ) -> None:
+    """Independently judge each ``origin="s6_discovered"`` finding, replacing its unverified admission."""
+    to_reverify = [f for f in sink.verified if f.origin == "s6_discovered"]
+    if not to_reverify:
+        return
+    # Filter scan.py's `verified` IN PLACE so no alias goes stale; sink.seen keys block re-minting
+    sink.verified[:] = [f for f in sink.verified if f.origin != "s6_discovered"]
+    console.write(f"  [s6-verify] re-verifying {len(to_reverify)} verifier-discovered "
+                  f"finding(s) independently...")
+    items = label(to_reverify)
+    batches = plan_batches(items, _cap_int(cfg.step6_verify, "batch_size", 12))
+    sink.mint_discoveries = False
+    # Widen total BEFORE this wave's record() calls, else remaining goes negative and status sticks
+    sink.progress.widen_total(len(to_reverify))
+    # Pre-file every site: a peer batch calling it a "confirmed repeat" must not ship a duplicate
+    for f in to_reverify:
+        sink.filed.setdefault(f.file, set()).add(f.line_start)
+    # No clones here: scan.py's ledger assumes one row per s6_discovered finding
+    sink.clone_repeats = False
+    try:
+        # abort_on_guardrail off: raising would discard wave 1's FALSE_POSITIVE audit rows
+        _run_wave(batches, ctx, cfg, tools, sink, ex, captive=captive,
+                 split_retry=split_retry, ceiling=ceiling, parallel=parallel,
+                 sweep_tier=sweep_tier, abort_on_guardrail=False)
+    finally:
+        sink.mint_discoveries = True
+        sink.clone_repeats = True
+
+
+def _run_wave(batches: list[list[Item]], ctx: ContextPackage, cfg, tools,
+             sink: _Sink, ex: _DaemonPool, *, split_retry: bool,
+             ceiling: int, parallel: int, sweep_tier: str | None,
+             captive: set = frozenset(),
+             abort_on_guardrail: bool = True) -> set:
+    """Drain every batch through the caller-owned pool *ex* into *sink*, returning this call's residual captives."""
+    # Pool is the caller's, shut down there; every index-keyed local is per-call, so no collisions
+    guardrail_hits = 0
+    guardrail_gate = max(3, parallel)
+    started: dict[int, float] = {}   # batch index -> monotonic start, set by its own worker
+    # Read by a captive worker pre-repair: a resolved batch must not issue a fresh billed call
+    abandoned: dict[int, threading.Event] = {}
+    # Shared by the lone-finding resend and the refused-batch split: a gateway route does neither
+    refusal_resend = refusal_resend_allowed(cfg, cfg.models.verify)
+
+    def _submit(idx: int, batch: list[Item], *, refusal_child: bool = False):
+        flag = abandoned.setdefault(idx, threading.Event())
+        # A refused batch splits rather than resends; its singletons are the resend
+        resend = refusal_resend and len(batch) == 1 and not refusal_child
+
+        def timed() -> dict:
+            # Thread start, not submit time: a queued batch has spent none of its own wall clock
+            started[idx] = time.monotonic()
+            return verify_batch(batch, ctx, cfg, tools, abandoned=flag.is_set,
+                                resend_refusal=resend)
+        return ex.submit(timed)
+
+    futs = {_submit(idx, batch): (idx, batch)
+            for idx, batch in enumerate(batches)}
+    pending = set(futs)
+    # Split indices run past the originals, so no collision; total_submitted tracks mid-run splits
+    next_idx = len(batches)
+    total_submitted = len(batches)
+
+    def _split_and_resubmit(batch: list[Item], e: Exception, *, counter: str,
+                            reason_prefix: str, label: str,
+                            refusal_child: bool = False) -> list[int]:
+        """Split *batch* into one-finding batches, resubmit each, and return the new batch indices."""
+        nonlocal next_idx, total_submitted
+        console.write(f"    [s6-verify] {_ids(batch)} verify {label} — retrying "
+                      f"{len(batch)} finding(s) individually")
+        COUNTERS.bump(counter)
+        new_indices: list[int] = []
+        for fid, f in batch:
+            # recovered=True: a failed retry logs its own verify_error#<fid>; this is the attempt
+            _errlog.log("s6-verify", f"{reason_prefix}#{fid}", e,
+                        file=getattr(f, "file", None),
+                        line=getattr(f, "line_start", None),
+                        vuln_class=str(getattr(f, "vuln_class", "")),
+                        recovered=True)
+            cidx = next_idx
+            next_idx += 1
+            total_submitted += 1
+            child = [(fid, f)]
+            fut2 = _submit(cidx, child, refusal_child=refusal_child)
+            futs[fut2] = (cidx, child)
+            pending.add(fut2)
+            new_indices.append(cidx)
+        return new_indices
+
+    # A batch index enters `resolved` exactly once (result, raise, ceiling); the rest is discarded
+    resolved: set[int] = set()
+    # Structured-split indices feeding s6_structured_retry_recovered; truncation split has no pair
+    structured_split_children: set[int] = set()
+    # Bounds the structured retry to once per finding: an index already here goes to VERIFY_ERROR
+    structured_singleton_retried: set[int] = set()
+    # Once per finding; only a multi-finding batch splits on timeout, a singleton would respend it
+    timeout_split_retried: set[int] = set()
+    # Children of a partial reply's omitted members, feeding s6_outcome_members_recovered
+    member_children: set[int] = set()
+    # Once per batch: a singleton child cannot omit-and-split again (len(batch) > 1 bounds it too)
+    member_resubmitted: set[int] = set()
+    def _timeout_splittable(idx: int, batch: list[Item]) -> bool:
+        return (split_retry and len(batch) > 1
+                and idx not in timeout_split_retried and not cli.aborted())
+
+    def _timeout_split(batch: list[Item], e: Exception) -> None:
+        timeout_split_retried.update(_split_and_resubmit(
+            batch, e, counter="s6_batch_timeout_split",
+            reason_prefix="timeout-split", label="TIMEOUT"))
+    # Ceiling-resolved but still in the provider call; shrinks too, and copied so no wave is mutated
+    captive: set = set(captive)
+    captive_full_since: float | None = None
+    quiet_since = time.monotonic()
+    _wake = min(_HEARTBEAT_SECS, ceiling) if ceiling > 0 else _HEARTBEAT_SECS
+    try:
+        while pending:
+            # Wake on the SHORTER interval: waking every 60s under a 30s ceiling would enforce 60s
+            done, _ = wait(pending, timeout=_wake, return_when=FIRST_COMPLETED)
+            for fut in done:
+                pending.discard(fut)
+                idx, batch = futs[fut]
+                if idx in resolved:
+                    # The explicit lock on the single-resolution rule.
+                    continue
+                resolved.add(idx)
+                quiet_since = time.monotonic()
+                try:
+                    outcomes = fut.result()
+                except GuardrailBlocked as e:
+                    # An org-guardrail trip counts once toward the abort gate whether it's split
+                    # or dropped; a model refusal never does
+                    guardrail_hits, gate_label = guardrail_gate_hit(
+                        e, guardrail_hits, guardrail_gate)
+                    console.write(f"    [s6-verify] {_ids(batch)} GUARDRAIL-BLOCKED "
+                                  f"({gate_label})")
+                    # Checked BEFORE the split decision: cumulative hits must trip the breaker
+                    # on schedule, not get deferred by however many rounds a batch keeps splitting
+                    if (abort_on_guardrail and guardrail_hits >= guardrail_gate
+                            and not sink.verified):
+                        cli.abort()
+                        # the caller's finally shuts the pool down
+                        raise RuntimeError(
+                            f"s6-verify: {guardrail_hits} cumulative guardrail "
+                            "blocks with zero successes — aborting run.") from e
+                    # On an Anthropic route a refused batch splits once so siblings of the one
+                    # flagged member still get verdicts; a refused singleton is final. Flagged
+                    # content is never re-sent to an OpenAI-compatible gateway.
+                    if isinstance(e, ModelRefusal):
+                        if (refusal_resend and split_retry and len(batch) > 1
+                                and not cli.aborted()):
+                            _split_and_resubmit(
+                                batch, e, counter="s6_batch_refusal_split",
+                                reason_prefix="refusal-split", label="REFUSED",
+                                refusal_child=True)
+                            continue
+                        sink.fail(batch, "GUARDRAIL_BLOCKED", e)
+                        continue
+                    if split_retry and len(batch) > 1 and not cli.aborted():
+                        _split_and_resubmit(
+                            batch, e, counter="s6_batch_guardrail_split",
+                            reason_prefix="guardrail-split", label="GUARDRAIL-BLOCKED")
+                        continue
+                    sink.fail(batch, "GUARDRAIL_BLOCKED", e)
+                    continue
+                except TruncatedResponseError as e:
+                    # One retry deep: a singleton has no split left, so VERIFY_ERROR; once each
+                    if split_retry and len(batch) > 1 and not cli.aborted():
+                        _split_and_resubmit(
+                            batch, e, counter="s6_batch_truncated_split",
+                            reason_prefix="truncated-split", label="TRUNCATED")
+                        continue
+                    console.write(f"    [s6-verify] {_ids(batch)} verify TRUNCATED: "
+                                  f"{redact(str(e))}")
+                    sink.fail(batch, "VERIFY_ERROR", e)
+                    continue
+                except Exception as e:
+                    # A structured-output failure is a batch-shape failure the split cures
+                    if (split_retry and is_structured_output_failure(e)
+                            and idx not in structured_singleton_retried
+                            and not cli.aborted()):
+                        # Per child, not per split event, so recovered can't exceed attempted
+                        COUNTERS.bump("s6_structured_retry_attempted", len(batch))
+                        new_indices = _split_and_resubmit(
+                            batch, e, counter="s6_batch_structured_split",
+                            reason_prefix="structured-split",
+                            label="STRUCTURED-OUTPUT REJECTED")
+                        structured_split_children.update(new_indices)
+                        structured_singleton_retried.update(new_indices)
+                        continue
+                    if is_timeout_failure(e) and _timeout_splittable(idx, batch):
+                        # Out of clock is a batch-SIZE failure like truncation: split to one/call
+                        _timeout_split(batch, e)
+                        continue
+                    # Any other failure splits too, UNLESS it would fail the same way on retry
+                    # (deterministic) or the run is being torn down (abort must not fan out resends)
+                    if (split_retry and len(batch) > 1
+                            and not is_deterministic_failure(e) and not cli.aborted()):
+                        _split_and_resubmit(
+                            batch, e, counter="s6_batch_generic_split",
+                            reason_prefix="generic-split", label="ERROR")
+                        continue
+                    console.write(f"    [s6-verify] {_ids(batch)} verify ERROR: "
+                                  f"{redact(str(e))}")
+                    sink.fail(batch, "VERIFY_ERROR", e)
+                    continue
+                # Every omitted member, including all of them, resubmits as a fresh singleton
+                # judgement — not a restatement, so an empty reply splits too. The `resolved`
+                # set blocks a late result from an abandoned batch from resubmitting again;
+                # `len(batch) > 1` stops an already-singleton child from splitting again.
+                missing = [(fid, f) for fid, f in batch if fid not in outcomes]
+                skip: set[str] = set()
+                if (split_retry and missing and len(batch) > 1
+                        and idx not in member_resubmitted and not cli.aborted()):
+                    COUNTERS.bump("s6_outcome_members_resubmitted", len(missing))
+                    new_indices = _split_and_resubmit(
+                        missing,
+                        RuntimeError(f"verifier omitted {len(missing)} of {len(batch)} members"),
+                        counter="s6_batch_members_split", reason_prefix="members-split",
+                        label="MEMBERS OMITTED")
+                    member_resubmitted.update(new_indices)
+                    member_children.update(new_indices)
+                    skip = {fid for fid, _ in missing}
+                sink.accept(batch, outcomes, skip=skip)
+                if idx in structured_split_children:
+                    COUNTERS.bump("s6_structured_retry_recovered")
+                if idx in member_children and batch[0][0] in outcomes:
+                    COUNTERS.bump("s6_outcome_members_recovered")
+            now = time.monotonic()
+            if ceiling > 0:
+                for fut in list(pending):
+                    idx, batch = futs[fut]
+                    begun = started.get(idx)
+                    if begun is None or now - begun <= ceiling:
+                        continue
+                    resolved.add(idx)
+                    pending.discard(fut)
+                    captive.add(fut)
+                    abandoned[idx].set()
+                    COUNTERS.bump("s6_batch_ceiling_expired")
+                    err = call_timeout_error(
+                        stage="s6", route="stage-ceiling", budget_s=ceiling,
+                        effort=sweep_tier,
+                        cause_text=f"batch exceeded step6_verify.batch_wall_clock_ceiling ({ceiling}s)")
+                    split = _timeout_splittable(idx, batch)
+                    console.write(f"    [s6-verify] {_ids(batch)} exceeded the {ceiling}s "
+                                  f"batch wall-clock ceiling ({int(now - begun)}s in "
+                                  f"flight) — "
+                                  f"{'split-retrying' if split else 'resolved VERIFY_ERROR'}"
+                                  f"; any late result will be discarded")
+                    if split:
+                        # Parent stays resolved/abandoned/captive; children each get a full ceiling
+                        _timeout_split(batch, err)
+                    else:
+                        sink.fail(batch, "VERIFY_ERROR", err)
+                # Prune first: an only-growing count would write off a queue about to run
+                captive = {f for f in captive if not f.done()}
+                if len(captive) >= parallel and pending:
+                    # All-captive must HOLD a further ceiling, or one slow second costs every batch
+                    if captive_full_since is None:
+                        captive_full_since = now
+                    elif now - captive_full_since >= ceiling:
+                        for fut in list(pending):
+                            idx, batch = futs[fut]
+                            # cancel() is False once started, so it is the never-started test
+                            if fut.cancel():
+                                resolved.add(idx)
+                                pending.discard(fut)
+                                COUNTERS.bump("s6_batch_never_started")
+                                sink.fail(batch, "VERIFY_ERROR", TimeoutError(
+                                    f"batch never started: all {parallel} "
+                                    f"worker(s) held by ceiling-expired batches "
+                                    f"for {ceiling}s"))
+                else:
+                    captive_full_since = None
+            if pending and now - quiet_since >= _HEARTBEAT_SECS:
+                # One line per silent wake: a batch can otherwise sit 30min mute; not progress_file
+                longest = max((now - started[futs[f][0]] for f in pending
+                               if futs[f][0] in started), default=0.0)
+                console.write(f"  [s6-verify] heartbeat: "
+                              f"{total_submitted - len(pending)}/{total_submitted} "
+                              f"batches done; longest in-flight {int(longest)}s")
+                quiet_since = now
+    except (KeyboardInterrupt, SystemExit):
+        n = cli.abort()
+        console.write(f"  [s6-verify] interrupted — killed {n} running verifier "
+                      f"process(es), cancelling {sum(1 for f in futs if not f.done())} "
+                      f"pending")
+        raise    # the caller's finally cancels and shuts the pool down
+    # Pruned once more: a stale future would start the next wave's captive count above reality
+    return {f for f in captive if not f.done()}
 
 
 class _S6Progress:
@@ -307,6 +566,14 @@ class _S6Progress:
             self._counts[outcome] = self._counts.get(outcome, 0) + 1
             self._write("completed" if self._completed == self.total else "running")
 
+    def widen_total(self, n: int) -> None:
+        """Add *n* to the target, before a later wave's own `record()` calls land."""
+        if not self.enabled:
+            return
+        with self._lock:
+            self.total += n
+            self._write("completed" if self._completed == self.total else "running")
+
     def finish(self) -> None:
         if not self.enabled:
             return
@@ -321,7 +588,7 @@ class _S6Progress:
             "completed": self._completed,
             "remaining": self.total - self._completed,
             "outcomes": dict(sorted(self._counts.items())),
-            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "updated_at": datetime.now(UTC).isoformat(),
         }
         fd, tmp_name = tempfile.mkstemp(
             prefix=".s6_progress.", suffix=".tmp", dir=self.path.parent)
@@ -339,363 +606,269 @@ class _S6Progress:
                 pass
 
 
-def _verify_one(idx: int, f: Finding, ctx: ContextPackage, cfg,
-                tools: list[str]) -> Finding:
-    """Verify one finding; *tools* is the allowlist run() already validated."""
-    if cli.aborted():
-        raise RuntimeError("aborted by user (Ctrl-C)")
-    user = _build_user_prompt(f, ctx)
-
-    # Hoist the dispatch kwargs the primary and repair calls share VERBATIM into
-    # one dict. This is not just shorter: it structurally prevents the repair
-    # call drifting from the primary (same model, caps, tools, cwd, graph) — the
-    # two must go through an identical seam or the repair could silently run with
-    # different budget/tools than the answer it is restating. Only the prompt and
-    # the `tag` differ, so those stay explicit per call.
-    agentic_kwargs = dict(
-        model=cfg.models.verify,
-        cfg=cfg,
-        system_prompt=SYSTEM,
-        allowed_tools=list(tools),
-        cwd=ctx.repo_root,
-        max_budget_usd=getattr(cfg.step6_verify, "max_budget_usd", 1.0),
-        max_turns=getattr(cfg.step6_verify, "max_turns", None),
-        graph_name="s6-verify",
-    )
+def _ids(batch: list[Item]) -> str:
+    """The batch's finding ids, for a single log line."""
+    return ",".join(fid for fid, _ in batch)
 
 
-    primary_tag = f"s6 verify#{idx}"
-    with stage_floors(primary_tag, min_chars=_PRIMARY_MIN_CHARS,
-                      min_tokens=_PRIMARY_MIN_TOKENS):
-        raw = _deepagents.dispatch_agentic(user, tag=primary_tag, **agentic_kwargs)
-
-    verdict, conf, reason, cvss, reasoning = _parse_verdict(raw)
-    if reason == "verifier output unparseable":
-        # ONE bounded parse-repair re-ask, following the house pattern S2 and S4
-        # already use (`_repair_json_prompt` in both `s2_threatmodel` and
-        # `s4_deepdive`) and that S6 was the only agentic detection stage missing.
-        # The old behaviour dropped the finding outright the moment
-        # `_parse_verdict` failed — and the campaign proved that discards
-        # *committed* true positives (e.g. a `TRUE_POSITIVE (confidence: 9/10) —
-        # Confirmed:` reply missing only the literal `VERDICT:` prefix, and
-        # replies that ran long past the footer). A model that reached a
-        # conclusion but mis-shaped the reply gets exactly one chance to restate
-        # it in the contract's form; we do NOT loosen `_VERDICT_RE` (see
-        # `_repair_verdict_prompt` for why a permissive parser would be worse on a
-        # security verdict). Bound: strictly one re-ask — S6 verify is the run's
-        # dominant cost, so an unbounded retry here would be a cost incident;
-        # S2/S4 also cap at one.
-        #
-        # GATE (fixes the verdict-fabrication defect): only re-ask when the
-        # PRIMARY reply actually mentions a verdict token. The repair prompt
-        # ASSERTS "your previous reply reached a conclusion … restate it" to a
-        # FRESH session that shares no context beyond the pasted `raw`. If `raw`
-        # is empty / hard-truncated / verdict-free, there is nothing to restate,
-        # so the model would INVENT a verdict — a fabricated FALSE_POSITIVE re-
-        # launders the finding into the confirmed-FP bucket this stage's own
-        # comment (see run() below) exists to prevent, and a fabricated
-        # TRUE_POSITIVE ships an unverified finding. A verdict-free reply must go
-        # straight to VERIFY_ERROR with NO repair call — both correct and cheaper.
-        raw_up = (raw or "").upper()
-        primary_tp = "TRUE_POSITIVE" in raw_up
-        primary_fp = "FALSE_POSITIVE" in raw_up
-        raw2: str | None = None
-        if primary_tp or primary_fp:
-            # F4: mirror the entry-point abort guard (see top of _verify_one)
-            # before spending on the repair. run() cancels only PENDING futures on
-            # Ctrl-C; without this an in-flight worker would still start a fresh
-            # billed repair dispatch after the user quit. Same shape as the entry
-            # check so the abort trail is uniform.
-            if cli.aborted():
-                raise RuntimeError("aborted by user (Ctrl-C)")
-            repair_tag = f"s6 verify#{idx} verdict-repair"
-            try:
-                # F2: scope the VVAH-E003 floors around the repair via stage_floors
-                # (keyed by the SAME tag the backends hand check_response_quality),
-                # so a conforming-but-short two-line repair is not flagged as
-                # degenerate on the healthy path. Reuse of S1's mechanism.
-                with stage_floors(repair_tag, min_chars=_REPAIR_MIN_CHARS,
-                                  min_tokens=_REPAIR_MIN_TOKENS):
-                    raw2 = _deepagents.dispatch_agentic(
-                        _repair_verdict_prompt(raw), tag=repair_tag,
-                        **agentic_kwargs)
-            except Exception as repair_err:  # noqa: BLE001
-                # F5: the previous author claimed a "byte-identical VERIFY_ERROR
-                # trail". That only held on the parses-but-fails path. If the
-                # REPAIR call itself raises, letting it propagate would (a) turn a
-                # GuardrailBlocked on the repair into a second guardrail hit for
-                # ONE finding, double-counting toward run()'s abort gate, and (b)
-                # reclassify the drop as GUARDRAIL_BLOCKED / an exception-text
-                # VERIFY_ERROR with no unparseable errlog record. Pre-fix there was
-                # NO repair call, so no such exception could occur — the faithful
-                # behaviour is to swallow ANY repair failure and fall through to
-                # the exact VERIFY_ERROR trail below. GuardrailBlocked is a
-                # RuntimeError, so `except Exception` covers it; KeyboardInterrupt
-                # (BaseException) still propagates to abort the run.
-                print(f"    [s6-verify] #{idx} verdict-repair failed, keeping "
-                      f"VERIFY_ERROR — {redact(str(repair_err))[:120]}",
-                      file=sys.stderr)
-                raw2 = None
-        v2, c2, r2, cv2, rs2 = _parse_verdict(raw2 or "")
-        # ADOPTION RULE. Adopt the repaired verdict only when it parsed AND is
-        # consistent with what the primary reply committed to:
-        #   * primary committed to exactly ONE token (only TRUE_POSITIVE or only
-        #     FALSE_POSITIVE present) → the repair MUST match it. This recovers
-        #     the missing-`VERDICT:`-prefix committed TP, but forbids a repair
-        #     flipping a clear commitment to its opposite.
-        #   * primary mentioned BOTH tokens (prose weighing TP vs FP without
-        #     ending in the contract's shape — 3 of 4 real campaign cases) → the
-        #     model analysed but did not commit to a shape, so the repair IS the
-        #     legitimate disambiguation; adopt whichever it commits to.
-        # A verdict-free primary never reaches here (no re-ask fired, raw2 is
-        # None → r2 is unparseable), so it can never be adopted.
-        consistent = ((primary_tp and primary_fp)
-                      or (primary_tp and v2 == "TRUE_POSITIVE")
-                      or (primary_fp and v2 == "FALSE_POSITIVE"))
-        if r2 != "verifier output unparseable" and consistent:
-            # The re-ask restated a parseable verdict consistent with the primary
-            # commitment: adopt it and skip the drop. Downstream this simply moves
-            # the finding from `dropped` to `verified` (run() re-classifies on the
-            # recovered verdict); no other field or code path changes. This is the
-            # recovery for the committed TP the campaign lost to a formatting
-            # technicality.
-            verdict, conf, reason, cvss, reasoning = v2, c2, r2, cv2, rs2
-        else:
-            # No re-ask fired (verdict-free primary), the re-ask stayed
-            # unparseable, or it was rejected as inconsistent with the primary
-            # commitment — a genuinely undetermined result. Keep today's
-            # VERIFY_ERROR trail byte-for-byte so the loss still reaches the
-            # operator's report (models/_scan.py:1733-1737 counts it, :1893
-            # renders it as VERIFY-ERR) — we ADD a gated recovery attempt before
-            # the drop, not replace it.
-            #
-            # Log the last text we actually saw: the repair reply when we made one
-            # (raw2), else the primary (raw) — mirrors s2's "head of whichever
-            # text the final attempt tried to parse", and stays useful when no
-            # repair fired or it raised. redact() the FULL reply BEFORE cutting it:
-            # slicing first can bisect a credential the verifier quoted from the
-            # repo, and the surviving prefix matches no redaction pattern. errlog
-            # redacts its string fields internally, but only AFTER receiving them —
-            # a pre-truncated fragment would land in errors.jsonl unmasked, and the
-            # stderr print has no other redaction at all. Kept inline as
-            # redact(...)[:n] — the exact shape the contract tripwire blesses.
-            logged = raw2 if raw2 is not None else raw
-            _errlog.log("s6-verify", f"unparseable#{idx}",
-                        "no VERDICT line in verifier output after one repair re-ask",
-                        file=f.file, line=f.line_start,
-                        raw_len=len(logged or ""), raw=redact(logged or "")[:600])
-            print(f"    [s6-verify] #{idx} UNPARSEABLE raw[:200]="
-                  f"{redact(logged or '')[:200]!r}", file=sys.stderr)
-    s = cvss_score(cvss)
-    print(f"    [s6-verify] #{idx} {f.file}:{f.line_start} → {verdict} "
-          f"({conf}/10) cvss={s if s is not None else '-'}", file=sys.stderr)
-
-    return f.model_copy(update={
-        "verdict": verdict,
-        "verdict_confidence": conf,
-        "verdict_reason": reason,
-        "cvss_vector": cvss,
-        "cvss_score": s,
-        "cvss_rating": cvss_rating(s) if s is not None else None,
-        "verifier_reasoning": reasoning,
-    })
+# Every alternative must carry a NEGATION claim, or "parsed from json" / "import json at the top"
+# would read as a contradiction of their own module. "<module> is not imported" (optionally
+# quoted/backticked, optionally followed by " module", "isn't"/"never" as alternate negations),
+# or a negated import ("does not import x", "never imports x", "no import of x", "missing import
+# for x"); a bare "module x" / "import x" / "from x" names no claim, so it never matches.
+_PREMISE_IMPORT_RX = re.compile(
+    r"[`'\"]?([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)[`'\"]?(?:\s+module)?\s+"
+    r"(?:is\s+not|isn't|is\s+never|never)\s+imported\b"
+    r"|\b(?:not|never|no|without|missing)\s+(?:an?\s+)?import(?:s|ed|ing)?\b"
+    r"(?:\s+(?:of|for))?\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)",
+    re.IGNORECASE)
+# "<module> is undefined/not defined" (optionally quoted/backticked); a bare name claim like this
+# proves only that an `import X` is missing — a `from X import ...` binds a member of X, not X
+# itself, so it is not a contradiction of "X is not defined".
+_PREMISE_DEFINED_RX = re.compile(
+    r"[`'\"]?([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)[`'\"]?\s+is\s+(?:undefined|not\s+defined)\b",
+    re.IGNORECASE)
+# Captured by a prose word next to the negation ("is", "module", "the"...) rather than the
+# module/name itself; never a real contradiction target.
+_PREMISE_PROSE_STOPWORDS = frozenset({
+    "is", "module", "the", "this", "that", "it", "which",
+    "name", "variable", "function", "class", "method",
+})
 
 
-def _controls_for(file: str, ctx: ContextPackage) -> list[str]:
-    out = []
-    for c in ctx.design_controls:
-        hit = not c.protects or any(fnmatch.fnmatch(file, g) for g in c.protects)
-        if hit:
-            note = f" — {c.notes}" if c.notes else ""
-            out.append(f"  - [{c.kind}] {c.name} protects this path{note}")
-    return out
+def _premise_module(reason: str) -> tuple[str, bool] | None:
+    """The module/name *reason* claims is unimported or undefined, and whether a bare
+    ``from X import ...`` of it also counts as a contradiction (true for an "imported" claim;
+    false for a bare "is not defined" claim, which only a direct ``import X`` resolves).
+    None when *reason* names no such claim."""
+    for rx, allow_from in ((_PREMISE_IMPORT_RX, True), (_PREMISE_DEFINED_RX, False)):
+        for m in rx.finditer(reason or ""):
+            token = next((g for g in m.groups() if g), None)
+            if token and token.lower() not in _PREMISE_PROSE_STOPWORDS:
+                return token, allow_from
+    return None
 
 
-def _callers_of(file: str, ctx: ContextPackage, limit: int = 15) -> list[str]:
-    out = []
-    for caller, callees in ctx.call_graph.items():
-        if any(q_file(cal) == file or q_file(cal).endswith("/" + file)
-               for cal in callees):
-            out.append(f"  - {caller}")
-            if len(out) >= limit:
-                break
-    return out
+def _resolve_module_file(module: str, inventory: Collection[str] | None) -> str | None:
+    """*module*'s file in *inventory* by suffix match (the package may sit under `src/`), or None."""
+    if inventory is None:
+        return None
+    rel = module.replace(".", "/")
+    candidates = (f"{rel}.py", f"{rel}/__init__.py")
+    return next((entry for entry in inventory
+                 if entry in candidates or entry.endswith(tuple(f"/{c}" for c in candidates))),
+                None)
 
 
-def _candidate_qnodes_for_finding(f: Finding, ctx: ContextPackage,
-                                  limit: int = 6) -> list[str]:
-    """Best-effort qnodes for the finding location.
-
-    Uses the shared, call-graph-first resolver: spans corroborate the precise
-    function, the call graph's file membership is the fallback.
-    """
-    return qnodes_at(graph_view(ctx), f.file or "",
-                     int(f.line_start or 1), int(f.line_end or f.line_start or 1),
-                     limit=limit)
-
-
-def _callgraph_context_for_finding(f: Finding, ctx: ContextPackage) -> str:
-    graph = ctx.call_graph or {}
-    if not graph:
-        return "CALL GRAPH CONTEXT (sqlite-hydrated): (none available)"
-
-    cands = _candidate_qnodes_for_finding(f, ctx)
-    rev = graph_view(ctx).rev
-
-    lines = [
-        "CALL GRAPH CONTEXT (sqlite-hydrated; validate each edge with Grep/Read):",
-        f"  - graph nodes: {len(graph)}",
-        f"  - graph edges: {sum(len(v or ()) for v in graph.values())}",
-    ]
-    if f.source_ref:
-        marker = " (inferred from AST, unverified)" if "source_ref" in f.backfilled_refs else ""
-        lines.append(f"  - finding.source_ref: {f.source_ref}{marker}")
-    if f.sink_ref:
-        marker = " (inferred from AST, unverified)" if "sink_ref" in f.backfilled_refs else ""
-        lines.append(f"  - finding.sink_ref: {f.sink_ref}{marker}")
-
-    if not cands:
-        lines.append("  - candidate functions at finding location: (none)")
-        lines.append("  - action: use Grep on file/class symbols to recover callers/callees from code")
-        return "\n".join(lines)
-
-    lines.append("  - candidate functions at/near finding line:")
-    for qn in cands:
-        lines.append(f"    - {qn}")
-
-    for qn in cands:
-        callers = rev.get(qn, [])[:8]
-        callees = (graph.get(qn) or [])[:8]
-        lines.append(f"  - around {qn}:")
-        if callers:
-            for c in callers:
-                lines.append(f"    - caller -> {c} -> {qn}")
-        else:
-            lines.append("    - caller -> (none in graph)")
-        if callees:
-            for c in callees:
-                lines.append(f"    - callee -> {qn} -> {c}")
-        else:
-            lines.append("    - callee -> (none in graph)")
-
-    return "\n".join(lines)
+def _premise_contradicted(reason: str, finding_file: str,
+                          inventory: Collection[str] | None,
+                          read_lines: Callable[[str], list[str] | None]) -> str | None:
+    """The module a FALSE_POSITIVE *reason* wrongly calls unimported, or None when nothing refutes it."""
+    found = _premise_module(reason)
+    if found is None:
+        return None
+    module, allow_from = found
+    # A resolved file wins; an unresolved module (stdlib, or no inventory) falls back to the
+    # finding's own file -- the only file an import of it could plausibly sit in
+    target = _resolve_module_file(module, inventory) or finding_file
+    lines = read_lines(target)
+    if not lines:
+        return None
+    # "X is not defined" is a NAME claim: `from X import y` binds only `y`, not `X`, so it is
+    # not a contradiction; "X is not imported" is a MODULE claim, which `from X import y` does refute.
+    pattern = (rf"^\s*(?:import\s+{re.escape(module)}\b|from\s+{re.escape(module)}\b)" if allow_from
+              else rf"^\s*import\s+{re.escape(module)}\b")
+    stmt_rx = re.compile(pattern)
+    return module if any(stmt_rx.match(ln) for ln in lines) else None
 
 
-def _build_user_prompt(f: Finding, ctx: ContextPackage) -> str:
-    pre = "\n".join(f"  - {p}" for p in f.preconditions) or "  (none listed)"
+class _Sink:
+    """Routes each judged finding into the verified list or one of the drop buckets."""
 
-    eps = [f"  - {e.kind}: {e.function} @ {e.file}"
-           f"{' [UNAUTH-REACHABLE]' if e.reachable_from_unauth else ''}"
-           for e in ctx.entry_points]
-    ep_block = ("KNOWN EXTERNAL ENTRY POINTS (from architecture scan):\n"
-                + "\n".join(eps[:25])
-                + ("\n  ...(+%d more)" % (len(eps) - 25) if len(eps) > 25 else "")
-                ) if eps else ""
+    def __init__(self, verified: list[Finding], dropped: list[DroppedFinding],
+                 progress: _S6Progress, min_confidence: int,
+                 filed: dict[str, set[int]], seen: set[tuple], *,
+                 repo_root: str, stamps: bool = True, reframe: bool = False,
+                 inventory: set[str] | None = None,
+                 line_count: Callable[[str], int | None] = lambda _f: None,
+                 read_lines: Callable[[str], list[str] | None] = lambda _f: None,
+                 mint_discoveries: bool = True):
+        self.verified = verified
+        self.dropped = dropped
+        self.progress = progress
+        self.min_confidence = min_confidence
+        # Off in the re-verify pass: additional_findings is counted and discarded, not admitted
+        self.mint_discoveries = mint_discoveries
+        # Toggled in _reverify_discoveries only: scan.py's ledger assumes one row per s6_discovered
+        self.clone_repeats = True
+        self.stamps = stamps
+        self.reframe = reframe
+        # s5's coordinate gate re-applied to post-s5 replies; a None inventory skips it, as s5 does
+        self.inventory = inventory
+        self.repo_root = repo_root
+        self.line_count = line_count
+        # FALSE_POSITIVE premise check (_premise_contradicted): never opens a file directly
+        self.read_lines = read_lines
+        # Shared and mutable across the stage, so two sessions can never file the same new line
+        self.filed = filed
+        self.seen = seen
+        # Every judged score, for run()'s uniform-confidence check; no artefact keeps the spread
+        self.confidences: Counter[int] = Counter()
+        self._lock = threading.Lock()
 
-    callers = _callers_of(f.file, ctx)
-    cg_block = ("KNOWN CALLERS OF THIS FILE (from call graph — verify with Grep):\n"
-                + "\n".join(callers)) if callers else ""
-    cg_focus = _callgraph_context_for_finding(f, ctx)
+    def _reserver(self, file: str):
+        """A checked-and-reserve callback over *file*'s filed lines (atomic under the sink lock)."""
+        def reserve(line: int) -> bool:
+            with self._lock:
+                lines = self.filed.setdefault(file, set())
+                if line in lines:
+                    return False
+                lines.add(line)
+                return True
+        return reserve
 
-    controls = _controls_for(f.file, ctx)
-    ctl_block = ("DESIGN CONTROLS IN EFFECT ON THIS PATH:\n"
-                 + "\n".join(controls)
-                 + "\nYou MUST demonstrate a bypass of these controls to return "
-                   "TRUE_POSITIVE. If the control fully mitigates the finding, "
-                   "return FALSE_POSITIVE.") if controls else ""
+    def fail(self, batch: list[Item], reason: str, exc: Exception) -> None:
+        """Drop every member of a batch whose session raised, one errlog row each."""
+        # redact() before the [:200] cut: this ships in the report, and slicing bisects a secret
+        detail = redact(str(exc))[:200]
+        for fid, f in batch:
+            _errlog.log("s6-verify", f"{reason.lower()}#{fid}", exc,
+                        file=getattr(f, "file", None),
+                        line=getattr(f, "line_start", None),
+                        vuln_class=str(getattr(f, "vuln_class", "")))
+            self.dropped.append(_drop(f, reason, detail))
+            self.progress.record(reason)
 
-    notes_block = (f"ARCHITECTURE NOTES:\n{ctx.notes}") if ctx.notes else ""
+    def accept(self, batch: list[Item], outcomes: dict[str, VerificationOutcome], *,
+               skip: Collection[str] = ()) -> None:
+        """Apply the session's outcomes, recording any member it never judged except *skip*'s."""
+        # This batch's own id->"file:line": a cited sibling must resolve in its minting batch, even
+        # one in *skip* (resubmitted, so its own verdict and progress land with its child)
+        display = {fid: f"{member.file}:{member.line_start}" for fid, member in batch}
+        for fid, f in batch:
+            if fid in skip:
+                continue
+            outcome = outcomes.get(fid)
+            if outcome is None:
+                self._undetermined(fid, f)
+                continue
+            self._judged(f, outcome, display)
+            self._discoveries(f, outcome)
 
-    arch = "\n\n".join(b for b in (cg_focus, ep_block, cg_block, ctl_block, notes_block) if b)
+    def _undetermined(self, fid: str, f: Finding) -> None:
+        """A finding the session returned no verdict for stays visible, never reads as clean."""
+        # An absent verdict is undetermined: FALSE_POSITIVE would flatter the confirmation rate
+        COUNTERS.bump("s6_finding_no_outcome")
+        detail = "verifier returned no verdict for this finding"
+        _errlog.log("s6-verify", f"no-outcome#{fid}", detail,
+                    file=f.file, line=f.line_start)
+        self.dropped.append(_drop(unverified(f, detail), "VERIFY_ERROR", detail))
+        self.progress.record("VERIFY_ERROR")
 
-    return f"""FINDING TO VERIFY:
-File: {f.file}
-Line: {f.line_start}-{f.line_end}
-Category: {f.vuln_class.value}
-Title: {f.title}
+    def _judged(self, f: Finding, outcome: VerificationOutcome,
+               display: dict[str, str] | None = None) -> None:
+        """Route one judged finding and any repeat site the verifier confirmed with it."""
+        display = display or {}
+        bucket = classify(outcome, self.min_confidence)
+        if bucket == "FALSE_POSITIVE":
+            module = _premise_contradicted(outcome.reason, f.file,
+                                           self.inventory, self.read_lines)
+            if module:
+                COUNTERS.bump("s6_fp_premise_contradicted")
+                # A hold, not a retry: the refutation stands contradicted, not resubmitted
+                _errlog.log("s6-verify", f"{f.file}:{f.line_start}",
+                            "false-positive premise contradicted by the code",
+                            reason="s6_fp_premise_contradicted", module=module)
+                bucket = "INCONCLUSIVE"
+        self.confidences[outcome.confidence] += 1
+        # Reserve lines only for a finding that ships, or a discarded clone blocks a real repeat
+        results = apply_outcome(
+            f, outcome,
+            self._reserver(f.file) if bucket == "TRUE_POSITIVE" else None,
+            stamps=self.stamps, reframe=self.reframe,
+            # EOF bound, always read (FileCache): None leaves every correction and clone unbounded
+            max_line=self.line_count(f.file),
+            clone_repeats=self.clone_repeats)
+        # verdict_reason is the one verdict prose the report renders (report.py), so a verdict
+        # reached by the lossy tool-free replay says so there
+        label = _REPLAYED_LABEL if outcome.replayed else ""
+        for r in results:
+            r.verdict_reason = remap_reason_ids(r.verdict_reason, display)
+            if label and bucket == "TRUE_POSITIVE":
+                r.verdict_reason = label + r.verdict_reason
+        cvss_display = ('-' if results[0].cvss_score is None
+                         else results[0].cvss_score)
+        console.write(f"    [s6-verify] {f.file}:{f.line_start} -> {outcome.verdict} "
+                      f"({outcome.confidence}/10) cvss={cvss_display}")
+        if bucket == "TRUE_POSITIVE":
+            self.verified.extend(results)
+            primary = results[0]
+            # A clone has no verdict line; name the primary by its CORRECTED site, not f's
+            for r in results[1:]:
+                console.write(f"    [s6-verify] {r.file}:{r.line_start} -> TRUE_POSITIVE "
+                              f"(repeat of {primary.file}:{primary.line_start})")
+            for r in results:
+                if not r.cvss_vector:
+                    # Normal (the prompt discourages guessing); s8's floor falls back to the label
+                    COUNTERS.bump("s6_confirmed_without_vector")
+            if label:
+                COUNTERS.bump("s6_replayed_tp_shipped")
+            self.progress.record(bucket)
+            return
+        detail = (f"verifier confidence {outcome.confidence}/10 below gate "
+                  f"{self.min_confidence}") if bucket == "UNCONFIRMED" else outcome.reason
+        self.dropped.append(_drop(results[0], bucket, label + detail))
+        self.progress.record(bucket)
 
-Description:
-{f.description}
+    def _in_repo(self, f: Finding) -> bool:
+        """Apply s5's coordinate rule to a discovery: file in the inventory and readable, line within EOF."""
+        if self.inventory is None:
+            return True
+        if f.file not in self.inventory:
+            return False
+        eof = self.line_count(f.file)
+        return eof is not None and 1 <= int(f.line_start or 0) <= eof
 
-Exploit scenario:
-{f.exploit_scenario or "(not provided)"}
-
-Preconditions:
-{pre}
-
-Code snippet (as reported by scanner — verify against actual file):
-{f.code_snippet}
-
-═══════════════════════════════════════════════════════════════════════════
-ARCHITECTURE CONTEXT (from prior repo analysis and sqlite callgraph — use as starting points,
-but VERIFY against actual code; this may be incomplete or stale):
-═══════════════════════════════════════════════════════════════════════════
-{arch or "(none captured)"}
-
-Investigate using Read/Grep. Start with CALL GRAPH CONTEXT, and if it is
-ambiguous/incomplete for this finding, expand to broader code-led tracing.
-Then end with the two required VERDICT and CVSS lines."""
-
-
-def _repair_verdict_prompt(raw: str) -> str:
-    """One-shot format-repair re-ask — the S6 analogue of s2/s4's
-    `_repair_json_prompt`.
-
-    S6's contract is not JSON (it is the two-line VERDICT/CVSS footer at
-    SYSTEM:122-124), so it cannot reuse `_repair_json_prompt` verbatim; it needs
-    its own one-line-contract prompt. Everything else follows the house pattern.
-
-    Deliberately asks ONLY for the two required lines to be RESTATED — it does
-    NOT re-open the analysis. The model has already reached a conclusion; the
-    failure was one of *shape*, not of *judgement* (a reply that ran long, lost
-    the footer, or omitted the literal `VERDICT:` token). Re-litigating the
-    verdict here could flip a correct answer, and on a security verdict a flipped
-    answer is worse than the drop we are trying to avoid — the same reasoning
-    that argues against loosening `_VERDICT_RE` (a permissive parser would read a
-    verdict out of prose the model was still weighing). Restating the committed
-    conclusion in the strict shape preserves the deliberate contract while
-    recovering the paid-for verification work.
-    """
-    return f"""REPAIR TASK:
-Your previous reply reached a conclusion but did not end with the two required
-lines, so the pipeline could not read your verdict. Do NOT reconsider or change
-your conclusion — restate it now in the exact required format and output NOTHING
-ELSE:
-
-VERDICT: TRUE_POSITIVE|FALSE_POSITIVE (confidence: N/10) — brief reason
-CVSS: CVSS:3.1/AV:_/AC:_/PR:_/UI:_/S:_/C:_/I:_/A:_
-
-YOUR PREVIOUS REPLY:
-{raw}
-"""
-
-
-def _parse_verdict(raw: str) -> tuple[str, int, str, str | None, str]:
-    """Return (verdict, confidence, reason, cvss_vector|None, reasoning_body)."""
-    lines = raw.strip().splitlines()
-
-    verdict, conf, reason = "FALSE_POSITIVE", 0, "verifier output unparseable"
-    verdict_line_idx = len(lines)
-    for i in range(len(lines) - 1, -1, -1):
-        m = _VERDICT_RE.search(lines[i])
-        if m:
-            verdict = m.group(1).upper()
-            conf = max(0, min(10, int(m.group(2))))
-            reason = m.group(3).strip() or "(no reason given)"
-            verdict_line_idx = i
-            break
-
-    cvss = None
-    tail = "\n".join(lines[verdict_line_idx:])
-    m = _CVSS_RE.search(tail)
-    if not m:
-        matches = list(_CVSS_RE.finditer(raw))
-        m = matches[-1] if matches else None
-    if m:
-        cvss = m.group(0)
-
-    reasoning = "\n".join(lines[:verdict_line_idx]).strip()
-    return verdict, conf, reason, cvss, reasoning
+    def _discoveries(self, f: Finding, outcome: VerificationOutcome) -> None:
+        """Admit weaknesses the session found itself, once each, above the confidence floor."""
+        if not self.mint_discoveries:
+            # The re-verify pass must not mint more, or discoveries chain into an unverified fan-out
+            if outcome.additional_findings:
+                COUNTERS.bump("s6_finding_discovered_reverify_discarded",
+                              len(outcome.additional_findings))
+            return
+        if outcome.replayed and outcome.additional_findings:
+            # A tool-free replay never read the code, so a weakness it names is ungrounded
+            n = len(outcome.additional_findings)
+            COUNTERS.bump("s6_replayed_discoveries_dropped", n)
+            warn_once(_WARNED_REPLAYED_DISCOVERIES, "s6-replayed-discoveries",
+                      f"WARN [s6-verify]: dropped {n} discovery(ies) a replayed verdict for "
+                      f"{f.file}:{f.line_start} proposed — a tool-free replay cannot ground a new "
+                      "finding; every later drop is counted in s6_replayed_discoveries_dropped")
+            return
+        if outcome.confidence < self.min_confidence:
+            COUNTERS.bump("s6_finding_discovered_unconfirmed",
+                          len(outcome.additional_findings))
+            return
+        # Sessions sharing a file see the same defects; without dedupe a 40-finding file reports 40x
+        # inventory None = the gate stood down (empty all_files), so there is nothing to resolve against
+        for extra in discovered(outcome, f, repo_root=self.repo_root,
+                                inventory=self.inventory or ()):
+            if not self._in_repo(extra):
+                # Minted after s5's inventory/EOF gate, so a fabricated path must not ship
+                COUNTERS.bump("s6_finding_discovered_out_of_repo")
+                continue
+            key = extra.canonical_key()
+            with self._lock:
+                if key in self.seen:
+                    COUNTERS.bump("s6_finding_discovered_duplicate")
+                    continue
+                self.seen.add(key)
+            self.verified.append(extra)
+            COUNTERS.bump("s6_finding_discovered_kept")
+            if not extra.cvss_vector:
+                # discovered() never inherits the primary's CVSS, scored for another weakness
+                COUNTERS.bump("s6_confirmed_without_vector")
 
 
 def _drop(f: Finding, reason: str, detail: str) -> DroppedFinding:

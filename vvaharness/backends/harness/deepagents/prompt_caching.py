@@ -12,13 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Anthropic prompt caching via block-level markers only.
+"""Anthropic prompt caching via block-level markers only."""
 
-The stock middleware requests conversation-tail caching through the top-level
-``cache_control`` request param, which the gateway drops. This subclass keeps
-the parent's system/tools block markers and marks the tail with a block-level
-marker instead.
-"""
+# The gateway DROPS the stock middleware's top-level cache_control, so mark the tail per block
 
 from __future__ import annotations
 
@@ -100,11 +96,7 @@ class BlockMarkerPromptCaching(AnthropicPromptCachingMiddleware):
     """Conversation caching with block markers; never the top-level request param."""
 
     def __init__(self, *, enabled: bool = True, mark_tail: bool = True) -> None:
-        """Cache via block markers when *enabled*; pass requests through untouched otherwise.
-
-        *mark_tail* False skips the conversation-tail marker: a single-call
-        one-shot request pays the write premium on content nothing reads back.
-        """
+        """Cache via block markers when *enabled*; pass requests through untouched otherwise."""
         super().__init__(ttl=_TTL, unsupported_model_behavior=_UNSUPPORTED_MODEL_BEHAVIOR)
         self._enabled = enabled
         self._mark_tail = mark_tail

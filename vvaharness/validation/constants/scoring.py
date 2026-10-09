@@ -59,17 +59,13 @@ STATUS_MULTIPLIER: Final[dict[str, float]] = {
     GateStatus.SKIP.value: 0.0,
 }
 
-# Score floor constant (minimum possible score, floor of VerdictRule and fallback default).
 SCORE_FLOOR: Final[float] = 0.0
 
 # JSON field name used by the scoring agent to identify a gate criterion.
 CRITERION_NAME_FIELD: Final[str] = "gate_name"
 
-# Decimal precision for rounded scores (engine output and wire shape).
 SCORE_PRECISION: Final[int] = 4
 
-# Scale factor to convert a 0.0-1.0 score to a 0-100 confidence percentage.
 CONFIDENCE_PERCENT_SCALE: Final[int] = 100
 
-# Maximum evidence anchors included in the justification string.
 MAX_EVIDENCE_ANCHORS: Final[int] = 5

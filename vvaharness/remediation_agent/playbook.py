@@ -12,25 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""remediation_agent.playbook — fix-strategy resolver for the Remediation Agent.
-
-The agent does NOT invent a fix approach — it selects one from
-``inputs/remediation_playbook.yaml``. :meth:`Playbook.resolve` walks
-CWE → language → framework → ``default`` → CWE-level ``fallback`` → None, and the
-resolved :class:`Strategy` text is injected into the agentic prompt (see
-``remediation_agent.prompts``). :meth:`Playbook.guidance_for` returns prose-only
-advice for the policy-denied (guidance-only) path."""
+"""Fix-strategy resolver: the agent selects a strategy from the shipped playbook rather than inventing one."""
 from __future__ import annotations
 
-import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import yaml
 
 from vvaharness.remediation_agent.rule_paths import locate_rule
+from vvaharness.util import logs
 
-log = logging.getLogger(__name__)
+log = logs.get_logger(__name__)
 
 def _default_playbook_path() -> Path:
     """Locate the playbook in a source checkout or an installed wheel."""
@@ -55,8 +48,7 @@ class Strategy:
     notes: str = ""
 
     def as_prompt_block(self) -> str:
-        """Render the strategy as an authoritative prompt section the agent must
-        follow. Kept compact (a few lines) so it's cheap on every backend."""
+        """Render the strategy as an authoritative prompt section the agent must follow."""
         lines = [
             f"## Required fix strategy: {self.name}",
             f"CWE: {self.cwe}" + (f" — {self.cwe_title}" if self.cwe_title else ""),

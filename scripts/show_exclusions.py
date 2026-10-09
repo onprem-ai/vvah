@@ -16,8 +16,8 @@ import sys
 
 from vvaharness import config as cm
 from vvaharness.orchestrator import _default_config
-from vvaharness.pipeline.stages.s1_preprocess import (_DEFAULT_EXCLUDE_DIRS, _DEFAULT_EXCLUDE_EXTS,
-                                 _DEFAULT_EXCLUDE_GLOBS, _exclusion_sets)
+from vvaharness.scope import (_DEFAULT_EXCLUDE_DIRS, _DEFAULT_EXCLUDE_EXTS,
+                              _DEFAULT_EXCLUDE_GLOBS, _exclusion_sets)
 
 # Resolve config the same way the CLI does — ./config.yaml if present, else the
 # packaged default profile — so this helper doesn't crash without a local file.

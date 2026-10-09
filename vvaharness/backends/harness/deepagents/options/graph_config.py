@@ -28,18 +28,3 @@ def _make_config(options: OneShotOptions | StreamingOptions, buffer: int) -> Gra
     if options.max_turns is not None:
         config["recursion_limit"] = options.max_turns + buffer
     return config
-
-
-class _RecursionCounter:
-    """Stateful counter to avoid ever-decreasing `recursion_limit` for cached configs."""
-
-    def __init__(self) -> None:
-        self._value = 0
-
-    def next(self, base: int) -> int:
-        """Return *base* plus an ever-increasing offset."""
-        self._value += 1
-        return base + self._value
-
-
-_recursion_counter = _RecursionCounter()

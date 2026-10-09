@@ -82,7 +82,7 @@ def test_packaged_default_profile_ships_auto_exclude_on():
 
     This assertion has been inverted twice, so state the current ground truth
     plainly: `default.yaml` sets `step1.auto_exclude: true`, and so do
-    sdk/full/taint — all four shipped profiles now enable it. It was `false` for
+    sdk/full/taint/semgrep — all five shipped profiles now enable it. It was `false` for
     one cost-reduction pass (which is what the previous version of this test
     pinned), but the profiles were re-enabled since. The registered code default
     in `config/__init__` remains `False`, so the profile is an explicit opt-in
@@ -92,7 +92,7 @@ def test_packaged_default_profile_ships_auto_exclude_on():
     `models.autoexclude` call per target per fresh scan and the resulting
     overlay changes which files EVERY later stage sees — so flipping it is a
     coverage/reproducibility change, not just a spend change. Update
-    docs/configuration.md, docs/USER_GUIDE.md and docs/SKILLS.md alongside.
+    docs/USER_GUIDE.md and docs/SKILLS.md alongside.
 
     `src` is "step1.auto_exclude" (not None) because `_resolve_auto_step1`
     labels the source whenever something actively turned the feature ON.

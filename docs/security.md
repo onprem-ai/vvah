@@ -25,22 +25,58 @@ limitations under the License.
 
 ## Execution boundary
 
-vvaharness is a **static** analyzer: it reads source, it does not build, compile,
-or run the target's code. The analysis stages reason over file *contents* and a
-textual call graph.
+Outside optional exploit verification, VVAH is a **static** analyzer: it reads
+source but does not build, compile, or run the target's code. Analysis stages
+reason over file contents and a local structural code graph.
 
 Each backend route — and, on DeepAgents, each stage posture — grants a
 different tool surface:
 
 | Route / posture | Shell access | Filesystem tools | Scope |
 |---|---|---|---|
-| `cli` | Only when a `via: cli` role adds `Bash` to its `allowed_tools` — no shipped profile does | Native `claude` tools; results returned **raw** (no redaction hook) | Target directory |
-| `sdk` | None | Read/Glob/Grep, results redacted | Scanned file inventory (jail, below) |
-| `openai` | None | Read/Glob/Grep, results redacted | Scanned file inventory (jail, below) |
+| `cli` | Only when a stage's `allowed_tools` names `Bash`; a stage that runs over the MCP bridge also needs `step2.bash`/`step4.bash: true`. No shipped profile does either | Native `claude` tools. Plain subprocess sessions return results **raw** (no redaction hook); sessions that carry a stage's own tools run over the MCP bridge, whose hook masks native tool results (best effort) | Target directory when the installed CLI supports the configured confinement flags; see below |
+| `sdk` — detection | None | Read/Glob/Grep; Read and Grep results redacted (Glob returns paths only) | Scanned file inventory (jail, below) |
+| `sdk` — S10 fix mode | None (Bash denied) | Claude Agent SDK Read/Grep plus Edit/Write; Read/Grep results redacted (best effort) | Edits: repository root. Reads: permission scope, not a resolved-path jail |
+| `sdk` / `cli` — S11 validation | None | Claude Agent SDK Read/Grep/Glob plus persona dispatch; results returned **raw** (no redaction hook) | Staged copy as working directory, never modified. Reads: permission scope, not a resolved-path jail |
+| `openai` | None | Read/Glob/Grep; Read and Grep results redacted (Glob returns paths only) | Scanned file inventory (jail, below) |
 | `deepagents` — single-shot detection | None | **Zero tools** — every filesystem tool and the `task` sub-agent dispatch tool withheld from every model request | n/a — the packed prompt is the only egress |
-| `deepagents` — agentic detection (S1, the static S6 verifier, S2 with `step2.agentic: true`) | None | Read-only `read_file`/`grep`/`glob`, results redacted | Scanned file inventory (jail, below) |
+| `deepagents` — agentic detection (S2, S4, and the static S6 verifier) | None by default; S2/S4 add `execute` (not path-jailed) only when `step2.bash`/`step4.bash` is `true` — no shipped profile sets it | Read-only `read_file`/`grep`/`glob`; `read_file` and `grep` results redacted | Scanned file inventory (jail, below) |
 | `deepagents` — S10 fix mode | None | Read plus repo-confined writes (`write_file`/`edit_file`); orchestrator reads redacted, the `fixer` sub-agent's reads **not** — see below | Whole repo |
-| `deepagents` — S11 validation | None | Read-only Read/Grep/Glob plus deterministic read-only helpers, results redacted | Whole repo (staged), never modified |
+| `deepagents` — S11 validation | None | Read-only Read/Grep/Glob plus deterministic read-only helpers; Read and Grep results redacted | Whole repo (staged), never modified |
+
+### Local code graph
+
+Every scan that reaches analysis builds a structural code graph after S0 and
+before S1. This graph is separate from S0's source/sink seed. It is created
+locally and deterministically with bundled Tree-sitter parsers running in
+bounded worker processes. It does not compile, import, or execute target code,
+and building it makes no model request. S2, S4, and the static S6 verifier can
+query it through fixed, read-only tools; the bounded structural results —
+repository-relative paths, symbol names, and relationships — may then be sent
+to the configured model endpoint as tool output.
+
+The graph uses its own file walk. It applies built-in exclusions plus the
+repository's root `.gitignore` and `.contextgraphignore`, rejects symlinks, and
+skips oversized files, but does not inherit `step1.exclude_dirs`,
+`step1.exclude_exts`, or `step1.exclude_globs`. Use `.contextgraphignore` when a
+path must also be absent from graph indexing and graph-tool results, and review
+these repository-controlled ignore files when scanning less-trusted code.
+
+Review graph-related warnings as coverage signals. When a graph is too small or
+has no edges, the S2, S4, and S6 graph-evidence requirements stand down and the
+scan continues with reduced reachability evidence.
+
+Graph workspaces live temporarily under `$VVAHARNESS_STATE_DIR/graphs/` and can
+contain source definitions and documentation excerpts. They are normally
+removed when the scan exits; an interrupted process can leave one behind until
+the run is pruned with `vvaharness gc`. Protect the state directory like the
+repository itself.
+
+Optional analysis integrations can enrich the graph and add read-only evidence
+tools. Before enabling one, review its executable and data sources, network
+requirements, and coverage/error signals. If an integration is unavailable or
+incomplete, its evidence is absent; that does not establish that the repository
+is clean.
 
 On the DeepAgents route the tool surface is enforced at the tool-execution
 seam, not just at advertisement: a fail-closed `PermitTools` middleware
@@ -51,7 +87,7 @@ call is answered with an error ToolMessage instead of executing. `task` is
 deliberately not permitted on the detection paths. Tool objects (including a
 `general-purpose` sub-agent) are still constructed inside the graph, but they
 are unreachable — un-advertised *and* refused at the executor. See
-[deepagents.md](deepagents.md) for the full layered account.
+[Deep Agents route](features.md#deep-agents-route) for an overview.
 
 Where the `cli` row's shell applies, the `claude` subprocess runs shell
 commands inside the target directory for repo inventory and evidence
@@ -74,16 +110,18 @@ deletes stay closed unless you open them yourself.
 **Arming EV is itself live traffic, before any finding is chosen.** A reachability pass runs at
 preflight — before S0 and before any model spend — and sends one request per distinct path in your
 collection, using the collection's own example body and the real method. The method policy above
-applies to this pass too: a method the run has not opted into is downgraded to `OPTIONS`, so a
-`DELETE` route is never actually exercised here. On the shipped profiles, which all enable
+applies to this pass too: a method the run has not opted into is downgraded to `OPTIONS`, so with
+`safe_mode: true` (every shipped profile) a `DELETE` route is never exercised here. On the shipped
+profiles, which all enable
 `allow_state_changing_methods`, that means a collection with `POST` and `PATCH` endpoints has those
 exercised even if no finding maps to any of them. Endpoints whose example body could not be parsed
 are dropped before anything is sent. Budget for that when deciding what to point EV at:
 the relevant question is not "which findings will it test" but "am I willing for every endpoint in
 this collection to be called".
 
-> **Note.** `vvaharness setup` and `vvaharness doctor` perform no
-> exploit-verification checks at all, so a clean `doctor` says nothing about EV readiness. The
+> **Note.** `vvaharness setup` and `vvaharness doctor` check the credentials of the
+> exploit-verification model roles, but they do not check the EV collection or target, so a clean
+> `doctor` does not show EV readiness. The
 > readiness check is a scan stopped at the EV preflight: `--stop-after ev` parses the collection
 > and probes the target's reachability, then stops **before S0** — no call graph and no model
 > spend.
@@ -106,65 +144,81 @@ out-of-band listener (used to confirm blind findings)
 binds loopback by default; `EV_OOB_BIND` can widen that **inbound** listener to other interfaces,
 but it does not change the addresses EV sends to. Point EV only at a disposable local instance you
 are authorized to attack. See
-[`exploit-verification.md` → Safety during verification](exploit-verification.md#safety-during-verification).
+[exploit-verification safety overview](features.md#exploit-verification-add-live-api-evidence).
 
 One EV storage property is a deliberate design decision with a data-handling consequence. The
 stored replay bundle behind the `ev-replay` command keeps the request side of each confirming
 exchange — the payload-side headers, query parameters, and body — **unredacted by design**: a
-replay must be able to re-send the request byte-for-byte, and a rescan of the same run
-deliberately preserves these bundles. Your own `EV_AUTH_*` credentials are not in that store,
-because they are applied at send time and never recorded. The consequence is that whatever the
-attack request itself carried — including a hardcoded secret found in the repo and replayed, or a
-secret the collection supplied under a header name not recognised as a credential — persists in
-the state database until the run is deleted. Treat the state directory with the same care as the
-repository itself.
+replay must be able to re-send the request byte-for-byte. A rescan of the same target keeps these
+bundles unless exploit verification runs again, which replaces them with that run's set. Your own
+`EV_AUTH_*` credentials are not in that store, because they are applied at send time and never
+recorded. The consequence is that whatever the attack request itself carried — including a
+hardcoded secret found in the repo and replayed, or a secret the collection supplied under a header
+name not recognised as a credential — persists in the state database until a later
+exploit-verification run replaces it or the run is deleted. Treat the state directory with the same
+care as the repository itself.
 
-The detection roles that can run agentically at all are `preprocess` (S1),
-`verify` (the static S6 verifier), and — **off by default** — `threatmodel` (S2) when
-`step2.agentic: true` (read-only `step2.allowed_tools`, default
-`[Read, Glob, Grep]`, bounded by `step2.max_turns`, default 12).
+The detection roles that run agentically are `verify` (the static S6 verifier),
+`threatmodel` (S2, read-only `step2.allowed_tools`, default
+`[Read, Grep]`, bounded by `step2.max_turns`, `20` in `default.yaml`), and
+`deepdive` (S4). S1 itself is deterministic; its optional `auto-step1` pass is a
+separate model call.
 
 The redaction noted in the table's *Filesystem tools* column is mechanical, not
-aspirational — but it is not uniform, so read it per row. `via: sdk` /
-`via: openai` run Read/Grep results through `redact_counts()`
-(`backends/llm/tools.py`) before they return to the model, and the **read-only**
-DeepAgents postures — agentic detection and S11 validation — apply the harness's
-read-redaction middleware. One row is exempt and one is split, deliberately:
-`via: cli`'s native tools return raw content because they are outside the
-harness, and **S10 fix mode always runs as an orchestrator plus a `fixer`
+aspirational — but it is not uniform, so read it per row. On detection,
+`via: sdk` / `via: openai` run Read/Grep results through `redact_counts()`
+(`backends/llm/tools.py`) before they return to the model; Glob returns paths
+only. S10 fix mode on `via: sdk` and `via: cli` sessions over the MCP bridge
+mask native tool results with a `PostToolUse` hook (best effort). The
+**read-only** DeepAgents postures — agentic detection and S11 validation — apply
+the harness's read-redaction middleware. The same middleware replaces a non-text
+`read_file` block (image, audio, video, file) with a text elision marker naming
+the path, instead of letting binary content past unmasked.
+
+Two rows return raw content: `via: cli`'s plain subprocess sessions and S11 on
+`via: sdk` / `via: cli`, because their native tools run outside the harness.
+Route `models.validate.orchestrator` via `deepagents` when S11 reads must be
+masked. One row is split, deliberately: **DeepAgents S10 fix mode always runs
+as an orchestrator plus a `fixer`
 sub-agent** — the orchestrator's reads **are** redacted, but the `fixer`'s are
 **not**, because an agent permitted to write cannot mask what it reads:
 `edit_file` needs byte-exact text from that same read to apply a patch. Treat
 S10 fix-mode prompts as carrying unmasked repository content.
 
-> **Warning:** S2's packed doc/manifest evidence is **not** redacted. The S2
-> evidence change redacts representative *config-file* contents only (capped
-> by `step2.max_config_rep_chars` / `max_config_rep_bodies`); the rest of the
-> packed evidence remains raw repository content. Those packed config bodies
+> **Warning:** S2's packed doc/manifest evidence is **not** redacted. S2
+> redacts only the representative *config-file* bodies it packs (capped by
+> `step2.max_config_rep_chars` / `max_config_rep_bodies`); the rest of the
+> packed evidence is raw repository content. Those packed config bodies
 > include any **`.env` files in the target** — `.env` is one of S2's config
-> extensions — and the packing is on by default in all four shipped profiles
+> extensions — and the packing is on by default in all five shipped profiles
 > (`max_config_rep_chars: 2000`, `max_config_rep_bodies: 12`). Know what the
 > redaction does **not** catch: it masks known credential key names and value
 > shapes, so a high-entropy secret stored under a non-matching name — e.g.
-> `SALT=`, `ENCRYPTION_KEY=`, `PEPPER=`, `SIGNING_KEY=`, or a non-URL
+> `SALT=`, `PEPPER=`, `COOKIE_KEY=`, or an opaque non-URL
 > `DB_CONN_STRING=` — egresses **unmasked** to the operator's configured
 > model endpoint. Set `max_config_rep_chars: 0` to disable config bodies
 > entirely (representatives are then listed by path only).
 
-> **Warning:** `max_budget_usd` is a **no-op** on `sdk`/`openai` (and
-> forwarded but not enforced on `deepagents`), enforced only on `cli` and
-> only when the binary advertises the flag — `max_turns` is the only real
-> agentic bound. Do not rely on a dollar cap on the sdk/openai routes.
+> **Warning:** `max_budget_usd` is a **no-op** on the raw `sdk` loop and on
+> `openai` (and forwarded but not enforced on `deepagents`). It is enforced on
+> Claude Agent SDK sessions (S10 fix mode on `sdk`, S11 on `sdk`/`cli`, the
+> `cli` MCP bridge) and on `cli` builds that advertise the flag. On the raw
+> `sdk` loop and `openai`, use the hard `max_turns` cap and stage deadlines. On
+> `deepagents`, `max_turns` is a recursion-budget floor; bound work with
+> model-call and token limits plus stage deadlines. Do not rely on a dollar cap
+> outside those Claude sessions.
 
 ### Agentic allowlist validation
 
 Detection stages also validate their agentic allowlist: `step1.allowed_tools`,
-`step2.allowed_tools`, and `step6_verify.allowed_tools` are checked against
-`{Read, Glob, Grep}` on every route except `via: cli`, and a profile naming
-`Bash`, `Edit`, or any other tool fails closed before any model call. A
-`via: cli` role is exempt — its allowlist is forwarded verbatim to the
-`claude` subprocess, so `Bash` there is the shipped shell capability described
-at the top of this section. The guard exists because on `via: sdk` an
+`step2.allowed_tools`, `step4.allowed_tools`, and `step6_verify.allowed_tools`
+are checked against `{Read, Glob, Grep}` on every route except `via: cli`, and
+a profile naming `Bash`, `Edit`, or any other tool is refused before an agentic
+session can offer that tool. The startup preflight checks `step1`, `step2`, and
+`step6_verify`; S2, S4, and S6 each check their own key again before their
+first agentic session. A `via: cli` role is exempt — its allowlist is forwarded
+verbatim to the `claude` subprocess, so `Bash` there is the shell capability
+described in the table above. The guard exists because on `via: sdk` an
 unsupported or mutating tool silently delegates the whole agentic call to the
 Agent SDK backend, which could modify the scanned repository.
 
@@ -177,30 +231,31 @@ ending in `AUTH`) may be interpolated only into the credential keys
 `sdk.api_key`, `openai.api_key`, `batch.git_token`, and `output.ingest_token`.
 Referencing one anywhere else — for example inside `sdk.base_url` — makes
 `load()` refuse the whole profile (`ConfigPolicyError`, CLI exit code 2), even
-when the variable is unset, so a secret value can never be spliced into a URL
-or path that egresses to a model endpoint.
+when the variable is unset, so a secret-named variable cannot be spliced into a
+URL or path that egresses to a model endpoint. The gate reads the variable name
+only.
 
 ## Repo isolation / sandboxing
 
-For the `sdk` and `openai` backends, the agentic Read/Glob/Grep tools are
+For detection on the `sdk` and `openai` backends, the agentic Read/Glob/Grep tools are
 implemented in `vvaharness/backends/llm/tools.py` and **confined to the
 scanned file inventory, not just the repo root**. `_jail()` resolves every
 requested path against the root and rejects
 anything that escapes it — `..` traversal, absolute paths that resolve outside
 the root, and symlinks pointing outside all return an error string instead of
-file content. On top of that, s1 registers its exclusion-filtered file
-inventory with the tool loop before any agentic call is dispatched, and from
-then on Read/Glob/Grep refuse any path outside that inventory — so a model
-cannot read `.git/config`, the pipeline's own `security-scan/` output, or
-directories an operator excluded from the scan; the VCS/scan-output directory
-names are refused unconditionally even before the inventory is registered
-(e.g. on a resume that skipped s1). This matters because
+file content. On top of that, S1 registers its exclusion-filtered file
+inventory with the tool loop when it runs, and from then on Read/Glob/Grep
+refuse any path outside that inventory — so a model cannot read `.git/config`,
+the pipeline's own `security-scan/` output, or directories an operator excluded
+from the scan. The VCS/scan-output directory names are refused unconditionally,
+with or without a registered inventory. This matters because
 the static s6 verifier reads attacker-influenced finding text; a prompt-injected path
 must not be able to exfiltrate files outside the repo. The tools also cap output
-(≈200 KB per read, 200 grep matches, 500 glob hits) so a single call can't dump
-an unbounded amount of data, and Read/Grep results elide binary content and
-neutralise base64 `data:` URIs (the marker as well as any payload) instead of
-returning the raw bytes.
+so a single call can't dump an unbounded amount of data: every tool result
+returned to the model is cut at 48,000 characters, Grep stops after roughly 200
+output lines (context lines count), and Glob lists at most 500 paths. Read/Grep
+results also elide binary content and neutralise base64 `data:` URIs (the marker
+as well as any payload) instead of returning the raw bytes.
 
 On the single-shot roles the `deepagents` detection route offers the model no
 tools at all, so nothing is read back — the only egress is the prompt the
@@ -210,10 +265,19 @@ model — and that layer applies the same file-inventory restriction as the
 `sdk`/`openai` loop above: once s1 registers its inventory, the built-in
 `read_file`/`grep`/`glob` tools (the only tools these roles are granted)
 refuse anything outside it, and the VCS/scan-output directory names are
-refused unconditionally even before registration. The frozen post-scan stages
+refused unconditionally, with or without a registered inventory. The frozen post-scan stages
 (S10 fix mode and S11 validation) deliberately keep their filesystem rooted
 at the whole repo: applying and validating remediations legitimately needs
 reach beyond the detection inventory.
+
+On `via: cli`, the plain subprocess route passes `--restricted` by default
+(`cli.restricted: true`) to confine file tools to the working directory, and
+adds `Read` deny rules for the VCS and scan-output directories. The MCP bridge
+cannot use that flag; it applies case-insensitive deny rules plus a `PreToolUse`
+hook that resolves the path arguments of Read, Glob, and Grep against the
+repository root.
+These controls are probe-gated against capabilities in the installed CLI; keep
+it current and review any startup warning that names a missing protection.
 
 Batch mode clones each repo under the `--workspace` directory and (unless
 `--keep-clones`) deletes the clone after scanning, preserving only the folders in
@@ -228,12 +292,16 @@ stage-marker directory carry the same mode as the DB's own — the latter matter
 beyond confidentiality, because a stage marker is what proves a staged tree came
 from the ref it claims. A loose mode on the default root is repaired rather than
 only reported; a root you supplied via `VVAHARNESS_STATE_DIR` is left as you set
-it, with a warning, since a shared state directory can be deliberate.
+it, with a warning, since a shared state directory can be deliberate. A state
+root or DB path that is a symlink is refused (exit 2) rather than followed, so a
+planted link cannot redirect checkpoint writes.
 Payloads are **JSON bytes, never pickle** — loaded via pydantic
 `validate_json` so there is no constructor/REDUCE opcode and therefore no
 code-execution path (CWE-502). A hostile target repo cannot plant a
 checkpoint that `--resume` would execute; at worst a tampered payload fails
-schema validation and the stage is re-run.
+schema validation and the stage is re-run. Checkpoint payloads get no redaction
+pass of their own and can hold source excerpts and model output, so protect the
+state directory like the repository itself.
 
 A single checkpoint payload is capped at **100 MiB** (104,857,600 bytes),
 enforced both before the write and by a `CHECK` constraint on the
@@ -241,14 +309,16 @@ enforced both before the write and by a `CHECK` constraint on the
 bounds a corrupt or deliberately inflated payload, and it is **not
 configurable**. Know its failure mode, because it is quiet: an oversized
 payload is **not persisted**, the stage still completes normally, and the only
-signal is a `[ckpt] WARN` line on stderr — there is no error, no non-zero exit,
+signal is the diagnostic `checkpoint payload exceeds the cap; not persisted`
+(code `CKPT_TOO_LARGE`) on stderr — there is no error, no non-zero exit,
 and no entry in the run manifest. In a long-running scan log that line is easy
 to miss. The practical consequence is a stage that never resumes: on a very
 large repository S1's context package can exceed the cap, and every subsequent
 `--resume` then re-runs S1 from scratch. Since the limit cannot be raised, the
-remedy is to reduce what the stage packs — `exclude_dirs`, `--auto-step1`, or a
-narrower `--repo` subtree. See
-[`USER_GUIDE.md` → `--resume`](USER_GUIDE.md) for the resume-cost detail and
+remedy is to reduce what the stage packs — exclude directories with a
+`--step1-config` overlay (or `step1.exclude_dirs` in `config.local.yaml`), or
+scan a narrower `--repo` subtree. See
+[`USER_GUIDE.md` → Checkpoints and resume](USER_GUIDE.md#checkpoints-and-resume) for the resume-cost detail and
 for S4's separate, per-stage checkpoint granularity.
 
 ## Validation (`validate` command) trust model
@@ -256,8 +326,8 @@ for S4's separate, per-stage checkpoint granularity.
 `vvaharness validate` runs an agentic adversarial panel over the remediation
 DTOs the `remediate` command produced. It reads the repo to judge each fix but
 **never** modifies the scanned checkout, so its guard rails centre on the
-agent's permission sandbox. (For the command reference — flags, gates,
-verdicts — see [validation.md](validation.md); this section covers the trust
+agent's permission sandbox. (For an overview of the panel, runtime requirements,
+and verdicts, see [validation](features.md#validate-review-fixes-independently); this section covers the trust
 model only.)
 
 - **Read-only sessions.** Parent and persona agents can inspect the staged repo
@@ -267,7 +337,7 @@ model only.)
   host code alone writes temporary `validation_report.json` /
   `synthesized_gates.json`, updates the DTO, and removes the workspace. No
   target build or test is executed.
-- **Know which endpoint receives finding data.** `models.validate` resolves to
+- **Know which endpoint receives finding data.** `models.validate.orchestrator` resolves to
   `via: cli`, `via: sdk`, or `via: deepagents`, and a legacy `via: openai` value is
   routed to `via: deepagents` with the OpenAI provider when the step starts. The
   panel's egress target is therefore the *provider*, not the `via:` spelling: a
@@ -280,14 +350,14 @@ model only.)
   the egress target. If your policy permits an approved OpenAI-compatible gateway,
   pin it with `OPENAI_BASE_URL`. `vvaharness doctor` prints the resolved backend
   and discloses routing (`via:openai routed to deepagents`).
-- **Adversarial panel.** Two always-on personas — a `security-architect` and a
-  `penetration-tester` — review each fix, joined by a `cross-repo-analyzer` that the
-  orchestrator is instructed to spawn only when the fix spans two or more
-  repositories; when it runs, the cross-repo persona returns `skip` for gates outside
-  its multi-repo perspective. The
+- **Adversarial panel.** Three always-on personas — a `security-architect`, a
+  `penetration-tester`, and a `cross-repo-analyzer` (a completeness/regression
+  auditor) — review each fix. The
   panel's shared launch prompt is primed with per-CWE bypass cheatsheets from
-  `./inputs/validator_hints.yaml` (the penetration-tester is their primary
-  consumer) so weak or partial fixes are scored down rather than rubber-stamped.
+  `inputs/validator_hints.yaml` under the current working directory (the
+  penetration-tester is their primary consumer) so weak or partial fixes are
+  scored down rather than rubber-stamped. Run `validate` from a directory outside
+  the target repository, so that the target cannot supply these hints.
 - **Closed results are not silently re-graded.** A DTO whose host verdict was
   FIXED derives the terminal `validated` state, which is *not* in the
   validatable set — a repeated `validate` skips it. Non-passing or inconclusive
@@ -296,8 +366,8 @@ model only.)
   reuse a matching checkpoint only for a DTO that is still in a validatable
   state; terminal `validated` DTOs are filtered out before checkpoint lookup.
 - **Read-only against the repo.** Nothing the panel produces is auto-applied;
-  the verdict and weighted gate scores are written back into each DTO's
-  `validation` block for human review.
+  the verdict (decision, score, and per-gate assessments) is written to the
+  latest attempt's `verdict` in each `finding_case.json` for human review.
 
 ## Redaction (`vvaharness/report/redact.py`)
 
@@ -310,13 +380,19 @@ Card data, PII, and credential material are masked at two boundaries:
   diff content at persistence while retaining the raw diff only in memory for
   policy checks. A persisted diff containing redaction markers is evidence for
   Step 11 and may not be accepted by `git apply`.
-- **Outbound tool content** — `localtools` runs `Read`/`Grep` results through
+- **Outbound tool content** — on `via: sdk` / `via: openai` detection, the tool
+  loop (`backends/llm/tools.py`) runs `Read`/`Grep` results through
   `redact_counts()` before handing them back to the model, so quoted source that
   the agent retrieves is scrubbed before it leaves the process. The same module
   also guards prompt-bound text at the packing choke point: binary file content
-  collapses to a visible elision marker (never mojibake) and base64
-  `data:` URIs are neutralised in place — applied to tool reads and to the
-  source text s4 packs into deep-dive prompts.
+  collapses to a visible elision marker (never mojibake) and every `data:image/`
+  token — base64, percent-encoded, or bare — is neutralised in place, because
+  some model endpoints reject a request that contains that literal text, with
+  or without a payload — applied to tool reads, to grep output, and to the
+  source text s4 packs into deep-dive prompts. On DeepAgents, an invalid-request
+  400 from the model endpoint that still gets through is logged with the request's
+  shape (message count, content-block types, char counts) but no content, so
+  the cause is diagnosable without replaying the prompt.
 
 Detectors are tuned for **high precision** (few false positives):
 
@@ -327,17 +403,53 @@ Detectors are tuned for **high precision** (few false positives):
 - **PII** — SSN/ITIN, both separated (`NNN-NN-NNNN`) and keyword-gated bare
   9-digit, validated by area/group/serial rules.
 - **Cloud / SaaS keys** — AWS (`AKIA…`), GitHub (`ghp_…`, `github_pat_…`), Slack,
-  Stripe, Google API, Azure SAS, Twilio.
+  Stripe, Google API, Azure SAS, Twilio, and provider API keys (`sk-ant-…`).
 - **Tokens & keys** — JWTs, `Bearer`/`Basic` credentials, and PEM private-key
   blocks.
 - **URL credentials** — the password component of a `scheme://user:secret@host`
   URL (the scheme and username are preserved, only the secret is masked).
 - **Generic secrets** — values assigned after a credential keyword
-  (`password`, `api_key`, `access_key`, `client_secret`, `auth_token`, …). Strong
-  keywords always mask; values after prose-ambiguous keywords (`secret`, `token`)
-  are left alone when they look like ordinary words or code expressions, and
-  obvious placeholders (`${VAR}`, `changeme`, `xxxx`, `<redacted>`, …) are never
-  masked.
+  (`password`, `passphrase`, `pwd`, `api_key`, `access_key`, `private_key`,
+  `client_secret`, `auth_token`, `secret_key`, `signing_key`, `encryption_key`,
+  `hmac_key`, `master_key`, `credential`, …). `private_key` here catches the
+  raw-material form (`private_key = 8f3a…`); armored PEM blocks are handled by the
+  rule above. Strong keywords always mask; values after prose-ambiguous keywords
+  (`secret`, `token`, `credential`) are left alone when they look like ordinary words or code
+  expressions, and obvious placeholders (`${VAR}`, `changeme`, `xxxx`,
+  `<redacted>`, …) are never masked. Up to two closing delimiters may sit between
+  the keyword and the separator, so `"token":`, `cfg['password'] =` and
+  `get("api_key") =` all mask. The separator itself is not limited to a bare
+  `:`/`=` either — `==`, `!=`, and `:=` mask too, so a comparison written as
+  `if password == "hunter2xyz":` is caught like the assignment
+  `password = "hunter2xyz"`. Through one of those comparison-shaped
+  separators, though, the value must be **quoted** to mask: an unquoted RHS
+  there (`if password == stored_password:`, `password := getenv("PW")`) is
+  another identifier being compared or looked up, not a credential, and is
+  left completely untouched — bare `:`/`=` keep masking an unquoted value too
+  (`private_key = 8f3a…`), since that is a real assignment either way. For an
+  unquoted value, trailing markdown/table punctuation (`) . } ] ! ? > * |`) is
+  stripped off the mask so `**password=x**` and a value in a table cell do
+  not bleed formatting into the report. Credential-keyword XML elements
+  (`<password>…</password>`) also mask, and so does the signing secret passed
+  positionally to `jwt.encode` / `jwt.decode`.
+
+Three limits are deliberate and worth knowing:
+
+- A value longer than **256 characters** is masked only up to that length; the
+  tail ships in the clear.
+- A value that literally **begins with `<`** is treated as markup — a
+  documentation placeholder (`token: <payload>`) or an exploit payload — and left
+  alone. A real secret starting with `<` is therefore not masked; the alternative
+  (masking interior-`<` values too) would destroy the payloads readers need and
+  would fail open in worse ways.
+- A **weak or dictionary-shaped credential named under a prose-ambiguous
+  keyword still ships in the clear.** `secret: letmein` and `token: letmein`
+  are not masked, for the same reason `secret: management` isn't: the value
+  is an ordinary lowercase word, and the heuristic that protects real report
+  prose from being mangled can't distinguish "a weak password" from "an
+  English word" by shape alone. The same value under a strong keyword —
+  `password: letmein` — masks regardless, because that keyword never occurs
+  in prose.
 
 Redaction is a defense-in-depth measure for the written artifacts and outbound
 tool reads — it is **not** a guarantee that no sensitive token ever reaches the
@@ -360,24 +472,10 @@ at the render boundary:
   (U+02CB), because a backslash escape is inert inside a code span — a hostile
   filename cannot close the span and inject structure.
 
-The backtick fold also closed a live correctness bug: the parsers that re-read
-rendered file paths (SARIF conversion and the remediation/validation
-report-augmentation stages) truncated a path at an embedded backtick, so
-remediation could target the wrong file and SARIF could emit a wrong location.
-
-> **Limitation.** The SARIF output is produced by re-parsing the rendered
-> Markdown report, so content quoted into that report can steer what the
-> re-parse sees. An exploit-verification finding embeds the target's verbatim
-> response body in the report's collapsed replay block — credential-redacted,
-> but not structurally escaped. Both block delimiters are matched as whole
-> standalone lines, so a code snippet that merely quotes a `<details>` element
-> cannot open a skip; but a response body containing a line that is exactly
-> `</details>` can still close the block early and expose what follows it to the
-> boundary and header parsing the skip exists to bypass. Treat SARIF from an
-> EV-armed run against a target you do not trust as attacker-influenced, prefer
-> `findings.json` as the machine-readable carrier — it is written from the typed
-> report directly, not recovered from the Markdown — and reconcile the SARIF
-> result count against it if the two disagree.
+The backtick fold also protects the legacy Markdown fallback used to read scan
+artifacts from older releases. Current S9 builds SARIF directly from the typed
+`FinalReport`, so report text cannot alter SARIF structure or locations.
+`findings.json` is the corresponding typed contract for downstream consumers.
 
 ## Data sent to the LLM provider
 
@@ -411,7 +509,7 @@ at **value level only** (known-secret shapes and known values), deliberately *no
 the storage sinks apply. The shape layer still masks values under the common credential key names, so
 the residual gap is narrow: an opaque secret under a credential-ish key that the shape layer does not
 recognise can be masked in the on-disk report and still reach the judge model (see
-[`exploit-verification.md` → What is redacted](exploit-verification.md#what-is-redacted)). The
+[exploit-verification overview](features.md#exploit-verification-add-live-api-evidence)). The
 separate `ev-replay` command redacts on the same value-level basis before its judge sees a response.
 The adaptive attacker model is filtered on the same value-level basis, on both of its sub-paths: the
 short excerpts of already-sent probe responses its opening prompt embeds, and each response it reads
@@ -422,18 +520,23 @@ known secret shapes and known values, so the same residual gap applies to all of
 live target EV touches as a source whose response bodies are egressed, and point EV only at data you
 are willing to send to your model provider.
 
-Prompts carry no credential, no `base_url`, and no absolute host path. The last
-is deliberate: an absolute path names your filesystem layout and account without
-telling the model anything it can use, so file references in prompts are always
-repository-relative.
+Prompts carry no credential and no `base_url`. On `via: deepagents` and the
+`sdk`/`openai` detection loops, file references are repository-relative, because
+an absolute path names your filesystem layout and account without telling the
+model anything it can use. Sessions that run through the Claude CLI or the Claude
+Agent SDK (`via: cli`, S10 fix mode on `sdk`, S11 on `sdk`/`cli`) work from the
+absolute repository path, so that path can reach the model endpoint. If the path
+must stay private, scan a checkout whose path does not name an account.
 
 ### Prompts are written to stderr under `llm_debug`
 
 `scan_progress.style: llm_debug` — an opt-in style; no shipped profile enables
-it (`default.yaml` and `full.yaml` ship `compact`, `taint.yaml` ships
-`verbose`, and `sdk.yaml` ships progress off) —
-prints the system and user prompt of **every** model dispatch to stderr. Since
-deep-dive prompts contain the chunk's source code, this makes the local log a
+it (`default.yaml`, `full.yaml`, and `semgrep.yaml` ship `compact`, `taint.yaml`
+ships `verbose`, and `sdk.yaml` ships progress off) —
+prints the system and user prompt of each single-turn model call to stderr, up
+to `VVAHARNESS_SCAN_PROGRESS_LLM_MAX_CHARS` characters per prompt (default
+12,000). Many of these prompts carry target source (finding snippets, packed
+evidence, the transcript a deadline replay re-sends), so the local log becomes a
 second copy of the code under scan.
 
 Payloads pass through `redact()` first, so credential- and PII-shaped strings are
@@ -442,6 +545,12 @@ masked, and cannot be — it is the analysis subject. Treat any captured stderr,
 including CI job logs and shell scratch files, with the same care as the
 repository. Set `style: compact` to keep stage and chunk lines without the
 payloads.
+
+**Session transcripts are a second local copy too.** When
+`VVAHARNESS_TRANSCRIPT_DIR` is set, each agentic `via: deepagents` detection or
+exploit-verification session writes a JSONL transcript there: model replies, tool calls, and tool results, which can
+include target source. The variable is unset by default. Protect that directory
+like the repository, and unset the variable when you do not need transcripts.
 
 ### Ambient tracing variables are a third-party egress channel
 
@@ -458,8 +567,9 @@ or a shell profile without anyone choosing it. The four variables above are
 checked in that precedence order, first non-empty value wins, and only the
 exact string `true` enables. Once enabled, every model prompt — which embeds
 the scanned repository's source — and every completion is uploaded, on every
-stage that runs a DeepAgents route: any detection role that selects it, plus
-the default S10 and S11.
+call a `via: deepagents` role makes. On every shipped profile except
+`sdk.yaml`, that is every detection and exploit-verification role, plus S10
+and S11 when they run.
 
 Two properties make this worth auditing for rather than assuming: a missing
 API key does **not** prevent transmission (the client still POSTs the run
@@ -488,7 +598,8 @@ rather than repeat, the sections above; layer them.
   least-privileged user whose write access is confined to the workspace — so a
   pathological repository (e.g. a huge file inventory) can't exhaust the host,
   and any unexpected write or deletion lands on throwaway storage rather than
-  a sensitive host path.
+  a sensitive host path. Host isolation matters most for the sessions that the
+  posture table lists with a permission scope rather than a resolved-path jail.
 - **Scan a copy, not a live working tree.** Point the tool at a fresh checkout or
   snapshot, and don't run a fix-mode scan while other processes are modifying the
   same files. Review applied fixes as a diff before merging — vvaharness does not
@@ -501,13 +612,16 @@ rather than repeat, the sections above; layer them.
   manifest can't redirect a credentialed clone, or finding data, to an
   attacker-chosen host.
 - **Treat manifests and injected context as trusted configuration.** The
-  `--repo-file` / repos CSV and any injected files (CMDB, CVE, controls) decide
-  what gets cloned and where credentials are sent. Never run ones supplied by an
+  `--repo-file` manifest and `batch.git_base_url` decide what gets cloned, and
+  `batch.git_token` is added to the HTTP(S) clone URLs they produce, so they also
+  decide where that token is sent. Injected files (`inject.cmdb_file`,
+  `inject.cve_file`, `inject.controls_file`) feed threat-model and severity
+  context, so they can steer what the scan reports. Never run ones supplied by an
   untrusted party; review them before a batch run.
 - **Verify scan coverage.** Confirm the run analyzed the trees you care about by
   reviewing the excluded/skipped paths it reports. A deterministic veto already
   rejects model-proposed exclusions that would erase an entire source language
-  (see [configuration.md → step1](configuration.md#step1--repo-intake--file-inventory)),
+  (see [User Guide → file-scope tuning](USER_GUIDE.md#tune-for-the-result-you-need)),
   but for sensitive or less-trusted repositories, disable AI auto-exclusion
   (`--no-auto-step1`) and set scope explicitly, so repository content can't
   quietly narrow what gets scanned and drop a vulnerable tree.

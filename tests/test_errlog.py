@@ -16,7 +16,11 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 import traceback
+
+import pytest
 
 from vvaharness.report.redact import redact
 from vvaharness.util import errlog
@@ -95,6 +99,33 @@ def test_log_appends_multiple_lines(tmp_path):
     assert len(lines) == 2
     assert json.loads(lines[0])["error"] == "first"
     assert json.loads(lines[1])["error"] == "second"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file mode permissions")
+def test_log_is_private_at_creation_before_first_write(tmp_path, monkeypatch):
+    target = tmp_path / "errors.jsonl"
+    errlog.configure(target)
+    original_open = os.open
+    observations = []
+
+    def observe_creation(path, flags, mode=0o777):
+        descriptor = original_open(path, flags, mode)
+        info = os.fstat(descriptor)
+        observations.append((mode, stat.S_IMODE(info.st_mode), info.st_size))
+        return descriptor
+
+    monkeypatch.setattr(errlog.os, "open", observe_creation)
+    previous_umask = os.umask(0)
+    try:
+        errlog.log("s4", "unit", "first")
+        errlog.log("s4", "unit", "second")
+    finally:
+        os.umask(previous_umask)
+
+    assert len(observations) == 2
+    assert observations[0] == (0o600, 0o600, 0)
+    assert observations[1][1] == 0o600
+    assert len(_read_lines(target)) == 2
 
 
 def test_log_string_error_has_no_traceback_key(tmp_path):
@@ -197,6 +228,15 @@ def test_log_uncoded_exception_still_records_without_code(tmp_path):
     assert "error_code" not in rec
 
 
+def test_log_stamps_a_refusal_category_as_its_own_field(tmp_path):
+    from vvaharness.backends.llm.models import ModelRefusal
+    target = tmp_path / "errors.jsonl"
+    errlog.configure(target)
+    errlog.log("s4", "guardrail:u1", ModelRefusal("refused", route="sdk", category="cyber"))
+    rec = json.loads(_read_lines(target)[0])
+    assert rec["category"] == "cyber"
+
+
 # count_for_stage()
 
 def test_count_for_stage_is_boundary_aware(tmp_path):
@@ -282,6 +322,18 @@ def test_only_literal_true_recovered_is_excluded(tmp_path):
             f.write(json.dumps(row) + "\n")
     assert errlog.count_for_stage("s4") == 5
     assert errlog.count_for_stage("s4", include_recovered=False) == 4
+
+
+def test_last_message_for_stage_skips_recovered_records(tmp_path):
+    """A recovered transient logged after the real, unrecovered failure must
+    not become the ``degraded_reason`` text -- it would misattribute the
+    stage's failure to the wrong error."""
+    target = tmp_path / "errors.jsonl"
+    errlog.configure(target)
+    errlog.log("s2", "threat-model", "the real fatal error")
+    errlog.log("s2", "threat-model", "a later recovered transient",
+               recovered=True)
+    assert errlog.last_message_for_stage("s2") == "the real fatal error"
 
 
 # log() — redaction (security-relevant)
@@ -433,8 +485,8 @@ def test_log_never_raises_on_bad_path(tmp_path, monkeypatch, capsys):
     # Must swallow the error and not raise.
     errlog.log("stage", "unit", "msg")
     err = capsys.readouterr().err
-    assert "WARN [_errlog]" in err
-    assert "stage/unit" in err
+    assert "failed to write" in err
+    assert "stage=stage unit=unit" in err
 
 
 def test_log_failure_warning_does_not_propagate_exception(tmp_path, monkeypatch):
@@ -444,3 +496,193 @@ def test_log_failure_warning_does_not_propagate_exception(tmp_path, monkeypatch)
             raise OSError("disk on fire")
     monkeypatch.setattr(errlog, "_path", _Boom())
     assert errlog.log("stage", "unit", "msg") is None
+
+
+# log() — error_code resolution walks the cause chain
+
+def test_log_stamps_error_code_from_a_cause_when_top_level_has_none(tmp_path):
+    """A generic wrapper (`raise RuntimeError(...) from coded_exc`) must not
+    hide the VVAH-Exxx code carried by its cause — before the chain walk,
+    only `getattr(error, "error_code", None)` on the TOP-LEVEL object was
+    checked, so a wrapped coded failure recorded with no code at all."""
+    from vvaharness.backends.harness.models import DegenerateResponseError
+    target = tmp_path / "errors.jsonl"
+    errlog.configure(target)
+    try:
+        try:
+            raise DegenerateResponseError("too thin", stage="s4")
+        except DegenerateResponseError as cause:
+            raise RuntimeError("wrapped") from cause
+    except RuntimeError as e:
+        errlog.log("s4", "chunk-01", e)
+    rec = json.loads(_read_lines(target)[0])
+    assert rec["error_code"] == "VVAH-E003"
+
+
+def test_log_error_code_top_level_outranks_its_own_cause(tmp_path):
+    """When both the top-level exception and its cause self-identify, the
+    top-level's own code wins (outermost-first chain order)."""
+    from vvaharness.backends.harness.models import (
+        AuthenticationError, DegenerateResponseError,
+    )
+    target = tmp_path / "errors.jsonl"
+    errlog.configure(target)
+    try:
+        try:
+            raise DegenerateResponseError("too thin", stage="s4")
+        except DegenerateResponseError as cause:
+            raise AuthenticationError("nope", status_code=401,
+                                      backend="cli") from cause
+    except AuthenticationError as e:
+        errlog.log("s4", "chunk-01", e)
+    rec = json.loads(_read_lines(target)[0])
+    assert rec["error_code"] == "VVAH-E001"
+
+
+def test_log_error_code_walk_stops_at_context_not_cause(tmp_path):
+    """An implicit `__context__` link (bare `raise` inside `except:`, no
+    `from`) must NOT be walked -- it is often an unrelated exception the
+    handler was reacting to, not part of this failure's story."""
+    from vvaharness.backends.harness.models import DegenerateResponseError
+    target = tmp_path / "errors.jsonl"
+    errlog.configure(target)
+    try:
+        try:
+            raise DegenerateResponseError("unrelated prior failure", stage="s4")
+        except DegenerateResponseError:
+            raise RuntimeError("this is the real failure")  # no `from`
+    except RuntimeError as e:
+        errlog.log("s4", "chunk-01", e)
+    rec = json.loads(_read_lines(target)[0])
+    assert "error_code" not in rec
+
+
+# log() — bounded, redacted provider-body excerpt
+
+def test_log_captures_redacted_stderr_excerpt_from_harness_process_error(tmp_path):
+    """`HarnessProcessError.stderr` is a custom attribute invisible to both
+    `str(exc)` and the traceback machinery, so it was never captured at all
+    before this -- a failure whose only diagnostic signal is the provider
+    body left no evidence in the error log."""
+    from vvaharness.backends.harness.models import HarnessProcessError
+    target = tmp_path / "errors.jsonl"
+    errlog.configure(target)
+    body = f"proxy denied request, token={_PLANTED_SECRET}"
+    try:
+        raise HarnessProcessError("process exited 1", exit_code=1, stderr=body)
+    except HarnessProcessError as e:
+        errlog.log("s2", "repo", e)
+    rec = json.loads(_read_lines(target)[0])
+    assert "stderr" in rec
+    assert _PLANTED_SECRET not in rec["stderr"]
+    assert _REDACTED_MARK in rec["stderr"]
+
+
+def test_log_stderr_excerpt_found_on_a_cause_when_top_level_has_none(tmp_path):
+    """The excerpt search walks the cause chain too, mirroring error_code
+    resolution (streaming failures arrive wrapped: `HarnessProcessError(...)
+    from provider_error`)."""
+    from vvaharness.backends.harness.models import HarnessProcessError
+    target = tmp_path / "errors.jsonl"
+    errlog.configure(target)
+    try:
+        try:
+            raise HarnessProcessError("inner", exit_code=1, stderr="inner body")
+        except HarnessProcessError as cause:
+            raise RuntimeError("DeepAgents stream failed") from cause
+    except RuntimeError as e:
+        errlog.log("s2", "repo", e)
+    rec = json.loads(_read_lines(target)[0])
+    assert rec.get("stderr") == "inner body"
+
+
+def test_log_explicit_stderr_extra_wins_over_captured_excerpt(tmp_path):
+    from vvaharness.backends.harness.models import HarnessProcessError
+    target = tmp_path / "errors.jsonl"
+    errlog.configure(target)
+    try:
+        raise HarnessProcessError("process exited 1", exit_code=1,
+                                  stderr="provider body")
+    except HarnessProcessError as e:
+        errlog.log("s2", "repo", e, stderr="caller-supplied")
+    rec = json.loads(_read_lines(target)[0])
+    assert rec["stderr"] == "caller-supplied"
+
+
+def test_log_stderr_excerpt_redacts_the_whole_body_before_slicing(tmp_path):
+    """`_provider_excerpt` must redact BEFORE taking the last-2000-char tail,
+    not after -- slicing first can land the cut boundary INSIDE a secret
+    token, dropping its anchor (e.g. `ghp_`) so the surviving fragment
+    matches no redaction pattern at all.
+
+    Boundary chosen so a slice-first implementation cuts inside the 40-char
+    planted token (body = token + 1970 filler chars, length 2010, tail-2000
+    cut at index 10 -- squarely inside the token's [0, 40) span), while the
+    correct redact-first order collapses the body under 2000 chars before
+    any slicing happens, so the placeholder survives whole with room left
+    over (no boundary anywhere near it). A single space separates the token
+    from the filler run (a separate, real finding: the GITHUB-TOKEN pattern
+    is bounded (`{36,255}`) and requires a `\\b` right after its own match --
+    glue the token directly onto 1970 more word characters with no
+    separator and the pattern's `\\b` can never land inside the bounded
+    range, so it fails to match at all, redact-ordering aside; that is a
+    redaction-pattern gap for a different work package, not this test's
+    concern, so it is avoided here rather than worked around).
+    """
+    from vvaharness.backends.harness.models import HarnessProcessError
+    target = tmp_path / "errors.jsonl"
+    errlog.configure(target)
+    body = _PLANTED_SECRET + " " + "y" * 1969
+    assert len(body) == 2010
+    try:
+        raise HarnessProcessError("boom", exit_code=1, stderr=body)
+    except HarnessProcessError as e:
+        errlog.log("s2", "repo", e)
+    rec = json.loads(_read_lines(target)[0])
+    assert rec["stderr"] == _REDACTED_MARK + " " + "y" * 1969
+    assert "A" * 30 not in rec["stderr"]  # the slice-first fragment shape
+
+
+# already_logged() — outer-catch duplicate suppression
+
+def test_already_logged_true_after_an_unrecovered_record(tmp_path):
+    target = tmp_path / "errors.jsonl"
+    errlog.configure(target)
+    try:
+        raise RuntimeError("boom")
+    except RuntimeError as e:
+        assert errlog.already_logged(e) is False
+        errlog.log("s2", "repo", e)
+        assert errlog.already_logged(e) is True
+
+
+def test_already_logged_false_after_a_recovered_record(tmp_path):
+    """A `recovered=True` record means the pipeline believed it survived; if
+    the same exception is still visible at an outer catch, it escaped that
+    recovery and must be recorded there too, not silenced."""
+    target = tmp_path / "errors.jsonl"
+    errlog.configure(target)
+    try:
+        raise RuntimeError("boom")
+    except RuntimeError as e:
+        errlog.log("s2", "repo", e, recovered=True)
+        assert errlog.already_logged(e) is False
+
+
+def test_already_logged_true_via_cause_chain(tmp_path):
+    """A wrapper raised `from` an already-logged cause is recognised too."""
+    target = tmp_path / "errors.jsonl"
+    errlog.configure(target)
+    try:
+        try:
+            raise RuntimeError("inner")
+        except RuntimeError as cause:
+            errlog.log("s2", "repo", cause)
+            raise RuntimeError("outer") from cause
+    except RuntimeError as outer:
+        assert errlog.already_logged(outer) is True
+
+
+def test_already_logged_false_for_a_fresh_exception(tmp_path):
+    errlog.configure(tmp_path / "errors.jsonl")
+    assert errlog.already_logged(ValueError("never logged")) is False

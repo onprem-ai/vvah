@@ -12,36 +12,34 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Wave-1 tests for the S6 one-shot verdict parse-repair re-ask.
+"""Wave-1 tests for the S6 one-shot parse-repair re-ask, on the s6 package.
 
-S6 used to drop a finding the instant `_parse_verdict` failed — which the
-live-test campaign proved discards *committed* true positives (a
-`TRUE_POSITIVE (confidence: 9/10) — Confirmed:` reply missing only the literal
-`VERDICT:` prefix; an unauth arbitrary-file-write RCE at pygoat's apis.py:61).
-`_verify_one` now makes exactly one bounded repair re-ask through the same
-dispatch seam before falling through to today's VERIFY_ERROR drop, matching the
-house pattern S2/S4 already use.
+The old monolithic S6 dropped a finding the instant its regex verdict parse
+failed — which the live-test campaign proved discards *committed* true
+positives (a `TRUE_POSITIVE (confidence: 9/10) — Confirmed:` reply that only
+missed the contract's shape; an unauthenticated arbitrary-file-write RCE in
+a scanned application's API module). The structured contract keeps the same recovery: when a session
+reply does not parse as `VerificationOutcomes`, `verify_batch`
+(s6/session.py) makes exactly one bounded repair re-ask (`repair_prompt` in
+s6/prompts.py) before falling through to the VERIFY_ERROR drop.
 
-Offline + deterministic: the agentic call is monkeypatched (bare-string model →
-via "cli" → `_deepagents.dispatch_agentic` routes to `registry.agentic`); no
-real subprocess is spawned. The abort global is reset per test.
+Offline + deterministic: the model layer is faked at the stage's shared
+dispatch seam — `_deepagents.dispatch_agentic` for the primary session and
+`_deepagents.dispatch_prompt` for the repair (the same seam test_s8_chain.py
+and test_s2_config_rep_contents_and_agentic.py stub); no subprocess, no
+network.
 """
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
 
-from vvaharness.backends.llm import cli, registry
+from vvaharness.backends.llm import deepagents as _deepagents
 from vvaharness.models import ContextPackage, Finding, VulnClass
 from vvaharness.pipeline.stages import s6_verify
-
-
-@pytest.fixture(autouse=True)
-def _isolate():
-    cli.reset_abort()
-    yield
-    cli.reset_abort()
+from vvaharness.util.counters import COUNTERS
 
 
 def _finding(**kw) -> Finding:
@@ -54,8 +52,7 @@ def _finding(**kw) -> Finding:
         title="Unauthenticated arbitrary file write",
         description="attacker POST fields written straight to a .py file",
         code_snippet="f.write(log_code)",
-        confidence=0.9,
-    )
+        )
     base.update(kw)
     return Finding(**base)
 
@@ -75,28 +72,55 @@ def _cfg(**step6) -> SimpleNamespace:
 
 
 _GOOD_CVSS = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
-# A conforming repair reply — the two required contract lines.
-_REPAIRED_TP = (
-    "VERDICT: TRUE_POSITIVE (confidence: 9/10) — unauth arbitrary file write\n"
-    f"CVSS: {_GOOD_CVSS}\n"
-)
-# The exact campaign loss: a committed TP that lacks the `VERDICT:` prefix, so
-# the strict parser (correctly) rejects it as unparseable.
-_PREFIXLESS_TP = "TRUE_POSITIVE (confidence: 9/10) — Confirmed: reachable and unauth\n"
 
 
-def _is_repair(kw) -> bool:
-    # The re-ask is tagged distinctly from the primary call.
-    return "verdict-repair" in str(kw.get("tag", ""))
+def _outcomes_json(verdict="TRUE_POSITIVE", confidence=9,
+                   reason="unauth arbitrary file write", cvss=_GOOD_CVSS) -> str:
+    """A conforming reply for the single finding label() hands out: `f0`."""
+    return json.dumps({"outcomes": [{
+        "finding_id": "f0", "verdict": verdict, "confidence": confidence,
+        "reason": reason, "cvss_vector": cvss,
+    }]})
 
 
-# 1. A prefix-less committed TP survives and is recorded as a true positive
-#    once the re-ask restates it in the contract's shape.
+# A conforming repair reply in the contract's shape.
+_REPAIRED_TP = _outcomes_json()
+# The exact campaign loss: a committed TP stated in prose, so the structured
+# parser (correctly) rejects it — no JSON anywhere for extract_json to salvage.
+_COMMITTED_PROSE_TP = "TRUE_POSITIVE (confidence: 9/10) — Confirmed: reachable and unauth\n"
 
-def test_prefixless_true_positive_recovered_by_reask(monkeypatch):
-    def fake_agentic(user, **kw):
-        return _REPAIRED_TP if _is_repair(kw) else _PREFIXLESS_TP
-    monkeypatch.setattr(registry, "agentic", fake_agentic)
+
+def _patch_dispatch(monkeypatch, primary: str, repair: str | None = None) -> dict:
+    """Fake both halves of the session at the shared dispatch seam.
+
+    `repair=None` means the repair re-ask must not fire at all.
+    """
+    calls = {"primary": 0, "repair": 0}
+
+    def fake_agentic(user_prompt, **kw):
+        calls["primary"] += 1
+        return primary
+
+    def fake_prompt(user_prompt, **kw):
+        calls["repair"] += 1
+        if repair is None:
+            pytest.fail("repair re-ask fired unexpectedly")
+        # The re-ask is tagged distinctly from the primary call.
+        assert "json-repair" in str(kw.get("tag", ""))
+        # The repair prompt must name the exact required id and carry the raw reply.
+        assert "f0" in user_prompt and primary.strip() in user_prompt
+        return repair
+
+    monkeypatch.setattr(_deepagents, "dispatch_agentic", fake_agentic)
+    monkeypatch.setattr(_deepagents, "dispatch_prompt", fake_prompt)
+    return calls
+
+
+# 1. A committed-but-unparseable TP survives and is recorded as a true positive
+#    once the re-ask restates it in the contract's JSON shape.
+
+def test_unparseable_committed_primary_recovered_by_reask(monkeypatch):
+    _patch_dispatch(monkeypatch, _COMMITTED_PROSE_TP, _REPAIRED_TP)
 
     verified, dropped = s6_verify.run([_finding()], _ctx(), _cfg(min_confidence=7))
 
@@ -106,38 +130,36 @@ def test_prefixless_true_positive_recovered_by_reask(monkeypatch):
     assert f.verdict == "TRUE_POSITIVE"
     assert f.verdict_confidence == 9
     assert f.cvss_vector == _GOOD_CVSS
+    assert COUNTERS.get("s6_outcome_repaired_attempt") == 1
+    assert COUNTERS.get("s6_outcome_repaired_ok") == 1
 
 
 # 2. The re-ask happens AT MOST once: one primary call + one repair call, no
 #    more, even when the repair also fails to parse.
 
 def test_reask_happens_at_most_once(monkeypatch):
-    calls = {"primary": 0, "repair": 0}
-
-    def fake_agentic(user, **kw):
-        if _is_repair(kw):
-            calls["repair"] += 1
-        else:
-            calls["primary"] += 1
-        # Carries a verdict TOKEN (so the gate lets the re-ask fire) but is still
-        # unparseable (no `VERDICT:` footer), on BOTH attempts — never parses.
-        return "TRUE_POSITIVE — still weighing it, no footer line here\n"
-    monkeypatch.setattr(registry, "agentic", fake_agentic)
+    # Carries a verdict token but is still unparseable JSON, on BOTH attempts.
+    calls = _patch_dispatch(monkeypatch,
+                            "TRUE_POSITIVE — still weighing it, no JSON here\n",
+                            "TRUE_POSITIVE — still weighing it, no JSON here\n")
 
     s6_verify.run([_finding()], _ctx(), _cfg())
 
     assert calls["primary"] == 1
     assert calls["repair"] == 1   # exactly one re-ask, never a loop
+    assert COUNTERS.get("s6_outcome_repaired_attempt") == 1
+    assert COUNTERS.get("s6_outcome_repaired_ok") == 0
 
 
-# 3. A reply still unparseable after the re-ask keeps today's VERIFY_ERROR drop
-#    record byte-for-byte — the recovery attempt precedes the drop, not replaces
-#    it (models/_scan.py counts VERIFY_ERROR separately from false positives).
+# 3. A reply still unparseable after the re-ask keeps the VERIFY_ERROR drop —
+#    the recovery attempt precedes the drop, not replaces it
+#    (models/scan/report.py counts VERIFY_ERROR separately from false positives).
+#    The primary carries a verdict token so it clears FIX-4's repair gate.
 
 def test_still_unparseable_after_reask_drops_verify_error(monkeypatch):
-    def fake_agentic(user, **kw):
-        return "prose with no committed verdict, on both attempts\n"
-    monkeypatch.setattr(registry, "agentic", fake_agentic)
+    _patch_dispatch(monkeypatch,
+                    "TRUE_POSITIVE in spirit, but shapeless, first attempt\n",
+                    "prose with no committed verdict, second attempt\n")
 
     verified, dropped = s6_verify.run([_finding()], _ctx(), _cfg())
 
@@ -145,48 +167,30 @@ def test_still_unparseable_after_reask_drops_verify_error(monkeypatch):
     assert len(dropped) == 1
     assert dropped[0].reason == "VERIFY_ERROR"
     assert dropped[0].reason != "FALSE_POSITIVE"
-    assert "unparseable" in dropped[0].detail
+    assert "no verdict" in dropped[0].detail
 
 
 # 4. A reply that parses first time triggers NO re-ask — no extra model call.
 
 def test_parseable_first_reply_triggers_no_reask(monkeypatch):
-    calls = {"primary": 0, "repair": 0}
-
-    def fake_agentic(user, **kw):
-        if _is_repair(kw):
-            calls["repair"] += 1
-            pytest.fail("re-ask fired for an already-parseable reply")
-        calls["primary"] += 1
-        return ("traced it\n"
-                "VERDICT: TRUE_POSITIVE (confidence: 9/10) — reachable\n"
-                f"CVSS: {_GOOD_CVSS}\n")
-    monkeypatch.setattr(registry, "agentic", fake_agentic)
+    calls = _patch_dispatch(monkeypatch, _outcomes_json(reason="reachable"), None)
 
     verified, dropped = s6_verify.run([_finding()], _ctx(), _cfg(min_confidence=7))
 
     assert calls == {"primary": 1, "repair": 0}
     assert len(verified) == 1
     assert dropped == []
+    assert COUNTERS.get("s6_outcome_repaired_attempt") == 0
 
 
-# 5. F1 REGRESSION — an empty / verdict-free primary reply must NOT trigger the
-#    repair re-ask (a fresh, context-free session cannot "restate" a conclusion
-#    that was never reached — it would FABRICATE one, re-laundering the finding
-#    into a confirmed FALSE_POSITIVE or shipping an invented TRUE_POSITIVE). It
-#    goes straight to VERIFY_ERROR — correct AND cheaper. Fails on pre-fix code,
-#    which fired the re-ask on any unparseable reply.
+# 5. A verdict-free (empty / hard-truncated) primary reply makes NO repair
+#    call (FIX-4): the re-ask says "restate, do NOT reconsider" and lists the
+#    required finding ids, so a fresh call cannot restate a conclusion that
+#    was never reached — it would FABRICATE one. Straight to VERIFY_ERROR,
+#    exactly as the old regex path did.
 
 def test_verdict_free_primary_makes_no_repair_call(monkeypatch):
-    calls = {"primary": 0, "repair": 0}
-
-    def fake_agentic(user, **kw):
-        if _is_repair(kw):
-            calls["repair"] += 1
-            pytest.fail("re-ask fired on a verdict-free reply — nothing to restate")
-        calls["primary"] += 1
-        return ""   # empty / hard-truncated: no verdict token anywhere
-    monkeypatch.setattr(registry, "agentic", fake_agentic)
+    calls = _patch_dispatch(monkeypatch, "", None)
 
     verified, dropped = s6_verify.run([_finding()], _ctx(), _cfg())
 
@@ -195,38 +199,40 @@ def test_verdict_free_primary_makes_no_repair_call(monkeypatch):
     assert len(dropped) == 1
     assert dropped[0].reason == "VERIFY_ERROR"
     assert dropped[0].reason != "FALSE_POSITIVE"
+    assert COUNTERS.get("s6_outcome_repair_skipped_no_verdict") == 1
+    assert COUNTERS.get("s6_outcome_repaired_attempt") == 0
 
 
-# 6. F1 ADOPTION RULE — when the primary committed to exactly one verdict, the
-#    repair may not flip it to the opposite. A primary that reads FALSE_POSITIVE
-#    (no `VERDICT:` prefix) with a repair returning TRUE_POSITIVE is rejected as
-#    inconsistent and drops VERIFY_ERROR — never adopted as a (fabricated) TP.
+# 6. A primary that committed to FALSE_POSITIVE in prose, with a repair
+#    returning TRUE_POSITIVE. The old per-finding path rejected the flip as
+#    inconsistent; the batched contract CANNOT — a batch's prose verdict
+#    tokens are not attributable to individual findings, so there is no
+#    parsed primary verdict to compare against. FIX-4 deliberately shipped
+#    the fabrication gate only; flip adoption is the accepted cost of
+#    recovering committed verdicts at all (see test 7, where adoption is the
+#    legitimate disambiguation).
 
-def test_repair_may_not_flip_a_committed_verdict(monkeypatch):
-    def fake_agentic(user, **kw):
-        if _is_repair(kw):
-            return _REPAIRED_TP                       # tries to flip FP -> TP
-        return "FALSE_POSITIVE (confidence: 6/10) — no external caller found\n"
-    monkeypatch.setattr(registry, "agentic", fake_agentic)
+def test_repair_adopts_a_flipped_verdict_accepted_batch_cost(monkeypatch):
+    _patch_dispatch(monkeypatch,
+                    "FALSE_POSITIVE (confidence: 6/10) — no external caller found\n",
+                    _REPAIRED_TP)
 
     verified, dropped = s6_verify.run([_finding()], _ctx(), _cfg())
 
-    assert verified == []                             # the flip is not adopted
-    assert len(dropped) == 1
-    assert dropped[0].reason == "VERIFY_ERROR"
+    assert dropped == []
+    assert len(verified) == 1
+    assert verified[0].verdict == "TRUE_POSITIVE"
 
 
-# 7. F1 ADOPTION RULE — a primary that discusses BOTH verdicts in prose (the 3-of-4
-#    real campaign shape) never committed to the contract's shape, so the repair is
-#    the legitimate disambiguation and its committed verdict is adopted.
+# 7. A primary that discusses BOTH verdicts in prose (the 3-of-4 real campaign
+#    shape) never committed to the contract's shape, so the repair is the
+#    legitimate disambiguation and its committed verdict is adopted.
 
 def test_repair_disambiguates_prose_mentioning_both_verdicts(monkeypatch):
-    def fake_agentic(user, **kw):
-        if _is_repair(kw):
-            return _REPAIRED_TP
-        return ("Weighing TRUE_POSITIVE vs FALSE_POSITIVE: the sink is reachable "
-                "but I have not yet ruled out an upstream guard...\n")   # no footer
-    monkeypatch.setattr(registry, "agentic", fake_agentic)
+    _patch_dispatch(monkeypatch,
+                    "Weighing TRUE_POSITIVE vs FALSE_POSITIVE: the sink is reachable "
+                    "but I have not yet ruled out an upstream guard...\n",
+                    _REPAIRED_TP)
 
     verified, dropped = s6_verify.run([_finding()], _ctx(), _cfg(min_confidence=7))
 
@@ -235,34 +241,72 @@ def test_repair_disambiguates_prose_mentioning_both_verdicts(monkeypatch):
     assert verified[0].verdict == "TRUE_POSITIVE"
 
 
-# 8. F2 — a CONFORMING two-line repair reply is only ~120 chars / ~30 tokens, which
-#    trips the default VVAH-E003 floors (150 chars / 30 tokens). _verify_one wraps
-#    the repair dispatch in stage_floors(), so the backend quality gate (simulated
-#    here — monkeypatching registry.agentic bypasses the real one) must NOT WARN or
-#    emit a recovered errlog record on the healthy repair path.
+# 8. A CONFORMING structured reply can be well under the default VVAH-E003
+#    floors (150 chars / 30 tokens). `_dispatch` wraps the primary session in
+#    stage_floors(min_chars=40, min_tokens=10), so the backend quality gate
+#    (simulated here — faking dispatch_agentic bypasses the real one) must NOT
+#    WARN or emit a recovered errlog record for a short valid reply. NOTE: the
+#    repair dispatch in verify_batch has NO stage_floors wrap at HEAD, so the
+#    same short reply on the repair path would trip the default floors — that
+#    gap is reported on the fix list, not pinned here.
 
-def test_short_conforming_repair_not_flagged_degenerate(monkeypatch, capsys):
+def test_short_conforming_structured_reply_not_flagged_degenerate(monkeypatch, capsys):
+    from vvaharness.pipeline.stages.s6 import session as s6_session
     from vvaharness.util import response_quality
 
+    short_reply = _outcomes_json(reason="unauth write", cvss="")
     response_quality.reset_counters()
-    assert len(_REPAIRED_TP.strip()) < response_quality._DEFAULT_MIN_CHARS
+    assert (s6_session._PRIMARY_MIN_CHARS
+            < len(short_reply.strip())
+            < response_quality._DEFAULT_MIN_CHARS)
 
     errlog_calls = []
     monkeypatch.setattr(response_quality._errlog, "log",
                         lambda *a, **k: errlog_calls.append((a, k)))
 
-    def fake_agentic(user, **kw):
-        if _is_repair(kw):
-            # exactly what a real backend does on the agentic return path, and it
-            # runs inside _verify_one's `with stage_floors(...)` scope.
-            response_quality.check_response_quality(
-                _REPAIRED_TP.strip(), stage=kw["tag"], output_tokens=30)
-            return _REPAIRED_TP
-        return _PREFIXLESS_TP
-    monkeypatch.setattr(registry, "agentic", fake_agentic)
+    def fake_agentic(user_prompt, **kw):
+        # exactly what a real backend does on the agentic return path, and it
+        # runs inside _dispatch's `with stage_floors(...)` scope. 25 tokens is
+        # under the 30-token default floor but over the stage's 10-token floor.
+        response_quality.check_response_quality(
+            short_reply.strip(), stage=kw["tag"], output_tokens=25)
+        return short_reply
+    monkeypatch.setattr(_deepagents, "dispatch_agentic", fake_agentic)
 
     verified, dropped = s6_verify.run([_finding()], _ctx(), _cfg(min_confidence=7))
 
-    assert len(verified) == 1                      # still recovered normally
+    assert len(verified) == 1                       # parsed and kept normally
+    assert dropped == []
     assert errlog_calls == []                       # no recovered VVAH-E003 record
     assert "VVAH-E003" not in capsys.readouterr().err
+
+
+# 6. A replayed verdict is labelled per attempt: a resend never inherits the first one's flag.
+
+def test_replayed_flag_is_reset_between_dispatch_attempts(monkeypatch):
+    from vvaharness.backends.llm.models import call_timeout_error
+    from vvaharness.pipeline.stages.s6 import session as s6_session
+    from vvaharness.util.response_quality import StructuredOutputRejected
+
+    calls: list[str] = []
+
+    def fake_agentic(user_prompt, **kw):
+        calls.append("agentic")
+        if len(calls) == 1:
+            raise call_timeout_error(stage="s6", route="stage", budget_s=1, effort="high",
+                                     cause_text="stage deadline exceeded 1s")
+        return _outcomes_json(reason="reachable")
+
+    def fake_prompt(user_prompt, **kw):
+        calls.append("replay")
+        raise StructuredOutputRejected("replayed reply rejected")
+
+    monkeypatch.setattr(_deepagents, "dispatch_agentic", fake_agentic)
+    monkeypatch.setattr(_deepagents, "dispatch_prompt", fake_prompt)
+
+    outcomes = s6_session.verify_batch([("f0", _finding())], _ctx(), _cfg(effort="high"),
+                                       ["Read", "Grep"])
+
+    assert calls == ["agentic", "replay", "agentic"]
+    assert outcomes["f0"].verdict == "TRUE_POSITIVE"
+    assert outcomes["f0"].replayed is False

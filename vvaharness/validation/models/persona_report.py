@@ -39,8 +39,7 @@ class PersonaGateEntry(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     gate_name: str
-    # Folds casing/spacing and fails closed to INVALID, which scores 0.0 and stays in the
-    # denominator -- strictly safer than rejecting the whole report over one garbled status.
+    # Fails closed to INVALID: scores 0.0, stays in the denominator; safer than dropping the report
     status: GateStatus
     summary: str
     details: str = ""

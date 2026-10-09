@@ -297,6 +297,45 @@ def test_tier2_judge_failure_does_not_confirm(monkeypatch):
     assert v.status != "CONFIRMED"
 
 
+def _refusal():
+    from vvaharness.backends.llm.models import ModelRefusal
+    return ModelRefusal("model refused the request (route=sdk, category=cyber)",
+                        route="sdk", category="cyber")
+
+
+def test_an_attacker_refusal_is_not_resent_on_the_findings_other_endpoints(monkeypatch):
+    _loop_that_lands(monkeypatch)
+    attacks, rulings = [], []
+
+    def refused_loop(system, user, handler, **kw):
+        attacks.append(user)
+        raise _refusal()
+    monkeypatch.setattr(agent_mod, "run_loop", refused_loop)
+    monkeypatch.setattr(run_mod.judge, "judge", lambda *a, **k: rulings.append(1) or None)
+    eps = [EndpointHint(method="GET", path=p, query_params={"name": "g"}) for p in ("/a", "/b")]
+    matches = [EndpointMatch(endpoint=e, method="GET", param="name", location="query")
+               for e in eps]
+
+    v = run_mod.verify_candidate(_finding(), matches, _opts(), AuthConfig(), cfg=_cfg())
+    assert v.status == "INCONCLUSIVE"
+    assert len(attacks) == 1 and len(rulings) == 1
+
+
+def test_a_judge_refusal_is_named_in_the_verdict_not_read_as_no_verdict(monkeypatch):
+    _loop_that_lands(monkeypatch)
+    sent = []
+
+    def refused_call(*a, **k):
+        sent.append(1)
+        raise _refusal()
+    monkeypatch.setattr(run_mod.judge, "_call", refused_call)
+
+    v = run_mod.verify_finding(_finding(), _match(), _opts(), AuthConfig(), cfg=_cfg())
+    assert v.status == "INCONCLUSIVE" and len(sent) == 1
+    assert "judge model refused to rule" in v.evidence and "category=cyber" in v.evidence
+    assert "no usable verdict" not in v.evidence
+
+
 def test_attacker_narration_never_reaches_the_judge(monkeypatch):
     """`run_loop`'s final text is discarded, so the judge cannot be talked into a yes.
 
@@ -666,17 +705,16 @@ def test_attacker_refused_off_tool_carrying_backends(via):
 
 def test_run_loop_routes_a_deepagents_attacker_to_the_da_runner(monkeypatch):
     """A `via: deepagents` attacker node drives the DeepAgents runner (not the shared
-    sdk/openai loop), threading repo_root + provider + creds, and hands it the SAME capped,
+    sdk/openai loop), threading repo_root + creds, and hands it the SAME capped,
     logged dispatch closure: http_request -> handler, extra tools -> extra_dispatch, else
     an error string. The runner is stubbed, so this is hermetic."""
     captured = {}
 
     def fake_run(*, system, user, model, dispatch, http_schema, extra_tools,
-                 max_turns, repo_root, model_provider, cfg):
+                 max_turns, repo_root, cfg, effort):
         captured.update(
             system=system, user=user, http_schema=http_schema, extra_tools=extra_tools,
-            max_turns=max_turns, repo_root=repo_root, model_provider=model_provider,
-            cfg=cfg)
+            max_turns=max_turns, repo_root=repo_root, cfg=cfg, effort=effort)
         captured["http_out"] = dispatch("http_request", {"method": "GET", "path": "/"})
         captured["extra_out"] = dispatch("attack_path", {})
         captured["unknown_out"] = dispatch("bogus", {})
@@ -696,13 +734,13 @@ def test_run_loop_routes_a_deepagents_attacker_to_the_da_runner(monkeypatch):
         max_turns=7, tool_schema={"name": "http_request", "input_schema": {}},
         extra_tools=[{"name": "attack_path", "input_schema": {}}],
         extra_dispatch=extra_dispatch, max_tool_result_chars=0,
-        repo_root="/repo", model_provider="anthropic", cfg=cfg)
+        repo_root="/repo", cfg=cfg)
 
     assert out == "final-text"
     assert captured["system"] == "SYS" and captured["user"] == "USER"
     assert captured["max_turns"] == 7 and captured["repo_root"] == "/repo"
-    assert captured["model_provider"] == "anthropic"
     assert captured["cfg"] is cfg
+    assert captured["effort"] is None                    # no EV block -> no tier
     assert captured["http_out"] == "HTTP 200 ok"        # http_request -> handler
     assert captured["extra_out"] == "PATH-JSON"          # other -> extra_dispatch
     assert "unknown tool" in captured["unknown_out"]     # unrecognised -> error string
@@ -1220,10 +1258,13 @@ def test_judge_knobs_reach_the_ruling(monkeypatch):
 
 
 # ── the DeepAgents attacker runner (verify._da_attacker) ──────────────────────
-# The attacker is the one role the read-only `deepagents.agentic` cannot carry, so it
-# drives the adapter primitives with a tool_builder. Two seams, both hermetic: the
-# Anthropic-schema -> LangChain-tool converter, and the StreamingOptions the runner
-# hands the adapter (drain_streaming is stubbed, so no model / LangGraph runtime runs).
+# The attacker hands its tools to the shared `deepagents.dispatch_agentic` as a
+# tool_builder. Two seams, both hermetic: the Anthropic-schema -> LangChain-tool
+# converter, and the StreamingOptions the shared seam assembles for it (drain_streaming
+# is stubbed, so no model / LangGraph runtime runs).
+
+#: A final reply long enough to clear the shared response-quality floor.
+_DA_FINAL = "observed: the endpoint echoed the probe unchanged; nothing further to try. " * 3
 
 def _da_http_schema():
     return {
@@ -1274,24 +1315,25 @@ def test_da_attacker_tool_invocation_routes_through_dispatch_and_drops_unset_opt
 def test_da_attacker_run_builds_streaming_options_and_excludes_native_read_tools(monkeypatch):
     captured = {}
 
-    def fake_drain(user, options):
+    def fake_drain(user, options, **kw):
         captured["user"] = user
         captured["options"] = options
         return SimpleNamespace()  # a terminal; terminal_text is stubbed below
 
     monkeypatch.setattr(_da_backend, "drain_streaming", fake_drain)
     monkeypatch.setattr(_da_backend, "build_harness_env", lambda *a, **k: {"E": "1"})
-    monkeypatch.setattr(_da_backend, "terminal_text", lambda t: "final")
+    monkeypatch.setattr(_da_backend, "terminal_text", lambda t: _DA_FINAL)
 
     out = _da_attacker.run(
-        system="S", user="U", model=SimpleNamespace(id="m1", via="deepagents"),
+        system="S", user="U",
+        model=SimpleNamespace(id="m1", via="deepagents", provider="openai"),
         dispatch=lambda n, a: "x", http_schema=_da_http_schema(),
         extra_tools=[{"name": "attack_path", "input_schema": {}},
                      {"name": "Read", "input_schema": {}}],
-        max_turns=9, repo_root="/repo", model_provider="openai",
-        cfg=SimpleNamespace(sdk="S", openai="O"))
+        max_turns=9, repo_root="/repo",
+        cfg=SimpleNamespace(sdk=SimpleNamespace(cache_markers=False), openai="O"))
 
-    assert out == "final" and captured["user"] == "U"
+    assert out == _DA_FINAL and captured["user"] == "U"
     opts = captured["options"]
     assert opts.model == "m1" and opts.model_provider == "openai"
     assert str(opts.cwd) == "/repo" and opts.max_turns == 9
@@ -1299,24 +1341,51 @@ def test_da_attacker_run_builds_streaming_options_and_excludes_native_read_tools
     assert opts.graph_name == "s6-ev-attacker"
     # Read tools are declared in the policy (served natively), not rebuilt.
     assert opts.tool_policy.allowed_tools == ("Read", "Glob", "Grep")
+    # The executor gate is installed: only the granted reads (plus the implied ls) run natively
+    assert opts.permitted_tool_calls == frozenset({"read_file", "glob", "grep", "ls"})
+    # The sdk.cache_markers kill switch and the per-turn output cap reach the attacker too
+    assert opts.cache_markers is False
+    assert opts.max_output_tokens is not None
     # The tool_builder yields only the caller tools; the native Read is excluded.
     tools = opts.tool_builder(opts, allowed_tools=("Read", "Glob", "Grep"))
     assert sorted(t.name for t in tools) == ["attack_path", "http_request"]
+    # The gate the graph installs admits the attacker's own tools, not only the natives
+    from vvaharness.backends.harness.deepagents.options.streaming import (
+        _permitted_tool_calls,
+    )
+    assert {"http_request", "attack_path"} <= _permitted_tool_calls(opts, tools)
+
+
+def test_da_attacker_refusal_raises_the_typed_refusal_not_an_empty_reply(monkeypatch):
+    from vvaharness.backends.llm.models import ModelRefusal
+
+    monkeypatch.setattr(_da_backend, "drain_streaming", lambda user, options, **kw:
+                        SimpleNamespace(refused=True, refusal_category="cyber",
+                                        result_text=""))
+    monkeypatch.setattr(_da_backend, "build_harness_env", lambda *a, **k: {})
+    with pytest.raises(ModelRefusal, match="category=cyber"):
+        _da_attacker.run(
+            system="S", user="U", model=SimpleNamespace(id="m1", via="deepagents"),
+            dispatch=lambda n, a: "x", http_schema=_da_http_schema(), extra_tools=None,
+            max_turns=2, repo_root=None,
+            cfg=SimpleNamespace(sdk="S", openai="O"))
 
 
 def test_da_attacker_run_without_a_repo_declares_no_read_tools(monkeypatch):
     captured = {}
     monkeypatch.setattr(_da_backend, "drain_streaming",
-                        lambda user, options: captured.setdefault("options", options))
+                        lambda user, options, **kw: captured.setdefault("options", options))
     monkeypatch.setattr(_da_backend, "build_harness_env", lambda *a, **k: {})
-    monkeypatch.setattr(_da_backend, "terminal_text", lambda t: "")
+    monkeypatch.setattr(_da_backend, "terminal_text", lambda t: _DA_FINAL)
 
     _da_attacker.run(system="S", user="U", model=SimpleNamespace(id="m1", via="deepagents"),
                      dispatch=lambda n, a: "x", http_schema=_da_http_schema(),
-                     extra_tools=None, max_turns=5, repo_root=None, model_provider=None)
+                     extra_tools=None, max_turns=5, repo_root=None)
 
     opts = captured["options"]
     assert opts.tool_policy.allowed_tools == ()      # no repo => no native read tools
+    # ...and the gate enforces it: an empty permit set, so no native tool runs at all
+    assert opts.permitted_tool_calls == frozenset()
     assert str(opts.cwd) == "."
     # http_request is still built even with no repo/extra tools.
     tools = opts.tool_builder(opts, allowed_tools=())

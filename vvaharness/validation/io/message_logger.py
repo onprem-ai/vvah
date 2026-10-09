@@ -18,8 +18,6 @@ from __future__ import annotations
 
 import dataclasses
 import json
-import logging
-import sys
 from collections.abc import AsyncIterator, Callable, Mapping
 from pathlib import Path
 from typing import cast
@@ -32,9 +30,10 @@ from vvaharness.backends.harness import (
     HarnessToolResult,
     HarnessToolUse,
 )
+from vvaharness.util import console, logs
 from vvaharness.validation.constants.artifacts import SESSION_LOG_FILENAME
 
-log = logging.getLogger(__name__)
+log = logs.get_logger(__name__)
 
 
 def _serialize(message: HarnessMessage) -> Mapping[str, object]:
@@ -110,7 +109,7 @@ def _format_live(message: HarnessMessage) -> list[str]:
 
 def _print_live(message: HarnessMessage) -> None:
     for line in _format_live(message):
-        print(line, file=sys.stderr, flush=True)
+        console.write(line)
 
 
 def _process_message(

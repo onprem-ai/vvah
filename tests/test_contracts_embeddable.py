@@ -54,10 +54,9 @@ def _finding(**over: object) -> Finding:
 
 
 def test_finding_needs_only_four_fields():
-    """A caller holding a third-party scanner result has no chunk id, snippet or vote count."""
+    """A caller holding a third-party scanner result has no chunk id or snippet."""
     f = _finding()
     assert f.severity is Severity.MEDIUM      # defaulted, not demanded
-    assert f.confidence == 0.5                # this codebase's "no opinion" value
     assert f.chunk_id == "" and f.code_snippet == ""
 
 

@@ -36,6 +36,7 @@ from vvaharness.backends.harness.provider_routing import (
 )
 from vvaharness.validation.cli import main
 from vvaharness.validation.cli._model import _apply_model_env, _check_persona_vendors
+from vvaharness.validation.config import validate_role
 from vvaharness.validation.config.validate_role import normalize_validate_backend
 from vvaharness.validation.constants.artifacts import (
     BACKEND_DEEPAGENTS,
@@ -75,6 +76,21 @@ def test_explicit_provider_wins_over_the_routed_default() -> None:
     assert normalize_validate_backend("openai", "anthropic") == (
         BACKEND_DEEPAGENTS, "anthropic",
     )
+
+
+def test_openai_via_rewrite_warns_once(capsys: pytest.CaptureFixture[str]) -> None:
+    """E6: the via:openai -> via:deepagents rewrite was previously silent
+    (only visible as an effective route, never a stated one). One warn_once
+    line names both, deduped across every call site that shares this
+    normalizer (manifest, scan.py, validation/cli, util/environment)."""
+    validate_role._WARNED_VIA_REWRITE.clear()
+    normalize_validate_backend("openai", None)
+    first_err = capsys.readouterr().err
+    assert first_err.count("via: openai") == 1
+    assert "via: deepagents" in first_err
+    # Deduped: a second rewrite in the same process stays silent.
+    normalize_validate_backend("openai", None)
+    assert capsys.readouterr().err == ""
 
 
 @pytest.mark.parametrize("via", ["cli", "sdk", "deepagents"])

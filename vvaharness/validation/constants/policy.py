@@ -12,11 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Validation-specific harness policy values (read-only tool allow-list + write gate).
+"""Validation-specific harness policy values (read-only tool allow-list + write gate)."""
 
-The shared harness contract deliberately doesn't own these: the read-only tool policy and
-the workspace artifact names retained in the defence-in-depth permission gate.
-"""
+# Deliberately not in the shared harness contract: both values are validation-specific.
 
 from __future__ import annotations
 

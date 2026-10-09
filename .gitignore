@@ -89,11 +89,22 @@ dist/
 .venv
 .venv.*
 venv/
+# uv lockfile: not shipped; installs resolve dependency versions fresh
+# (pip is the supported installer).
+uv.lock
 *.log
 *.jsonl
 *.bak
 run_manifest.json
 run_manifest_*.json
+# S8's raw model reply, kept so a parse failure is salvageable offline without
+# re-spending the call. It normally lands in <repo>/security-scan/ (ignored
+# above), but when the per-scan error log was never configured — a standalone
+# remediate/validate, a test, or a direct stage call — errlog falls back to
+# `pipeline-errors.jsonl` in the CWD and the dump becomes
+# `pipeline-errors_s8_raw.txt` at the repo root. A precise suffix, deliberately
+# NOT a blanket *.txt (see the note in the secrets section above).
+*_s8_raw.txt
 
 # ── Editor / OS cruft ─────────────────────────────────────────────────────
 .DS_Store
@@ -121,3 +132,7 @@ config.yaml
 # live-test scratch rig (model profiles, target copies, per-run state/work dirs,
 # run logs and scan DBs). Local only — never commit.
 livetest/
+
+# ── Local service logs
+log/
+analysis-out/

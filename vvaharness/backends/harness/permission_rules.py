@@ -12,21 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Permission evaluation predicates used by PermissionsPolicy.
+"""Permission evaluation predicates used by PermissionsPolicy."""
 
-Write is gated to the session's permitted output files directly under the target dir.
-Bash is denied outright by PermissionsPolicy (no shell execution in a validation session),
-so no command-parsing predicates live here.
-"""
+# No command-parsing predicates here: PermissionsPolicy denies Bash outright.
 
 from __future__ import annotations
 
 import os
-import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from vvaharness.backends.harness.models import PermissionDecision
+from vvaharness.util import console
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -61,10 +58,9 @@ def evaluate_write(
     """Allow Write only to a permitted output file directly under the target dir."""
     resolved = _resolve_write_path(input_data, resolved_target)
     if os.environ.get("VVAHARNESS_DEBUG"):
-        print(
+        console.write(
             f"  [s11-writegate] raw={input_data.get('file_path')!r} "
-            f"resolved={resolved} target={resolved_target}",
-            file=sys.stderr,
+            f"resolved={resolved} target={resolved_target}"
         )
     if resolved is None:
         return PermissionDecision(False, "Write path missing or unresolvable", True)

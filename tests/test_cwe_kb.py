@@ -22,6 +22,7 @@ import textwrap
 import pytest
 
 from vvaharness.rules import RULES_DIR, CweKB, _filter_lang, _norm_cwe
+from vvaharness.rules.cwe import _WEAKNESS_CLUSTERS, _WEAKNESS_KEY, same_weakness, weakness_key
 
 # helpers
 
@@ -38,6 +39,26 @@ def _write(d, name, body):
 ])
 def test_norm_cwe(raw, want):
     assert _norm_cwe(raw) == want
+
+
+@pytest.mark.parametrize("raw,want", [
+    ("CWE-943", "CWE-89"), ("CWE-564", "CWE-89"), ("cwe_080", "CWE-79"),
+    ("CWE-0077", "CWE-78"), ("CWE-284", "CWE-862"),
+    ("CWE-1004", "CWE-1004"), ("CWE-20", "CWE-20"), ("nope", None), (None, None),
+])
+def test_weakness_key(raw, want):
+    assert weakness_key(raw) == want
+
+
+def test_weakness_key_is_cluster_only_unlike_same_weakness():
+    """s4 folds a generic parent into its own primary; cross-finding, CWE-20 bridges nothing."""
+    assert same_weakness("CWE-20", "CWE-89") is True
+    assert weakness_key("CWE-20") != weakness_key("CWE-89")
+
+
+def test_weakness_clusters_are_disjoint():
+    """An id in two clusters would make key equality non-transitive and the root-only test wrong."""
+    assert len(_WEAKNESS_KEY) == sum(len(c) for c in _WEAKNESS_CLUSTERS)
 
 
 def test_filter_lang_keeps_unprefixed_and_matching():
@@ -147,26 +168,3 @@ def test_prompt_block_shape():
     # unknown CWE → empty so s4 splices a no-op
     assert kb.prompt_block(["CWE-99999"]) == ""
     assert kb.prompt_block([]) == ""
-
-
-# s4 integration — confirm/refute prompt carries the KB block
-
-def test_s4_confirm_refute_prompt_includes_kb_block():
-    from vvaharness.models import Chunk, ChunkSize, ContextPackage
-    from vvaharness.pipeline.stages import s4_deepdive as s4
-
-    ctx = ContextPackage(repo_root=".", language="python")
-    chunk = Chunk(
-        id="taint-01", size=ChunkSize.SMALL, files=["a.py"],
-        hypothesis="x", path_funcs=["a.py::h", "a.py::sink"],
-        source_ref="a.py::h", sink_ref="a.py:10",
-        sink_cwe=["CWE-89"], languages=["python"],
-    )
-    p = s4._build_confirm_refute_prompt(chunk, ctx, "<CODE>")
-    assert "TAINT KB — SQL Injection" in p
-    assert "NON-SANITIZERS" in p
-    # unknown CWE → no KB block, prompt still well-formed
-    chunk.sink_cwe = ["CWE-99999"]
-    p2 = s4._build_confirm_refute_prompt(chunk, ctx, "<CODE>")
-    assert "TAINT KB" not in p2
-    assert "CANDIDATE PATH" in p2 and "<CODE>" in p2

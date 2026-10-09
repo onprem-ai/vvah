@@ -37,6 +37,7 @@ _DOC_FILES = sorted((_REPO / "docs").glob("*.md")) + [
     _REPO / "README.md",
     _REPO / "SECURITY.md",
 ]
+_DIAGNOSTICS_RENDERER = _REPO / "vvaharness/models/scan/_sections_pipeline.py"
 
 # Words that, next to "deepagents" and a role name, assert the role cannot
 # take the route. "no `deepagents`" was the models.md matrix spelling.
@@ -55,6 +56,19 @@ def test_doc_files_exist():
     assert len(_DOC_FILES) > 5, _DOC_FILES
 
 
+def test_docs_do_not_advertise_unsupported_memory_profiling():
+    affected = {_REPO / "docs/USER_GUIDE.md"}
+    assert affected <= set(_DOC_FILES)
+    for path in _DOC_FILES:
+        text = _read(path)
+        assert "VVAHARNESS_DEBUG_MEM" not in text, path
+        assert "rules/_translate.py" not in text, path
+
+    user_guide = _read(_REPO / "docs/USER_GUIDE.md")
+    assert "| `VVAHARNESS_DEBUG` |" in user_guide
+    assert "| `VVAHARNESS_DEBUG_LOG` |" in user_guide
+
+
 def test_agent_doc_never_names_an_admitted_role_as_excluded():
     """The generator instance of the stale role-gate claim.
 
@@ -66,6 +80,51 @@ def test_agent_doc_never_names_an_admitted_role_as_excluded():
             f"AGENT_DOC excludes `{role}`, which is in DEEPAGENTS_ROLES"
         )
         assert f"rejected on `{role}`" not in AGENT_DOC, role
+
+
+def test_profile_comparison_and_sdk_workflows_are_discoverable():
+    user_guide = _read(_REPO / "docs/USER_GUIDE.md")
+    assert "## 5. Configuration" in user_guide
+    assert "### Shipped profiles and switching routes" in user_guide
+    for profile in ("default", "sdk", "full", "taint", "semgrep"):
+        assert f"`{profile}`" in user_guide
+    for path in (_REPO / "README.md", _REPO / "CHANGELOG.md"):
+        text = _read(path)
+        assert "Semgrep" in text
+        assert "inject_findings" in text
+        assert "vvaharness/sdk/README.md" in text
+
+
+def test_user_guide_matches_scan_and_result_contracts():
+    text = _read(_REPO / "docs/USER_GUIDE.md")
+    assert "For scans that proceed past the EV readiness gate, S0 runs" in text
+    assert "There is no supported\n`step0.enabled` switch" in text
+    assert "Five ready profiles" in text
+    assert "`semgrep.yaml`" in text
+    assert "according to `step4.batch_size`" in text
+    assert "`findings.json` | Typed `FinalReport`" in text
+    assert "A `DEGRADED` marker" in text
+    assert "come from `.env` only" not in text
+    assert "pipefail` preserves follows" not in text
+
+
+def test_sdk_docs_describe_implemented_validation():
+    text = _read(_REPO / "vvaharness/sdk/README.md")
+    assert "always raises `NotImplementedError`" not in text
+    assert "sdk.validate(finding, remediation, *, repo, config=None)" in text
+    assert "temporary workspace" in text
+    assert "parent directory" in text
+    assert "findings_from_semgrep(report, repo=repo)" in text
+    assert "It does not seed" in text
+
+
+def test_output_contract_lists_inconclusive_as_a_distinct_drop():
+    text = _read(_REPO / "docs/architecture.md")
+    discovery = text.split('"Dropped", not "refuted":', 1)[1].split("alike.", 1)[0]
+    assert "INCONCLUSIVE" in discovery
+    health = next(line for line in text.splitlines() if line.startswith("| `s6_undetermined` |"))
+    assert "`VERIFY_ERROR`, `GUARDRAIL_BLOCKED`, or `INCONCLUSIVE`" in health
+    assert "distinct reason" in health
 
 
 def test_docs_never_claim_an_admitted_role_rejects_deepagents():
@@ -98,18 +157,31 @@ def test_docs_never_reclaim_the_coverage_guarantee():
     # the report *renderer*, so every scan kept printing the guarantee at an
     # operator months after the prose retracted it. Pin the renderer too, not
     # only the prose that describes it.
-    assert "guaranteed coverage" not in _read(_REPO / "vvaharness/models/_scan.py"), (
+    assert "guaranteed coverage" not in _read(_DIAGNOSTICS_RENDERER), (
         "the Pipeline Diagnostics label re-asserts the retracted guarantee"
     )
 
 
+def test_docs_and_renderer_never_relabel_the_dead_fallback_counter():
+    """`s3_fallback_chunks_dropped` only ever counted fallback chunks the
+    step3 cap refused; the docs row and the renderer line said the opposite
+    ('already covered by a real threat'). Producer and cap are gone (F14)."""
+    for path in [*_DOC_FILES, _DIAGNOSTICS_RENDERER]:
+        assert "already covered by a real threat" not in _read(path), (
+            f"{path.relative_to(_REPO)} relabels the dead fallback counter"
+        )
+
+
 # The files that translate outcomes into process exit codes. Deliberately a
-# short, named list rather than a package-wide sweep: in these three files
-# every bare `return <int>` *is* an exit code, so the AST scan below stays
-# honest. A count-returning helper added to one of them would false-positive —
-# keep such helpers elsewhere, or extend the docs table.
+# short, named list rather than a package-wide sweep: in these files every bare
+# `return <int>` *is* an exit code, so the AST scan below stays honest. A
+# count-returning helper added to one of them would false-positive — keep such
+# helpers elsewhere, or extend the docs table. cli/_dotenv.py and cli/_paths.py
+# are excluded because they return no codes at all.
 _EXIT_CODE_SOURCES = (
-    "vvaharness/cli.py",
+    "vvaharness/cli/__init__.py",
+    "vvaharness/cli/_commands.py",
+    "vvaharness/cli/_setup.py",
     "vvaharness/orchestrator/entry.py",
     "vvaharness/orchestrator/batch.py",
 )
@@ -132,7 +204,7 @@ def _returned_exit_codes() -> set[int]:
 
 def test_docs_publish_every_exit_code_the_cli_returns():
     """Every exit code the CLI actually returns has a row in the
-    docs/outputs.md contract table.
+    docs/architecture.md contract table.
 
     Direction matters and is one-way by design: code → docs. The docs may
     legitimately publish a code *before* the commit that returns it lands
@@ -142,7 +214,7 @@ def test_docs_publish_every_exit_code_the_cli_returns():
     table_codes = {
         int(m)
         for m in re.findall(
-            r"^\| `(\d+)` \|", _read(_REPO / "docs/outputs.md"), re.M
+            r"^\| `(\d+)` \|", _read(_REPO / "docs/architecture.md"), re.M
         )
     }
     from vvaharness.orchestrator.case_rollup import EXIT_NOT_REMEDIATED
@@ -158,7 +230,7 @@ def test_docs_publish_every_exit_code_the_cli_returns():
     assert 0 in table_codes and 130 in table_codes, table_codes
     missing = returned - table_codes
     assert not missing, (
-        f"the CLI returns exit codes with no row in docs/outputs.md's "
+        f"the CLI returns exit codes with no row in docs/architecture.md's "
         f"Exit codes table: {sorted(missing)}"
     )
 
@@ -176,14 +248,92 @@ def test_docs_never_reclaim_the_universal_cache_kill_switch():
 def test_ev_safety_markers_present_in_front_door_docs():
     """EV front-door safety content regressed once (a6b90ea deleted it in 72h) with
     no test failing. Pin the markers — not exact prose — so the retracted content
-    cannot silently vanish again. Presence only — enforcement behaviour is covered by
-    the exploit-verification safety tests, not here."""
-    readme = _read(_REPO / "README.md")
-    assert "## Exploit verification" in readme          # section heading + Beta label
-    assert "Beta" in readme and "localhost" in readme   # label + destination framing
-
+    cannot silently vanish again. The README links to these docs instead of
+    carrying its own EV section. Presence only — enforcement behaviour is covered
+    by the exploit-verification safety tests, not here."""
     security = _read(_REPO / "SECURITY.md").lower()
     assert "exploit verification" in security and "loopback" in security
 
     sec_doc = _read(_REPO / "docs" / "security.md").lower()
     assert "exploit verification" in sec_doc and "loopback" in sec_doc
+
+
+def test_cli_mcp_evidence_gate_doc_row_names_the_real_counter():
+    """docs/architecture.md's row for the `via: cli` MCP-bridge evidence-gate
+    counter must name the literal constant `cli_mcp.py` actually bumps — a
+    typo'd or renamed counter here would leave an operator grepping a report
+    for a key that no signal ever writes."""
+    from vvaharness.backends.llm.cli_mcp import (
+        EVIDENCE_UNENFORCED_COUNTER as CLI_MCP_COUNTER,
+    )
+
+    doc = _read(_REPO / "docs/architecture.md")
+    assert f"`{CLI_MCP_COUNTER}`" in doc, (
+        f"docs/architecture.md never names the real counter `{CLI_MCP_COUNTER}`"
+    )
+
+
+def test_architecture_doc_names_the_s6_confidence_counters():
+    """The two S6 confidence-telemetry counters must be findable in the
+    Pipeline Diagnostics table by the exact names the stage bumps."""
+    doc = _read(_REPO / "docs/architecture.md")
+    assert "`s6_confidence_clamped`" in doc
+    assert "`s6_confidence_uniform`" in doc
+
+
+def test_e003_accepted_and_used_wording_only_labels_the_non_raising_branch():
+    """VVAH-E003's console WARN says a degenerate reply was "accepted and
+    used" only on the branch that returns the reply to its caller unraised.
+    The terminal branch — the one that actually raises DegenerateResponseError
+    and drops the call — must never carry the same claim, or a reader of the
+    raised error could believe a rejected reply was still used."""
+    from vvaharness.util.events import Event
+
+    # The wording lives in the catalogue now; the source carries the member name.
+    assert "accepted and used" in Event.RESPONSE_DEGENERATE_ACCEPTED.value
+    src = _read(_REPO / "vvaharness/util/response_quality.py")
+    before_raise, sep, after_raise = src.partition("raise DegenerateResponseError")
+    assert sep, "response_quality.py no longer raises DegenerateResponseError"
+    assert "RESPONSE_DEGENERATE_ACCEPTED" in before_raise
+    assert "RESPONSE_DEGENERATE_ACCEPTED" not in after_raise
+
+
+def test_docs_do_not_cite_the_deleted_store_module_or_taint_classes():
+    assert not (_REPO / "vvaharness/orchestrator/store.py").exists()
+    assert (_REPO / "vvaharness/orchestrator/store/callgraph.py").is_file()
+    store_py = re.compile(r"(?<![\w/])store\.py|store\._split_qnode")
+    for path in _DOC_FILES:
+        text = _read(path)
+        assert not store_py.search(text), (
+            f"{path} cites orchestrator/store.py, now the store/ package"
+        )
+        for para in text.split("\n\n"):
+            if "TaintEvidencePath" in para or "TaintSymbolRef" in para:
+                assert "deleted" in para, (
+                    f"{path} describes deleted taint classes as live: {para!r}"
+                )
+
+
+def test_structured_retry_and_reask_doc_rows_name_the_real_counters():
+    """docs/architecture.md's Pipeline Diagnostics rows for the re-dispatch and re-ask lines must
+    name the literal counters the seams bump, for the same reason as the evidence-gate row."""
+    doc = _read(_REPO / "docs/architecture.md")
+    for name in ("s4_structured_retry_attempted", "s4_truncated_retry_attempted",
+                 "ev_classify_truncated_retry_attempted", "s2_empty_retry_attempted",
+                 "llm_structured_retry_truncated", "s4_outcome_repaired_attempt",
+                 "llm_structured_prose_reask", "llm_structured_submit_rejected"):
+        assert f"`{name}`" in doc, f"docs/architecture.md never names the real counter `{name}`"
+
+
+def test_docs_never_list_the_removed_precision_property_as_pending():
+    """b8f274b9 deleted ScanMetrics.verification_precision_pct; no doc may still schedule it."""
+    from vvaharness.models.scan.metrics import ScanMetrics
+
+    assert not hasattr(ScanMetrics(), "verification_precision_pct")
+    for path in _DOC_FILES:
+        for lineno, line in enumerate(_read(path).splitlines(), 1):
+            if "verification_precision_pct" in line:
+                assert "b8f274b9" in line or "done" in line.lower(), (
+                    f"{path.relative_to(_REPO)}:{lineno} still schedules the removed property: "
+                    f"{line.strip()[:120]}"
+                )

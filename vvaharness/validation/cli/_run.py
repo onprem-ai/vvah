@@ -18,16 +18,16 @@ from __future__ import annotations
 
 import asyncio
 import shutil
-import sys
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import NamedTuple
 
 from vvaharness.models import HARNESS_REGISTRY, Provenance, ScoringPolicy, Verdict
 from vvaharness.orchestrator.checkpoints import VALIDATE_PREFIX, step_key_for
 from vvaharness.report.redact import redact
+from vvaharness.util import console
 from vvaharness.util.tokens import TOKENS, Spend, reported_between
 from vvaharness.validation.cli._patterns import _UNSAFE
 from vvaharness.validation.config import Config
@@ -140,7 +140,7 @@ def _print_result(row: ValidationResult) -> None:
 
 def _run_plan(loaded: LoadedCase, run: ValidationRun, workspace: Path) -> ValidatedCase:
     """Stage, validate and write back one case, returning its verdict and timed row."""
-    started = datetime.now(timezone.utc)
+    started = datetime.now(UTC)
     spend_before = TOKENS.spend()
     session_id = uuid.uuid4().hex
     latest = loaded.case.attempts[-1]
@@ -174,7 +174,7 @@ def _run_plan(loaded: LoadedCase, run: ValidationRun, workspace: Path) -> Valida
 def _measured(base: Provenance, started: datetime, spend_before: Spend) -> Provenance:
     """*base* with this case's session window and spend closed on (safe: cases run sequentially)."""
     usd, turns = reported_between(spend_before, TOKENS.spend())
-    return base.model_copy(update={"started": started, "ended": datetime.now(timezone.utc),
+    return base.model_copy(update={"started": started, "ended": datetime.now(UTC),
                                    "usd": usd, "turns": turns})
 
 
@@ -182,28 +182,25 @@ def _record(loaded: LoadedCase, verdict: Verdict, workspace: Path) -> None:
     """Persist the session log and the verdict, reporting both on stderr."""
     record = _persist_session_log(workspace, loaded)
     if record is not None:
-        print(f"  [{VALIDATE_ALIAS_S11}] session log → {record}", file=sys.stderr)
+        console.write(f"  [{VALIDATE_ALIAS_S11}] session log → {record}")
     judged = write_back_verdict(loaded.case, verdict, loaded.path)
     if judged is not None:
-        print(
+        console.write(
             f"  [{VALIDATE_ALIAS_S11}] case updated → {loaded.case_id}: "
-            f"state={judged.state.value}",
-            file=sys.stderr,
+            f"state={judged.state.value}"
         )
 
 
 def _validate_one(loaded: LoadedCase, run: ValidationRun) -> ValidatedCase | None:
     """Validate one case, or None when the pre-flight gate refuses it."""
     if not loaded.case.attempts:
-        print(
-            f"refusing {loaded.case_id}: no remediation attempt to validate", file=sys.stderr
-        )
+        console.write(f"refusing {loaded.case_id}: no remediation attempt to validate")
         return None
     workspace = run.workspace_root / _safe(loaded.case_id)
     try:
         assert_remediation_applied(run.repo, loaded.case.attempts[-1].remediation.files_touched)
     except IngestError as exc:
-        print(f"refusing {loaded.case_id}: {exc}", file=sys.stderr)
+        console.write(f"refusing {loaded.case_id}: {exc}")
         return None
     try:
         return _run_plan(loaded, run, workspace)
@@ -225,9 +222,8 @@ def _process_case(loaded: LoadedCase, run: ValidationRun) -> ValidatedCase | Non
         cached = _resume_hit(run, step)
         # Reuse only when the cached row matches THIS case; else re-validate.
         if cached is not None and cached.tracking_id == loaded.case_id:
-            print(
-                f"  [{VALIDATE_ALIAS_S11}] resume: {loaded.case_id} already validated",
-                file=sys.stderr,
+            console.write(
+                f"  [{VALIDATE_ALIAS_S11}] resume: {loaded.case_id} already validated"
             )
             return _resumed(loaded, cached)
     validated = _validate_one(loaded, run)
@@ -269,9 +265,7 @@ def _run_cases(cases: list[LoadedCase], run: ValidationRun) -> tuple[int, list[V
             continue
         if result.session_failed:
             # A session/agent error — surface as FAILED, not a normal verdict.
-            print(
-                f"FAILED: {loaded.case_id} — {result.row.reason_for_decision}", file=sys.stderr
-            )
+            console.write(f"FAILED: {loaded.case_id} — {result.row.reason_for_decision}")
             failures += 1
         else:
             _print_result(result.row)
@@ -306,27 +300,24 @@ def _cleanup_workspace(workspace_root: Path) -> None:
     try:
         shutil.rmtree(workspace_root)
     except FileNotFoundError:
-        pass  # already removed: nothing to clean
+        pass
     except OSError as exc:
-        print(
-            f"  [{VALIDATE_ALIAS_S11}] WARN: could not remove workspace {workspace_root}: {exc}",
-            file=sys.stderr,
+        console.write(
+            f"  [{VALIDATE_ALIAS_S11}] WARN: could not remove workspace {workspace_root}: {exc}"
         )
 
 
 def _empty_selection_rc(repo: Path) -> int:
     """Exit code when nothing was selected: 0 if all cases are closed already, 1 if none exist."""
     if discover_cases(repo):
-        print(
+        console.write(
             f"validation: nothing to validate — all findings under {repo} are already "
-            "in a terminal state",
-            file=sys.stderr,
+            "in a terminal state"
         )
         return 0
     valid = " / ".join(sorted(state.value for state in VALIDATABLE_STATES))
-    print(
-        f"validation cannot run: no findings in a validatable state ({valid}) under {repo}",
-        file=sys.stderr,
+    console.write(
+        f"validation cannot run: no findings in a validatable state ({valid}) under {repo}"
     )
     return 1
 
@@ -367,7 +358,7 @@ def run_validation(
     try:
         cases = select_cases(repo, selection.case_ids, selection.max_findings)
     except IngestError as exc:
-        print(f"ingest error: {exc}", file=sys.stderr)
+        console.write(f"ingest error: {exc}")
         meta.errors.append(str(exc))
         return ValidationRunResult(1, (), meta)
     if not cases:
@@ -395,15 +386,13 @@ def run_validation(
     # best-effort: write results into the combined report
     augment_reports(
         repo,
-        [ValidatedFinding(item.loaded.case.finding, item.row) for item in validated],
+        [ValidatedFinding(item.loaded.case.finding, item.row, item.session_failed)
+         for item in validated],
         report_md,
     )
     # Remove the staging tree entirely; checkpoints live in SQLite, so this is safe for --resume.
     _cleanup_workspace(workspace_root)
-    # Lazy, like the resume layer above, so the validation package stays
-    # standalone-runnable. A session failure still outranks a verdict: `failures` keeps
-    # first claim on the code, so a broken run is never reported as a clean run that
-    # merely failed to fix anything.
+    # A session failure outranks a verdict, so a broken run is never reported as clean
     from vvaharness.orchestrator.case_rollup import rc_for_verdicts
     verdicts = tuple(item.verdict for item in validated)
     return ValidationRunResult(

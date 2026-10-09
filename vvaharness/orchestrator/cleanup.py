@@ -14,15 +14,18 @@
 
 
 from __future__ import annotations
+from vvaharness.util import logs
 
 """orchestrator.cleanup — see package docstring."""
 import os
 import shutil
 import stat
-import sys
 from pathlib import Path
 
 from vvaharness.orchestrator.artifacts import CASE_DIR_NAME, SCAN_DIR_NAME
+from vvaharness.util.events import Event
+
+log = logs.get_logger(__name__)
 
 
 def _rmtree_rw(path: Path) -> None:
@@ -64,5 +67,4 @@ def _purge_clone(root: Path, keep: set[str]) -> None:
     # A failed delete would otherwise leave a secret-bearing clone on disk with no signal; surface any survivor so the operator knows.
     leftover = [c.name for c in root.iterdir() if c.name not in keep]
     if leftover:
-        print(f"  [cleanup] WARN: {len(leftover)} item(s) survived purge under "
-              f"{root}: {', '.join(sorted(leftover))}", file=sys.stderr)
+        log.warning(Event.PURGE_LEFTOVER, root=root, count=len(leftover), items=sorted(leftover))

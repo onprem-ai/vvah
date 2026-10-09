@@ -33,12 +33,15 @@ def _summary_counts(records: list[CaseRecord]) -> dict[str, int]:
 def _md_summary_section(records: list[CaseRecord]) -> str:
     """Render the report-level ``## Remediation Summary`` section."""
     c = _summary_counts(records)
+    true_positive = c["true_positive"]
     in_scope = c["in_scope"]
     remediated = c["remediated"]
-    rate = f"{(remediated / in_scope * 100):.0f}%" if in_scope > 0 else "n/a"
+    # The label says "/true positive" -- divide by what it says, not by in_scope (which
+    # includes false positives and would understate the rate the label claims to show).
+    rate = f"{(remediated / true_positive * 100):.0f}%" if true_positive > 0 else "n/a"
     return (
         "## Remediation Summary\n"
-        f"- Total findings (true positive): {c['true_positive']}\n"
+        f"- Total findings (true positive): {true_positive}\n"
         f"- Findings in scope for remediation: {in_scope}\n"
         f"- Remediated: {remediated}\n"
         f"- Success Rate(remediated/true positive): {rate}\n"

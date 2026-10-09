@@ -20,6 +20,7 @@ import pytest
 
 from vvaharness.config import (
     Config,
+    ConfigPathError,
     ConfigPolicyError,
     _append_merge,
     _deep_merge,
@@ -175,6 +176,68 @@ def test_load_non_mapping_raises(tmp_path):
         load(p)
 
 
+def test_load_missing_path_raises_config_path_error(tmp_path):
+    """A nonexistent --config must report clearly, not raise
+    FileNotFoundError three frames down inside yaml/pathlib internals."""
+    with pytest.raises(ConfigPathError, match="config not found"):
+        load(tmp_path / "does-not-exist.yaml")
+
+
+def test_load_missing_relative_path_names_the_resolved_directory(tmp_path, monkeypatch):
+    """A relative --config names the directory it resolved against, so a
+    wrong-cwd invocation is diagnosable from the message alone."""
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ConfigPathError) as exc:
+        load("nope.yaml")
+    assert str(tmp_path) in str(exc.value)
+
+
+def test_load_directory_path_raises_config_path_error(tmp_path):
+    """A directory passed as --config (e.g. a typo'd --repo/--config swap)
+    must report clearly, not raise IsADirectoryError."""
+    with pytest.raises(ConfigPathError, match="not a file"):
+        load(tmp_path)
+
+
+def test_load_unreadable_path_raises_config_path_error(tmp_path):
+    p = tmp_path / "config.yaml"
+    p.write_text("a: 1\n", encoding="utf-8")
+    p.chmod(0o000)
+    try:
+        with pytest.raises(ConfigPathError, match="not readable"):
+            load(p)
+    finally:
+        p.chmod(0o644)   # restore so tmp_path cleanup can remove it
+
+
+def test_load_invalid_yaml_raises_config_path_error_not_raw_parser_error(tmp_path):
+    """The exact reported symptom: pointing --config at an unintended
+    file (exists, is a file, is readable — just not valid YAML) must name
+    the file in a ConfigPathError, not surface yaml.YAMLError raw."""
+    p = tmp_path / "config.yaml"
+    p.write_text("this is not yaml: [unclosed\n", encoding="utf-8")
+    with pytest.raises(ConfigPathError, match=r"config at .* is not valid YAML"):
+        load(p)
+
+
+def test_load_non_utf8_raises_config_path_error_not_raw_decode_error(tmp_path):
+    """A binary / non-UTF-8 --config names the file in a ConfigPathError
+    instead of surfacing UnicodeDecodeError raw."""
+    p = tmp_path / "config.yaml"
+    p.write_bytes(b"models: \xff\xfe\n")
+    with pytest.raises(ConfigPathError, match=r"config at .* is not valid UTF-8"):
+        load(p)
+
+
+def test_config_path_error_is_a_config_policy_error(tmp_path):
+    """Every existing `except ConfigPolicyError` catch site (doctor,
+    remediate, ev-replay, scan) must start handling this with zero code
+    changes of its own — only holds if it's a subclass, not a sibling."""
+    assert issubclass(ConfigPathError, ConfigPolicyError)
+    with pytest.raises(ConfigPolicyError):
+        load(tmp_path / "does-not-exist.yaml")
+
+
 def test_load_local_non_mapping_raises(tmp_path):
     base = tmp_path / "config.yaml"
     base.write_text("a: 1\n", encoding="utf-8")
@@ -196,6 +259,25 @@ def test_load_local_override_logs_overridden_keys(tmp_path, capsys):
     err = capsys.readouterr().err
     assert "config overlay" in err and "applied" in err
     assert "models" in err and "sdk" in err            # overridden keys surfaced
+
+
+def test_overlay_banner_never_prints_url_userinfo(tmp_path, capsys):
+    """An endpoint key prints the HOST only — a credential embedded in the URL
+    must not reach stderr/CI logs. ``urlsplit().netloc`` keeps userinfo, so this
+    guards the reduction, including the scheme-less form that used to fall
+    through to a raw print of the whole value."""
+    base = tmp_path / "config.yaml"
+    base.write_text("sdk:\n  base_url: https://plain.example/v1\n", encoding="utf-8")
+    local = tmp_path / "config.local.yaml"
+    local.write_text(
+        "sdk:\n  base_url: https://alice:s3cr3t@gw.corp:8443/v1\n"
+        "output:\n  ingest_url: bob:hunter2@ingest.corp/api\n", encoding="utf-8")
+    c = load(base)
+    assert c.sdk.base_url == "https://alice:s3cr3t@gw.corp:8443/v1"   # merge intact
+    err = capsys.readouterr().err
+    assert "s3cr3t" not in err and "alice" not in err
+    assert "hunter2" not in err and "bob" not in err
+    assert "gw.corp:8443" in err and "ingest.corp" in err
 
 
 def test_load_no_local_config_skips_merge(tmp_path, monkeypatch, capsys):
@@ -493,4 +575,31 @@ def test_apply_step1_overlay_non_mapping_raises(tmp_path):
     f = tmp_path / "step1.yaml"
     f.write_text("- a\n- b\n", encoding="utf-8")
     with pytest.raises(ValueError):
+        apply_step1_overlay(c, f)
+
+
+def test_apply_step1_overlay_malformed_yaml_raises_clear_error(tmp_path):
+    c = Config({"step1": {}})
+    f = tmp_path / "step1.yaml"
+    f.write_text("exclude_dirs: [foo, bar\n  - unbalanced", encoding="utf-8")
+    with pytest.raises(ValueError, match="not valid YAML"):
+        apply_step1_overlay(c, f)
+
+
+def test_apply_step1_overlay_non_utf8_raises_clear_error(tmp_path):
+    c = Config({"step1": {}})
+    f = tmp_path / "step1.yaml"
+    f.write_bytes(b"\xff\xfe\x00\x01binary-garbage-not-utf8")
+    with pytest.raises(ValueError, match="not valid UTF-8"):
+        apply_step1_overlay(c, f)
+
+
+def test_apply_step1_overlay_oversized_file_raises_clear_error(tmp_path):
+    from vvaharness.config import _MAX_STEP1_OVERLAY_BYTES
+
+    c = Config({"step1": {}})
+    f = tmp_path / "step1.yaml"
+    f.write_text("exclude_dirs: [" + "x," * (_MAX_STEP1_OVERLAY_BYTES // 2) + "]",
+                 encoding="utf-8")
+    with pytest.raises(ValueError, match="exceeding the .*-byte limit"):
         apply_step1_overlay(c, f)

@@ -185,6 +185,42 @@ def test_grep_restrict_to_single_file(repo):
     assert lines == ["a.txt:2:needle here"]
 
 
+def test_grep_glob_filters_directory_walk(repo):
+    # A glob must narrow the walk even when a directory path is also given.
+    out = lt._grep(repo, "needle", path=".", glob="*.java")
+    assert out.splitlines() == ["sub/b.java:2:needle inside java"]
+    assert lt._grep(repo, "needle", path=".", glob="*.sql") == "No matches found"
+
+
+def test_grep_glob_only_is_recursive(repo):
+    # glob with no path must still reach files below the top level.
+    out = lt._grep(repo, "needle", glob="*.java")
+    assert out.splitlines() == ["sub/b.java:2:needle inside java"]
+
+
+def test_grep_context_counts_emitted_lines(tmp_path, monkeypatch):
+    # The stop budget is on emitted lines, not matches: with context=2 each
+    # match costs several lines, so the cap must trip long before 50 matches.
+    monkeypatch.setattr(lt, "_MAX_MATCHES", 10)
+    root = tmp_path / "r"
+    root.mkdir()
+    (root / "big.txt").write_text("\n".join(["m"] * 50) + "\n", encoding="utf-8")
+    out = lt._grep(root, "m", context=2)
+    lines = out.splitlines()
+    assert len(lines) <= 16
+    assert lines[-1] == "... (stopped at 10 lines; narrow pattern, path or glob)"
+
+
+def test_grep_root_walk_skips_harness_skills(repo):
+    skill_dir = repo / ".vvaharness" / "skills" / "x"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text("needle in lens prose\n", encoding="utf-8")
+    out = lt._grep(repo, "needle")
+    assert "SKILL.md" not in out
+    out_explicit = lt._grep(repo, "needle", path=".vvaharness/skills")
+    assert "SKILL.md" in out_explicit
+
+
 # supported() / schemas
 
 def test_supported_bash_is_missing():
@@ -197,6 +233,14 @@ def test_supported_all_known():
     ok, missing = lt.supported(["Read", "Grep"])
     assert ok == ["Read", "Grep"]
     assert missing == []
+
+
+# summarize_args
+
+def test_summarize_args_shows_context_and_case():
+    out = lt.summarize_args({"pattern": "x", "context": 2, "ignore_case": True})
+    assert "context=2" in out
+    assert "ignore_case=True" in out
 
 
 def test_anthropic_schemas_for_shape():
@@ -337,6 +381,17 @@ def test_sanitize_packed_text_neutralises_observed_trigger():
     assert "data:image" not in out and ";base64," not in out
     assert "image/jpeg" in out               # media type legible to a reader
     assert out == "<img src='[data-uri image/jpeg elided]{{img_str}}'"
+
+
+@pytest.mark.parametrize("src", [
+    "<img src='data:image/svg+xml,%3Csvg%3E'>",   # percent-encoded SVG payload, no base64
+    "a bare data:image/png token with no payload",
+])
+def test_sanitize_packed_text_elides_non_base64_image_uri_forms(src):
+    # The gateway trips on the exact text `data:image/` alone, with or without a base64 payload.
+    out = lt.sanitize_packed_text(src)
+    assert "data:image/" not in out
+    assert "elided" in out
 
 
 def test_sanitize_packed_text_preserves_line_count_and_numbers():
@@ -504,6 +559,19 @@ def test_glob_no_existence_oracle_for_excluded_paths(scoped):
     # excluded pattern answers the same whether or not the file exists.
     assert lt._glob(scoped, "sub/c.py") == "No files found"     # real file
     assert lt._glob(scoped, "sub/nope.py") == "No files found"  # missing
+
+
+def test_glob_grep_refuse_in_root_link_to_out_of_scope_file(scoped):
+    # A link whose own name is in the inventory must still be judged by its
+    # resolved target (as _read is), or it smuggles an excluded file out.
+    try:
+        (scoped / "link.txt").symlink_to(scoped / "sub" / "b.java")
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation not permitted on this platform")
+    lt.set_scope(scoped, ["a.txt", "link.txt"])
+    assert lt._glob(scoped, "**/*") == "a.txt"
+    assert lt._grep(scoped, "needle").splitlines() == ["a.txt:2:needle here"]
+    assert "excluded from the scan scope" in lt._read(scoped, "link.txt")
 
 
 def test_execute_read_outside_inventory_refused(scoped):

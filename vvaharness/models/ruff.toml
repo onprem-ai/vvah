@@ -31,11 +31,6 @@ ignore = [
 # One try block per function; clean raise patterns; simplify dict.get(k, None) → .get(k).
 extend-select = ["TRY201", "TRY300", "TRY301", "TRY400", "SIM910"]
 
-# _scan.py holds the pre-existing detection contracts, moved here verbatim. It predates this
-# standard, so it is excluded rather than swept -- the same treatment the rest of the legacy
-# tree gets. New contract modules in this package ARE held to the standard.
-exclude = ["_scan.py"]
-
 [lint.per-file-ignores]
 "__init__.py" = ["D104", "F401"]
 "**/test_*.py" = ["S101", "ANN", "D", "PLR2004"]

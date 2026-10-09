@@ -12,10 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""LLM backend package.
+"""LLM backend package."""
 
-Keep this initializer even though the package intentionally re-exports
-nothing.  Releases through 1.2.0 shipped ``backends/llm.py``; making this
-directory a regular package ensures it wins import resolution if that legacy
-module remains in site-packages after an upgrade.
-"""
+# Keep: a regular package beats a leftover backends/llm.py (shipped through 1.2.0) in site-packages

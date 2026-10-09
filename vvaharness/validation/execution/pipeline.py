@@ -16,10 +16,10 @@
 
 from __future__ import annotations
 
-import logging
 from typing import NamedTuple
 
 from vvaharness.models import Decision, Provenance, Verdict
+from vvaharness.util import logs
 from vvaharness.validation.config import Config
 from vvaharness.validation.constants.artifacts import MANIFEST_FILENAME
 from vvaharness.validation.io.result_collector import CollectedFinding, collect_and_enrich
@@ -28,7 +28,7 @@ from vvaharness.validation.models.plans import FixValidationPlan
 from vvaharness.validation.session.errors import ValidationSessionError
 from vvaharness.validation.session.launcher import launch_session
 
-log = logging.getLogger(__name__)
+log = logs.get_logger(__name__)
 
 __all__ = ["PlanOutcome", "execute_plan"]
 

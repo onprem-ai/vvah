@@ -64,6 +64,7 @@ from vvaharness.backends.harness.deepagents.models import (
 from vvaharness.backends.harness.models import (
     LOGICAL_TO_NATIVE,
     MUTATING_TOOLS,
+    NATIVE_IMPLIED_READS,
     NATIVE_WRITE_TOOLS,
     ORCHESTRATION_TOOLS,
 )
@@ -300,12 +301,10 @@ def _run_s11_validation(tmp_path, monkeypatch) -> list[frozenset[str]]:
 # ── expected inventory: the exact model-visible tool set per request ─────────
 
 _NATIVE_READ = frozenset({"ls", "read_file", "glob", "grep"})
-#: What the detection agentic parent is offered: the natives its granted read
-#: logicals (Read/Grep/Glob) resolve to — the same set its PermitTools gate
-#: permits. `ls` has no granting logical, so it is neither permitted nor offered.
+#: The granted read natives plus the implied reads — the same set PermitTools permits.
 _GRANTED_READ_NATIVES = frozenset(
     LOGICAL_TO_NATIVE[t] for t in ("Read", "Grep", "Glob")
-)
+) | NATIVE_IMPLIED_READS
 _FACT_TOOLS = frozenset(
     {"DiffTouched", "ChangedLines", "DiffImpactMap", "PatternScan", "TestInventory"}
 )

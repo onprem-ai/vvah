@@ -19,7 +19,7 @@ labels: ["type:setup", "status:needs-triage"]
 body:
   - type: markdown
     attributes:
-      value: "Please run vvaharness doctor first and review https://github.com/visa/visa-vulnerability-agentic-harness/blob/main/docs/SETUP_GUIDE.md and https://github.com/visa/visa-vulnerability-agentic-harness/blob/main/docs/configuration.md before filing."
+      value: "Please run vvaharness doctor first and review https://github.com/visa/visa-vulnerability-agentic-harness/blob/main/docs/USER_GUIDE.md before filing."
   - type: input
     id: environment
     attributes:

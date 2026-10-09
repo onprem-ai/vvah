@@ -16,10 +16,13 @@
 
 from __future__ import annotations
 
+import asyncio
+import itertools
 import os
+import re
 import ssl
-import sys
 import threading
+import weakref
 from pathlib import Path
 from typing import Any, Final
 
@@ -30,6 +33,7 @@ from langchain_openai import ChatOpenAI
 
 from vvaharness.backends.harness.deepagents.limits import (
     MODEL_MAX_OUTPUT_TOKENS,
+    MODEL_MAX_RETRIES,
     MODEL_TIMEOUT_SECONDS,
 )
 from vvaharness.backends.harness.deepagents.models import (
@@ -44,59 +48,54 @@ from vvaharness.backends.harness.deepagents.models import (
     openai_base,
     openai_key,
 )
+from vvaharness.backends.harness.deepagents.options.forcing import ForcingChatAnthropic
 from vvaharness.backends.harness.models import EffortLevel
-from vvaharness.backends.harness.provider_routing import routes_to_anthropic
+from vvaharness.backends.harness.provider_routing import (
+    TRANSPORT_CHAT_COMPLETIONS,
+    TRANSPORT_RESPONSES,
+    routes_to_anthropic,
+)
+from vvaharness.backends.llm.models import (
+    EFFORT_REJECTIONS,
+    REASONING_OFF,
+    TRANSPORT_MEMORY,
+    ClockKind,
+    effort_after_rejections,
+    effort_scaled_seconds,
+)
 
-# Stdlib-only module, so importing it costs nothing extra; reusing it keeps the
-# verify_ssl tri-state, missing-cert and client-chain-loading semantics (and the
-# warning texts) identical to via: sdk / openai.
+# Reused, not re-derived, so verify_ssl/cert semantics match via: sdk/openai; stdlib-only import
 from vvaharness.backends.llm.tls import (
     anthropic_auth_kwargs,
     chain_paths,
-        is_anthropic_oauth_token,
     coerce_verify,
+    is_anthropic_oauth_token,
     load_client_chain,
     resolve_client_chain,
     scoped_no_proxy_env,
     warn_verify_disabled,
 )
+from vvaharness.util import logs
+from vvaharness.util.events import Event
+from vvaharness.util.warn_once import warn_once
+
+log = logs.get_logger(__name__)
 
 try:
-    import httpx
+    import httpx2
 except ImportError:
-    httpx = None  # type: ignore[assignment]
+    httpx2 = None  # type: ignore[assignment]
 
-#: Value prefix ``tls_carriers_for`` stamps onto ``TLS_VERIFY_VAR`` and
-#: :data:`NO_PROXY_VAR` so the reader can tell a harness-emitted (config-derived)
-#: carrier from an ambient environment variable.
+#: Stamp on TLS_VERIFY_VAR/NO_PROXY_VAR so the reader can tell a config carrier from an ambient one
 _TLS_VERIFY_STAMP = "vvaharness-config:"
 
-#: INTERNAL carrier for the resolved vendor block's ``no_proxy`` (proxy-bypass
-#: hosts). Emitted config-stamped by :func:`tls_carriers_for`, so it reaches only
-#: the seams that merge those carriers — the S0-S9 detection roles and the
-#: preflight probe — and never the frozen S10/S11 invoker, whose env is
-#: deliberately credentials-only (see ``tls_carriers_for``'s docstring and
-#: ``tests/test_deepagents_tls.py::test_s10_plugin_runner_env_is_credentials_only``).
-#: That per-construction-site opt-in is what keeps the frozen paths byte-identical:
-#: without the carrier, :func:`build_model` takes exactly its historical path.
-#: Declared here rather than in ``deepagents/models.py`` because this module is
-#: its only writer and reader.
+#: INTERNAL no_proxy carrier: detection seams and preflight only, never the frozen S10/S11 invoker
 NO_PROXY_VAR = "VVAHARNESS_NO_PROXY"
 
 
 def _ca_bundle(env: dict[str, str], *, allow_ambient: bool) -> str | None:
-    """Return the configured CA bundle path, mirroring httpx's own env lookup order.
-
-    ``allow_ambient=False`` (the Anthropic branch) reads only ``SSL_CERT_FILE`` /
-    ``SSL_CERT_DIR`` from *env* — the carrier the harness populates from config,
-    plus the two names httpx's own ``trust_env`` honours natively. The Node and
-    requests conventions (``NODE_EXTRA_CA_CERTS``, ``REQUESTS_CA_BUNDLE``) are
-    ADDITIVE in their home tools, while httpx ``verify=<file>`` is EXCLUSIVE, so
-    honouring them ambiently here would break public ``api.anthropic.com`` calls
-    on any machine that merely exports them. An explicitly selected CA file or
-    directory that is absent raises instead of silently dropping the operator's
-    trust configuration.
-    """
+    """Return the configured CA bundle path, mirroring httpx's own env lookup order."""
+    # Ambient CA vars are ADDITIVE, httpx verify EXCLUSIVE (breaks api.anthropic.com); absent RAISES
     if allow_ambient:
         ca_file = (
             env.get(SSL_CERT_FILE_VAR)
@@ -123,68 +122,31 @@ def _ca_bundle(env: dict[str, str], *, allow_ambient: bool) -> str | None:
 
 
 def _config_verify(env: dict[str, str]) -> str | bool | None:
-    """Return the config-level ``verify_ssl`` tri-state, ignoring an ambient carrier.
-
-    ``TLS_VERIFY_VAR`` is an internal carrier, not a user-facing knob (see its
-    declaration in ``deepagents/models.py``): disabling TLS verification must stay
-    a deliberate config edit. Because every runtime env is built as
-    ``{**os.environ, ...}``, a plain ``export VVAHARNESS_TLS_VERIFY=false`` (or a
-    ``.env`` in the operator's cwd) would otherwise flow straight in — so only
-    values ``tls_carriers_for`` stamped with :data:`_TLS_VERIFY_STAMP` are
-    honoured; anything else is warned about and ignored.
-    """
+    """Return the config-level ``verify_ssl`` tri-state, ignoring an ambient carrier."""
+    # Envs inherit os.environ, so only _TLS_VERIFY_STAMP-stamped values disable TLS verification
     raw = env.get(TLS_VERIFY_VAR)
     if raw is None:
         return None
     if not raw.startswith(_TLS_VERIFY_STAMP):
-        print(
-            f"WARN [deepagents]: ignoring ambient {TLS_VERIFY_VAR}={raw!r} — it is "
-            f"an internal carrier, not a user-facing knob; set verify_ssl in the "
-            f"profile config instead",
-            file=sys.stderr,
-        )
+        log.warning(Event.AMBIENT_ENV_IGNORED, var=TLS_VERIFY_VAR, value=raw, knob="verify_ssl")
         return None
     return coerce_verify(raw.removeprefix(_TLS_VERIFY_STAMP))
 
 
 def _config_no_proxy(env: dict[str, str]) -> str | None:
-    """Return the config-level ``no_proxy`` hosts, ignoring an ambient carrier.
-
-    Same stamped-carrier discipline as :func:`_config_verify`: only the value
-    :func:`tls_carriers_for` emits from the profile config counts, so a plain
-    ``export VVAHARNESS_NO_PROXY=...`` (which every runtime env inherits via
-    ``{**os.environ, ...}`` — the frozen S10/S11 env included) is warned about
-    and ignored rather than silently re-routing traffic. The plain
-    ``NO_PROXY``/``no_proxy`` conventions are unaffected: httpx's own
-    ``trust_env`` handling keeps honouring them natively on every route.
-    """
+    """Return the config-level ``no_proxy`` hosts, ignoring an ambient carrier."""
+    # Stamped like _config_verify, so no ambient re-route; plain NO_PROXY still works via trust_env
     raw = env.get(NO_PROXY_VAR)
     if raw is None:
         return None
     if not raw.startswith(_TLS_VERIFY_STAMP):
-        print(
-            f"WARN [deepagents]: ignoring ambient {NO_PROXY_VAR}={raw!r} — it is "
-            f"an internal carrier, not a user-facing knob; set no_proxy in the "
-            f"profile config instead",
-            file=sys.stderr,
-        )
+        log.warning(Event.AMBIENT_ENV_IGNORED, var=NO_PROXY_VAR, value=raw, knob="no_proxy")
         return None
     return raw.removeprefix(_TLS_VERIFY_STAMP) or None
 
 
 def _resolve_verify(env: dict[str, str], *, allow_ambient: bool) -> str | bool | None:
-    """Return the effective httpx ``verify=`` value, or None when only defaults apply.
-
-    A configured CA bundle WINS over ``verify_ssl`` — the same precedence
-    ``via: sdk`` / ``via: openai`` document and apply (``verify = ca or
-    _cfg["verify_ssl"]``), so one profile carrying both ``ca_cert`` and a
-    leftover ``verify_ssl: false`` verifies against the private CA on every
-    route instead of running unverified on this one. Tri-state coercion is
-    shared with those routes through :func:`coerce_verify`; *allow_ambient*
-    scopes the CA-bundle env conventions per :func:`_ca_bundle` and doubles as
-    the vendor branch (``False`` is Anthropic) for naming the right endpoint
-    when verification is disabled.
-    """
+    """Return the effective httpx ``verify=`` value, or None when only defaults apply."""
     verify = _ca_bundle(env, allow_ambient=allow_ambient) or _config_verify(env)
     if verify is False:
         warn_verify_disabled(
@@ -197,13 +159,7 @@ def _resolve_verify(env: dict[str, str], *, allow_ambient: bool) -> str | bool |
 
 
 def _client_cert(env: dict[str, str]) -> str | tuple[str, ...] | None:
-    """Resolve the mTLS client certificate, disabling mTLS when a file is missing.
-
-    Returns a combined-PEM path, a ``(cert, key)`` pair when the key is split out,
-    or ``None`` when no client certificate is configured (or its files are absent —
-    warned, not raised, via the shared ``tls.resolve_client_chain``, mirroring the
-    sdk backend).
-    """
+    """Resolve the mTLS client certificate, disabling mTLS when a file is missing."""
     cert = env.get(TLS_CLIENT_CERT_VAR) or os.environ.get(TLS_CLIENT_CERT_VAR)
     if not cert:
         return None
@@ -214,13 +170,8 @@ def _client_cert(env: dict[str, str]) -> str | tuple[str, ...] | None:
 
 
 def _resolve_cert_path(path: str, cfg_dir: Path | None) -> str:
-    """Resolve a profile cert *path* against *cfg_dir*, when one is known.
-
-    Reuses ``_resolve_against`` for its UNC/network-path refusal, so a planted
-    config cannot leak credentials over SMB — the same resolution
-    ``preflight.configure_backends`` applies to the ``sdk``/``openai``/``cli``
-    cert paths.
-    """
+    """Resolve a profile cert *path* against *cfg_dir*, when one is known."""
+    # Must use _resolve_against for its UNC refusal, or a planted config leaks creds over SMB
     if cfg_dir is None:
         return path
     from vvaharness.orchestrator.config_paths import (  # noqa: PLC0415 — lazy: keeps vvaharness.config off this module's import path
@@ -238,31 +189,8 @@ def tls_carriers_for(
     openai_cfg: object | None,
     cfg_dir: Path | str | None = None,
 ) -> dict[str, str]:
-    """Build the TLS env carriers :func:`build_model` reads, for the resolved vendor.
-
-    Merged into the DETECTION-seam env only: ``backends.llm.deepagents.build_harness_env``
-    (reached via ``dispatch_prompt``/``dispatch_agentic``) and the preflight probe
-    (``preflight._probe_deepagents_harness``) fold these in, so ``cfg.sdk`` /
-    ``cfg.openai`` TLS material (``ca_cert``, ``client_cert``, ``verify_ssl``)
-    behaves identically across the S0-S9 deepagents roles. The S10/S11 invoker
-    (``plugin_runner._invoke_deepagents``) deliberately does NOT merge them —
-    S10/S11 are frozen on this branch — and
-    ``tests/test_deepagents_tls.py::test_s10_plugin_runner_env_is_credentials_only``
-    pins that asymmetry. Consequence: an mTLS/private-CA profile reaches the
-    detection roles (and ``via: sdk`` S10) but not ``via: deepagents`` S10/S11.
-
-    Vendor-block selection matches ``credential_env_overrides`` exactly; relative
-    cert paths resolve against *cfg_dir* (the profile's directory), exactly as
-    ``preflight.configure_backends`` resolves them for ``via: sdk``/``openai``. A
-    ``(cert, key)`` client pair splits across both carriers; a bare string is a
-    combined-PEM path. The ``verify_ssl`` carrier is emitted only when non-default
-    (so TLS-configured construction is not falsely triggered) and is stamped with
-    :data:`_TLS_VERIFY_STAMP` so :func:`_config_verify` can tell it from an
-    ambient export. A configured ``no_proxy`` travels the same way (stamped, onto
-    :data:`NO_PROXY_VAR`), giving the detection roles the proxy-bypass parity that
-    ``via: sdk``/``openai`` get from ``scoped_no_proxy_env`` — and, by the same
-    deliberate non-merge, NOT the frozen S10/S11 invoker.
-    """
+    """Build the TLS env carriers :func:`build_model` reads, for the resolved vendor."""
+    # DETECTION seam only: an mTLS/private-CA profile never reaches via: deepagents S10/S11
     block = sdk_cfg if routes_to_anthropic(model_id, provider) else openai_cfg
     if block is None:
         return {}
@@ -288,28 +216,15 @@ def tls_carriers_for(
 def _ssl_context(
     env: dict[str, str], *, allow_ambient_ca: bool = True
 ) -> ssl.SSLContext | None:
-    """Return an SSL context for the configured TLS material, or None when there is none.
-
-    Handles: a CA bundle or ``verify_ssl`` (the CA wins — see :func:`_resolve_verify`;
-    ``false`` disables verification with a loud warning) and an mTLS client
-    certificate. ``allow_ambient_ca=False`` (the Anthropic branch) ignores the
-    ambient CA env conventions — see :func:`_ca_bundle`. ``None`` keeps the no-TLS
-    construction path byte-identical. A malformed/unloadable CA bundle RAISES —
-    fail closed, matching ``via: sdk``/``openai`` where the client constructor
-    parses the CA: continuing on system trust would silently drop the operator's
-    CA pin. An unloadable client chain instead warns and keeps server-authenticated
-    TLS (the shared ``tls.load_client_chain``), also matching ``via: sdk``.
-
-    ``cert=`` is never passed to ``create_ssl_context`` — the httpx-0.28.1 trap;
-    see ``tls.load_client_chain`` for the full story.
-    """
-    if httpx is None:
+    """Return an SSL context for the configured TLS material, or None when there is none."""
+    # Bad CA RAISES, bad chain warns; never pass cert= to create_ssl_context (httpx2 2.13.1)
+    if httpx2 is None:
         return None
     verify = _resolve_verify(env, allow_ambient=allow_ambient_ca)
     cert = _client_cert(env)
     if verify is None and cert is None:
         return None
-    context = httpx.create_ssl_context(
+    context = httpx2.create_ssl_context(
         verify=True if verify is None else verify, trust_env=True
     )
     if (cert is not None
@@ -320,33 +235,21 @@ def _ssl_context(
 
 
 def _inject_anthropic_clients(chat: ChatAnthropic, ssl_context: ssl.SSLContext | None,
-                              token: str) -> None:
-    """Pre-seed *chat*'s anthropic clients with TLS-configured httpx clients.
-
-    ``ChatAnthropic`` has no ``http_client`` field — passed as a constructor kwarg it
-    lands in ``model_kwargs`` and is merged into the API request payload, breaking
-    every call. ``_client`` / ``_async_client`` are ``functools.cached_property``
-    (non-data) descriptors, so seeding the instance ``__dict__`` wins over them while
-    ``_client_params`` keeps api_key/base_url/retries/headers/timeout exactly what
-    langchain would have built. ``DefaultHttpxClient`` and its async twin are what
-    the stock path (``langchain_anthropic._client_utils``) builds too, keeping
-    follow_redirects/connection-limits/TCP-keepalive identical to an un-injected
-    client — only ``verify`` differs.
-
-    Fails CLOSED. An un-injected client runs on system trust, so the CA pin is
-    not enforced and the client chain not presented; a gateway that requires that
-    material rejects the un-injected client anyway, so failing open (an earlier
-    revision) bought no availability while leaving the run silently unpinned. A
-    canary test pins the private surface, so a langchain upgrade breaks CI rather
-    than a scan.
-    """
+                              token: str, *, timeout: float = MODEL_TIMEOUT_SECONDS) -> None:
+    """Pre-seed *chat*'s anthropic clients with TLS-configured httpx clients."""
+    # No http_client field: a kwarg breaks every call, so seed __dict__; fail CLOSED, not unpinned
     sync_http = None
     try:
         import anthropic  # noqa: PLC0415 — lazy: only needed once TLS material is configured
 
         params = dict(chat._client_params)
-        params.pop("api_key", None)
-        http_kwargs: dict[str, object] = {"timeout": MODEL_TIMEOUT_SECONDS}
+        if is_anthropic_oauth_token(token):
+            # auth_token and api_key are mutually exclusive on anthropic.Client; OAuth
+            # replaces api_key, so it must go. Otherwise keep the explicit api_key —
+            # dropping it unconditionally let a blank token fall through to anthropic's
+            # own on-disk/env credential discovery instead of failing closed.
+            params.pop("api_key", None)
+        http_kwargs: dict[str, object] = {"timeout": timeout}
         if ssl_context is not None:
             http_kwargs["verify"] = ssl_context
         sync_http = anthropic.DefaultHttpxClient(**http_kwargs)
@@ -361,8 +264,7 @@ def _inject_anthropic_clients(chat: ChatAnthropic, ssl_context: ssl.SSLContext |
             }
         )
     except Exception as exc:
-        # Undo a partial seed so the instance is left coherent, and close the
-        # already-built sync pool rather than leak it, BEFORE aborting.
+        # Undo a partial seed and close the already-built sync pool rather than leak it
         chat.__dict__.pop("_client", None)
         chat.__dict__.pop("_async_client", None)
         if sync_http is not None:
@@ -393,10 +295,24 @@ def _to_openai_reasoning_effort(effort: str | None) -> str | None:
     return _OPENAI_EFFORT_MAP.get(parsed) if parsed is not None else None
 
 
-_NO_REASONING_EFFORT: set[tuple[str, str]] = set()
+#: Same object as EFFORT_REJECTIONS.tiers: openai and deepagents share one memory.
+_NO_REASONING_EFFORT: set[tuple[str, str]] = EFFORT_REJECTIONS.tiers
 
-#: Models learned at runtime to reject their first Responses API call.
-_CHAT_COMPLETIONS_ONLY_MODELS: set[str] = set()
+#: Models learned at runtime to reject their first Responses API call. Alias of
+#: TRANSPORT_MEMORY.chat_only (same set object) so the openai route and this client share one
+#: memory; the name stays so every existing `.add`/`in`/`.discard` reference keeps working.
+_CHAT_COMPLETIONS_ONLY_MODELS: set[str] = TRANSPORT_MEMORY.chat_only
+
+_RESPONSES_BROKEN_MODELS: frozenset[str] = frozenset({
+    "kimi-k2.6",
+    "kimi-k2.7-code",
+    "glm-5.2",
+})
+
+
+def _needs_chat_completions(model_id: str) -> bool:
+    """True when *model_id*'s Responses leg caps output at 4096 and drops the tool call."""
+    return model_id.rsplit(_GATEWAY_NAMESPACE, 1)[-1].lower() in _RESPONSES_BROKEN_MODELS
 
 #: With ``store=False`` the endpoint keeps no per-turn state; encrypted reasoning replays it.
 RESPONSES_INCLUDE_ENCRYPTED_REASONING: Final[tuple[str, ...]] = (
@@ -404,12 +320,84 @@ RESPONSES_INCLUDE_ENCRYPTED_REASONING: Final[tuple[str, ...]] = (
 )
 
 
-def _effort_kwargs(model_id: str, effort: str | None) -> dict[str, Any]:
-    """Return the ``reasoning_effort=`` kwarg to splice in, or ``{}`` when inapplicable."""
-    mapped = _to_openai_reasoning_effort(effort)
-    if mapped is None or (model_id, mapped) in _NO_REASONING_EFFORT:
+def _effort_kwargs(
+    model_id: str, effort: str | None, transport: str = TRANSPORT_CHAT_COMPLETIONS,
+) -> dict[str, Any]:
+    """Return the ``reasoning_effort=`` kwarg to splice in, or ``{}`` when inapplicable.
+
+    *transport* must match the one the caller actually builds for: a tier learned on
+    Responses is invisible under the Chat key (and vice versa) -- the rejection is keyed per
+    transport in `EFFORT_REJECTIONS.tiers`/`.step_to`.
+    """
+    if model_id in EFFORT_REJECTIONS.field:
         return {}
-    return {"reasoning_effort": mapped}
+    mapped = effort_after_rejections(model_id, _to_openai_reasoning_effort(effort), transport)
+    return {} if mapped is None else {"reasoning_effort": mapped}
+
+
+#: An absent reasoning_effort leaves the model at its own default: kimi-k2.6 then spent 23,665 of
+#: 27,113 output tokens reasoning and truncated s2 against its 32,768 cap. grok-4.5 rejects `none`.
+_REASONING_OFF_MODELS: frozenset[str] = frozenset({
+    "kimi-k2.6",
+    "kimi-k2.7-code",
+    "glm-5.2",
+})
+
+
+def _reasoning_off_kwargs(model_id: str) -> dict[str, Any]:
+    """``{"reasoning_effort": "none"}`` for a model that must not reason natively, else ``{}``."""
+    if model_id not in _REASONING_OFF_MODELS or model_id in EFFORT_REJECTIONS.field:
+        return {}
+    # Keyed exactly as a mapped tier is, so one 400 retires the field for this model too.
+    if (model_id, REASONING_OFF) in _NO_REASONING_EFFORT:
+        return {}
+    return {"reasoning_effort": REASONING_OFF}
+
+
+_ANTHROPIC_EFFORT_MAP: dict[EffortLevel, str] = {
+    EffortLevel.LOW: "low",
+    EffortLevel.MEDIUM: "medium",
+    EffortLevel.HIGH: "high",
+    EffortLevel.XHIGH: "xhigh",
+    EffortLevel.MAX: "max",
+}
+
+
+#: Appended to the system prompt in place of native reasoning (see `reasons_in_prompt`), so the
+#: reasoning still happens in writing, inside the answer, where it is bounded and far cheaper.
+REASON_IN_PROMPT = (
+    "\n\nREASONING: think it through in writing before you answer. Name each candidate, the "
+    "control or framework default that would refute it, and discard what does not hold. Keep it "
+    "compact -- no restating the input, no recap of your own steps."
+)
+
+#: Anthropic ids on which `think_in_prompt` is a no-op: thinking cannot be disabled and
+#: REASON_IN_PROMPT is refused as reasoning extraction.
+#: Limitation: an id list, so a new model that refuses must be added here.
+_NO_REASON_IN_PROMPT_RX: Final[re.Pattern[str]] = re.compile(
+    r"claude-(?:sonnet-5-5|opus-5|fable-5)(?!\d)", re.IGNORECASE
+)
+
+
+def reasons_in_prompt(model_id: str, provider: str | None) -> bool:
+    """True when ``think_in_prompt`` applies: every route but Anthropic models that refuse it."""
+    if not routes_to_anthropic(model_id, provider):
+        return True
+    return _NO_REASON_IN_PROMPT_RX.search(model_id) is None
+
+
+def _anthropic_thinking_kwargs(effort: str | None, *, in_prompt: bool = False) -> dict[str, Any]:
+    """Return the thinking kwargs for *effort*; *in_prompt* disables thinking and keeps the tier."""
+    parsed = EffortLevel.parse(effort)
+    mapped = _ANTHROPIC_EFFORT_MAP.get(parsed) if parsed is not None else None
+    if mapped is None:
+        return {"thinking": {"type": "disabled"}} if in_prompt else {}
+    # Thinking volume is FLAT across effort tiers (measured: low 2266, medium 2226, high 2168
+    # thinking tokens), so the tier is not a latency dial -- only disabling is. Keeping
+    # output_config.effort is what preserves depth, and it is also the fastest arm measured.
+    if in_prompt:
+        return {"thinking": {"type": "disabled"}, "output_config": {"effort": mapped}}
+    return {"thinking": {"type": "adaptive"}, "output_config": {"effort": mapped}}
 
 
 def resolve_use_responses_api(
@@ -420,7 +408,31 @@ def resolve_use_responses_api(
         return None
     if override is not None:
         return override
+    if _needs_chat_completions(model_id):
+        return False
     return model_id not in _CHAT_COMPLETIONS_ONLY_MODELS
+
+
+#: Model ids whose inferred vendor was already reported, so each warns once.
+_INFERRED_VENDOR_WARNED: set[str] = set()
+
+#: Gateway vendor-namespace separator; only "/" deliberately, since real ids carry dots and colons
+_GATEWAY_NAMESPACE = "/"
+
+
+def _warn_if_vendor_inferred(model_id: str, provider: str | None) -> None:
+    """WARN once when a namespaced id's vendor had to be guessed from its name."""
+    # A "claude" id routes to the Anthropic block even on OpenAI gateways; NOT changed by design
+    if provider or _GATEWAY_NAMESPACE not in model_id:
+        return
+    vendor = "anthropic" if routes_to_anthropic(model_id, provider) else "openai"
+    warn_once(
+        _INFERRED_VENDOR_WARNED, model_id,
+        f"WARN [deepagents]: model id {model_id!r} looks gateway-namespaced and "
+        f"declares no `provider:`, so its vendor was INFERRED as {vendor!r} from "
+        f"the name — that picks both the client shape and the credential/base-url "
+        f"block ({vendor.upper()}_API_KEY / {vendor.upper()}_BASE_URL). Set "
+        f"`provider: anthropic` or `provider: openai` on this models entry to pin it.")
 
 
 def _transport_kwargs(resolved: bool) -> dict[str, Any]:
@@ -434,47 +446,55 @@ def _transport_kwargs(resolved: bool) -> dict[str, Any]:
     }
 
 
+def _openai_effort_kwargs(
+    model_id: str, effort: str | None, *, think_in_prompt: bool, resolved_transport: bool,
+) -> dict[str, Any]:
+    """The ``reasoning_effort=`` kwarg for an OpenAI-compatible build."""
+    # Forcing it off wins on Chat Completions: every call on this leg carries tools (ChatOpenAI
+    # kwargs apply to the whole model object), and this model rejects reasoning_effort alongside
+    # them.
+    if model_id in EFFORT_REJECTIONS.tools_off and not resolved_transport:
+        return {"reasoning_effort": REASONING_OFF}
+    # Dropping the tier is not reasoning off: _REASONING_OFF_MODELS need `none` sent explicitly.
+    transport = TRANSPORT_RESPONSES if resolved_transport else TRANSPORT_CHAT_COMPLETIONS
+    return (_reasoning_off_kwargs(model_id) if think_in_prompt
+            else _effort_kwargs(model_id, effort, transport))
+
+
 def build_model(
     model_id: str,
     env: dict[str, str],
     provider: str | None = None,
     effort: str | None = None,
     use_responses_api: bool | None = None,
+    think_in_prompt: bool = False,
 ) -> BaseChatModel:
-    """Resolve a model id to a chat model, per :func:`routes_to_anthropic`.
-
-    Only the OpenAI branch honours the ambient CA env conventions
-    (``NODE_EXTRA_CA_CERTS``/``REQUESTS_CA_BUNDLE``), preserving its historical
-    behaviour; the Anthropic branch builds a context from explicitly configured
-    material only (:func:`_ca_bundle` explains why).
-
-    A config-carried ``no_proxy`` (:func:`_config_no_proxy` — detection-seam
-    only, see :data:`NO_PROXY_VAR`) scopes client construction the way
-    ``via: sdk``/``openai`` scope theirs: httpx reads ``NO_PROXY`` exactly once,
-    when a client is built, so the value applies wherever this function builds
-    the clients itself — the OpenAI branch (which injects for the purpose when
-    only ``no_proxy`` is configured) and the TLS-injected Anthropic clients. The
-    un-injected Anthropic shape builds its clients lazily inside the SDK, out of
-    construction-time reach; that residual gap is documented rather than papered
-    over. An env without the carrier — every frozen S10/S11 construction —
-    takes the historical path unchanged.
-    """
+    """Resolve a model id to a chat model, per :func:`routes_to_anthropic`."""
+    _warn_if_vendor_inferred(model_id, provider)
+    # Same predicate gates the instruction in graph_builder
+    think_in_prompt = think_in_prompt and reasons_in_prompt(model_id, provider)
     anthropic_route = routes_to_anthropic(model_id, provider)
     ssl_context = _ssl_context(env, allow_ambient_ca=not anthropic_route)
     no_proxy = _config_no_proxy(env)
+    # MODEL_TIMEOUT_SECONDS is the high-tier anchor; scaled once here for every client below.
+    request_timeout = effort_scaled_seconds(
+        MODEL_TIMEOUT_SECONDS, effort, kind=ClockKind.REQUEST
+    )
     if anthropic_route:
         token = anthropic_key(env)
-        chat = ChatAnthropic(
+        chat = ForcingChatAnthropic(
             model_name=model_id,
             api_key=token,  # type: ignore[arg-type]
             base_url=anthropic_base(env),
-            timeout=MODEL_TIMEOUT_SECONDS,
+            timeout=request_timeout,
+            max_retries=MODEL_MAX_RETRIES,  # 429/5xx ladder — bound in limits.py
             # Passed under the field's declared alias; only that alias is visible to a type checker.
             max_tokens_to_sample=MODEL_MAX_OUTPUT_TOKENS,
+            **_anthropic_thinking_kwargs(effort, in_prompt=think_in_prompt),
         )
         if ssl_context is not None or is_anthropic_oauth_token(token):
             with scoped_no_proxy_env(no_proxy):
-                _inject_anthropic_clients(chat, ssl_context, token or "")
+                _inject_anthropic_clients(chat, ssl_context, token or "", timeout=request_timeout)
         return chat
     # OpenAI-compatible endpoints; transport per resolve_use_responses_api.
     http_client = http_async_client = None
@@ -483,37 +503,25 @@ def build_model(
         import openai  # noqa: PLC0415 — lazy: only needed once TLS/no_proxy material is configured
 
         # The SDK's own defaults (what an un-injected client gets), verify aside.
-        client_kwargs: dict[str, Any] = {"timeout": MODEL_TIMEOUT_SECONDS}
+        client_kwargs: dict[str, Any] = {"timeout": request_timeout}
         if ssl_context is not None:
             client_kwargs["verify"] = ssl_context
         with scoped_no_proxy_env(no_proxy):
             http_client = openai.DefaultHttpxClient(**client_kwargs)
             http_async_client = openai.DefaultAsyncHttpxClient(**client_kwargs)
-        # Injected clients are used verbatim by langchain-openai — its
-        # socket-options transport is never built for this shape, so the resolved
-        # options are dead code and their only artifact is a spurious once-per-
-        # process WARNING that proxy auto-detection was disabled (it was not: the
-        # clients above keep trust_env and their env-proxy mounts). An empty
-        # tuple disables the resolution and with it the warning, at zero
-        # functional cost — strictly on this injected shape. Never set on the
-        # un-injected shape, where the keepalive transport (or the library's own
-        # proxy-env bypass) is wanted; and never via the process-wide
-        # LANGCHAIN_OPENAI_TCP_KEEPALIVE kill-switch, which would strip TCP
-        # keepalive from every un-injected client in the process, the frozen
-        # S10/S11 paths included. Guarded on the field existing so an older
-        # langchain-openai does not sweep the kwarg into model_kwargs (and from
-        # there into the request payload).
+        # () silences a spurious warning on this shape only; NEVER the global TCP_KEEPALIVE switch
         if "http_socket_options" in ChatOpenAI.model_fields:
             socket_options_kwargs["http_socket_options"] = ()
-    effort_kwargs = _effort_kwargs(model_id, effort)
-    transport_kwargs = _transport_kwargs(
-        bool(resolve_use_responses_api(model_id, provider, use_responses_api))
-    )
+    resolved_transport = bool(resolve_use_responses_api(model_id, provider, use_responses_api))
+    effort_kwargs = _openai_effort_kwargs(
+        model_id, effort, think_in_prompt=think_in_prompt, resolved_transport=resolved_transport)
+    transport_kwargs = _transport_kwargs(resolved_transport)
     return ChatOpenAI(
         model=model_id,
         api_key=openai_key(env),  # type: ignore[arg-type]
         base_url=openai_base(env),
-        timeout=MODEL_TIMEOUT_SECONDS,
+        timeout=request_timeout,
+        max_retries=MODEL_MAX_RETRIES,  # 429/5xx ladder — parity with the Anthropic arm above
         http_client=http_client,
         http_async_client=http_async_client,
         **socket_options_kwargs,
@@ -522,13 +530,7 @@ def build_model(
     )
 
 
-#: Every env name that can change the TLS material (or the ``no_proxy`` client
-#: scoping) a build resolves. Part of the cache key, so two envs that would build
-#: different SSL contexts or proxy mounts never share a model (or its injected
-#: clients) — in particular, a detection env carrying the :data:`NO_PROXY_VAR`
-#: carrier never shares a cache entry with a frozen S10/S11 env, which lacks it.
-#: A superset of what either vendor branch reads is safe: it can only split
-#: cache entries more finely, never share them wrongly.
+#: TLS/no_proxy env names in the cache key, so unlike envs never share a model; a superset is safe
 _TLS_ENV_VARS: tuple[str, ...] = (
     TLS_CLIENT_CERT_VAR,
     TLS_CLIENT_KEY_VAR,
@@ -540,21 +542,60 @@ _TLS_ENV_VARS: tuple[str, ...] = (
     "NODE_EXTRA_CA_CERTS",
 )
 
-_model_cache: dict[tuple[ModelKey, tuple[str, ...]], BaseChatModel] = {}
+_model_cache: dict[tuple[Any, ...], BaseChatModel] = {}
 
-#: Serializes cache misses so concurrent first calls (S4's thread pool) share
-#: one build instead of each constructing a client — duplicate httpx pools, and
-#: on TLS-configured profiles a leaked injected anthropic client pair.
+#: Serializes cache misses so concurrent first calls (S4's pool) share one build, leaking no pools
 _model_cache_lock = threading.Lock()
+
+#: Per-loop identity for the cache key (see ``_loop_token``). Weak-keyed so a closed, collected
+#: loop's token is dropped instead of risking a later loop reusing its freed id().
+_loop_tokens: "weakref.WeakKeyDictionary[Any, int]" = weakref.WeakKeyDictionary()
+_loop_token_counter = itertools.count()
+_loop_token_lock = threading.Lock()
 
 
 def _tls_fingerprint(env: dict[str, str]) -> tuple[str, ...]:
-    """Fingerprint the TLS material *env* resolves, mirroring the env-then-ambient lookup.
-
-    Fingerprints the configured PATHS/values, not file contents: editing a cert
-    file in place while the process runs still hits the old cached client.
-    """
+    """Fingerprint the TLS material *env* resolves, mirroring the env-then-ambient lookup."""
     return tuple(env.get(v) or os.environ.get(v) or "" for v in _TLS_ENV_VARS)
+
+
+def _loop_token() -> int | None:
+    """A collision-safe identity for the running event loop, or ``None`` outside one.
+
+    A cached ``BaseChatModel`` on the OpenAI-compatible arm carries a bound
+    ``http_async_client`` (``openai.DefaultAsyncHttpxClient``) whose connection pool lazily
+    binds its async primitives to whichever event loop is running the first time it is used.
+    ``plugin_runner._run_sync`` (S10) and ``validation.session.launcher`` (S11) each give every
+    finding/session its own ``asyncio.run()`` call, closing that loop when it returns; a model
+    cached under a prior, now-closed loop and reused under the next one raises
+    ``RuntimeError: Event loop is closed`` the moment the stale pool touches I/O — reproduced
+    identically across GLM-5.2, Kimi K2.7-code and GPT-5.5 on exactly every other call
+    (see docs/investigations/glm-kimi-s10-s11-benchmark.md).
+
+    ``id(loop)`` is not a safe key on its own: CPython reliably reuses a freed loop's address for
+    the very next loop object in a tight per-finding ``asyncio.run()`` sequence, so two genuinely
+    different loops could collide on the same raw id. Assigning each *live* loop object a
+    monotonically increasing token via a ``WeakKeyDictionary`` sidesteps that: the entry is
+    dropped (by the weakref callback) as soon as the loop itself is garbage collected, so a later,
+    unrelated loop can never inherit a stale token.
+
+    Callers with no running loop (e.g. a plain synchronous test or detection-stage call sharing
+    one long-lived loop outside S10/S11) all key on ``None``, so the one-build-per-loop split
+    introduced here never changes cache behaviour for anything that was already loop-stable.
+    """
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    token = _loop_tokens.get(loop)
+    if token is not None:
+        return token
+    with _loop_token_lock:
+        token = _loop_tokens.get(loop)
+        if token is None:
+            token = next(_loop_token_counter)
+            _loop_tokens[loop] = token
+        return token
 
 
 def build_model_cached(
@@ -563,25 +604,23 @@ def build_model_cached(
     provider: str | None = None,
     effort: str | None = None,
     use_responses_api: bool | None = None,
+    think_in_prompt: bool = False,
 ) -> BaseChatModel:
-    """Return a model instance, reusing a cached instance when inputs match.
-
-    Transport AND effort are RESOLVED before the key is built: each selects
-    request behaviour inside langchain_openai, so a runtime-learned flip
-    (Chat-Completions-only, or reasoning_effort-incapable) must be a cache
-    miss that rebuilds the model — keying on the raw values would keep
-    serving the rejected instance to every retry, forever.
-    """
-    mapped_effort = _to_openai_reasoning_effort(effort)
-    resolved_effort = (
-        None
-        if mapped_effort is None or (model_id, mapped_effort) in _NO_REASONING_EFFORT
-        else effort
-    )
+    """Return a model instance, reusing a cached instance when inputs match."""
+    # Keyed on the FIELD ACTUALLY SENT (none, a stepped-down tier, forced REASONING_OFF after a
+    # tools-conflict, or None), never the raw effort or the walked tier alone -- a tools-conflict
+    # step adds to .tools_off, not .tiers, so a key that ignored it would serve the retry its own
+    # stale rejected instance back and recurse forever.
     resolved_transport = resolve_use_responses_api(model_id, provider, use_responses_api)
+    cache_effort = _openai_effort_kwargs(
+        model_id, effort, think_in_prompt=think_in_prompt,
+        resolved_transport=bool(resolved_transport),
+    ).get("reasoning_effort")
     key = (
-        ModelKey.of(model_id, env, provider, resolved_effort, resolved_transport),
+        ModelKey.of(model_id, env, provider, cache_effort, resolved_transport),
         _tls_fingerprint(env),
+        think_in_prompt,
+        _loop_token(),
     )
     cached = _model_cache.get(key)
     if cached is not None:
@@ -591,6 +630,7 @@ def build_model_cached(
         cached = _model_cache.get(key)
         if cached is not None:
             return cached
-        model = build_model(model_id, env, provider, resolved_effort, resolved_transport)
+        model = build_model(model_id, env, provider, effort, resolved_transport,
+                            think_in_prompt=think_in_prompt)
         _model_cache[key] = model
         return model

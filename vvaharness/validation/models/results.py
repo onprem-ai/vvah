@@ -14,9 +14,6 @@
 
 """Per-run counters and the flat render row the report builds from; a RENDER ROW, not a contract."""
 
-# These validation render helpers remain here because validation owns their
-# result and scoring contracts.
-
 from __future__ import annotations
 
 from dataclasses import dataclass

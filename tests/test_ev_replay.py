@@ -460,13 +460,14 @@ def _wire_router(monkeypatch, verdict):
     monkeypatch.setattr(R, "map_to_endpoints",
                         lambda cands, *a, **k: {fid: _ROUTER_MATCH for fid, _f, _st in cands})
     monkeypatch.setattr(R, "verify_candidate", lambda f, m, opts, auth, **kw: verdict)
-    monkeypatch.setattr(s6_verify, "run", lambda findings, ctx, cfg: (list(findings), []))
+    monkeypatch.setattr(s6_verify, "run",
+                        lambda findings, ctx, cfg, run_id="": (list(findings), []))
 
 
 def _router_finding():
     return Finding(chunk_id="c", file="app.py", line_start=1, line_end=2,
                    vuln_class=VulnClass.INJECTION, cwe="CWE-89", title="SQLi via id",
-                   description="d", code_snippet="x", confidence=1.0)
+                   description="d", code_snippet="x")
 
 
 def _ctx_with_repo(repo):
@@ -791,6 +792,21 @@ def test_judge_none_is_inconclusive(monkeypatch):
     _wire_judge(monkeypatch, None)
     r = _run_one(_sqli_bundle(), _send_const(200, "clean"), monkeypatch)
     assert r.outcome is ReplayOutcome.INCONCLUSIVE
+
+
+def test_a_judge_refusal_is_named_not_read_as_no_ruling(monkeypatch):
+    from vvaharness.backends.llm.models import ModelRefusal
+    from vvaharness.exploit_verification.verify import judge as judge_mod
+
+    def refused(*a, **k):
+        raise ModelRefusal("model refused the request (route=sdk, category=cyber)",
+                           route="sdk", category="cyber")
+    monkeypatch.setattr(replay_run_mod, "_ev_model",
+                        lambda cfg, purpose: SimpleNamespace(id="claude-x", via="sdk"))
+    monkeypatch.setattr(judge_mod, "_call", refused)
+    r = _run_one(_sqli_bundle(), _send_const(200, "clean"), monkeypatch)
+    assert r.outcome is ReplayOutcome.INCONCLUSIVE
+    assert "judge model refused to rule" in r.reason and "category=cyber" in r.reason
 
 
 def test_a_remediated_verdict_under_a_changed_principal_is_not_a_pass(monkeypatch):

@@ -16,15 +16,22 @@
 from __future__ import annotations
 
 import json
-import logging
 import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
-# One definition of the invisible-character defence for every report escaper; no cycle,
-# vvaharness.models imports nothing from vvaharness.validation.
+# One definition of the invisible-char defence; no cycle (vvaharness.models imports no validation).
 from vvaharness.models import _MD_INVISIBLE_RX, _MD_LINEBREAK_RX
+
+# The documented cross-artifact join key; no cycle — s9 imports nothing from validation.
+from vvaharness.pipeline.stages.s9.typed_sarif import (
+    FINGERPRINT_KEY,
+    record_result_block,
+    result_fingerprint,
+    result_identifies,
+)
+from vvaharness.util import console, logs
 from vvaharness.validation.constants.artifacts import (
     REMEDIATION_DIRNAME,
     SCAN_REPORT_GLOB,
@@ -41,14 +48,18 @@ if TYPE_CHECKING:
     from vvaharness.models import Finding
     from vvaharness.validation.models import ValidationResult
 
-log = logging.getLogger(__name__)
+log = logs.get_logger(__name__)
 
 # Finding heading in the markdown report, e.g. ``### 1. [HIGH] Some title``.
 _FINDING_RE = re.compile(r"(?m)^### \d+\. \[[^\]]*\]\s*(.+?)\s*$")
 # A previously-appended ``### Validation`` block, anchored to the end of a finding segment.
 _EXISTING_VALIDATION_RE = re.compile(r"(?s)\n+### Validation\n.*\Z")
-# Per-finding ``### Validation`` blocks must stay above any ``## `` section that s10 appended.
-_TRAILING_SECTION_RE = re.compile(r"(?m)^## ")
+# ``## `` ends a finding segment: ``### Validation`` must stay above report-level sections
+_LEVEL2_HEADING_RE = re.compile(r"(?m)^## ")
+
+# Under properties: SARIF 2.1.0 forbids extra result keys; aliases key S9-folded twins by case id
+BLOCK_KEY = "validation"
+ALIAS_BLOCK_KEY = "validationAliases"
 
 
 def augment_reports(
@@ -96,19 +107,24 @@ def _locate_combined_report(
 # value helpers
 
 
-def _status_label(result: ValidationResult) -> str:
-    """Map the tri-state result to the report's ``validationStatus`` enum."""
+def _status_label(result: ValidationResult, *, session_failed: bool = False) -> str:
+    """Map the tri-state result to the report's ``validationStatus`` enum; a crashed session or an honest no-clear-decision result both read "inconclusive", never the false "not_fixed" either used to collapse into."""
+    if session_failed:
+        return "inconclusive"
     if result.fixed == "Yes":
         return "fixed"
     if result.partially_fixed == "Yes":
         return "partially_fixed"
-    return "not_fixed"
+    if result.not_fixed == "Yes":
+        return "not_fixed"
+    return "inconclusive"
 
 
-def _status_word(result: ValidationResult) -> str:
+def _status_word(result: ValidationResult, *, session_failed: bool = False) -> str:
     """Human-readable status for the markdown section."""
     return {"fixed": "Fixed", "partially_fixed": "Partially Fixed",
-            "not_fixed": "Not Fixed"}[_status_label(result)]
+            "not_fixed": "Not Fixed", "inconclusive": "Inconclusive"
+            }[_status_label(result, session_failed=session_failed)]
 
 
 def _parse_gates(raw_json: str) -> dict[str, object]:
@@ -122,11 +138,14 @@ def _parse_gates(raw_json: str) -> dict[str, object]:
     return parsed if isinstance(parsed, dict) else {}
 
 
-def _validation_block(result: ValidationResult) -> SarifValidationBlock:
+def _validation_block(result: ValidationResult,
+                      *, session_failed: bool = False) -> SarifValidationBlock:
     """Build the SARIF per-result ``validation`` object."""
     reason = (result.reason_for_decision or result.justification or "").strip()
+    if session_failed and not reason:
+        reason = "validation session failed; no verdict was reached"
     return {
-        "validationStatus": _status_label(result),
+        "validationStatus": _status_label(result, session_failed=session_failed),
         "validationReason": reason[:2000],
         "weightedScore": result.fix_confidence,
         "mergeReadiness": result.pr_merge_readiness,
@@ -178,24 +197,57 @@ def _match_by_title(results: list[SarifResult], title: str) -> SarifResult | Non
     return hits[0] if len(hits) == 1 else None
 
 
-def _match_sarif(results: list[SarifResult], finding: Finding) -> SarifResult | None:
-    """Match a SARIF result to a finding by (file, startLine), else by title prefix."""
-    by_loc = _match_by_loc(results, finding.file, finding.line_start) if finding.file else None
+def _match_by_fingerprint(results: list[SarifResult],
+                          case_id: str) -> SarifResult | None:
+    if not case_id:
+        return None
+    for result in results:
+        if result_identifies(result, case_id):
+            return result
+    return None
+
+
+def _match_sarif(results: list[SarifResult], finding: Finding,
+                 case_id: str = "") -> SarifResult | None:
+    """Match a SARIF result to a finding."""
+    # Fingerprint wins (survives multi-CWE pileups); loc/title exclude foreign fingerprints
+    hit = _match_by_fingerprint(results, case_id)
+    if hit is not None:
+        return hit
+    candidates = [r for r in results
+                  if not case_id or not result_fingerprint(r)
+                  or result_identifies(r, case_id)]
+    by_loc = (_match_by_loc(candidates, finding.file, finding.line_start)
+              if finding.file else None)
     if by_loc is not None:
         return by_loc
     title = (finding.title or "").strip()
-    return _match_by_title(results, title) if title else None
+    return _match_by_title(candidates, title) if title else None
 
 
 def _augment_sarif(path: Path, pairs: list[ValidatedFinding]) -> None:
-    """Add a ``validation`` block to each SARIF result matching a validated finding."""
+    """Add a ``properties.validation`` block to each matching SARIF result."""
     document = json.loads(path.read_text(encoding="utf-8"))
     runs = document.get("runs") or [{}]
     results = runs[0].get("results", []) if runs else []
-    for finding, row in pairs:
-        match = _match_sarif(results, finding)
-        if match is not None:
-            match["validation"] = _validation_block(row)
+    by_print = matched = aliased = 0
+    for finding, row, session_failed in pairs:
+        # Harness id first: tracking_id is model output, a hallucination poisons the exclusion
+        case_id = str(finding.case_id or row.tracking_id or "")
+        match = _match_sarif(results, finding, case_id)
+        if match is None:
+            continue
+        matched += 1
+        if case_id and result_identifies(match, case_id):
+            by_print += 1
+        block = _validation_block(row, session_failed=session_failed)
+        if not record_result_block(match, case_id, block,
+                                   key=BLOCK_KEY, alias_key=ALIAS_BLOCK_KEY):
+            aliased += 1
+    # Print coverage so a stale SARIF copy degrading to loc/title matching is visible, not inferred
+    console.write(f"  [s11] SARIF augment: matched {matched}/{len(pairs)} finding(s), "
+                  f"{by_print} by {FINGERPRINT_KEY}"
+                  + (f", {aliased} recorded under {ALIAS_BLOCK_KEY}" if aliased else ""))
     path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
 
 
@@ -251,15 +303,17 @@ def _gate_rows(gates: Mapping[str, object]) -> list[str]:
     return rows
 
 
-def _md_validation_section(result: ValidationResult) -> str:
+def _md_validation_section(result: ValidationResult, *, session_failed: bool = False) -> str:
     """Render the ``### Validation`` markdown section for one finding."""
     lines = [
         "### Validation",
-        f"- **Status:** {_status_word(result)}",
+        f"- **Status:** {_status_word(result, session_failed=session_failed)}",
         f"- **Weighted score:** {result.fix_confidence}"
         f"  (merge readiness: {result.pr_merge_readiness or 'n/a'})",
     ]
     summary = (result.justification or result.reason_for_decision or "").strip()
+    if not summary and session_failed:
+        summary = "validation session failed; no verdict was reached"
     if summary:
         lines.append(f"- **Summary:** {_md_escape(summary)}")
     gates = _parse_gates(result.gate_results_json)
@@ -275,13 +329,13 @@ def _ftitle(pair: ValidatedFinding) -> str:
     return (pair.finding.title or pair.row.finding_title or "").strip().lower()
 
 
-def _only(pairs: list[ValidatedFinding]) -> ValidationResult | None:
-    """The single result when *pairs* is unambiguous, else None (fail closed on 0 or >1)."""
-    return pairs[0].row if len(pairs) == 1 else None
+def _only(pairs: list[ValidatedFinding]) -> ValidatedFinding | None:
+    """The single pair when *pairs* is unambiguous, else None (fail closed on 0 or >1)."""
+    return pairs[0] if len(pairs) == 1 else None
 
 
-def _best_md_match(title: str, pairs: list[ValidatedFinding]) -> ValidationResult | None:
-    """Match an MD heading title to a result, failing closed to None on ambiguity (CWE-345)."""
+def _best_md_match(title: str, pairs: list[ValidatedFinding]) -> ValidatedFinding | None:
+    """Match an MD heading title to a pair, failing closed to None on ambiguity (CWE-345)."""
     norm = title.strip().lower()
     if not norm:
         return None
@@ -295,26 +349,27 @@ def _best_md_match(title: str, pairs: list[ValidatedFinding]) -> ValidationResul
 
 
 def _augment_md(path: Path, pairs: list[ValidatedFinding]) -> None:
-    """Insert/replace a ``### Validation`` section at finding's end, before any ``## `` heading."""
+    """Insert/replace a ``### Validation`` section at each finding's end."""
     text = path.read_text(encoding="utf-8")
     matches = list(_FINDING_RE.finditer(text))
     if not matches:
         return
-    tail = _TRAILING_SECTION_RE.search(text, matches[-1].start())
-    findings_end = tail.start() if tail else len(text)
-    bounds = [heading_match.start() for heading_match in matches] + [findings_end]
+    bounds = [heading_match.start() for heading_match in matches] + [len(text)]
     rebuilt = [text[: bounds[0]]]
     for index, heading_match in enumerate(matches):
-        segment = text[bounds[index]: bounds[index + 1]]
-        result = _best_md_match(heading_match.group(1), pairs)
-        rebuilt.append(_augment_segment(segment, result))
-    rebuilt.append(text[findings_end:])  # report-level ``## `` sections stay below every finding
+        start, end = bounds[index], bounds[index + 1]
+        cut = _LEVEL2_HEADING_RE.search(text, heading_match.end(), end)
+        seg_end = cut.start() if cut else end
+        pair = _best_md_match(heading_match.group(1), pairs)
+        rebuilt.append(_augment_segment(text[start:seg_end], pair))
+        rebuilt.append(text[seg_end:end])  # ``## `` material stays below the block
     path.write_text("".join(rebuilt), encoding="utf-8")
 
 
-def _augment_segment(segment: str, result: ValidationResult | None) -> str:
+def _augment_segment(segment: str, pair: ValidatedFinding | None) -> str:
     """Replace any prior ``### Validation`` block in *segment* and append the current one."""
-    if result is None:
+    if pair is None:
         return segment
     stripped = _EXISTING_VALIDATION_RE.sub("", segment)
-    return stripped.rstrip() + "\n\n" + _md_validation_section(result) + "\n"
+    section = _md_validation_section(pair.row, session_failed=pair.session_failed)
+    return stripped.rstrip() + "\n\n" + section + "\n"

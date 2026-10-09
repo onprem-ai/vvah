@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Literal, cast
 
 from claude_agent_sdk import (
@@ -37,8 +37,12 @@ from vvaharness.backends.harness.models import (
     SubagentDefinition,
 )
 from vvaharness.backends.harness.permissions import PermissionsPolicy
+from vvaharness.backends.llm.cli import _NO_REFUSAL_RESEND_ENV
 
-# SDK effort contract at the translation boundary; runtime values come from EffortLevel.
+# Duplicated, not imported from .facts, to break a cycle; pinned equal by test_claude_fact_mcp
+FACT_SERVER_NAME = "facts"
+FACT_TOOL_PREFIX = f"mcp__{FACT_SERVER_NAME}__"
+
 _SdkEffort = Literal["low", "medium", "high", "xhigh", "max"]
 
 
@@ -77,12 +81,19 @@ def _permissions_callback(policy: PermissionsPolicy) -> CanUseTool:
     return cast(CanUseTool, gate)
 
 
-def _to_agent_definition(subagent: SubagentDefinition) -> AgentDefinition:
+def _to_agent_definition(subagent: SubagentDefinition, *,
+                         bridged_tools: Sequence[str] = ()) -> AgentDefinition:
     """Convert a SubagentDefinition to the SDK AgentDefinition shape."""
+    from vvaharness.backends.harness.claude.facts import (  # noqa: PLC0415 — avoid an import cycle
+        rewrite_tool_names,
+    )
+
     return AgentDefinition(
         description=subagent.description,
         prompt=subagent.prompt,
-        tools=list(subagent.tools) if subagent.tools is not None else None,
+        tools=rewrite_tool_names(
+            list(subagent.tools) if subagent.tools is not None else None,
+            bridged_tools),
         disallowedTools=list(subagent.disallowed_tools)
             if subagent.disallowed_tools is not None else None,
         model=subagent.model,
@@ -96,26 +107,20 @@ def _build_output_format(schema: Mapping[str, object]) -> dict[str, object]:
 
 
 def _sanitize_schema(schema: Mapping[str, object]) -> dict[str, object]:
-    """Copy *schema* without any ``$schema`` dialect declaration.
-
-    The CLI validates schemas as draft-07 and fails at startup on a newer dialect.
-    """
+    """Copy *schema* without any ``$schema`` dialect declaration."""
     return {key: value for key, value in schema.items() if key != "$schema"}
 
 
 def _resolve_output_schema(
     options: OneShotOptions | StreamingOptions,
 ) -> dict[str, object] | None:
-    """Pick the JSON schema for structured output, or None when unset.
-
-    An explicit output_schema wins; else derive from response_model, since this SDK takes only dict.
-    """
+    """Pick the JSON schema for structured output, or None when unset."""
     if options.output_schema is not None:
         return _sanitize_schema(options.output_schema)
     dump = getattr(options.response_model, "model_json_schema", None)
     if not callable(dump):
         return None
-    # Duck-typed call, so confirm the return is really a mapping before handing it to the CLI.
+    # Duck-typed call: confirm the return is really a mapping before handing it to the CLI.
     schema = dump()
     return _sanitize_schema(schema) if isinstance(schema, Mapping) else None
 
@@ -125,8 +130,12 @@ def _base_opts(options: OneShotOptions | StreamingOptions) -> ClaudeAgentOptions
     opts = ClaudeAgentOptions(
         model=options.model,
         cwd=options.cwd,
-        env=options.env,
+        # The SDK spreads os.environ beneath this env, so the pins override an ambient "0"
+        env={**options.env, **_NO_REFUSAL_RESEND_ENV},
         effort=_to_effort(options.effort),
+        # Scanned-repo text (code snippets, finding descriptions) reaches this prompt;
+        # verbatim keeps it from being parsed as an @path expansion or a slash command.
+        verbatim_prompts=True,
     )
     # Pin the claude executable to an absolute path, not a bare name via PATH (CWE-426/427).
     if options.cli_path:
@@ -139,10 +148,24 @@ def _base_opts(options: OneShotOptions | StreamingOptions) -> ClaudeAgentOptions
     return opts
 
 
-def _apply_agents(opts: ClaudeAgentOptions, options: StreamingOptions) -> None:
+def _apply_agents(opts: ClaudeAgentOptions, options: StreamingOptions, *,
+                  bridged_tools: Sequence[str] = ()) -> None:
     """Attach agent definitions to opts if any are configured."""
     if options.agents:
-        opts.agents = {name: _to_agent_definition(a) for name, a in options.agents.items()}
+        opts.agents = {
+            name: _to_agent_definition(a, bridged_tools=bridged_tools)
+            for name, a in options.agents.items()
+        }
+
+
+def _apply_fact_server(opts: ClaudeAgentOptions, fact_server: object | None,
+                       fact_tool_names: Sequence[str]) -> None:
+    """Attach the in-process fact MCP server, as this session's ONLY MCP server."""
+    if fact_server is None:
+        return
+    opts.mcp_servers = {FACT_SERVER_NAME: fact_server}
+    opts.strict_mcp_config = True
+    opts.allowed_tools = [*(opts.allowed_tools or []), *fact_tool_names]
 
 
 def build_oneshot_sdk_options(options: OneShotOptions) -> ClaudeAgentOptions:
@@ -157,7 +180,11 @@ def build_oneshot_sdk_options(options: OneShotOptions) -> ClaudeAgentOptions:
     return opts
 
 
-def build_streaming_sdk_options(options: StreamingOptions) -> ClaudeAgentOptions:
+def build_streaming_sdk_options(
+    options: StreamingOptions, *,
+    fact_server: object | None = None,
+    fact_tool_names: Sequence[str] = (),
+) -> ClaudeAgentOptions:
     """Translate StreamingOptions into ClaudeAgentOptions for a streaming session."""
     opts = _base_opts(options)
     if options.max_turns is not None:
@@ -172,5 +199,8 @@ def build_streaming_sdk_options(options: StreamingOptions) -> ClaudeAgentOptions
     schema = _resolve_output_schema(options)
     if schema is not None:
         opts.output_format = _build_output_format(schema)
-    _apply_agents(opts, options)
+    _apply_fact_server(opts, fact_server, fact_tool_names)
+    _apply_agents(opts, options, bridged_tools=[
+        name.removeprefix(FACT_TOOL_PREFIX) for name in fact_tool_names
+    ])
     return opts

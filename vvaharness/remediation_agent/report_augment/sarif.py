@@ -18,12 +18,19 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from vvaharness.pipeline.stages.s9.typed_sarif import (
+    FINGERPRINT_KEY,
+    record_result_block,
+    result_fingerprint,
+    result_identifies,
+)
 from vvaharness.remediation_agent.report_augment.dto import (
     CaseRecord,
     _finding_of,
     _remediation_block,
     _skipped_record,
 )
+from vvaharness.util import console
 
 
 def _result_loc(sarif_result: dict) -> tuple[str, int]:
@@ -51,33 +58,80 @@ def _match_by_title(results: list[dict], title: str) -> dict | None:
     return None
 
 
+# Under properties: SARIF 2.1.0 forbids extra result keys; aliases key S9-folded twins by case id
+BLOCK_KEY = "remediation"
+ALIAS_BLOCK_KEY = "remediationAliases"
+
+
+def _case_id_of(record: CaseRecord) -> str:
+    case = record.case
+    if case is None:
+        return ""
+    return str(case.case_id or (case.finding.case_id if case.finding else "") or "")
+
+
 def _match_sarif(results: list[dict], record: CaseRecord) -> dict | None:
-    """Match a SARIF result to a case by (file, line_start), else by title prefix."""
+    """Match a SARIF result to a case."""
+    # Fingerprint wins (survives multi-CWE pileups); loc/title exclude foreign fingerprints
     finding = _finding_of(record)
     if finding is None:
         return None
-    by_loc = (_match_by_loc(results, finding.file, finding.line_start)
+    case_id = _case_id_of(record)
+    if case_id:
+        for r in results:
+            if result_identifies(r, case_id):
+                return r
+    candidates = [r for r in results
+                  if not case_id or not result_fingerprint(r)
+                  or result_identifies(r, case_id)]
+    by_loc = (_match_by_loc(candidates, finding.file, finding.line_start)
               if finding.file else None)
     if by_loc is not None:
         return by_loc
     title = finding.title.strip()
-    return _match_by_title(results, title) if title else None
+    return _match_by_title(candidates, title) if title else None
 
 
-def _augment_sarif(path: Path, records: list[CaseRecord]) -> None:
-    """Add a ``remediation`` block to every SARIF result — matched cases get their status, everything else gets an explicit ``skipped`` block."""
+def _augment_sarif(path: Path, records: list[CaseRecord]) -> dict[int, CaseRecord]:
+    """Add a ``properties.remediation`` block to every SARIF result, returning the 1-based ordinal -> matched-case map the Markdown augmenter reuses."""
     doc = json.loads(path.read_text(encoding="utf-8"))
     runs = doc.get("runs") or [{}]
     results = runs[0].get("results", []) if runs else []
     matched_ids: set[int] = set()
+    ordinal_matches: dict[int, CaseRecord] = {}
+    # A result claimed by two different records is unsafe for either — drop both.
+    ordinal_collisions: set[int] = set()
+    by_print = aliased = 0
     for record in records:
         match = _match_sarif(results, record)
-        if match is not None:
-            match["remediation"] = _remediation_block(record)
-            matched_ids.add(id(match))
+        if match is None:
+            continue
+        for idx, r in enumerate(results):
+            if r is match:
+                ordinal = idx + 1
+                prior = ordinal_matches.get(ordinal)
+                if prior is not None and prior is not record:
+                    ordinal_collisions.add(ordinal)
+                else:
+                    ordinal_matches[ordinal] = record
+                break
+        case_id = _case_id_of(record)
+        if case_id and result_identifies(match, case_id):
+            by_print += 1
+        if not record_result_block(match, case_id, _remediation_block(record),
+                                   key=BLOCK_KEY, alias_key=ALIAS_BLOCK_KEY):
+            aliased += 1
+            continue
+        matched_ids.add(id(match))
+    for ordinal in ordinal_collisions:
+        ordinal_matches.pop(ordinal, None)
+    console.write(f"  [s10] SARIF augment: matched {len(matched_ids)}/{len(records)} "
+                  f"case(s), {by_print} by {FINGERPRINT_KEY}"
+                  + (f", {aliased} recorded under {ALIAS_BLOCK_KEY}" if aliased else ""))
     # Unprocessed findings → explicit skipped block.
     skipped = _remediation_block(_skipped_record())
     for r in results:
         if id(r) not in matched_ids:
-            r["remediation"] = dict(skipped)
+            r.setdefault("properties", {})[BLOCK_KEY] = dict(skipped)
     path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    return ordinal_matches

@@ -22,8 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 __all__ = ["HARNESS_REGISTRY", "LLM_REGISTRY", "Provenance"]
 
-#: ``Provenance.backend`` prefixes; a bare via like "cli" or "deepagents" names different
-#: transports depending on the registry, so the prefix is what disambiguates them.
+#: `Provenance.backend` prefixes: a bare via like "cli" means different transports per registry
 LLM_REGISTRY = "llm"
 HARNESS_REGISTRY = "harness"
 
@@ -37,10 +36,7 @@ class Provenance(BaseModel):
     engine: str = Field(default="", description="engine identity, e.g. 'vvaharness.agentic'")
     engine_version: str = Field(default="", description="version of that engine")
     model: str = Field(default="", description="model id, when the engine used one")
-    # Only two paths stamp this: S10 remediation via `engine_model`
-    # (plugin_runner/run.py) emits `llm:<via>`, and S11 validation
-    # (validation/cli/_run.py) emits `harness:<via>`. No detection role writes a
-    # Provenance at all, so an `llm:` prefix here always means S10.
+    # Only S10 (`llm:<via>`) and S11 (`harness:<via>`) stamp this; no detection role writes one
     backend: str = Field(
         default="",
         description=(

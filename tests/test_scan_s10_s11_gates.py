@@ -49,8 +49,7 @@ def _finding() -> Finding:
     return Finding(
         chunk_id="chunk-01", file="app.py", line_start=1, line_end=1,
         vuln_class="other", title="finding", description="description",
-        code_snippet="sink(value)", confidence=0.9,
-    )
+        code_snippet="sink(value)", )
 
 
 def _ranked() -> RankedFinding:
@@ -85,23 +84,25 @@ def _stub_through_s9(monkeypatch, repo: Path) -> FinalReport:
     monkeypatch.setattr(
         scan.s0_seed, "run", lambda *a, **k: scan.s0_seed.SeedPackage())
     monkeypatch.setattr(
+        scan.s2, "run", lambda *a, **k: scan.ThreatModel())
+    monkeypatch.setattr(
         scan.s1_preprocess, "run",
         lambda *a, **k: ContextPackage(
             repo_root=str(repo), language="python", all_files=["app.py"]))
     monkeypatch.setattr(
         scan.s3_decompose, "run",
-        lambda *a, **k: TaskManifest(chunks=[], rationale="test"))
+        lambda *a, **k: TaskManifest(units=[]))
     monkeypatch.setattr(
         scan.s4_deepdive, "run",
         lambda *a, **k: ([finding], {"chunk-01": "completed"}))
-    monkeypatch.setattr(scan.s5_prefilter, "run", lambda *a, **k: ([finding], []))
+    monkeypatch.setattr(scan.s5, "run", lambda *a, **k: ([finding], []))
     monkeypatch.setattr(scan.s6_verify, "run", lambda *a, **k: ([finding], []))
     monkeypatch.setattr(scan.s7_dedup, "run", lambda *a, **k: ([finding], []))
     monkeypatch.setattr(scan.s8_chain, "run", lambda *a, **k: report)
-    monkeypatch.setattr(
-        scan.vcs_enrich, "md_to_sarif",
-        lambda md, app_id, app_info, sarif, **k: Path(sarif).write_text("{}"))
-    monkeypatch.setattr(scan, "stamp_case_ids", lambda *a, **k: None)
+    def _fake_s9(rep, sarif, **k):
+        Path(sarif).write_text("{}")
+        return sarif
+    monkeypatch.setattr(scan.s9_sarif, "run", _fake_s9)
     # Preflight credential probing is exercised elsewhere (test_validate_only.py);
     # here we isolate the enablement/OR-gate logic itself.
     monkeypatch.setattr(scan, "_remediate_preflight", lambda *a, **k: None)
@@ -112,7 +113,6 @@ def _stub_through_s9(monkeypatch, repo: Path) -> FinalReport:
 def _load_cfg(config_path: Path, *, remediate_on: bool = False,
              validate_on: bool = False) -> config_mod.Config:
     cfg = config_mod.load(config_path)
-    cfg._data["step2"]["enabled"] = False
     cfg._data["scan_progress"]["enabled"] = False
     cfg._data.setdefault("step_remediate", {})["enabled"] = remediate_on
     cfg._data.setdefault("step_validate", {})["enabled"] = validate_on

@@ -13,211 +13,177 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 -->
-# vvaharness — Security Analysis Skills
+# Security Skills
 
-This catalogs the security-analysis capabilities ("skills") built into the
-pipeline, with the source file and prompt size for each. These are
-**prompt-defined lenses**, not separately-trained detectors: the configured LLM
-applies whichever lens(es) a code chunk matches. Depth varies by lens.
+vvaharness gives its model sessions specialist security knowledge where a
+decision is made: a session opens one playbook for the weakness family in front
+of it. Code also adds fixed checklists: a threat-model baseline per repository
+kind, CWE false-positive checks, and the S6 out-of-scope rules.
 
-> Regenerate the numbers after prompt edits — sizes below reflect the current
-> source tree.
+- **Fewer false positives.** Each playbook names the real mitigations and the
+  traps that look like a bug but are not.
+- **Consistent coverage.** Repositories of the same kind get the same checks.
+- **Bounded prompt cost.** A session pays for a playbook body only when it opens one.
+- **No target pollution.** The playbooks exist in the target only for the scan.
 
-## Summary
+> Skills are prompt knowledge, not separate detectors. The configured model
+> still reads the code and makes every verdict. A skill adds no findings itself.
 
-| Skill category | Count | Prompt lines (approx) |
+## Key concepts
+
+| Term | Meaning |
+|---|---|
+| Skill | A directory `vvaharness/skills/<name>/` with a `SKILL.md`: YAML frontmatter (`name`, `description`) and a Markdown body. |
+| Lens / method | A lens covers one weakness family: what to look for, the real mitigations and the false-positive traps. Most lenses also set a hard gate: the evidence a finding needs. A method is a procedure, such as a sweep for siblings of a confirmed defect. |
+| Probe | An optional read-only POSIX `sh` script (`probe.sh`) next to a `SKILL.md`. It greps a whole family in one call and prints labelled `path:line` hits. An empty section is evidence that a pattern is absent. |
+
+## How a skill reaches a session
+
+The harness decides deterministically which skills a session can see. The
+model decides which skill to open, bounded by the prompt.
+
+| Lifecycle step | What happens | Why |
 |---|---|---|
-| Scan-pipeline stages (s1–s9) | 9 (7 LLM + s9 deterministic; s5 gates deterministic, plus a default-on LLM pre-dedup reusing the s7 prompt) | ~558 |
-| Specialist security lenses | 11 | ~619 |
-| Language security lenses | 42 | ~650 |
-| Threat-model baselines | 5 repo-kinds + STRIDE | 30 items |
-| Shared prompt fragments | 4 | ~101 |
-| Remediation Agent (s10, `remediate` cmd) | 1 LLM skill | 49 ln (5,016 ch) |
-| Validation panel subagents (s11, `validate` cmd) | 2 always-on + 1 conditional | `security-architect` + `penetration-tester` (+ `cross-repo-analyzer`, only on 2+ repo fixes) |
-| **Total distinct scan-side skills** | **~66** | **~1,928 prompt lines** |
+| 1. Copy | On the first S2 or S4 session, the harness copies the packaged skills to `<target>/.vvaharness/skills/`, once per repository root per scan, under a lock. | Session tools are jailed to the target root, so the skills must be inside it. |
+| 2. Refuse unsafe copies | The copy is skipped when `.vvaharness` is a symlink, when `.vvaharness/skills` already exists, or when a write fails. The stage then gets none of the packaged skills. Rename the target's own `.vvaharness/skills` before the scan to get them. | The harness never writes through a link and never overwrites content that the target owns. |
+| 3. Keep out of scope | The scope walk excludes `.vvaharness`; the read tools exempt it from the inventory jail. On `sdk` and `openai`, a repo-wide `Grep` skips skill files unless its path names `.vvaharness`. | Playbook text holds sink patterns. It must never count as target code. |
+| 4. Delete | When the scan returns, fails or is interrupted, the harness deletes the copy, and `.vvaharness` too if the scan created it. A force-killed scan (`kill -9`) cannot delete its copy: remove `<target>/.vvaharness/skills/` before the next scan. | The target tree is the same after the scan as before it. |
 
-(The **66** is the scan-side total: 9 scan-pipeline stages + 11 specialists +
-42 languages + 4 fragments. The prompt-line total (1,928) sums the LLM-stage
-system prompts (558), specialist lenses (619), language lenses (650), and shared
-fragments (101); baseline items are counted separately. The stage figures are the
-composed system prompt each stage sends, so a fragment interpolated into s4 or
-s6 is counted in both its own row and that stage's. Stage numbers run to s11:
-**s10 — Remediate** (the `remediate` command, an LLM skill on `models.remediate`)
-and **s11 — Validate** (the `validate` command's agentic panel) are post-scan
-command stages — listed separately above, not folded into the 66. Both run
-automatically at the end of `scan` in sdk/full, but are disabled in
-default/taint. Standalone commands remain available. Exploit
-verification — Beta, API-only, localhost-only, and off unless
-`EV_API_COLLECTION` is set — carries its own model roles (`classify`, `mapper`,
-`attacker`, `judge`) and is not counted here: it adds six prompts, ~221 raw /
-~236 composed lines (roughly 11-12% on top of the counted 1,928). See
-[exploit-verification.md](exploit-verification.md).)
-
----
-
-## 1. Pipeline analysis stages
-`vvaharness/pipeline/stages/*.py` (s9 in `vvaharness/report/enrich.py`)
-
-| # | Skill | File | Code LOC | System prompt | Purpose |
-|---|---|---|---|---|---|
-| s1 | Pre-process / recon | `s1_preprocess.py` | 1,998 | 81 ln (4,659 ch) | File inventory, call-graph (LLM seed + regex supplement), entry points & sinks |
-| s2 | Threat modeling | `s2_threatmodel.py` | 1,546 | 66 ln (3,614 ch) | STRIDE threats, assets, trust boundaries, baseline checklists |
-| s3 | Decompose | `s3_decompose.py` | 2,707 | 44 ln (2,032 ch) | Taint chunks, catch-all sweep, specialist scoping |
-| s4 | Deep-dive (discovery) | `s4_deepdive.py` | 2,093 | 163 ln (8,850 ch) | Per-chunk vulnerability discovery + research lens |
-| s5 | Pre-filter | `s5_prefilter.py` | 335 | — (deterministic gates; the default profile's pre-verify pass reuses the s7 dedup prompt) | Confidence + evidence gates |
-| s6 | Adversarial verify | `s6_verify.py` | 710 | 113 ln (6,077 ch) | Second-opinion reviewer; false-positive suppression |
-| s7 | Dedup | `s7_dedup.py` | 468 | 40 ln (1,965 ch) | Semantic + deterministic dedup |
-| s8 | Exploit-chain | `s8_chain.py` | 565 | 51 ln (2,289 ch) | Multi-hop chains, severity ranking |
-| s9 | SARIF / CVSS / CWE | `report/enrich.py` | — | — (deterministic) | CVSS 3.1, CWE mapping, SARIF 2.1.0 emit |
-
-Two further stages run **after** the scan, each owned by a standalone command —
-and also run at the end of `scan` when their respective
-`step_remediate.enabled` / `step_validate.enabled` settings are true (sdk/full).
-Both settings are false in default/taint. `--remediate` enables in-scan S10
-only; S11 requires its own config opt-in, or standalone `validate`:
-
-- **s10 — Remediate** (`remediate` command · `vvaharness/remediation_agent/`).
-  An LLM skill on the `models.remediate` role — system prompt **49 ln (5,016 ch)**
-  (`remediation_agent/prompts.py`); fix mode substitutes a 56-line orchestrator
-  prompt and adds a 21-line fixer sub-agent prompt from the same module. It
-  walks the verified findings and proposes a
-  minimal fix per finding, writing per-finding DTOs under
-  `<repo>/security-remediation/`. In fix mode (the in-scan path forces it) it
-  applies the edits to the repo; an opt-in deny-list/playbook policy gate can
-  post-filter forbidden-path edits.
-- **s11 — Validate** (`validate` command · DeepAgents runtime by default ·
-  `vvaharness/validation/`). A deterministic discovery pass (no model spend) locates DTOs awaiting
-  validation, then an
-  agentic adversarial panel — two always-on personas, a `security-architect`
-  and a `penetration-tester` (the shared exploration brief passed to the panel
-  is augmented with per-CWE bypass cheatsheets from
-  `./inputs/validator_hints.yaml`, available to all personas), plus a
-  `cross-repo-analyzer` the orchestrator is instructed to spawn only when the
-  fix spans two or more repositories, returning `skip` for gates outside its
-  multi-repo perspective — scores each fix against weighted
-  gates (root_cause, instance_coverage, no_new_vulnerabilities,
-  security_best_practices) and writes a Fixed / Partially Fixed / Not Fixed /
-  Inconclusive verdict into the DTO. The default runtime is the DeepAgents
-  backend (`via: deepagents`, as shipped in `default.yaml`); the `cli` and
-  `sdk` backends run the bundled Claude Agent SDK instead. On either runtime
-  the panel is read-only against the repo — no patch application, no Docker.
-
-An optional **`autoexclude`** role (`s1_autoexclude.py`, 511 LOC) runs ahead of
-s1 when `--auto-step1` is passed **or** when `step1.auto_exclude` is truthy in
-the active profile. All four shipped profiles set `auto_exclude: true`, so the
-role runs by default on every one of them — the registered code default is
-`false`, so each profile is an explicit opt-in. It can be disabled with
-`--no-auto-step1` (which wins over both) or by supplying `--step1-config` (an
-explicit Step-1 overlay also suppresses the auto-derivation). It is a cheap
-one-shot survey that
-derives a per-target Step-1 exclusion overlay. Its proposals pass a
-deterministic language-erasure veto before being applied — see
-[configuration.md → step1](configuration.md#step1--repo-intake--file-inventory).
-
-## 2. Specialist security lenses
-`vvaharness/lang/hints.py` → `SPECIALIST_HINTS` (selected via `config…step3.specialists`)
-
-| Specialist | Prompt LOC | Chars | Focus |
+| Stage | Skills offered | How the model selects one | Switch |
 |---|---|---|---|
-| injection | 106 | 5,223 | Injection (SQL, command, LDAP, XPath, XML/XXE, SSRF, path traversal, SSTI, open redirect, header injection, ReDoS) |
-| iac | 83 | 4,624 | Terraform / Dockerfile / k8s / Helm / GH-Actions / Ansible |
-| sensitive-data | 82 | 4,517 | Error-message leakage, PII in logs/responses, plaintext storage |
-| csrf | 79 | 4,267 | State-changing endpoints missing CSRF token / SameSite |
-| hardcoded-creds | 53 | 3,261 | Literal secrets in source and config |
-| log-injection | 58 | 3,134 | Attacker-controlled data in log calls; missing security-event logging |
-| access-control | 40 | 2,526 | AuthZ, IDOR, privilege escalation, forced browsing |
-| batch-etl | 36 | 2,174 | Batch/ETL pipeline & data-flow issues |
-| logic-bug | 31 | 1,856 | Business-logic flaws, race conditions, TOCTOU |
-| deserialization | 28 | 1,725 | Unsafe deserialization / object injection |
-| crypto | 23 | 1,301 | Weak/missing crypto, key & secret handling |
+| S2 threat model | The primary tool-using session. Replay and JSON-repair calls are tool-free and get none. | The skill list (name and description) is the only pointer. The S2 prompt does not name skills. | `step2.skills` (default `true`) |
+| S4 deep dive | Every investigation-unit session. | The system prompt names all skills and their path. It says to read at most one lens, only when neither the prompt nor `CweGuidance` gives the family's false-positive checks, and to name the skill in the rationale. The absence method and sibling sweep are already in the prompt. | `step4.skills` (default `true`) |
+| Every other stage | None of the packaged detection skills. S6 uses fixed prompt fragments; S11 ships its own `validation-scoring` skill in its staged workspace. | — | — |
 
-Default-active in all four shipped profiles: all eleven. Ten of the eleven are
-surface-gated before any model call — `logic-bug` has no gate entry and always
-runs — and the ten gates are not equally narrow: `deserialization`,
-`hardcoded-creds` and `iac` drop out entirely on a repository without that
-surface, while `csrf` runs on any authorization surface and `sensitive-data` /
-`log-injection` on any repository with entry points.
+Only `deepagents` lists the skills natively: every session and sub-agent sees
+each name and description, and reads a body on demand. On other routes S4 can
+still open a skill through the path in its prompt, but S2 has no pointer, so use
+a `deepagents` role when skills matter. The plain `via: cli` leg WARNs once that
+it forwards neither the skill root nor the shell.
 
-## 3. Threat-model baselines (s2)
-`vvaharness/pipeline/stages/s2_threatmodel.py` → `_BASELINES`, `_STRIDE_BY_KIND`
+> **Probes need a shell, and every shipped profile turns it off.** A probe runs
+> only with `step2.bash` or `step4.bash` set to `true` on a route that grants a
+> shell: `deepagents` (adds `execute`) or the `cli` tool bridge when `Bash` is
+> also in `allowed_tools`; `sdk` and `openai` never grant one (see
+> [security.md](security.md)). Shell commands are not path-jailed, so keep
+> `bash: false` unless you trust the target. With the shell off, the lens text
+> still applies and the model searches with `Grep`.
 
-| Repo kind | Items | Standard |
+## Skill catalog
+
+`vvaharness.skills.skill_names()` returns the packaged set. "When it is
+selected" paraphrases the trigger in the skill's description where it states
+one, else the body. ✓ means the skill ships a `probe.sh`.
+
+| Skill | Kind | What it looks for or does | When it is selected | Probe | Stages |
+|---|---|---|---|---|---|
+| `access-control` | lens | IDOR/BOLA, missing or wrong authorization, horizontal and vertical privilege escalation, multi-tenant isolation bypass. | The unit decides who may read or change a record: object IDs from a request, role checks, tenant scoping. | | S2, S4 |
+| `batch-etl` | lens | Unvalidated bulk input, injection through generated statements, trust in data that an upstream job wrote. | Batch or ETL paths: bulk files, scheduled jobs, generated SQL. | | S2, S4 |
+| `client-side` | lens | DOM XSS, secrets and build-inlined env in bundles, tokens in `localStorage`, `postMessage` with no origin check, prototype pollution, security decisions made only in the frontend. | `frontend/`, `public/`, `static/`, `src/components/`, bundler config, or `.js`/`.jsx`/`.ts`/`.tsx`/`.vue`/`.svelte`/`.html` files. | ✓ | S2, S4 |
+| `code-exploration` | method | A written inventory of the whole tree, grouped by directory, that accounts for every file (templates, container and CI config, migrations) and reports coverage gaps. | First, when the session must map a repository, find entry points, decide scope, or conclude that something is absent. | ✓ | S2, S4 |
+| `crypto` | lens | Weak hashes and ciphers, unsalted password storage, predictable randomness, bad key or IV handling, disabled certificate verification. | The code hashes, encrypts, signs, makes tokens or opens TLS connections. | | S2, S4 |
+| `csrf` | lens | State-changing requests without a verified CSRF token, unsafe `SameSite`, CORS that trusts a reflected origin with credentials. | State-changing routes, cookies or CORS settings. | | S2, S4 |
+| `deserialization` | lens | `pickle`, `yaml.load`, native object streams, and decoders that create attacker-chosen classes. | Untrusted bytes become objects. | | S2, S4 |
+| `hardcoded-creds` | lens | Credentials, keys, tokens and signing secrets in source, config, manifests or deployment files. | Config, constants or deployment files. | | S2, S4 |
+| `iac` | lens | Over-permissive IAM, exposed services, container escape, secrets in manifests, unpinned supply chain, disabled controls. | Terraform, Dockerfiles, Kubernetes/Helm, compose, CloudFormation, Ansible or CI pipelines. | ✓ | S2, S4 |
+| `injection` | lens | SQL, NoSQL, OS command, LDAP, XPath, XXE, CRLF, SSTI, open redirect, path traversal, SSRF, server-emitted XSS and ReDoS, under a source/sink/no-defence gate. | A request value can reach a query, shell, interpreter, parser or file path. | ✓ | S2, S4 |
+| `log-injection` | lens | Forged log records, injected control characters, sensitive values written to logs. | Request values reach log calls. | | S2, S4 |
+| `logic-bug` | lens | Missing validation on amounts and quantities, races and TOCTOU, workflow steps that can be skipped or replayed. | Money or quantities, or multi-step or concurrent workflows. | | S2, S4 |
+| `missing-controls` | lens | Absent controls (rate limit, session invalidation, cookie flags, debug off, protected secrets or PII), checked at every site where the control belongs. | The claim is that a control is missing. | ✓ | S2, S4 |
+| `sensitive-data` | lens | PII, credentials or internals in responses, logs, error pages, templates, caches, headers or debug routes, or stored unprotected. No injection path is needed. | The unit returns, logs, caches or stores data that can be sensitive. | ✓ | S2, S4 |
+| `sibling-instances` | method | After a confirmed weakness, greps the whole repository with two or three phrasings of the same pattern and judges each hit on its own evidence. | Only after a confirmation. Never for a refuted or speculative class. | | S2, S4 |
+| `ssrf` | lens | Outbound fetches whose URL, scheme, host or port comes from a request (CWE-918). | Avatar-by-URL, webhooks, URL previews, render-to-PDF, import-from-URL, feed ingest, OAuth discovery, "test connection" probes, proxy passthrough, or fetch helpers whose bodies are not visible. | ✓ | S2, S4 |
+| `templates` | lens | Stored and reflected XSS in server-rendered templates of every dialect, context-confusion bugs, SSTI, template-layer disclosure, forms with no CSRF token. Anchors the finding on the template line. | `templates/`, `views/`, template files, or a render call. | ✓ | S2, S4 |
+
+## Threat-model baselines (S2)
+
+A baseline is a fixed list of threat categories that S2 must dispose of. S2
+classifies the repository into one or more kinds from files, manifests and
+entry points (`vvaharness/rules/repo_kinds.py`), so two scans of the same tree
+get the same **minimum baseline** block: every item for every kind found.
+
+| Kind | Chosen when | Baseline items |
 |---|---|---|
-| web-api | 10 | OWASP Top 10 (A01–A05/A07/A08/A10 + XSS, CSRF) |
-| native | 6 | CWE memory-safety (119/787, 416, …) |
-| mobile | 5 | OWASP MASVS / Mobile (M1–M9) |
-| iac | 5 | IaC misconfiguration |
-| library | 4 | API / supply-chain |
+| `web-api` | A network or framework entry point exists, an API artefact exists, or a manifest names a web framework (unless the tree holds only templates). | 10: OWASP A01, A02, A03, A04, A05, A07, A08, A10, XSS, CSRF |
+| `web-template` | The tree holds templates and no other source language, and `web-api` does not apply. | 4: unescaped output XSS, SSTI, forms without CSRF tokens, secrets in markup |
+| `mobile` | `AndroidManifest.xml`, `Info.plist` or `Podfile` exists, or a manifest names `com.android`. | 5: OWASP Mobile M1, M3, M5, M8, M9 |
+| `iac` | A Terraform, container, compose or CI file exists, or Kubernetes/Helm, CloudFormation or Ansible YAML sits under its conventional directory (`k8s/`, `helm/`, `cfn/`, `ansible/`, `playbooks/` and the like). | 5: IAM/RBAC, network exposure, secrets, privileged containers, TLS and storage encryption |
+| `native` | C, C++, Rust or Objective-C is present. | 6: CWE-119/787, 416, 190, 134, 362, 78 |
+| `library` | None of the kinds above applies. | 4: injection, unsafe deserialization, path traversal, ReDoS |
 
-STRIDE mapping over 7 entry-point kinds: `network, framework, ipc, file, cli, deserialization, other`.
+- **Every item needs a disposition**: a threat whose evidence starts with
+  `baseline: <ID>`, or an `open_questions` entry that starts with `<ID>: `.
+  S2 sees structure, not code, so silence is not evidence of absence.
+- **The audit runs before the threat cap**, because baseline threats often rank
+  last and would be cut first.
+- **Undisposed items are visible** in Pipeline Diagnostics and the S2 error
+  record `baseline_items_undisposed`, so a gap never looks like full coverage.
 
-## 4. Language security lenses (42)
-`vvaharness/lang/hints.py` → `LANG_HINTS` (42 languages); `EXT_TO_LANG` maps 132 extensions; `LANG_DISPLAY` 47 kinds.
+`step2.baseline` is `auto` (classify, the default), `owasp` (always the
+`web-api` list) or `none`.
 
-Languages: ABAP, Ansible, Assembly, Batch, C/C++, Clojure, COBOL, Crystal, C#,
-Dart, Elixir, Erlang, F#, Go, Groovy, Haskell, Java, JavaScript, JCL, Julia,
-Kotlin, Lua, Nim, Objective-C, OCaml, Perl, PHP, PowerShell, Python, R, Ruby,
-Rust, Scala, Shell, Solidity, SQL, Swift, Terraform, TypeScript, VB.NET,
-web-templates, Zig.
-(Richest: python 45 ln, c-cpp 28, typescript 25, java 23. Thinnest: scala/erlang/groovy/lua ≈ 8.)
+## CWE knowledge and prompt fragments
 
-## 5. Shared prompt fragments
-`vvaharness/util/prompts.py`
-
-| Fragment | LOC | Used by |
+| Source | Stage | What it gives |
 |---|---|---|
-| `EXCLUSION_RULES` | 53 | s4, s6 (what NOT to flag) |
-| `SEVERITY_GUIDANCE` | 24 | s4 |
-| `SELF_VERIFICATION` | 17 | s4 |
-| `EXHAUSTIVENESS` | 7 | s4 |
+| CWE pairs in the system prompt | S4 | Weaknesses that occur together at one location (for example missing `HttpOnly` with missing `Secure`), and the most specific CWE to report. Inline in the cached prefix, so no tool call. |
+| `CweGuidance` tool | S4 | One entry (sources, sinks, sanitizers, non-sanitizers, false-positive checks) from the CWE knowledge base `vvaharness/rules/generic.kb.yaml` (24 distinct CWEs). `step4.cwe_tools` turns it on; `step4.cwe_tool_budget` caps calls per session. The prompt says to call it only for a CWE that the pairs do not cover. |
+| `EXCLUSION_RULES` | S6 | Out-of-scope rules A–F: no real attacker, no security impact, wrong layer, handled elsewhere, noise floor, and the rule that an intentionally vulnerable target is still scanned at full strength. |
+| Absence method | S4 | Enumerate every site where a control belongs before you call it missing. |
+| Shell duty | S2, S4 | Narrow, read-only shell and probe use. Present only when the stage's `bash` key is `true`. |
 
----
+## Language classification
 
-## 6. Taint analysis engine
-`vvaharness/pipeline/stages/callgraph_engine/` — structured dataflow evidence layered on top of the s1/s3 call graph.
+Language data decides which files count as source and which detectors run. It
+does not select a skill. The code graph is a separate parser set (17 languages).
 
-The engine produces **typed transfer edges** (not just reachability hops) that trace how tainted data moves through code. Evidence is attached to each finding as a labelled step sequence so s4 and s6 reason over full paths, not summaries.
+| Table (`vvaharness/lang/detect.py`) | Content | Effect |
+|---|---|---|
+| `EXT_TO_LANG` | 134 extensions → 42 language keys (`web-template` is one). | S0 detects languages. S1 takes the most common one as primary when the code graph gives none, and vetoes any automatic exclusion that drops a whole language extension. S2 lists them and derives the `native` and `web-template` kinds. S3 tags each unit, most common first. S5 runs each detector only on its languages (`python`, `javascript`, `typescript`, `web-template`). |
+| `LANG_DISPLAY` | 47 display names: the 42 keys plus 5 that content or path sniffing finds (`ansible`, `dockerfile`, `github-actions`, `jenkins`, `kubernetes`). | Names languages in output. |
+| `VVAH_LANGUAGES` | 6 names: `python`, `java`, `javascript`, `typescript`, `go`, `csharp`. | The `step0.languages` allowlist accepts these and their aliases without a warning. |
 
-### Transfer edge types
+## Adding or changing a skill
 
-| Edge type | Meaning |
-|---|---|
-| `assign` | Direct assignment or local alias (`x = tainted`) |
-| `arg_to_param` | Argument passed into a callee — interprocedural |
-| `return_to_local` | Callee return value captured — interprocedural |
-| `field_write` | Taint stored to an object field or attribute |
-| `field_read` | Taint loaded from an object field or attribute |
-| `container_put` | Taint inserted into a list, dict, set, or array |
-| `container_get` | Taint extracted from a container |
-| `sanitize` | Explicit neutralization — flow is suppressed from findings |
-| `condition` | Branch-gated taint. The type is defined in the models, but the current scanner does not emit condition transfers (see [models.md](models.md)) |
-| `reflect` | Dynamic dispatch via reflection. **Java:** `getMethod`/`getDeclaredMethod`/`getDeclaredField`/`forName`/`invoke`/`newInstance`/`MethodHandles.lookup()`. **Python:** `getattr`/`setattr`/`__import__`/`eval`/`exec`/`compile`/`vars`/`type`. **C#:** `GetMethod`/`GetType`/`Invoke`/`CreateDelegate`/`Activator.CreateInstance`/`Assembly.Load`/`Type.InvokeMember`. |
-| `framework` | Framework lifecycle source — parameter injected by the runtime |
-| `source` | Marks the initial taint source |
-| `return_to_sink` | Return value flowing directly to a sink |
-| `local_to_sink` | Local variable flowing directly to a sink |
+A skill change is a change to the product source: maintainers make it, and it
+ships in a release. To ask for a new skill, file a feature request.
 
-### Source detection — automatic, no annotation required
+1. **Create `vvaharness/skills/<name>/SKILL.md`.** Keep the lowercase, single-hyphen
+   directory name equal to the frontmatter `name`; the loader warns on a mismatch.
+2. **Write the description as the trigger**: the family and the code shapes
+   that should open it, under 1024 characters (the skills loader truncates a
+   longer one on `via: deepagents`).
+3. **Write the body for a hard gate**: finding criteria, real sanitizers, traps.
+4. **Add a probe only for a greppable family**: POSIX `sh`, read-only, `grep` (not `rg`),
+   labelled sections. Name it in `SKILL.md` as `sh .vvaharness/skills/<name>/probe.sh`.
+5. **Register the name** in the S4 list in `vvaharness/pipeline/stages/s4/prompts.py`.
+6. **Ship it.** `pyproject.toml` packages only `skills/*/SKILL.md` and `skills/*/probe.sh`.
 
-| Source type | Detected in |
-|---|---|
-| HTTP request parameters | Django (`request.GET`/`POST`), Spring (`@RequestParam`, `@PathVariable`, `@RequestBody`), ASP.NET (`Request.QueryString`, `Request.Form`, `Request["…"]`) |
-| URL route parameters | Spring `@GetMapping`/`@PostMapping` path variables, Django `urlpatterns` captures, ASP.NET `[HttpGet("{id}")]` route templates |
-| Response output | Django `HttpResponse`/`JsonResponse`, Spring `ResponseEntity`/`@ResponseBody`, ASP.NET `Content`/`Write` sinks — flagged as potential XSS risk |
+Check that the name is listed and the probe exits cleanly and writes nothing:
 
-**Sanitized paths are suppressed.** When the engine detects an explicit sanitizer on a flow (e.g. `escape()`, `sanitize()`, encoder calls), the flow is removed from findings rather than surfaced as a false positive.
+```bash
+uv run python -c "from vvaharness import skills; print(skills.skill_names())"
+sh vvaharness/skills/<name>/probe.sh path/to/sample-repo
+uv run --extra dev pytest tests/test_packaging.py tests/test_skill_lifecycle.py tests/test_skill_coverage.py -k "skill or runtime_asset" -q
+```
 
-**Reflection and dynamic dispatch** are identified with `reflect` edges so the LLM can assess whether reflection bypasses a sanitizer or widens attack surface.
+> [!TIP]
+> Change a lens to fix a recurring false positive or a missed class that you can
+> show in code. A longer body costs tokens on every later turn of each session
+> that opens it.
 
-**Field and container flow** — taint is tracked through object attributes, dict/list put/get, and local aliases so multi-hop paths through data structures are not silently dropped.
+## Limitations
 
-**Languages: Python, Java, C#** for all of the above.
+| Limitation | Effect | What to do |
+|---|---|---|
+| The model chooses the lens. | Two runs can open different lenses for the same unit. The at-most-one rule is a prompt instruction, not a counted budget. | Read the S4 rationale. It names the skill used. |
+| Skills are English playbooks for common ecosystems. | A family or framework outside a lens gets the general S4 method and `CweGuidance`, but no specialist traps. | Add or extend a lens. |
+| Repository kinds come from file and manifest signals. | An unusual layout can get the fallback `library` baseline. | Read "Repository kind(s) detected" in Pipeline Diagnostics. Set `step2.baseline: owasp` in a `config.local.yaml` overlay ([USER_GUIDE.md](USER_GUIDE.md#5-configuration)) for a missed web service (it uses only the `web-api` list). |
 
----
+## Further reading
 
-### Known limitation
-The call graph is a textual/AST-hybrid — it resolves plain calls and
-interprocedural flows well for direct and attribute-chained calls. Highly
-dynamic patterns (runtime class loading, bytecode manipulation, interface/OOP
-dispatch through deep polymorphism) remain partially modelled. Treat findings
-as triage candidates requiring human review.
+- [architecture.md](architecture.md) — stages, routes, trust boundaries and outputs.
+- [models.md](models.md) — routes and model roles.
+- [USER_GUIDE.md](USER_GUIDE.md) — `step2` and `step4` keys and profiles.
+- [security.md](security.md) — the shell posture and tool jail.
+- [AGENTS.md](../AGENTS.md) — the operating manual.

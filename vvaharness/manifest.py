@@ -16,10 +16,14 @@
 
 Captures tool version, active model roles, config hash, target git SHA, and
 timing for each run, written to ./run_manifest_YYYYMMDDTHHMMSSZ.json, plus the per-stage
-duration/token/dollar table composed from the pipeline's two process-global
-recorders (util.stage_telemetry.STAGES and util.tokens.TOKENS). The manifest is
-the only output that sees the FULL run: the markdown report is rendered before
-s10/s11 by design, so their spend appears here and nowhere else.
+duration/token/dollar table composed from the pipeline's process-global
+recorders (util.stage_telemetry.STAGES, util.tokens.TOKENS, and — for a
+--resume'd stage whose checkpoint carries a provenance envelope (E4) —
+util.stage_telemetry.CACHED_PROVENANCE, so a cached stage's row names the
+model/via/config it was ACTUALLY produced under instead of blending into
+this run's role_models/TOKENS). The manifest is the only output that sees
+the FULL run: the markdown report is rendered before s10/s11 by design, so
+their spend appears here and nowhere else.
 """
 from __future__ import annotations
 
@@ -27,17 +31,17 @@ import contextlib
 import datetime as _dt
 import hashlib
 import json
+import os
 import re
 import subprocess
-import sys
 import time
-from datetime import datetime, timezone
+import types
+from datetime import datetime
 from pathlib import Path
 
-# Flag names whose VALUE is a likely secret — matched case-insensitively as a
-# substring of the flag token, so --git-token / --anthropic-api-key /
-# --db-password all hit. ("key" alone is intentionally excluded so --keep-clones
-# etc. don't false-match.)
+from vvaharness.util import console
+
+# Flags whose VALUE is a secret: case-insensitive substring; bare "key" excluded (--keep-clones)
 _SECRET_FLAG_RX = re.compile(
     r"(?i)(token|password|passwd|pwd|secret|api[_-]?key|access[_-]?key"
     r"|client[_-]?secret|auth|credential|bearer|private[_-]?key)")
@@ -51,37 +55,27 @@ def _manifest_ts_from_started(started_iso: str) -> str:
     try:
         dt = _dt.datetime.fromisoformat(started_iso.replace("Z", "+00:00"))
     except Exception:
-        dt = _dt.datetime.now(_dt.timezone.utc)
-    return dt.astimezone(_dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        dt = _dt.datetime.now(_dt.UTC)
+    return dt.astimezone(_dt.UTC).strftime("%Y%m%dT%H%M%SZ")
 
 
 def _default_manifest_dest(started_iso: str, cwd: Path | None = None) -> Path:
-    """Choose a timestamped manifest path in cwd without overwriting."""
+    """Reserve a timestamped manifest path in cwd, so two scans racing on one timestamp never share a name."""
     root = cwd or Path.cwd()
     ts = _manifest_ts_from_started(started_iso)
-    first = root / f"{_RUN_MANIFEST_STEM}_{ts}.json"
-    if not first.exists():
-        return first
-    i = 1
+    i = 0
     while True:
-        candidate = root / f"{_RUN_MANIFEST_STEM}_{ts}_{i:02d}.json"
-        if not candidate.exists():
+        suffix = "" if i == 0 else f"_{i:02d}"
+        candidate = root / f"{_RUN_MANIFEST_STEM}_{ts}{suffix}.json"
+        try:
+            os.close(os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))
             return candidate
-        i += 1
+        except FileExistsError:
+            i += 1
 
 
 def _scrub_argv(argv: list[str]) -> list[str]:
-    """Redact secret-bearing values from a captured argv before it persists to
-    run_manifest.json (defense-in-depth — no shipped flag takes a secret, but a
-    manifest can outlive the process and land in shared logs).
-
-    Two passes:
-      1. The value after a secret-like flag — both ``--token VALUE`` (next token)
-         and the inline ``--token=VALUE`` form — is replaced with ``***``.
-      2. ``redact_tree()`` over the result masks secret-SHAPED tokens (URL
-         userinfo, JWTs, AWS/GitHub keys, PANs/SSNs) regardless of flag name, so
-         e.g. an inline-credential URL passed as any argument is scrubbed too.
-    """
+    """Redact secret-bearing values from a captured argv before it persists to run_manifest.json (defense-in-dep..."""
     out: list[str] = []
     i, n = 0, len(argv)
     while i < n:
@@ -105,6 +99,15 @@ def _scrub_argv(argv: list[str]) -> list[str]:
     return redact_tree(out)
 
 
+def _metadata_failure(phase: str, error: Exception) -> None:
+    try:
+        from vvaharness.report.redact import redact
+
+        console.write(f"  [manifest] {phase}: {type(error).__name__}: {redact(str(error))}")
+    except Exception:
+        pass
+
+
 def _git_sha(args: list[str]) -> str | None:
     repo = None
     for i, a in enumerate(args):
@@ -114,78 +117,46 @@ def _git_sha(args: list[str]) -> str | None:
             repo = a.split("=", 1)[1]
     if not repo:
         return None
-    # Treat --repo as data, not git options. This runs in manifest.capture()
-    # BEFORE the orchestrator validates args.repo, so normalize+validate the path
-    # here and run git with cwd= rather than the -C flag — the value is then
-    # never in git's option position. (`git -C <v>` already takes <v> as a
-    # literal path, so leading-dash option-injection does not reproduce; this is
-    # defensive hardening of an otherwise-unvalidated sink, not a live exploit.)
+    # --repo is data: validated here pre-orchestrator, cwd= not -C; hardening, not a live exploit
     try:
         repo_dir = Path(repo).resolve()
+        if not repo_dir.is_dir():
+            return None
     except (OSError, ValueError):
-        return None
-    if not repo_dir.is_dir():
         return None
     try:
         out = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo_dir),
                              capture_output=True, text=True, timeout=10)
+        if out.returncode != 0:
+            _metadata_failure("git revision unavailable", RuntimeError(f"git exited {out.returncode}"))
+            return None
         return out.stdout.strip() or None
-    except Exception:
+    except (OSError, subprocess.SubprocessError, UnicodeError) as error:
+        _metadata_failure("git revision unavailable", error)
+        return None
+    except Exception as error:
+        _metadata_failure("unexpected git metadata failure", error)
         return None
 
 
-# Every role the run can spend on — the same list orchestrator.config_paths
-# walks at startup (including the s0 callgraph roles, which config_paths skips
-# at runtime unless step0.callgraph_detection: llm selects them), kept local so
-# _models() stays independent of the (heavy) orchestrator package.
-# models.validate is spelled as a nested `orchestrator` role, so it is
-# unwrapped below.
+# Mirrors config_paths' role list (incl. dead s0 callgraph); kept local to avoid the heavy import
 _MODEL_ROLES = ("graph_annotate", "callgraph_creation", "autoexclude",
                 "preprocess", "threatmodel", "decompose", "deepdive", "verify",
                 "dedup", "chain", "remediate", "validate")
-# exploit_verification is NOT here on purpose (unlike config_paths._MODEL_ROLES):
-# validate above unwraps ONE sub-role (orchestrator) into this same flat shape, but EV
-# has N sub-roles (judge/attacker/...) that each need their own entry, recorded
-# separately below as "exploit_verification.<sub_role>" — flattening it here would mean
-# picking one sub-role and silently dropping the rest. See
-# test_manifest_covers_every_top_level_model_role for the guard that keeps this the only
-# difference from config_paths._MODEL_ROLES.
+# EV omitted by design, N sub-roles recorded below; test_manifest_covers_every_top_level_model_role
 
 
-# Vendor each fixed transport reaches, regardless of what the model is named:
-# `via: cli` shells out to the `claude` binary (backends/llm/cli.py), `via: sdk`
-# builds an anthropic.Anthropic client (backends/llm/sdk.py), and `via: openai`
-# speaks the OpenAI-compatible wire format at OPENAI_BASE_URL
-# (backends/llm/openai.py). Only `deepagents` picks its vendor per model
-# (deepagents/options/model_building.py branches on routes_to_anthropic), so
-# the name/provider heuristic in _resolved_route applies to that via ALONE.
-# Do not "simplify" this back to heuristic-for-every-via: on a fixed transport
-# the heuristic records what the model is *named*, not where the call went —
-# a gateway alias without "claude" on via:sdk is still an Anthropic call, and
-# a claude-named id on via:openai still goes to the OpenAI-compatible endpoint.
+# Only via:deepagents picks vendor per model; never heuristic a fixed via — a name is not a route
 _FIXED_VIA_ROUTES = {"cli": "anthropic", "sdk": "anthropic", "openai": "openai"}
 
 
 def _resolved_route(via: str, model_id: str, provider: str | None) -> str | None:
-    """Return the vendor route this role's calls actually reach.
-
-    ``"anthropic"``/``"openai"`` per _FIXED_VIA_ROUTES for the three fixed
-    transports; the routes_to_anthropic name/provider heuristic for
-    ``deepagents``, the one via that chooses its vendor per model. An
-    unrecognised via yields ``None`` — the manifest's convention for
-    not-determinable (target_git_sha, config_local_sha256, provider) — because
-    this is an audit record: a confidently wrong vendor for a transport we do
-    not understand is worse than an absent one.
-    """
+    """Return the vendor route this role's calls actually reach."""
     fixed = _FIXED_VIA_ROUTES.get(via)
     if fixed is not None:
         return fixed
     if via == "deepagents":
-        # Route resolution stays import-light on purpose: provider_routing's
-        # transitive closure pulls no langchain/deepagents/anthropic/openai,
-        # whereas backends.llm.registry eagerly imports the cli backend at
-        # module scope — and any exception here is swallowed by _models(),
-        # which would silently degrade the entire `models` section to {}.
+        # Import-light: registry eager-imports cli backend; _models() swallows errors → models: {}
         from vvaharness.backends.harness.provider_routing import routes_to_anthropic
         return "anthropic" if routes_to_anthropic(model_id, provider) else "openai"
     return None
@@ -194,36 +165,75 @@ def _resolved_route(via: str, model_id: str, provider: str | None) -> str | None
 #: The one via that selects its vendor and transport per model.
 _DEEPAGENTS_VIA = "deepagents"
 
+#: The fixed Chat-Completions route that hops to Responses only on a pin or a learned conflict.
+_OPENAI_VIA = "openai"
+
+
+def _resolved_transport_openai(model_id: str, override: bool | None) -> str:
+    """`via: openai`'s one route-level hop: an explicit pin, or a learned tools conflict.
+
+    `provider=None` on the resolver call mirrors the hop's own call shape (the openai
+    route has no vendor-selecting provider; the role's recorded provider never changes it).
+    A learned Chat-only failure vetoes even an explicit pin, mirroring the route's own check.
+    """
+    from vvaharness.backends.harness.provider_routing import (
+        TRANSPORT_CHAT_COMPLETIONS,
+        TRANSPORT_RESPONSES,
+    )
+    from vvaharness.backends.llm.models import EFFORT_REJECTIONS, TRANSPORT_MEMORY
+    if model_id in TRANSPORT_MEMORY.chat_only:
+        return TRANSPORT_CHAT_COMPLETIONS
+    if override is True:
+        return TRANSPORT_RESPONSES
+    from vvaharness.backends.harness.deepagents.options.model_building import (
+        resolve_use_responses_api,
+    )
+    if (model_id in EFFORT_REJECTIONS.tools_off
+            and resolve_use_responses_api(model_id, None, override)):
+        return TRANSPORT_RESPONSES
+    return TRANSPORT_CHAT_COMPLETIONS
+
 
 def _resolved_transport(via: str, model_id: str, provider: str | None,
                         node: object) -> str | None:
-    """Return the CONFIGURED OpenAI-branch transport this role's calls use.
+    """Return the OpenAI-branch transport this role's calls actually use.
 
-    Only ``deepagents`` selects a transport, and only on its OpenAI branch:
-    every other via — and the Anthropic route — yields ``None`` (the
-    manifest's not-determinable convention, matching ``_resolved_route``).
-    Override-aware: a boolean ``use_responses_api`` on the node wins, else the
-    Responses default. Runtime-learned fallbacks are visible separately, via
-    the ``deepagents_responses_fallback`` counter in the counters dump. Same
-    import-light discipline as ``_resolved_route``.
+    deepagents picks its own vendor and transport per model, so it is read
+    through the same `resolve_use_responses_api` the client builds with —
+    a model forced to Chat (a learned or pinned Chat-only model) reports
+    that, not the stale "always Responses" default. `via: openai` is a
+    fixed Chat Completions route UNLESS pinned on or a learned tools-conflict
+    for this model hops it to Responses (`_resolved_transport_openai`).
     """
+    override = getattr(node, "use_responses_api", None)
+    if via == _OPENAI_VIA:
+        return _resolved_transport_openai(model_id, override)
     if via != _DEEPAGENTS_VIA:
         return None
-    from vvaharness.backends.harness.provider_routing import (  # noqa: PLC0415
+    from vvaharness.backends.harness.deepagents.options.model_building import (
+        resolve_use_responses_api,
+    )
+    from vvaharness.backends.harness.provider_routing import (
         TRANSPORT_CHAT_COMPLETIONS,
         TRANSPORT_RESPONSES,
-        routes_to_anthropic,
     )
-    if routes_to_anthropic(model_id, provider):
-        return None
-    override = getattr(node, "use_responses_api", None)
-    return TRANSPORT_CHAT_COMPLETIONS if override is False else TRANSPORT_RESPONSES
+    allowed = resolve_use_responses_api(model_id, provider, override)
+    return (None if allowed is None
+            else TRANSPORT_RESPONSES if allowed else TRANSPORT_CHAT_COMPLETIONS)
+
+
+def _effective_effort(cfg: object, name: str) -> str | None:
+    """The effort tier actually driving *name*'s calls, or None when it has none."""
+    from vvaharness.orchestrator.config_paths import role_effort
+    return role_effort(cfg, name)
 
 
 def _models(cfg_path: Path) -> dict:
+    phase = "could not load model roles"
     try:
         from vvaharness import config as config_mod
         cfg = config_mod.load(cfg_path)
+        phase = "could not extract model roles"
         roles = {}
         for name in _MODEL_ROLES:
             r = getattr(cfg.models, name, None)
@@ -232,20 +242,15 @@ def _models(cfg_path: Path) -> dict:
                 r = getattr(r, "orchestrator", None)
             if r is not None:
                 model_id = getattr(r, "id", str(r))
-                # provider is null when the profile does not pin one (matching
-                # the manifest's null-for-absent convention: target_git_sha,
-                # config_local_sha256, pricing). resolved_route is the vendor
-                # the call actually reaches, derived from the via (see
-                # _resolved_route); recording both makes the run reproducible.
+                # null provider = unpinned (manifest null-for-absent); route = the vendor reached
                 provider = getattr(r, "provider", None)
-                # `or "cli"`: registry.resolve() coerces a falsy via (absent OR
-                # an explicit `via: null`) to the cli default — mirror it so the
-                # recorded via/route match the actual dispatch (registry.py).
+                # `or "cli"` mirrors registry.resolve() coercing a falsy via (absent or null) to cli
                 via = getattr(r, "via", None) or "cli"
+                # Pre-normalize capture: E6's declared_via is what the profile said, not the route
+                declared_via = via
                 if is_validate:
-                    # Same normalizer the runtime uses, so models.validate can
-                    # never disagree with validation_panel.orchestrator.
-                    from vvaharness.validation.config.validate_role import (  # noqa: PLC0415
+                    # Runtime's normalizer: models.validate cannot disagree with validation_panel
+                    from vvaharness.validation.config.validate_role import (
                         normalize_validate_backend,
                     )
                     via, provider = normalize_validate_backend(via, provider)
@@ -260,20 +265,18 @@ def _models(cfg_path: Path) -> dict:
                     "use_responses_api": (
                         use_responses_api
                         if isinstance(use_responses_api, bool) else None),
+                    "declared_via": declared_via,
+                    "effective_effort": _effective_effort(cfg, name),
                 }
-        # EV's roles are nested (models.exploit_verification.*), so the loop above cannot
-        # reach them. Recorded under their dotted names — the spelling EV_MODEL_ROLES and
-        # the preflight already use — because a manifest that omits them cannot answer
-        # which model held the confirmation authority for a report's EV stamps.
+        # EV roles nest, so the loop misses them; dotted names, else EV stamps have no known author
         ev = getattr(cfg.models, "exploit_verification", None)
         if ev is not None:
-            from vvaharness.exploit_verification.settings import EV_MODULES
+            from vvaharness.exploit_verification.settings import EV_MODULES, ev_effort
             for sub_name in EV_MODULES:
                 node = getattr(ev, sub_name, None)
                 if node is None:          # optional by design (no attacker = no loop)
                     continue
-                # Same shape and the same `or "cli"` coercion as the loop above, so an
-                # EV role is auditable on the terms every other role already is.
+                # Same shape and `or "cli"` coercion as the loop above, so EV roles audit alike
                 model_id = getattr(node, "id", str(node))
                 provider = getattr(node, "provider", None)
                 via = getattr(node, "via", None) or "cli"
@@ -288,11 +291,14 @@ def _models(cfg_path: Path) -> dict:
                     "use_responses_api": (
                         use_responses_api
                         if isinstance(use_responses_api, bool) else None),
+                    # == via always (only validate normalizes); shape parity, test_manifest.py
+                    "declared_via": via,
+                    # step6_exploit_verification.<role>.effort, via the dispatch sites' own helper
+                    "effective_effort": ev_effort(cfg, sub_name),
                 }
         return roles
     except Exception as e:
-        print(f"  [manifest] could not load model roles from {cfg_path}: {e}",
-              file=sys.stderr)
+        _metadata_failure(phase, e)
         return {}
 
 
@@ -328,24 +334,22 @@ def _panel_specs(validate: object) -> dict:
     return specs
 
 
-def _panel_entry(spec: object, via: str, provider: str | None) -> dict:
+def _panel_entry(spec: object, via: str, provider: str | None,
+                  declared_via: str) -> dict:
     model_id = getattr(spec, "id", str(spec))
     return {
         "id": model_id,
         "via": via,
         "provider": provider,
         "resolved_route": _resolved_route(via, model_id, provider),
+        # E6: pre-normalization via, so `via: openai` silently rerouted to deepagents stays visible
+        "declared_via": declared_via,
     }
 
 
 def _validation_panel(validate: object) -> dict:
-    """Serialize models.validate with every entry on the orchestrator's route.
-
-    Personas run as subagents inside the orchestrator's harness session, so a
-    persona-level ``via``/``provider`` is dead config and is never read here
-    (default.yaml documents the inheritance; validation/cli/_model.py warns
-    when a profile declares one).
-    """
+    """Serialize models.validate with every entry on the orchestrator's route."""
+    # Personas are orchestrator subagents, so persona via/provider is dead config, never read here
     if validate is None:
         return {}
     specs = _panel_specs(validate)
@@ -355,13 +359,16 @@ def _validation_panel(validate: object) -> dict:
         return {name: {"id": getattr(spec, "id", str(spec))}
                 for name, spec in specs.items()}
     # Lazy import for the same reason as provider_routing in _resolved_route.
-    from vvaharness.validation.config.validate_role import (  # noqa: PLC0415
+    from vvaharness.validation.config.validate_role import (
         normalize_validate_backend,
     )
     # `or "cli"`: mirror registry.resolve()'s coercion of a falsy via (_models).
     via = getattr(orch, "via", None) or "cli"
+    # Pre-normalize capture (E6 declared_via, same convention as _models())
+    declared_via = via
     via, provider = normalize_validate_backend(via, getattr(orch, "provider", None))
-    return {name: _panel_entry(spec, via, provider) for name, spec in specs.items()}
+    return {name: _panel_entry(spec, via, provider, declared_via)
+            for name, spec in specs.items()}
 
 
 def _pick(section, *names: str) -> dict:
@@ -391,35 +398,65 @@ def _effective_scan_controls(cfg_path: Path) -> dict:
         remediate = getattr(cfg, "step_remediate", None)
         controls = {
             "cache": _pick(cfg, "cache_markers", "cache_route", "cache_min_block_tokens"),
-            "step0": _pick(cfg.step0, "enabled", "callgraph_detection", "sources_yaml",
-                           "sinks_yaml", "call_graph_max_targets"),
-            "step1": _pick(cfg.step1, "auto_exclude", "auto_exclude_max_tokens", "mode",
-                           "call_graph", "max_budget_usd", "max_turns", "max_file_kb",
-                           "call_graph_validate", "call_graph_supplement", "call_graph_rounds",
-                           "call_graph_max_targets", "config_dedup"),
-            "step2": _pick(cfg.step2, "enabled", "max_tokens", "max_threats", "baseline",
+            "thinking": _pick(cfg, "think_in_prompt"),
+            "refusals": _pick(cfg, "refusal_retries"),
+            "step0": _pick(cfg.step0, "callgraph_detection",
+                           "min_graph_nodes_for_gate"),
+            # mode/call_graph*/max_turns/max_budget_usd removed: dead keys of the deleted engine
+            "step1": _pick(cfg.step1, "auto_exclude", "auto_exclude_max_tokens",
+                           "auto_exclude_protect_templates",
+                           "auto_exclude_protect_key_material",
+                           "auto_exclude_protect_secrets",
+                           "auto_exclude_protect_client_sinks", "max_file_kb",
+                           "config_dedup"),
+            "step2": _pick(cfg.step2, "max_tokens", "max_threats", "baseline",
                            "max_doc_chars", "max_manifest_chars", "max_modules",
-                           "max_entry_points", "max_config_reps", "max_api_artefacts",
-                           "max_graph_files", "max_graph_sinks", "max_graph_edges"),
-            "step3": _pick(cfg.step3, "max_tokens", "timeout", "taint_chunks",
-                           "taint_max_hops", "taint_max_chunks", "taint_files_per_hop",
-                           "pack_by", "chunk_token_budget", "chunk_overhead_tokens",
-                           "risk_chunk_loc", "catchall_enabled",
-                           "catchall_deduct_lens_coverage", "catchall_mode",
-                           "catchall_chunk_loc", "catchall_max_files", "max_files_per_chunk",
-                           "specialists", "specialist_chunk_loc", "threat_surface_fallbacks",
-                           "max_threat_fallback_chunks"),
-            "step4": _pick(cfg.step4, "parallel", "timeout", "runs", "taint_runs",
-                           "taint_prompt_mode", "vote_threshold", "specialist_runs",
+                           "max_entry_points", "max_inventory_files", "bash",
+                           "max_config_reps",
+                           "max_api_artefacts",
+                           "max_graph_files", "max_graph_sinks", "max_graph_edges",
+                           # Declared; effective = counter evidence_gate_stood_down_degenerate_graph
+                           "graph_tools", "require_graph", "require_graph_rejections",
+                           "empty_retry", "deadline", "replay_timeout",
+                           "resume_timeout", "replay_max_tokens", "max_model_calls"),
+            # step3 has no effective controls: no model call; dead `specialists` key removed
+            "step4": _pick(cfg.step4, "parallel", "max_turns",
                            "line_bucket", "max_findings_per_run", "max_tokens",
-                           "neighbor_context_lines", "neighbor_context_max"),
-            "step5_prefilter": _pick(cfg.step5_prefilter, "min_pre_confidence",
-                                       "require_evidence", "line_tolerance",
-                                       "pre_verify_semantic", "pre_verify_threshold"),
+                           "cwe_tools", "cwe_tool_budget", "graph_tool_budget",
+                           "planning", "inline_source", "evidence_gate",
+                           "evidence_gate_refusals", "skills", "effort", "require_graph", "bash",
+                           "max_model_calls", "batch_size", "split_retry", "max_extra_cwes",
+                           "deadline", "replay_timeout", "resume_timeout",
+                           "replay_max_tokens", "allowed_tools"),
+            # getattr: line_tolerance deliberately undefaulted, falls through to step7_dedup
+            "step5_prefilter": _pick(getattr(cfg, "step5_prefilter", None),
+                                     "line_tolerance", "sink_reanchor",
+                                     "sink_reanchor_max_move_lines"),
+            "step5_detectors": _pick(getattr(cfg, "step5_detectors", None),
+                                     "enabled", "max_rows"),
             "step6_verify": _pick(cfg.step6_verify, "parallel", "min_confidence",
-                                    "max_budget_usd", "max_turns", "allowed_tools"),
-            "step7_dedup": _pick(cfg.step7_dedup, "line_tolerance", "semantic", "max_tokens"),
-            "step8": _pick(cfg.step8, "max_tokens", "timeout"),
+                                    "max_budget_usd", "max_turns", "allowed_tools",
+                                    "batch_size", "inline_source", "graph_tools",
+                                    "graph_tool_budget", "max_model_calls",
+                                    "batch_wall_clock_ceiling", "batch_deadline",
+                                    "replay_timeout", "resume_timeout",
+                                    "replay_max_tokens", "trait_stamps",
+                                    "reframe_enabled", "max_tokens", "split_retry",
+                                    # Declared only; see evidence_gate_stood_down_degenerate_graph
+                                    "require_graph", "evidence_gate_refusals"),
+            "step7_dedup": _pick(cfg.step7_dedup, "line_tolerance", "semantic",
+                                 "max_tokens", "per_sink_keep"),
+            "step8": _pick(cfg.step8, "max_tokens", "timeout",
+                           "max_model_calls", "max_turns", "deadline",
+                           "resume_timeout", "prompt_token_budget", "severity_lift_gate",
+                           "chain_quality_checks", "chain_dedup",
+                           "prompt_fact_blocks", "hop_text"),
+            "step9": _pick(getattr(cfg, "step9", None),
+                           "duplicate_result_guard"),
+            "output": _pick(getattr(cfg, "output", None), "posture_channel",
+                            "emit_unreachable_appendix"),
+            # Registered cli: keys only; TLS/effort unregistered by design; restricted = read jail
+            "cli": _pick(getattr(cfg, "cli", None), "mcp_tools", "restricted"),
             "step_remediate": _pick(remediate, "enabled", "enforce_policy", "top_n_findings",
                                       "max_budget_usd", "max_turns", "allowed_tools"),
             "remediation_model": _model_spec(getattr(cfg.models, "remediate", None)),
@@ -427,8 +464,6 @@ def _effective_scan_controls(cfg_path: Path) -> dict:
                                      "max_budget_usd", "max_findings", "allowed_tools"),
             "validation_panel": panel,
             "input_hashes": {
-                "step0_sources_yaml": _input_fingerprint(getattr(cfg.step0, "sources_yaml", None), config_dir),
-                "step0_sinks_yaml": _input_fingerprint(getattr(cfg.step0, "sinks_yaml", None), config_dir),
                 "cve_file": _input_fingerprint(getattr(inject, "cve_file", None), config_dir),
                 "controls_file": _input_fingerprint(getattr(inject, "controls_file", None), config_dir),
                 "cmdb_file": _input_fingerprint(getattr(inject, "cmdb_file", None), config_dir),
@@ -438,8 +473,9 @@ def _effective_scan_controls(cfg_path: Path) -> dict:
         }
         return controls
     except Exception as e:
-        print(f"  [manifest] could not capture effective scan controls from {cfg_path}: {e}",
-              file=sys.stderr)
+        console.write(
+            f"  [manifest] could not capture effective scan controls from {cfg_path}: {e}"
+        )
         return {}
 
 
@@ -449,32 +485,28 @@ def _pricing_file(cfg_path: Path) -> str | None:
         cfg = config_mod.load(cfg_path)
         return getattr(getattr(cfg, "pricing", None), "file", None)
     except Exception as e:
-        print(f"  [manifest] could not read pricing.file from {cfg_path}: {e}",
-              file=sys.stderr)
+        console.write(f"  [manifest] could not read pricing.file from {cfg_path}: {e}")
         return None
 
 
 def _telemetry_fields(cfg_path: Path, models: dict) -> dict:
-    """Compose the per-stage duration/token/cost fields for this run.
-
-    Imports are deferred so a manifest write never depends on the pipeline
-    modules being importable, and the whole thing is wrapped: telemetry is
-    reporting, so a failure here must degrade to a manifest without the section
-    rather than lose the manifest.
-    """
+    """Compose the per-stage duration/token/cost fields for this run."""
+    # Deferred imports + wrap: telemetry failure degrades the section, never loses the manifest
     try:
         from vvaharness.util import stage_telemetry
-        from vvaharness.util.pricing import load_pricing
+        from vvaharness.util.pricing import load_pricing_cached
         from vvaharness.util.tokens import TOKENS
         role_models = {role: spec["id"] for role, spec in models.items()
                        if isinstance(spec, dict) and spec.get("id")}
+        # load_pricing_cached: batch runs and util/metrics.py re-resolve pricing.file; read once
         section = stage_telemetry.compose_stage_section(
             stage_telemetry.STAGES.snapshot(), TOKENS.snapshot(),
-            role_models, load_pricing(_pricing_file(cfg_path)))
+            role_models, load_pricing_cached(_pricing_file(cfg_path)),
+            # E4: a --resume'd stage reports the model/tokens it was ACTUALLY produced under
+            stage_telemetry.CACHED_PROVENANCE.snapshot())
         return dict(section)
     except Exception as e:
-        print(f"  [manifest] WARNING: per-stage telemetry unavailable: {e}",
-              file=sys.stderr)
+        console.write(f"  [manifest] WARNING: per-stage telemetry unavailable: {e}")
         return {}
 
 
@@ -484,23 +516,30 @@ def _config_sha256(cfg_path: Path) -> str | None:
     try:
         return hashlib.sha256(cfg_path.read_bytes()).hexdigest()
     except OSError as e:
-        print(f"  [manifest] could not hash config {cfg_path}: {e}",
-              file=sys.stderr)
+        console.write(f"  [manifest] could not hash config {cfg_path}: {e}")
         return None
 def _ev_collection() -> Path | None:
-    """The configured EV collection path, or ``None``.
-
-    Read through EV's own resolver so the manifest and the run cannot disagree about what
-    "configured" means. Wrapped, like the rest of this module: a manifest must never fail
-    over a field it could not fill.
-    """
+    """The configured EV collection path, or ``None``."""
+    # EV's own resolver so manifest and run agree on "configured"; wrapped, never fatal
     try:
         from vvaharness.exploit_verification.options import collection_path
         path = collection_path()
         return Path(path) if path else None
     except Exception as e:                      # noqa: BLE001 — reporting, never fatal
-        print(f"  [manifest] could not read EV_API_COLLECTION: {e}", file=sys.stderr)
+        console.write(f"  [manifest] could not read EV_API_COLLECTION: {e}")
         return None
+
+
+def _refresh_resolved_transport(m: dict) -> None:
+    """Recompute each role's resolved_transport, so a mid-run hop is not reported stale."""
+    for role in (m.get("models") or {}).values():
+        node = types.SimpleNamespace(use_responses_api=role.get("use_responses_api"))
+        role["resolved_transport"] = _resolved_transport(
+            role["via"], role["id"], role.get("provider"), node)
+
+
+class _Terminated(SystemExit):
+    """A SIGTERM, converted here by `cli._dispatch`'s handler so `capture()` can record cause and stage."""
 
 
 @contextlib.contextmanager
@@ -511,19 +550,13 @@ def capture(cfg_path: Path, args: list[str], out: Path | None = None):
     m: dict = {
         "tool": "vvaharness",
         "version": __version__,
-        "started": datetime.now(timezone.utc).isoformat(),
+        "started": datetime.now(_dt.UTC).isoformat(),
         "argv": _scrub_argv(args),
         "config_profile": str(cfg_path),
         "config_sha256": _config_sha256(cfg_path),
-        # A config.local.yaml sibling silently overrides the chosen profile;
-        # hash it too so the manifest records the *effective* configuration
-        # (None when no overlay is present).
+        # config.local.yaml silently overrides the profile, so hash it too (None when absent)
         "config_local_sha256": _config_sha256(cfg_path.with_name("config.local.yaml")),
-        # The API collection EV verified against. It comes from EV_API_COLLECTION rather
-        # than argv, so the captured argv no longer records it — and a reader cannot tell
-        # which collection produced a report's EV stamps without it. Hashed for the same
-        # reason the profile is: the path alone does not pin the contents. Records what
-        # was CONFIGURED; whether EV then ran is what the stage telemetry below shows.
+        # From EV_API_COLLECTION, not argv; hashed (path ≠ contents); CONFIGURED, not whether EV ran
         "ev_api_collection": (str(ev_collection) if ev_collection else None),
         "ev_api_collection_sha256": (_config_sha256(ev_collection)
                                      if ev_collection else None),
@@ -535,23 +568,23 @@ def capture(cfg_path: Path, args: list[str], out: Path | None = None):
     t0 = time.time()
     try:
         yield m
+    except (KeyboardInterrupt, _Terminated) as e:
+        # Shell convention: SIGINT (Ctrl-C) exits 130, SIGTERM exits 143.
+        if m.get("exit_code") is None:
+            m["exit_code"] = 130 if isinstance(e, KeyboardInterrupt) else 143
+        m["exit_cause"] = "SIGINT" if isinstance(e, KeyboardInterrupt) else "SIGTERM"
+        raise
     finally:
-        # Only persist a manifest when a scan actually ran. The caller sets
-        # exit_code after orchestrator.main() returns; if argparse rejected the
-        # args, printed --help, or otherwise raised SystemExit before the scan
-        # began, exit_code stays None and we write nothing — no junk manifest
-        # for a help screen or a usage error.
-        #
-        # NB: guard with `if`, never `return`, inside this finally — a return
-        # here would suppress an in-flight exception (e.g. argparse's
-        # SystemExit) propagating through the `with`, which is exactly the case
-        # we must let through.
+        # Never `return` in this finally: it eats a live SystemExit; None exit_code = no write
         if m.get("exit_code") is not None:
-            m["ended"] = datetime.now(timezone.utc).isoformat()
+            m["ended"] = datetime.now(_dt.UTC).isoformat()
             m["duration_sec"] = round(time.time() - t0, 1)
+            try:
+                _refresh_resolved_transport(m)
+            except Exception:  # noqa: BLE001, S110 — best-effort, matches sibling finalize blocks
+                pass
             m.update(_telemetry_fields(cfg_path, m.get("models") or {}))
-            # Append per-stage error counts so run_manifest.json surfaces scan
-            # health alongside timing. Best-effort — a missing log yields {}.
+            # Per-stage error counts, so the manifest shows health; best-effort, missing log = {}
             try:
                 from vvaharness.util import errlog as _errlog
                 errors = _errlog.counts_by_stage()
@@ -559,13 +592,7 @@ def capture(cfg_path: Path, args: list[str], out: Path | None = None):
                     m["errors_by_stage"] = errors
             except Exception:
                 pass
-            # The remediation/validation rollup s11 recorded. Best-effort, and
-            # omitted when S11 did not run (a --stop-after s10 run, a disabled
-            # step_validate, or a preflight-disabled stage) — a validation
-            # rollup with no validation is unknown rather than clean.
-            # Invocation-wide for the same reason the counters block below
-            # takes snapshot_cumulative(): this manifest covers the whole
-            # invocation, not the last repo of a batch.
+            # S11's rollup, omitted when S11 did not run: no validation is unknown, not clean
             try:
                 from vvaharness.orchestrator import case_rollup
                 rollup = case_rollup.totals()
@@ -573,40 +600,24 @@ def capture(cfg_path: Path, args: list[str], out: Path | None = None):
                     m["remediation"] = rollup
             except Exception:
                 pass
-            # Every counter, verbatim. The report renders only names on a
-            # hand-kept whitelist in util/metrics.py, and that list rots: every
-            # counter added since it was written is bumped and then discarded,
-            # so diagnostics of real coverage loss (dropped facts, files evicted
-            # on a scan error) reached no surface at all. This is the engineer
-            # view, so it takes the whole snapshot and needs no maintenance.
-            # snapshot() also carries COUNTERS.note strings; today those are an
-            # output-shape enum, repo-kind labels and baseline ids — no paths or
-            # credentials. Future notes must keep that: this dump is unfiltered.
+            # Every counter verbatim: util/metrics.py's whitelist rots; notes must stay secret-free
             try:
+                from vvaharness.report.redact import redact_tree
                 from vvaharness.util.counters import COUNTERS as _COUNTERS
-                # Cumulative, not snapshot(): a batch run resets the counters per
-                # repo while this manifest covers the whole invocation, so
-                # snapshot() would report only the last repo as if it were the
-                # run's totals.
+                # Cumulative, not snapshot(): a batch resets per repo, so snapshot = last repo only
                 snap = _COUNTERS.snapshot_cumulative()
                 if snap:
-                    m["counters"] = {k: snap[k] for k in sorted(snap)}
+                    # Redacted like every block; a tripwire test pins masked manifest writes
+                    m["counters"] = redact_tree(
+                        {k: snap[k] for k in sorted(snap)})
             except Exception:
                 pass
             dest = out or _default_manifest_dest(str(m.get("started") or ""))
             try:
-                # default=str, and deliberately not a widened `except`. This
-                # manifest is the run's only record of what the scan cost, and
-                # this write sits in a `finally` on the CLI exit path: one
-                # non-JSON-native value — a Path noted into COUNTERS, say —
-                # would otherwise raise TypeError past the OSError handler,
-                # kill the CLI with a raw traceback after a successful scan,
-                # and take the whole cost record with it. Widening the except
-                # would "fix" the crash by losing the file instead; degrading
-                # one exotic value to its string form keeps the record.
+                # default=str, and deliberately NOT a wide except: a stray Path would TypeError
                 dest.write_text(json.dumps(m, indent=2, default=str),
                                 encoding="utf-8")
-                print(f"  [manifest] wrote {dest}", file=sys.stderr)
+                console.write(f"  [manifest] wrote {dest}")
             except OSError as e:
-                print(f"  [manifest] WARNING: failed to write run manifest "
-                      f"{dest}: {e}", file=sys.stderr)
+                console.write(f"  [manifest] WARNING: failed to write run manifest "
+                              f"{dest}: {e}")

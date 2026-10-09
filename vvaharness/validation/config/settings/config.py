@@ -73,7 +73,6 @@ def load_config(
             max_turns=ov.get("max_turns", DEFAULT_MAX_TURNS),
             max_budget_usd=ov.get("max_budget_usd", DEFAULT_MAX_BUDGET_USD),
             effort=ov.get("effort", DEFAULT_EFFORT),
-            max_retries=env.max_retries,
             via=ov.get("via", DEFAULT_VALIDATION_VIA),
             provider=ov.get("provider", None),
             use_responses_api=ov.get("use_responses_api", None),
@@ -87,6 +86,5 @@ def load_config(
         max_findings=ov.get("max_findings", DEFAULT_MAX_FINDINGS),
         live=live,
     )
-    # No mkdir: root defaults to Path.cwd(), so building a config used to create ./targets and
-    # ./outputs in whatever directory an embedder called from. Neither path has a reader.
+    # No mkdir: root defaults to Path.cwd() and neither ./targets nor ./outputs has a reader.
     return cfg
