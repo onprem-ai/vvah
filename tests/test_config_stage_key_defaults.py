@@ -51,7 +51,7 @@ _NEW_KEYS: dict[str, dict[str, object]] = {
         "max_manifests": 12,
         "max_manifests_per_kind": 2,
         "max_manifest_total_chars": 24000,
-        # Config-representative CONTENTS (Phase 9): redacted bodies for the
+        # Config-representative CONTENTS: redacted bodies for the
         # first max_config_rep_bodies reps, capped per file.
         "max_config_rep_chars": 2000,
         "max_config_rep_bodies": 12,
@@ -69,7 +69,7 @@ _NEW_KEYS: dict[str, dict[str, object]] = {
         # The deadline resume's own clock, defaulting to this stage's replay_timeout
         "resume_timeout": 300,
     },
-    # The fix-batch control knobs. Most are kill switches whose OFF state
+    # The stage control knobs. Most are kill switches whose OFF state
     # restores pre-feature output, so the DEFAULT is the contract: a profile or
     # a _STEP_DEFAULTS edit that flips one silently changes what every scan
     # ships. `reframe_enabled`, `require_graph` and `step8.hop_text` are the
@@ -111,11 +111,13 @@ _NEW_KEYS: dict[str, dict[str, object]] = {
     # ON: the alternative is an agentic session whose prompt advertises tools it
     # cannot call — the exact hole the bridge closes.
     # restricted is the read jail: without `--restricted` a via:cli detection session
-    # reads any file the operator can (verified against the real binary), which is the
+    # reads any file the operator can, which is the
     # cwd-jail every other route already has. ON is therefore the contract, and the only
     # reason to turn it off is an apiKeyHelper in user settings, which the flag ignores.
     "cli": {"mcp_tools": True, "restricted": True},
-    "step_remediate": {"timeout": 3600},
+    "step_remediate": {"timeout": 3600, "max_model_calls": 20},
+    # deepagents S11 caps: per reviewer persona, and for the orchestrator
+    "step_validate": {"max_model_calls": 60, "orchestrator_max_model_calls": 40},
 }
 
 # Top-level (not per-step) new keys. `cache_min_block_tokens` defaults to
@@ -157,11 +159,11 @@ def test_new_key_registered_in_step_defaults(section, key, default):
     assert _STEP_DEFAULTS[section][key] == default
 
 
-# The fix-batch knobs, set explicitly or inherited from _STEP_DEFAULTS; the resolved
+# The control knobs, set explicitly or inherited from _STEP_DEFAULTS; the resolved
 # value is what is pinned. Scoped to this set deliberately: the step2 keys above
 # include replace-merged sequence keys whose YAML shape may differ from the
 # registered tuple, which is a separate contract.
-_FIX_BATCH_KNOBS: list[tuple[str, str, object]] = [
+_CONTROL_KNOBS: list[tuple[str, str, object]] = [
     (section, key, default)
     for section, keys in _NEW_KEYS.items() if section != "step2"
     for key, default in keys.items()
@@ -169,8 +171,8 @@ _FIX_BATCH_KNOBS: list[tuple[str, str, object]] = [
 
 
 # A profile in this exemption set raises the named knob on purpose; its value is
-# pinned exactly in tests/test_config_documented_values_wave1.py instead.
-_FIX_BATCH_KNOB_EXEMPTIONS: set[tuple[str, str, str]] = {
+# pinned exactly in tests/test_config_documented_values.py instead.
+_CONTROL_KNOB_EXEMPTIONS: set[tuple[str, str, str]] = {
     ("default", "step4", "resume_timeout"),
     ("default", "step6_verify", "resume_timeout"),
     ("full", "step4", "resume_timeout"),
@@ -179,15 +181,15 @@ _FIX_BATCH_KNOB_EXEMPTIONS: set[tuple[str, str, str]] = {
 
 
 @pytest.mark.parametrize("profile", ["default", "taint", "full", "sdk"])
-def test_every_shipped_profile_resolves_the_fix_batch_knobs(profile):
+def test_every_shipped_profile_resolves_the_control_knobs(profile):
     """Each knob resolves to its registered default through ``load()`` on every
     shipped profile. This is what the ``_STEP_DEFAULTS`` test above cannot see:
     a profile may restate a key with the WRONG value, and the merge lets the
     profile win. The registered default is the shipped contract for every
     profile parametrized above."""
     cfg = load(_PROFILES_DIR / f"{profile}.yaml")
-    for section, key, default in _FIX_BATCH_KNOBS:
-        if (profile, section, key) in _FIX_BATCH_KNOB_EXEMPTIONS:
+    for section, key, default in _CONTROL_KNOBS:
+        if (profile, section, key) in _CONTROL_KNOB_EXEMPTIONS:
             continue
         got = getattr(getattr(cfg, section), key)
         assert got == default, (

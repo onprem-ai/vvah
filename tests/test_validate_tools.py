@@ -20,20 +20,36 @@ SubagentDefinition.tools -> SDK AgentDefinition.tools. The key safety property i
 dropping Bash from the list removes it from every persona.
 """
 
+import pytest
+
+from vvaharness.backends.harness.claude.facts import mcp_name
 from vvaharness.backends.harness.claude.options import _to_agent_definition
+from vvaharness.backends.harness.deepagents.options.subagents import _subagent_tool_names
 from vvaharness.validation.config import load_config
 from vvaharness.validation.config.settings import _parse_tools
 from vvaharness.validation.constants.artifacts import ENV_VALIDATE_TOOLS
+from vvaharness.validation.constants.tools import FACT_TOOLS
 from vvaharness.validation.subagents import load_agents
 
 _PERSONAS = ("security-architect", "penetration-tester", "cross-repo-analyzer")
+
+
+_FACT_TOOLS = set(FACT_TOOLS)
+
+_SHIPPED_PROFILES = (
+    "vvaharness/config/profiles/default.yaml",
+    "vvaharness/config/profiles/full.yaml",
+    "vvaharness/config/profiles/sdk.yaml",
+    "vvaharness/config/profiles/semgrep.yaml",
+    "vvaharness/config/profiles/taint.yaml",
+)
 
 
 def test_override_without_bash_strips_bash_from_all_personas() -> None:
     ag = load_agents(list(_PERSONAS), tools_override=("Read", "Grep", "Glob"))
     for name in _PERSONAS:
         assert "Bash" not in (ag[name].tools or ()), f"{name} still has Bash"
-        assert set(ag[name].tools or ()) == {"Read", "Grep", "Glob"}
+        assert set(ag[name].tools or ()) == {"Read", "Grep", "Glob"} | _FACT_TOOLS
 
 
 def test_override_survives_into_sdk_agent_definition() -> None:
@@ -65,6 +81,59 @@ def test_validate_tools_in_overrides(tmp_path) -> None:
     assert rc == 0
     assert overrides["validate_tools"] == "Read,Grep,Glob"
     assert load_config(overrides=overrides).agent.validate_tools == ("Read", "Grep", "Glob")
+
+
+def test_override_with_only_read_keeps_fact_tools_and_drops_grep_glob() -> None:
+    """A narrow override still never strips the deterministic fact tools."""
+    ag = load_agents(list(_PERSONAS), tools_override=("Read",))
+    for name in _PERSONAS:
+        tools = set(ag[name].tools or ())
+        assert tools == {"Read"} | _FACT_TOOLS, f"{name}: {tools}"
+        assert "Grep" not in tools
+        assert "Glob" not in tools
+
+
+def test_override_with_bash_does_not_grant_bash() -> None:
+    """The override can only narrow a persona's declared tools, never add one (e.g. Bash)."""
+    ag = load_agents(["security-architect"], tools_override=("Read", "Bash"))
+    tools = set(ag["security-architect"].tools or ())
+    assert "Bash" not in tools
+    assert tools == {"Read"} | _FACT_TOOLS
+
+
+@pytest.mark.parametrize("profile_path", _SHIPPED_PROFILES)
+def test_shipped_profile_grants_fact_tools_on_both_routes(profile_path, tmp_path) -> None:
+    """Every shipped profile's step_validate.allowed_tools, run through the full
+    _apply_model_env -> load_config -> build_validation_options chain, must still grant
+    every persona all 5 fact tools on both the SDK route (mcp__facts__-prefixed names)
+    and the deepagents route (bare names via _subagent_tool_names)."""
+    from vvaharness.validation.cli._model import _apply_model_env
+    from vvaharness.validation.models import Manifest
+    from vvaharness.validation.session.launcher import build_validation_options
+
+    rc, overrides = _apply_model_env(profile_path)
+    assert rc == 0
+    config = load_config(overrides=overrides)
+    assert config.agent.validate_tools == ("Read", "Grep", "Glob")
+
+    options = build_validation_options(
+        config=config, manifest=Manifest(case_id="T", session_id="s"),
+        workspace=tmp_path, output_dir=tmp_path / "out", system_prompt=None,
+    )
+
+    for name in _PERSONAS:
+        subagent = options.agents[name]
+
+        sdk_tools = set(_to_agent_definition(subagent, bridged_tools=FACT_TOOLS).tools or [])
+        assert {mcp_name(t) for t in FACT_TOOLS}.issubset(sdk_tools), (
+            f"{profile_path}: {name} missing fact tools on SDK route: {sdk_tools}"
+        )
+
+        deepagents_tools = set(_subagent_tool_names(subagent, options))
+        assert _FACT_TOOLS.issubset(deepagents_tools), (
+            f"{profile_path}: {name} missing fact tools on deepagents route: "
+            f"{deepagents_tools}"
+        )
 
 
 def test_absent_tools_not_in_overrides(tmp_path) -> None:

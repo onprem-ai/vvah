@@ -14,7 +14,7 @@
 
 """Degradation-marker composition tests — the suite that was missing.
 
-Both halves of the spurious-degradation defect (RCA-D1) were individually
+Both halves of the spurious-degradation defect were individually
 tested and both suites passed while the composition was broken: the S1
 record test monkeypatched ``s1._errlog.log`` into a Python list, so the
 record never met the real ``errors.jsonl`` counter, and the predicate tests
@@ -33,7 +33,7 @@ This module closes that gap in three layers:
      persists.
   2. The same composition for the deliberately-UNMARKED records (s2 zero
      threats, s2 baseline items undisposed, s4 empty-chunk skip — the last
-     had a recovered=True stamp that was reverted on review, see its test):
+     had a recovered=True stamp that was reverted, see its test):
      real emission must still flip the stage to ``completed_with_errors``,
      because those records are genuine capability loss and stamping them
      would re-silence it. Plus the ✓-line wording pin: the count is of
@@ -108,13 +108,13 @@ def test_s2_containment_refusal_composed_keeps_stage_completed(tmp_path):
 # ─────────────────────────────────────────────────────────────────────────────
 
 def test_s4_empty_chunk_skip_composed_still_degrades(monkeypatch):
-    """DELIBERATELY-UNMARKED site (a recovered=True stamp was REVERTED here
-    on review — wave-1 F6, and this test flipped with it): the stamp's
-    justification cited s3's unmarked drop records as the loss-path
-    backstop, but s3's own normalisation removes every unit its own drop
-    logic empties before s4 ever sees the manifest (and --resume loads the
-    post-drop checkpoint), so the ONLY way this record can fire is a
-    producer that bypassed s3's guard — exactly the path with no backstop.
+    """DELIBERATELY-UNMARKED site (a recovered=True stamp was REVERTED here, and
+    this test flipped with it): the stamp's justification cited s3's unmarked
+    drop records as the loss-path backstop, but s3's own normalisation removes
+    every unit its own drop logic empties before s4 ever sees the manifest (and
+    --resume loads the post-drop checkpoint), so the ONLY way this record can
+    fire is a producer that bypassed s3's guard — exactly the path with no
+    backstop.
     A unit of the manifest silently leaving analysis is genuine coverage
     loss, so the stage must close ``completed_with_errors``. The skip itself
     stays the designed outcome: no model call is paid for (the stub raises
@@ -162,7 +162,7 @@ def test_s2_zero_threats_real_emission_still_degrades(stub_agentic, capsys):
     the specialist force-on all disable), and this record is the only
     structural signal separating it from a healthy run. Stamping it would
     close s2 green on a model that silently produced nothing — this test
-    pins the owner decision that it must keep flipping the stage."""
+    pins the design choice that it must keep flipping the stage."""
     stub_agentic.set_response("s2", "{}")
     with status.stage("Step 2 — Threat model", stage_id="s2"):
         tm = s2.run("/nonexistent-repo", "repo", _s2_cfg(), [], [])
@@ -208,16 +208,16 @@ def test_s2_baseline_undisposed_real_emission_still_degrades(stub_agentic):
 
 def test_s2_baseline_undisposed_recovers_when_category_covered_elsewhere(
         stub_agentic):
-    """D7 advisory downgrade: the stubbed model emits four threats, one per
-    required `library`-kind baseline id (BL-LIB-INJ/DESER/PATH/REDOS — the
-    kind `repo_kind()` defaults to against a nonexistent, evidence-free
-    repo), each naming that id's own OWASP-category vocabulary in its
-    "threat" prose but with NO "baseline: <ID>" evidence tag. Every required
-    id is therefore still nominally undisposed, but every one of them is
-    covered elsewhere in the same threat model — the exact false-alarm shape
-    in source items A2/B10 (a crypto baseline flagged undisposed while
-    several crypto threats sit elsewhere in the same run). The record must
-    be stamped recovered=True and the stage must stay plain `completed`."""
+    """Advisory downgrade: the stubbed model emits four threats, one per
+    required `library`-kind baseline id (BL-LIB-INJ/DESER/PATH/REDOS — the kind
+    `repo_kind()` defaults to against a nonexistent, evidence-free repo), each
+    naming that id's own OWASP-category vocabulary in its "threat" prose but
+    with NO "baseline: <ID>" evidence tag. Every required id is therefore still
+    nominally undisposed, but every one of them is covered elsewhere in the same
+    threat model — the exact false-alarm shape where a crypto baseline is
+    flagged undisposed while several crypto threats sit elsewhere in the same
+    run. The record must be stamped recovered=True and the stage must stay plain
+    `completed`."""
     stub_agentic.set_response("s2", json.dumps({
         "system_context": "a small library",
         "assets": [], "trust_boundaries": [],
@@ -259,7 +259,7 @@ def test_s2_baseline_undisposed_recovers_when_category_covered_elsewhere(
 
 
 def test_category_covered_elsewhere_rejects_a_single_generic_word_match():
-    """D7 follow-up: one shared generic word ("missing", "default", "request")
+    """Follow-up guard: one shared generic word ("missing", "default", "request")
     between a baseline's own description and an unrelated threat is noise,
     not evidence the category was covered. Measured false-triggers pre-fix:
     "Missing input validation on the search parameter" "covered" BOTH
@@ -316,7 +316,7 @@ def test_category_covered_elsewhere_via_a_disposed_alias_only():
 
 
 def test_unrecovered_count_renders_as_unrecovered_not_recoverable(capsys):
-    """The wording pin, in isolation: gpt55-oai permanently lost its report
+    """The wording pin, in isolation: a scan permanently lost its report
     ranking to an s8 failure and the operator was told the error was
     "recoverable". The ✓-line note counts records logged WITHOUT the
     recovered stamp, so the word must be "unrecovered"."""
@@ -332,10 +332,10 @@ def test_unrecovered_count_renders_as_unrecovered_not_recoverable(capsys):
 # Layer 3 — the class guard: every _errlog.log call site is classified.
 # ─────────────────────────────────────────────────────────────────────────────
 #
-# The root cause of RCA-D1 was not one missing flag but a missing duty: the
+# The root cause of the spurious degradation was not one missing flag but a missing duty: the
 # outcome predicate turned _errlog.log() from "append a diagnostic" into
 # "assert this stage degraded, unless flagged", and nothing forced a new call
-# site to pick a side. This guard is that review rule made executable: a site
+# site to pick a side. This guard makes the classification rule executable: a site
 # either passes recovered=True literally, or its key appears below with a
 # one-line justification. Keys deliberately carry NO line numbers, so
 # ordinary drift never breaks the guard — only adding or reclassifying a
@@ -373,20 +373,20 @@ DEGRADING_SITES: dict[tuple[str, str], str] = {
         "unparseable after one repair retry; no threat model at all",
     ("vvaharness/pipeline/stages/s2/outcomes.py", "unit:threatmodel"):
         "every surface_files path rejected — s3 mints no investigation unit "
-        "(deliberate owner decision, see the in-code comment)",
+        "(deliberate design choice, see the in-code comment)",
     ("vvaharness/pipeline/stages/s2/__init__.py", "unit:threatmodel"):
-        "zero threats — deliberate owner decision: real downstream capability "
+        "zero threats — deliberate design choice: real downstream capability "
         "loss, and the only signal separating a vacuous reply from a healthy "
         "run (see the in-code comment)",
     ("vvaharness/pipeline/stages/s2/__init__.py",
      "baseline_items_undisposed"):
         "deliverable gap — s3 loses baseline-derived chunk targeting "
-        "(deliberate owner decision, see the in-code comment)",
+        "(deliberate design choice, see the in-code comment)",
     ("vvaharness/pipeline/stages/s4_deepdive.py", "empty_chunk_skipped"):
         "reachable only via a producer that bypassed s3's _drop_empty_chunks "
         "guard — the one path with NO unmarked s3 backstop, so a manifest "
         "slice left analysis; a recovered=True stamp here was reverted "
-        "(wave-1 F6, see the in-code comment)",
+        "(see the in-code comment)",
     ("vvaharness/pipeline/stages/s4_deepdive.py", "scope:unit"):
         "guardrail-blocked / failed unit — coverage loss "
         "(four sites of the same shape)",
@@ -405,7 +405,7 @@ DEGRADING_SITES: dict[tuple[str, str], str] = {
     ("vvaharness/pipeline/stages/s8_chain.py", "unit:chain-hydrate"):
         "hydrate failure — report ships unranked/degraded",
     # ── Outside any stage window: no stage() context is open when these
-    #    log, so they can never flip an outcome (verified in FIX-C). ──
+    #    log, so they can never flip an outcome. ──
     ("vvaharness/injectors/cve_feed.py", "unclassified:inject.cves"):
         "outside any stage window",
     ("vvaharness/injectors/cve_feed.py", "unclassified:inject.cves.item"):
@@ -439,14 +439,9 @@ DEGRADING_SITES: dict[tuple[str, str], str] = {
         "stage marked disabled; its window never opens",
 }
 
-# ponytail: a RECOVERED_WITHOUT_REASON registry (plus its enforcing test,
-# test_every_recovered_site_carries_a_machine_readable_reason) used to live
-# here, requiring every recovered=True site to also carry a constant reason=.
-# Deleted: nothing consumes that convention — the classification guard below
-# skips recovered sites BEFORE it discriminates on reason=, so the registry
-# had zero readers. reason= remains useful on individual records as a stored
-# errors.jsonl field for diagnosis; re-add the convention test only when
-# something actually enumerates recovered sites by reason.
+# No registry of recovered-site reasons: the classification guard below skips
+# recovered sites before it reads reason=, so such a registry has no reader.
+# reason= stays a stored errors.jsonl field for diagnosis.
 
 
 def _errlog_call_sites():
@@ -488,11 +483,11 @@ def _discriminator(node: ast.Call) -> str:
 
 
 def test_every_errlog_call_site_is_classified():
-    """The executable review rule: every _errlog.log site either stamps
+    """The executable classification rule: every _errlog.log site either stamps
     recovered=True (informational diagnostic or recovered transient — see
     errlog.log's docstring for which sites may be marked) or appears in
     DEGRADING_SITES with a justification. An unmarked, unlisted site is the
-    exact shape that shipped RCA-D1; fail it here, not on a live run."""
+    exact shape of the spurious-degradation defect; fail it here, not on a live run."""
     unclassified = []
     for relpath, node in _errlog_call_sites():
         kws = {k.arg: k.value for k in node.keywords if k.arg}

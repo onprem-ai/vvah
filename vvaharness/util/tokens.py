@@ -58,7 +58,7 @@ def reported_between(before: Spend, after: Spend) -> tuple[float | None, int | N
     return usd, turns
 
 
-# The ONE offline estimator; flat chars/4 under-counts dense source ~1.63x, tiktoken ~3.4 vs ~2.45
+# The ONE offline estimator; flat chars/4 under-counts dense source, so the ratio is content-aware
 
 _CPT_PROSE = 4.4       # chars/token for narrative + schema text
 _CPT_DENSE = 2.45      # chars/token for dense numbered source

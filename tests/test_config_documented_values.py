@@ -17,11 +17,10 @@
 The shipped profiles are documentation as much as configuration: their
 comments state numeric values, cross-profile relations ("default.yaml raises
 it to 25"), and inheritance claims ("these keys are deliberately NOT set
-here"). A comment-cleanup audit found seven profile/defaults comments whose
-stated values or facts were false at HEAD — every one written against a value
-that later changed in the same or a sibling file, with no test linking them.
+here"). Such a comment goes stale when its value changes in the same or a
+sibling file, and no test links the two.
 
-This file pins each number and relation those (now rewritten) comments state,
+This file pins each number and relation those comments state,
 so the next value change fails a test instead of silently stranding prose.
 It asserts four kinds of claim:
 

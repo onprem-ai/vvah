@@ -115,7 +115,7 @@ def test_select_n_ge_len_reorders_by_score():
 
 def test_select_top_equal_len_matches_smaller_top_ordering():
     # --top 5 of 5 and --top 3 of 5 must order their shared items the same way
-    # (the 3b consistency guarantee), not flip to report order at the boundary.
+    # (the ordering-consistency guarantee), not flip to report order at the boundary.
     items = _items()
     top_all = [it.id for it in select_top_by_cvss(items, 5, score_of=lambda it: it.score)]
     top_3 = [it.id for it in select_top_by_cvss(items, 3, score_of=lambda it: it.score)]
@@ -130,7 +130,7 @@ def test_select_is_stable_on_ties():
 
 
 def test_select_nan_score_cannot_poison_the_ordering():
-    """COR-22: NaN compares False against everything, so one NaN key used to
+    """NaN compares False against everything, so one NaN key used to
     derail the heap's ordering for the whole --top N selection. NaN now falls
     back to the severity band like None (and to 0.0 / unknown-last when the
     band is unknown too)."""
@@ -181,7 +181,7 @@ def test_select_top_logged_ge_len_is_quiet(capsys):
     out = select_top_logged(items, 99, score_of=lambda it: it.score,
                             log_prefix="[Remediation Agent]")
     # N covers everything: no narrowing happened, so nothing is logged — but the
-    # set is still complete (order may be reordered by score, see 3b).
+    # set is still complete (order may be reordered by score; see the ordering test above).
     assert {it.id for it in out} == {it.id for it in items}
     assert "selecting top" not in capsys.readouterr().err
 

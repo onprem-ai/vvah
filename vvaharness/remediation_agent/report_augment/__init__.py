@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from vvaharness.orchestrator.artifacts import artifact_dir
 from vvaharness.remediation_agent.report_augment.dto import _load_cases
 from vvaharness.remediation_agent.report_augment.locate import (
     _ensure_combined,
@@ -46,7 +47,9 @@ def augment_reports(repo: Path, report_md: Path | str | None = None) -> None:
 
 def _augment(repo: Path, report_md: Path | None = None) -> None:
     """Locate + copy the scan report, then augment the SARIF and MD copies."""
-    rem_dir = repo / REMEDIATION_DIR_NAME
+    # artifact_dir refuses a symlinked/non-directory security-remediation; augment_reports'
+    # broad except turns that refusal into a logged skip, same as any other failure here.
+    rem_dir = artifact_dir(repo, REMEDIATION_DIR_NAME)
     records = _load_cases(rem_dir) if rem_dir.is_dir() else []
     if not records:
         log.info("no remediation cases under %s — skipping report augmentation", rem_dir)

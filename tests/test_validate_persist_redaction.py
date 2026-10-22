@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Profile-specific S10/S11 defaults + persisted-log redaction guards (F34, F29)."""
+"""Profile-specific S10/S11 defaults + persisted-log redaction guards."""
 
 from __future__ import annotations
 
@@ -83,7 +83,7 @@ def test_persisted_session_log_is_redacted(tmp_path: Path) -> None:
 
 
 def test_session_log_failure_leaves_no_unredacted_dest(tmp_path: Path) -> None:
-    # N30: if the source cannot be read/decoded, no destination file is left behind. The raw
+    # If the source cannot be read/decoded, no destination file is left behind. The raw
     # transcript is never copied to disk first, so a failure can't strand an unredacted artifact.
     workspace = tmp_path / "ws"
     log_dir = workspace / "logging" / "orchestrator"

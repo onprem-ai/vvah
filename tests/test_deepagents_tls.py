@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Optional TLS/mTLS on the deepagents model-building route (Spec §4).
+"""Optional TLS/mTLS on the deepagents model-building route.
 
 Covers: client-cert plumbing on both vendor branches (through REAL httpx —
 ``create_ssl_context(verify=<str>)`` returns before its ``cert=`` handling, so
@@ -566,8 +566,6 @@ def test_different_event_loops_never_share_a_cached_model() -> None:
     loop's call reused the first loop's model -- and the OpenAI-compatible arm's
     bound ``http_async_client`` raises ``RuntimeError: Event loop is closed`` the
     moment that stale, now-orphaned client touches I/O under the new loop.
-    Reproduced identically across GLM-5.2, Kimi K2.7-code and GPT-5.5 on exactly
-    every other S10/S11 call (docs/investigations/glm-kimi-s10-s11-benchmark.md).
     """
     env = {"OPENAI_API_KEY": "sk-test"}
     results: list[object] = []
@@ -826,8 +824,9 @@ def test_ambient_no_proxy_export_is_ignored(
     monkeypatch.setenv(model_building.NO_PROXY_VAR, "gw.example")
     env = {**os.environ, "OPENAI_API_KEY": "sk-test"}
     model = model_building.build_model("gpt-4o", env, provider="openai")
-    assert model.http_client is None  # construction stays stock
-    assert model.http_socket_options is None
+    # build_model always injects its own clients now, so this is about the carrier being ignored.
+    assert model.http_client is not None
+    assert model.http_socket_options == ()
     assert "ignoring an ambient env carrier" in capsys.readouterr().err
 
 
@@ -845,7 +844,8 @@ def test_no_proxy_env_never_shares_a_cached_model() -> None:
     plain = model_building.build_model_cached("gpt-4o", dict(base), "openai")
     scoped = model_building.build_model_cached("gpt-4o", env_np, "openai")
     assert plain is not scoped
-    assert plain.http_client is None
+    # Both get an explicit client now; the no_proxy carrier is what distinguishes them.
+    assert plain.http_client is not None
     assert scoped.http_client is not None
     assert len(model_building._model_cache) == 2
 
@@ -853,7 +853,7 @@ def test_no_proxy_env_never_shares_a_cached_model() -> None:
 def test_s10_plugin_runner_env_is_credentials_only(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """S10/S11 are deliberately OUT OF SCOPE for this branch's TLS work.
+    """S10/S11 deliberately do not receive the TLS carriers.
 
     The profile's ``ca_cert`` / ``client_cert`` / ``verify_ssl`` reach the
     detection deepagents seam (see ``tls_carriers_for`` above) but NOT the
@@ -939,23 +939,9 @@ def test_anthropic_construction_unchanged_without_tls() -> None:
 def test_frozen_shape_openai_kwargs_are_byte_identical(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """THE frozen-path constraint test: a carrier-less env takes the unchanged path.
-
-    The S10/S11 plugin-runner env is the process env plus credential overrides
-    — never the detection carriers (pinned above). On that shape ``build_model``
-    must call ``ChatOpenAI`` with EXACTLY the frozen kwarg set — which includes
-    the Responses-transport trio (``use_responses_api``/``store``/
-    ``include``) and an explicit ``max_retries`` (parity with the Anthropic
-    arm's own explicit retry count) — with no injected clients and no
-    ``http_socket_options`` key at all (not even an explicit default), so the
-    library's own default shape — including its keepalive transport and its
-    proxy-env bypass — is untouched.
-    Asserted on the literal kwargs, not the resulting fields, so an
-    always-passed default cannot pass. Runs with a proxy env var set, the exact
-    condition under which the detection opt-ins engage elsewhere.
-    """
+    """A carrier-less S10/S11 env builds the exact kwarg set, including injected clients."""
     captured: dict[str, object] = {}
-    real = model_building.ChatOpenAI
+    real = model_building.ToolCallStateChatOpenAI
 
     class Recording(real):  # type: ignore[misc,valid-type]
         """ChatOpenAI that records the kwargs build_model hands it."""
@@ -965,35 +951,32 @@ def test_frozen_shape_openai_kwargs_are_byte_identical(
             captured.update(kwargs)
             super().__init__(**kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(model_building, "ChatOpenAI", Recording)
+    monkeypatch.setattr(model_building, "ToolCallStateChatOpenAI", Recording)
     monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example:3128")
     env = {**os.environ, "OPENAI_API_KEY": "sk-test"}
     model = model_building.build_model("gpt-4o", env, provider="openai")
     assert set(captured) == {
         "model", "api_key", "base_url", "timeout", "max_retries", "use_responses_api",
         "store", "include", "http_client", "http_async_client",
+        "http_socket_options",
     }
     assert captured["max_retries"] == model_building.MODEL_MAX_RETRIES
     assert captured["use_responses_api"] is True
     assert captured["store"] is False
     assert captured["include"] == ["reasoning.encrypted_content"]
-    assert captured["http_client"] is None
-    assert captured["http_async_client"] is None
-    assert model.http_socket_options is None  # library default, untouched
+    assert captured["http_client"] is not None
+    assert captured["http_async_client"] is not None
+    assert captured["http_socket_options"] == ()
+    assert model.http_socket_options == ()
+    assert model.http_client.trust_env is True  # proxy-env auto-detection preserved
 
 
 def test_frozen_shape_openai_kwargs_pinned_off_chat_completions(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A ``use_responses_api: false`` pin builds the Chat Completions kwarg set exactly.
-
-    The Chat Completions shape is the operator escape hatch for models that
-    need opaque per-turn state, so it must stay byte-identical to the
-    historical constructor call plus the explicit ``max_retries`` parity
-    kwarg: no ``store``/``include`` keys at all, not even explicit defaults.
-    """
+    """A ``use_responses_api: false`` pin builds the Chat Completions kwarg set exactly."""
     captured: dict[str, object] = {}
-    real = model_building.ChatOpenAI
+    real = model_building.ToolCallStateChatOpenAI
 
     class Recording(real):  # type: ignore[misc,valid-type]
         """ChatOpenAI that records the kwargs build_model hands it."""
@@ -1003,17 +986,20 @@ def test_frozen_shape_openai_kwargs_pinned_off_chat_completions(
             captured.update(kwargs)
             super().__init__(**kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(model_building, "ChatOpenAI", Recording)
+    monkeypatch.setattr(model_building, "ToolCallStateChatOpenAI", Recording)
     env = {**os.environ, "OPENAI_API_KEY": "sk-test"}
     model_building.build_model(
         "gpt-4o", env, provider="openai", use_responses_api=False
     )
     assert set(captured) == {
         "model", "api_key", "base_url", "timeout", "max_retries", "use_responses_api",
-        "http_client", "http_async_client",
+        "http_client", "http_async_client", "http_socket_options",
     }
     assert captured["max_retries"] == model_building.MODEL_MAX_RETRIES
     assert captured["use_responses_api"] is False
+    assert captured["http_client"] is not None
+    assert captured["http_async_client"] is not None
+    assert captured["http_socket_options"] == ()
 
 
 def test_frozen_shape_with_ambient_ca_keeps_verbatim_clients(
@@ -1249,7 +1235,7 @@ def test_build_model_applies_reasoning_effort_on_openai(monkeypatch: pytest.Monk
 
 
 def test_build_model_passes_xhigh_through_on_openai(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Confirmed live: gpt-5.5 accepts 'xhigh' directly, so it is not clamped."""
+    """'xhigh' is sent as the literal value, never clamped to 'high'."""
     env = {"OPENAI_API_KEY": "sk-test"}
     chat = model_building.build_model("gpt-5.5", env, "openai", "xhigh")
     assert chat.reasoning_effort == "xhigh"
@@ -1390,7 +1376,7 @@ def test_is_reasoning_effort_rejection_ignores_unrelated_errors() -> None:
 
 
 def test_is_reasoning_effort_rejection_matches_the_responses_api_spelling() -> None:
-    """F1 variant B: langchain nests the field as `reasoning.effort` on the Responses API."""
+    """langchain nests the field as `reasoning.effort` on the Responses API."""
     exc = _FakeRejection(
         "Error code: 400 - {'error': {'message': \"Invalid value: 'max'. Supported values are: "
         "'low', 'medium', 'high'.\", 'param': 'reasoning.effort'}}"
@@ -1399,8 +1385,8 @@ def test_is_reasoning_effort_rejection_matches_the_responses_api_spelling() -> N
 
 
 def test_is_reasoning_effort_rejection_matches_the_bare_container_name() -> None:
-    """kimi-k2.6's real 400: the Responses container rejected by name, not as reasoning.effort."""
-    # Unmatched, this left s2 with zero threats -> zero findings on a repo holding 27 real ones
+    """The Responses container rejected by name, not as reasoning.effort."""
+    # Unmatched, S2 would return no threats.
     exc = _FakeRejection(
         "Error code: 400 - {'error': {'message': \"Unsupported parameter: 'reasoning' is not "
         "supported with this model.\", 'type': 'invalid_request_error'}}"
@@ -1419,7 +1405,7 @@ def test_a_rejected_reasoning_schema_property_is_not_an_effort_rejection() -> No
 
 
 def test_is_reasoning_effort_rejection_matches_a_422() -> None:
-    """F1 variant A: a gateway may answer the same rejection with HTTP 422."""
+    """A gateway may answer the same rejection with HTTP 422."""
     exc = _FakeRejection("Error code: 422 - {'detail': 'invalid enum value for reasoning_effort'}", 422)
     assert da_client._is_reasoning_effort_rejection(exc) is True
 
@@ -1819,7 +1805,7 @@ def test_effort_retry_rebuilds_through_the_real_model_cache(
     the ladder itself: high -> low -> no field.
     """
     constructions: list[str | None] = []
-    real = model_building.ChatOpenAI
+    real = model_building.ToolCallStateChatOpenAI
 
     class Probe(real):  # type: ignore[misc,valid-type]
         """ChatOpenAI that records efforts and rejects any effort-carrying call."""
@@ -1848,7 +1834,7 @@ def test_effort_retry_rebuilds_through_the_real_model_cache(
                 generations=[ChatGeneration(message=AIMessage(content="ok"))]
             )
 
-    monkeypatch.setattr(model_building, "ChatOpenAI", Probe)
+    monkeypatch.setattr(model_building, "ToolCallStateChatOpenAI", Probe)
     options = OneShotOptions(
         model="gpt-effort-probe",
         model_provider="openai",
@@ -1878,7 +1864,7 @@ def test_tools_conflict_retry_rebuilds_through_the_real_model_cache(
     until the recursion limit.
     """
     constructions: list[str | None] = []
-    real = model_building.ChatOpenAI
+    real = model_building.ToolCallStateChatOpenAI
 
     class Probe(real):  # type: ignore[misc,valid-type]
         """ChatOpenAI that records efforts and rejects any tool-carrying call but 'none'."""
@@ -1909,7 +1895,7 @@ def test_tools_conflict_retry_rebuilds_through_the_real_model_cache(
                 generations=[ChatGeneration(message=AIMessage(content="ok"))]
             )
 
-    monkeypatch.setattr(model_building, "ChatOpenAI", Probe)
+    monkeypatch.setattr(model_building, "ToolCallStateChatOpenAI", Probe)
     options = OneShotOptions(
         model="gpt-tools-conflict-probe",
         model_provider="openai",

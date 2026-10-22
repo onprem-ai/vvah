@@ -14,13 +14,11 @@
 
 """S8's chain-quality gate: severity promotion, annotations, near-duplicates.
 
-Each test encodes a defect observed while reviewing a large sample of produced
-chains (roughly a fifth of them broken, a third with minor defects). The two
-that carried the weight: reports whose every
-chain shipped at CRITICAL because each inherited its strongest hop's band with
-nothing evidencing the path between hops, and "capability + passive property"
-pseudo-chains where a real primitive has a missing control bolted on that hands
-the next step nothing.
+Each test pins one chain-quality defect. The two that matter most: reports whose
+every chain shipped at CRITICAL because each inherited its strongest hop's band
+with nothing evidencing the path between hops, and "capability + passive
+property" pseudo-chains where a real primitive has a missing control bolted on
+that hands the next step nothing.
 
 Synthetic fixtures throughout — hand-built findings and tmp_path repositories,
 never a recorded scan artifact.
@@ -232,9 +230,8 @@ def _chain(steps, *, title="t", severity=Severity.HIGH, links=0) -> Chain:
 
 
 def test_byte_identical_chains_merge_to_one():
-    """Zero observed incidence across every reviewed sample — a forward-looking
-    correctness guard, kept because equal ordered step lists are the same path
-    by construction and carry no false-merge risk."""
+    """A forward-looking correctness guard: equal ordered step lists are the same
+    path by construction and carry no false-merge risk."""
     kept, merged, related = dedup_chains(
         [_chain([0, 1, 2], title="a"), _chain([0, 1, 2], title="b")])
     assert merged == 1
@@ -255,7 +252,7 @@ def test_survivor_is_content_derived_not_reply_order():
 
 
 def test_same_terminal_from_a_different_entry_is_related_never_merged():
-    """114 measured pairs. A sink reached via two different entry points is two
+    """A sink reached via two different entry points is two
     triage stories, so both ship — annotated, not collapsed."""
     kept, merged, related = dedup_chains(
         [_chain([0, 2], title="via header"), _chain([1, 2], title="via query")])
@@ -341,7 +338,7 @@ def test_unevidenced_chain_does_not_inherit_its_strongest_hop(monkeypatch, tmp_p
     assert all("chain composition" not in a for a in chain.quality_notes)
     # And nothing in the prose: the structured fields are the disclosure.
     assert "chain composition" not in chain.narrative
-    # Counter names are the Phase-3 verification surface; pin them here.
+    # Counter names are a stable interface; pin them here.
     assert COUNTERS.get("s8_chain_lift_suppressed") == 1
     assert COUNTERS.get("s8_chain_severity_lifted") == 0
     assert COUNTERS.get("s8_chain_link_coverage_short") == 1
@@ -510,7 +507,7 @@ def test_no_internal_qa_wording_reaches_the_rendered_report(monkeypatch, tmp_pat
 
 def test_a_passive_middle_step_blocks_the_lift_and_is_annotated(monkeypatch,
                                                                tmp_path):
-    """The dominant measured defect — a genuine primitive with a missing
+    """The main defect class — a genuine primitive with a missing
     control bolted on. The stamp comes from the s6 verifier, not a CWE list."""
     _repo(tmp_path)
     findings = [_finding("app.py", 10, "no rate limit", control_absence=True),
@@ -530,7 +527,7 @@ def test_a_passive_middle_step_blocks_the_lift_and_is_annotated(monkeypatch,
 
 
 def test_self_raised_severity_is_capped_at_the_strongest_hop(monkeypatch, tmp_path):
-    """The other half of the 9-of-9-CRITICAL symptom: a reply rating itself
+    """The other half of the all-CRITICAL symptom: a reply rating itself
     above every hop used to be kept as rated."""
     _repo(tmp_path)
     findings = [_finding("app.py", 10, "A"), _finding("app.py", 40, "B")]
@@ -699,7 +696,7 @@ def test_chain_entry_fixture_still_validates():
     assert _chain_entry(steps=["f0", "f1", "f2"]).steps == ["f0", "f1", "f2"]
 
 
-# ── prose finding ids are rewritten to the report's own numbering (WS-A1) ─────
+# ── prose finding ids are rewritten to the report's own numbering ─────
 # The link endpoints were rewritten structurally; the prose beside them was not,
 # so a Step-links row read "- #1 → #2 — f0's output is f1's input" — two
 # numbering schemes for one path, and the reader has no key to either.
@@ -814,8 +811,8 @@ def test_a_title_naming_a_weakness_outside_the_enum_stays_silent():
 # ── model prose carries prompt ids in FOUR places, not two ───────────────────
 # `preconditions` and `blocked_by_controls` render verbatim as `**Requires:**`
 # and `**Blocked by:**`, so they cite prompt-side ids for the same reason the
-# narrative does. A live scan shipped "Attacker has on-path/adjacent-network
-# access (CVSS AC:H on f17)" — a reference resolving to nothing for a reader.
+# narrative does. A precondition such as "on-path access (CVSS AC:H on f17)"
+# cites an id that resolves to nothing for a reader.
 
 def test_preconditions_and_controls_get_the_same_id_remap(tmp_path):
     _repo(tmp_path)
@@ -906,7 +903,7 @@ def test_producer_routes_disclosures_apart_from_failed_checks(monkeypatch,
     assert "reached from a different entry point" in md
 
 
-# ── the title is model prose too (COR-11) ─────────────────────────────────────
+# ── the title is model prose too ─────────────────────────────────────
 
 
 def test_chain_title_ids_are_remapped_and_unresolved_ones_annotated(monkeypatch,
@@ -934,7 +931,7 @@ def test_chain_title_ids_are_remapped_and_unresolved_ones_annotated(monkeypatch,
     assert "### Chain 1 — [HIGH] #1 -&gt; #2 via f99" in rep.to_markdown()
 
 
-# ── F3: a `feeds` link no shipped chain carries is disclosed, never promoted ──
+# ── a `feeds` link no shipped chain carries is disclosed, never promoted ──
 
 
 def _report_index(rep, title: str) -> int:

@@ -41,13 +41,13 @@ from vvaharness.util.events import Event
 
 log = logs.get_logger(__name__)
 
-# 100 tok/entry over-prices the observed ~63 against mid-JSON truncation; the reserve covers rest
+# 100 tok/entry over-prices a typical entry against mid-JSON truncation; the reserve covers rest
 _OUT_RESERVE = 1500
 _TOKENS_PER_ENTRY = 100
 # Schema is outside build_prompt, so an under-estimate over-admits findings; +250 for provider wrap
 _SCHEMA_TOKENS = estimate_tokens(
     json.dumps(ChainReport.model_json_schema())) + 250
-# Measured real-shape pull-in overshoot is 1.09x.
+# The ceiling sits above the typical pull-in overshoot.
 _PULLIN_CEILING = 1.25
 
 _PULLIN_BANDS = (Severity.MEDIUM, Severity.LOW, Severity.INFO)
@@ -106,7 +106,7 @@ def select_window(findings: list[Finding], ctx: ContextPackage,
         included.append(i)
         total += block_costs[i]
 
-    # One pass (no transitive closure); recovers the MEDIUM hops 49.6% of real chains depend on
+    # One pass (no transitive closure); recovers same-file MEDIUM hops that chains often depend on
     included_set = set(included)
     seed_files = {findings[i].file for i in included}
     pullins = 0

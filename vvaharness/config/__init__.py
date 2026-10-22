@@ -140,11 +140,10 @@ def _deep_merge(base: dict, over: dict) -> dict:
 # through load() for a registered key — the merge guarantees the key exists —
 # so an inline fallback that disagrees with this table (e.g. step4's
 # `max_findings_per_run` fallback of `None` at the s4/session.py call site vs
-# the `10` registered below) is dead code on
-# the normal path, not a third effective default. When auditing "what value
-# actually runs", read the loaded profile, never a single layer: a reviewer
-# who reads a single call-site fallback instead can report a value that
-# never actually runs.
+# the `10` registered below) is dead code on the normal path, not a third
+# effective default. When auditing "what value actually runs", read the loaded
+# profile, never a single layer: a single call-site fallback can show a value
+# that never actually runs.
 _STEP_DEFAULTS: dict = {
     "step0": {
         "callgraph_detection": "rules",
@@ -157,7 +156,7 @@ _STEP_DEFAULTS: dict = {
     },
     "step1": {
         "max_file_kb": 1024,
-        # DEREGISTERED (2026-09-26), because no stage read any of them: `mode`
+        # DEREGISTERED because no stage read any of them: `mode`
         # (full|gap_fill), `call_graph` (regex|tree_sitter),
         # `call_graph_validate`, `call_graph_supplement`, `call_graph_rounds`,
         # `call_graph_max_targets`, `max_turns` and `max_budget_usd`.
@@ -220,7 +219,7 @@ _STEP_DEFAULTS: dict = {
         "max_modules": 100, "max_entry_points": 400, "max_config_reps": 80,
         "max_api_artefacts": 100,
         "max_graph_files": 220, "max_graph_sinks": 80, "max_graph_edges": 100,
-        # DEREGISTERED (2026-09-29): `max_function_sites` (alongside the
+        # DEREGISTERED: `max_function_sites` (alongside the
         # since-removed `max_notes_chars`) configured the deleted call-graph
         # engine's annotator (see step1's DEREGISTERED note above for the
         # same package). evidence/gather.py's `_Caps`/`_resolve_caps` — the
@@ -423,16 +422,15 @@ _STEP_DEFAULTS: dict = {
         # cap sized for one starves the rest. A batch of 1 gets back exactly
         # this value, matching the historical flat-cap behaviour.
         "graph_tools": True, "graph_tool_budget": 4,
-        # OFF by default (consolidated-fixlist B2): the verifier had no
-        # evidence requirement on any route, but the 2026-09-25 replay that
-        # deregistered step5_prefilter's evidence gate (see the block comment
-        # above step5_prefilter) found an earlier gate cost more true
+        # OFF by default: the verifier had no evidence requirement on any route,
+        # and step5_prefilter's evidence gate was deregistered (see the block
+        # comment above step5_prefilter) because an earlier gate cost more true
         # positives than it saved -- the same risk applies here and must be
-        # measured before this flips on, not assumed. When true, mirrors
-        # step4's require_graph: a healthy graph demands GRAPH_TOOL_NAMES
-        # before a verdict; a degenerate one (graph_is_degenerate) stands
-        # that requirement down instead of demanding tools that cannot exist
-        # (B3's predicate, reused verbatim -- see s6/session.py).
+        # measured before this flips on, not assumed. When true, mirrors step4's
+        # require_graph: a healthy graph demands GRAPH_TOOL_NAMES before a
+        # verdict; a degenerate one (graph_is_degenerate) stands that requirement
+        # down instead of demanding tools that cannot exist (the same predicate
+        # s2 and s4 use, reused verbatim -- see s6/session.py).
         "require_graph": False,
         # Re-asks tolerated before the gate relents, once require_graph is
         # on. Same name and historical default as step4's identical knob, but
@@ -608,6 +606,8 @@ _STEP_DEFAULTS: dict = {
     # audit trail are untouched.
     "step9": {"duplicate_result_guard": True},
     "step_remediate": {"max_budget_usd": 10.0, "max_turns": 40,
+                       # Fix-session model calls; the last keeps only RemediationVerdict
+                       "max_model_calls": 20,
                        # Wall clock per finding, seconds. Honoured on via:cli (the
                        # `claude` subprocess is killed at it), on via:sdk fix mode (a
                        # mutating-tool request delegates to the Claude Agent SDK
@@ -627,7 +627,15 @@ _STEP_DEFAULTS: dict = {
                        # resolves relative to the active config; unset, empty,
                        # or unresolved falls back to the installed default.
                        "policy_file": None, "playbook_file": None},
-    "step_validate": {"enabled": False, "effort": "high", "max_turns": 50, "max_budget_usd": 15.0, "max_findings": 20},
+    "step_validate": {"enabled": False, "effort": "high", "max_turns": 50, "max_budget_usd": 15.0,
+                      "max_findings": 20,
+                      # Wall clock per validation session, seconds, mirroring
+                      # step_remediate.timeout. Honoured on every route; a falsy value falls back to this default.
+                      "timeout": 3600,
+                      # Model calls per persona before a forced report (deepagents); 0 = none
+                      "max_model_calls": 60,
+                      # The same cap for the orchestrator; 0 = none
+                      "orchestrator_max_model_calls": 40},
     "output": {"emit_unreachable_appendix": False,
                # Render posture-channel findings (Finding.channel ==
                # "posture", stamped by the s6 verifier) in their own report
@@ -781,11 +789,11 @@ def _endpoint_display(value: object) -> str:
     """``host`` or ``host:port`` of an endpoint value — never its userinfo, never its path.
 
     SECURITY: the banner prints POST-expansion values on every command, so a
-    ``https://user:token@gw.corp/v1`` base URL would otherwise echo the embedded
+    ``https://user:token@gw.example.com/v1`` base URL would otherwise echo the embedded
     credential to stderr and into CI logs. ``urlsplit().netloc`` KEEPS userinfo;
     ``.hostname`` drops it, which is the same host-only reduction
     ``preflight._scheme_host`` applies to this value class. Scheme-less values are
-    re-parsed as an authority so ``user:tok@gw.corp/v1`` cannot fall through to a
+    re-parsed as an authority so ``user:tok@gw.example.com/v1`` cannot fall through to a
     raw print.
     """
     raw = str(value or "").strip()

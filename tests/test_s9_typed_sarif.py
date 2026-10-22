@@ -12,11 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The typed SARIF emitter — sole producer since WS3b.
+"""The typed SARIF emitter, the sole SARIF producer.
 
 Spec conformance is guarded by the schema test
 (test_sarif_schema_compliance.py); this module pins the behavioral
-contract: kept quirks, restored fields, redaction ordering, the WS3b
+contract: kept quirks, restored fields, redaction ordering, the
 health block, and the s9 routing. (The legacy MD-re-parse emitter that
 used to be the byte oracle here was deleted with the
 ``step9.legacy_md_sarif`` escape hatch.)"""
@@ -371,7 +371,7 @@ def test_identity_resolves_atomically_profile_first():
     assert props["cmdbSource"] == "application"
 
 
-# ── the WS3b health contract ─────────────────────────────────────────────────
+# ── the scan-health contract ─────────────────────────────────────────────
 
 def test_clean_run_health_block():
     doc = build_sarif(_report([(_full_finding(), Severity.CRITICAL)]), None, None)
@@ -1111,7 +1111,7 @@ def test_an_aliased_result_still_validates_against_the_schema():
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# gap A: threatsTotal is post-cap, so the cap must be machine-readable
+# threatsTotal is post-cap, so the cap must be machine-readable
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _capped_metrics(raw: int = 56, truncated: int = 6, promoted: int = 2):

@@ -134,7 +134,7 @@ def test_resolve_missing_id_raises():
         llm.resolve(cfg)
 
 
-# A1: per-model output-token cap
+# Per-model output-token cap
 
 def test_output_cap_of_reads_the_declared_key():
     cfg = _Cfg(id="m", max_tokens=32768)
@@ -538,7 +538,7 @@ def test_detection_guard_rejects_non_string_elements_on_every_via(via):
     assert "step1.allowed_tools" in str(exc.value)
 
 
-# ── the silently-dropped cli knobs (G9 honest fallback) ──────────────────────
+# ── the silently-dropped cli knobs (honest fallback) ─────────────────────────
 #
 # `temperature`/`thinking_budget`/`betas` on a via:cli model node were popped with
 # no trace, so a profile pinning `temperature: 0.4` looked applied and was not —
@@ -589,7 +589,7 @@ def test_routes_that_honour_the_knobs_say_nothing(patched_backends, capsys, via)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# QP-5: ONE VVAH-E003 gate on the agentic seam.
+# ONE VVAH-E003 gate on the agentic seam.
 #
 # deepagents.agentic and the cli MCP bridge each gate their own final text, but
 # cli/sdk/openai agentic() gated nowhere — so an empty or one-word agentic reply
@@ -704,7 +704,7 @@ def test_model_max_retries_matches_the_sdk_openai_literal():
     assert MODEL_MAX_RETRIES == 2
 
 
-# F1: the shared parameter-rejection predicate every SDK-backed route delegates to.
+# The shared parameter-rejection predicate every SDK-backed route delegates to.
 
 class _Status(Exception):
     """SDK-shaped status error: `status_code`, `message`, optional parsed `body`."""
@@ -758,7 +758,7 @@ def test_rejection_text_strips_the_request_echoed_by_a_validation_error():
 
 
 def test_is_param_rejection_renders_each_link_once(monkeypatch):
-    """LF7: the body is rendered once per 400/422 link, not once per candidate name."""
+    """The body is rendered once per 400/422 link, not once per candidate name."""
     from vvaharness.backends.llm import models
 
     calls: list[BaseException] = []
@@ -770,7 +770,7 @@ def test_is_param_rejection_renders_each_link_once(monkeypatch):
     assert len(calls) == 1
 
 
-# reply_finish / finish_truncated: the one cross-route reading of a reply's end marker (F11)
+# reply_finish / finish_truncated: the one cross-route reading of a reply's end marker
 
 @pytest.mark.parametrize("meta, finish", [
     ({"stop_reason": "max_tokens"}, "max_tokens"),
@@ -788,7 +788,7 @@ def test_reply_finish_reads_every_provider_shape(meta, finish):
 
 @pytest.mark.parametrize("finish, truncated", [
     ("max_tokens", True), ("length", True), ("max_output_tokens", True),
-    ("model_context_window_exceeded", True),   # R8: a 4.5+ cutoff, not a 400
+    ("model_context_window_exceeded", True),   # a context-window cutoff, not a 400
     ("end_turn", False), ("content_filter", False), ("refusal", False), (None, False),
 ])
 def test_finish_truncated_marks_only_the_output_cutoffs(finish, truncated):
@@ -799,7 +799,7 @@ def test_finish_truncated_marks_only_the_output_cutoffs(finish, truncated):
 
 @pytest.mark.parametrize("finish", [{"type": "stop"}, ["length"], {"reason": "max_tokens"}])
 def test_finish_truncated_tolerates_non_string_markers(finish):
-    """LG2: neither SDK validates the field (construct_type), so a structured value must not raise."""
+    """Neither SDK validates the field (construct_type), so a structured value must not raise."""
     from vvaharness.backends.llm.models import finish_truncated
 
     assert finish_truncated(finish) is False
@@ -835,7 +835,7 @@ class _FakeTierRejection(Exception):
 
 
 def test_step_down_takes_the_highest_listed_value_below_sent():
-    """Owner decision: step to the HIGHEST listed value below `sent`, not the blunt max->high rung."""
+    """Step to the HIGHEST listed value below `sent`, not the blunt max->high rung."""
     from vvaharness.backends.llm.models import EFFORT_REJECTIONS, step_down
 
     EFFORT_REJECTIONS.clear()
@@ -878,7 +878,7 @@ def test_step_down_does_not_treat_an_unrelated_quoted_token_as_a_listed_value():
 
 
 def test_step_down_excludes_none_from_the_candidates_on_responses():
-    """Owner invariant: 'none' must never be sent on the Responses transport, including as a
+    """'none' must never be sent on the Responses transport, including as a
     gateway-listed value step_down would otherwise pick as the highest one below `sent`."""
     from vvaharness.backends.llm.models import (
         EFFORT_REJECTIONS,
@@ -945,7 +945,7 @@ def test_is_responses_shape_rejection_excludes_an_effort_subject():
 
 
 def test_turn_timeout_bounds_to_the_remaining_session_budget(monkeypatch):
-    """F17-1: the per-send timeout never exceeds what the session clock has left, floored at 1s."""
+    """The per-send timeout never exceeds what the session clock has left, floored at 1s."""
     import vvaharness.backends.llm.models as models_mod
     from vvaharness.backends.llm.models import turn_timeout
 

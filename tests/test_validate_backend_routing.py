@@ -38,12 +38,7 @@ from vvaharness.validation.cli import main
 from vvaharness.validation.cli._model import _apply_model_env, _check_persona_vendors
 from vvaharness.validation.config import validate_role
 from vvaharness.validation.config.validate_role import normalize_validate_backend
-from vvaharness.validation.constants.artifacts import (
-    BACKEND_DEEPAGENTS,
-    PROVIDER_OPENAI,
-    REMEDIATION_DIRNAME,
-    WORKSPACE_DIRNAME,
-)
+from vvaharness.validation.constants.artifacts import BACKEND_DEEPAGENTS, PROVIDER_OPENAI
 
 
 def _profile(
@@ -79,7 +74,7 @@ def test_explicit_provider_wins_over_the_routed_default() -> None:
 
 
 def test_openai_via_rewrite_warns_once(capsys: pytest.CaptureFixture[str]) -> None:
-    """E6: the via:openai -> via:deepagents rewrite was previously silent
+    """The via:openai -> via:deepagents rewrite was previously silent
     (only visible as an effective route, never a stated one). One warn_once
     line names both, deduped across every call site that shares this
     normalizer (manifest, scan.py, validation/cli, util/environment)."""
@@ -181,12 +176,13 @@ def test_openai_profile_is_no_longer_refused(
 
 
 def test_openai_profile_stages_no_workspace_on_an_empty_repo(tmp_path: Path) -> None:
-    # Routing must not make the CLI stage a workspace before it has work to do.
+    # Routing must not make the CLI stage a workspace inside --repo before (or after) it
+    # has work to do; the default workspace lives entirely outside --repo now.
     repo = tmp_path / "repo"
     repo.mkdir()
     main(["--repo", str(repo), "--config", str(_profile(tmp_path, "openai"))])
 
-    assert not (repo / REMEDIATION_DIRNAME / WORKSPACE_DIRNAME).exists()
+    assert list(repo.iterdir()) == []
 
 
 # One definition in backends/harness/provider_routing.py: builder, credential probe, persona check.
@@ -307,4 +303,4 @@ def test_mismatched_panel_exits_two_and_stages_nothing(
 
     assert rc == 2
     assert "security_architect" in capsys.readouterr().err
-    assert not (repo / REMEDIATION_DIRNAME / WORKSPACE_DIRNAME).exists()
+    assert list(repo.iterdir()) == []

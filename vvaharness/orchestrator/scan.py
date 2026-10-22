@@ -45,7 +45,11 @@ from vvaharness.models import (
     ThreatModel,
 )
 from vvaharness.orchestrator import store as _store
-from vvaharness.orchestrator.artifacts import SCAN_DIR_NAME, artifact_dir
+from vvaharness.orchestrator.artifacts import (
+    SCAN_DIR_NAME,
+    UnsafeArtifactDir,
+    artifact_dir,
+)
 from vvaharness.orchestrator.case_ids import mint_case_ids
 from vvaharness.orchestrator.checkpoints import (
     EV_COLLECTION_STEP,
@@ -53,6 +57,7 @@ from vvaharness.orchestrator.checkpoints import (
     load_ckpt,
     load_stage_provenance,
     run_id_for,
+    s4_stage_complete,
     save_ckpt,
     save_stage_provenance,
 )
@@ -117,7 +122,7 @@ def _head_sha(repo: Path) -> str | None:
 
 
 def _config_file_sha256(config_path: str | Path) -> str | None:
-    """Hash the raw config file bytes for a stage's provenance envelope (E4)."""
+    """Hash the raw config file bytes for a stage's provenance envelope."""
     # Its own helper, not manifest.py's private ``_config_sha256``: scan.py imports nothing from it
     try:
         return hashlib.sha256(Path(config_path).read_bytes()).hexdigest()
@@ -512,7 +517,7 @@ def scan_repo(repo: Path, repo_name: str, application_id: str | None,
         if outcome not in ("completed", "error"):
             STAGES.mark(step_id, outcome)
         if outcome == "cached":
-            # E4: every "cached" call site funnels here; a pre-E4 row has no envelope and falls back
+            # Every "cached" call site funnels here; a row saved without a provenance envelope falls back
             prov = load_stage_provenance(ckpt_dir, run_id, step_id)
             if prov is not None:
                 CACHED_PROVENANCE.record(step_id, prov)
@@ -545,13 +550,13 @@ def scan_repo(repo: Path, repo_name: str, application_id: str | None,
     # Role -> model id plus the price table: the two ingredients of per-stage cost_usd
     _scan_role_models = {role: resolve_model(m)[0] for role, m in _iter_model_roles(cfg)}
     _scan_pricing = load_pricing_cached(getattr(getattr(cfg, "pricing", None), "file", None))
-    # E4: role -> via + this run's config hash, so a --resume under another --config keeps origin
+    # Role -> via + this run's config hash, so a --resume under another --config keeps origin
     _scan_role_vias = {role: resolve_model(m)[1] for role, m in _iter_model_roles(cfg)}
     _scan_config_sha256 = _config_file_sha256(args.config)
 
     def _save_stage_provenance(step_id: str) -> None:
         role = STAGE_ROLES.get(step_id)
-        # E4: every phase PHASE_MAP maps to step_id — s1 spans s1-autoexclude AND s1-preprocess
+        # Every phase PHASE_MAP maps to step_id — s1 spans s1-autoexclude AND s1-preprocess
         bucket = stage_token_bucket(step_id, TOKENS.snapshot())
         save_stage_provenance(
             ckpt_dir, run_id, step_id,
@@ -682,6 +687,14 @@ def scan_repo(repo: Path, repo_name: str, application_id: str | None,
 
         # Reuse s4 only if s3 was restored too: a rerun s3 mints units a cached s4 never saw
         s4_ckpt = load_ckpt(ckpt_dir, run_id, "s4") if args.resume and s3_resumed else None
+        # A non-dict s4_ckpt is a legacy bare-list checkpoint with no outcomes to trust either.
+        if s4_ckpt is not None and not (isinstance(s4_ckpt, dict) and s4_stage_complete(s4_ckpt)):
+            log.warning(Event.CKPT_STAGE_DEGRADED, step="s4")
+            console.write(
+                "  [ckpt] s4 checkpoint has unresolved unit failure(s) from a prior run "
+                "(auth/transport halt, parse failure, or no outcome record) — re-running "
+                "s4 instead of resuming a degraded result")
+            s4_ckpt = None
         s4_resumed = s4_ckpt is not None
         unit_outcomes: dict[str, str] = {}
         external_input = False
@@ -696,15 +709,12 @@ def scan_repo(repo: Path, repo_name: str, application_id: str | None,
                       {"findings": findings, "outcomes": unit_outcomes})
             _save_stage_provenance("s4")
             _sp_done("s4", detail=f"findings={len(findings)}")
-        elif isinstance(s4_ckpt, dict):
+        else:  # dict and s4_stage_complete() both held, or we would have reset to None above
             from vvaharness.orchestrator.checkpoints import s4_input_kind
 
             findings = s4_ckpt.get("findings", [])
             unit_outcomes = s4_ckpt.get("outcomes", {})
             external_input = s4_input_kind(s4_ckpt) == "external"
-            _sp_done("s4", outcome="cached")
-        else:  # legacy bare-list checkpoint (pre outcome-tracking)
-            findings = s4_ckpt
             _sp_done("s4", outcome="cached")
         _store.save_callgraph(run_id, "s4", ctx)
         if args.stop_after == "s4":
@@ -813,7 +823,7 @@ def scan_repo(repo: Path, repo_name: str, application_id: str | None,
             verified, dropped, canonical, dup_dropped = s7_ckpt
             pre_dropped = []
             s5_out_count = None
-            # FIX-3: no S5 drop audit in this row and no post-enrich count; the report must say so
+            # No S5 drop audit in this row and no post-enrich count; the report must say so
             legacy_s7_note = "s5 drop audit unavailable (legacy checkpoint)"
             _sp_done("s5", outcome="cached")
             _sp_done("s6", outcome="cached")
@@ -874,7 +884,7 @@ def scan_repo(repo: Path, repo_name: str, application_id: str | None,
             report.threats_without_unit = manifest.threats_without_unit_for(tm)
             if getattr(cfg.output, "emit_unreachable_appendix", False):
                 report.unreachable_files = manifest.unreachable_files
-            # B9: pin HEAD so step 10 (now or later via remediate --from-report) can refuse on mismatch.
+            # Pin HEAD so step 10 (now or later via remediate --from-report) can refuse on mismatch.
             report.git_sha = _head_sha(repo)
             save_ckpt(ckpt_dir, run_id, "s8", report)
             _save_stage_provenance("s8")
@@ -888,7 +898,7 @@ def scan_repo(repo: Path, repo_name: str, application_id: str | None,
                                       if report.degraded_reason else legacy_s7_note)
             report.degraded = True
 
-        # E5: an earlier stage's error starves downstream too; append-once keeps --resume idempotent
+        # An earlier stage's error starves downstream too; append-once keeps --resume idempotent
         _starved: list[str] = []
         for _stage_id in ("s2", "s4", "s6"):
             _rec = STAGES.snapshot().get(_stage_id)
@@ -911,7 +921,7 @@ def scan_repo(repo: Path, repo_name: str, application_id: str | None,
                                  f"found work never ran to completion. See degraded_reason.",
                          lead="\n")
 
-        # s4 can halt early and still return normally, so the E5 check above never fires; catch it off the per-unit outcomes instead.
+        # s4 can halt early and still return normally, so the upstream-stage-error check above never fires; catch it off the per-unit outcomes instead.
         _n_halted = sum(1 for v in unit_outcomes.values() if v == "halted")
         if _n_halted:
             _clause = (f"s4 halted early: {_n_halted} unit(s) not analyzed "
@@ -982,7 +992,7 @@ def scan_repo(repo: Path, repo_name: str, application_id: str | None,
         if args.stop_after == "s9":
             return ScanOutcome(out_path, len(report.findings), rem_rc or degraded_rc)
 
-        # B3: runs INSIDE scan_repo() so the clone still exists; writes per-finding artefacts under <repo>/security-remediation/<slug>/, same layout as the standalone `vvaharness remediate` command.
+        # Runs INSIDE scan_repo() so the clone still exists; writes per-finding artefacts under <repo>/security-remediation/<slug>/, same layout as the standalone `vvaharness remediate` command.
         rem_cfg = getattr(cfg, "step_remediate", None)
         rem_on = bool(getattr(args, "remediate", False)
                       or getattr(rem_cfg, "enabled", False))
@@ -1078,8 +1088,9 @@ def _run_remediation(report: FinalReport, repo: Path, cfg, ckpt_dir, run_id,
     )
     from vvaharness.remediation_agent.target import RemediationTarget
 
-    rem_dir = repo / REMEDIATION_DIR_NAME
-    rem_dir.mkdir(parents=True, exist_ok=True)
+    # Already validated by _remediate_preflight's artifact_dir check above this call.
+    rem_dir = artifact_dir(repo, REMEDIATION_DIR_NAME)
+    rem_dir.mkdir(exist_ok=True)
 
     # Top-N cap: profile's step_remediate.top_n_findings is the source of truth; --top N overrides it ad-hoc.
     eff_top = resolve_top(top, cfg)
@@ -1139,6 +1150,12 @@ def _remediate_preflight(cfg, args, repo: Path, report) -> str | None:
     if rem is None:
         return "models.remediate must be set"
 
+    from vvaharness.remediation_agent.report_parser import REMEDIATION_DIR_NAME
+    try:
+        artifact_dir(repo, REMEDIATION_DIR_NAME)
+    except UnsafeArtifactDir as exc:
+        return str(exc)
+
     # Imported locally: vvaharness.util.environment reaches back into the validation CLI, which imports this package.
     from vvaharness.util.environment import _backend_credential_ok
     model_id, via, _ = resolve_model(rem)
@@ -1146,7 +1163,7 @@ def _remediate_preflight(cfg, args, repo: Path, report) -> str | None:
     if not ready:
         return f"models.remediate via:{via} — {detail}"
 
-    # B9: refuse if the working tree has moved since the report was built (line numbers would be stale, patch lands on wrong code).
+    # Refuse if the working tree has moved since the report was built (line numbers would be stale, patch lands on wrong code).
     cur = _head_sha(repo)
     if (report.git_sha and cur and report.git_sha != cur
             and not getattr(args, "force", False)):

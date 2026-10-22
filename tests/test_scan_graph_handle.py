@@ -74,7 +74,7 @@ def test_every_return_closes_graph_handle_once(handle, stop_after):
     h.close.assert_called_once_with()
 
 
-# ── A3: S6 output reaches S7 (and the s6 checkpoint) in one stable order ──
+# ── S6 output reaches S7 (and the s6 checkpoint) in one stable order ──────
 
 def _rows():
     from vvaharness.models import Finding

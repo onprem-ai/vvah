@@ -431,7 +431,7 @@ def test_prompt_without_max_tokens_leaves_cap_unset(monkeypatch, tmp_path):
 
 
 def test_prompt_clamps_max_tokens_to_the_models_declared_cap(monkeypatch, tmp_path):
-    """A1: a step's configured max_tokens exceeding this model's own declared
+    """A step's configured max_tokens exceeding this model's own declared
     cap (models.<role>.max_tokens) is clamped, not sent as-is."""
     fake = _OneShotHarness(OneShotResult(result_text="ok"))
     monkeypatch.setattr(deep, "get_harness", lambda _via: fake)
@@ -727,7 +727,7 @@ def test_dispatch_agentic_legacy_via_forwards_kwargs_unchanged(
         "stream_cb": None,
     }
     if via in ("sdk", "openai"):
-        # A5: these two routes now receive `effort` explicitly (it used to be
+        # These two routes now receive `effort` explicitly (it used to be
         # consumed as dispatch_agentic's own named parameter and never re-added
         # to legacy_kw) -- `via: cli` gets it only when one is declared, so an
         # effort-less call keeps today's exact kwargs there.
@@ -737,7 +737,7 @@ def test_dispatch_agentic_legacy_via_forwards_kwargs_unchanged(
 
 @pytest.mark.parametrize("via", ["sdk", "openai"])
 def test_dispatch_agentic_forwards_a_declared_effort(monkeypatch, tmp_path, via):
-    """A5: a role's `effort` must reach `sdk.agentic`/`openai.agentic`, not just be
+    """A role's `effort` must reach `sdk.agentic`/`openai.agentic`, not just be
     consumed as this function's own named parameter and dropped."""
     fake_registry = _FakeRegistry()
     monkeypatch.setattr(deep, "registry", fake_registry)
@@ -753,7 +753,7 @@ def test_dispatch_agentic_forwards_a_declared_effort(monkeypatch, tmp_path, via)
 
 def test_dispatch_agentic_forwards_a_declared_effort_on_plain_cli(monkeypatch,
                                                                    tmp_path, capsys):
-    """S23a: plain `via: cli` (no mcp_tools bridge) now takes a per-call `effort`
+    """Plain `via: cli` (no mcp_tools bridge) now takes a per-call `effort`
     (`cli.agentic(effort=)`, overriding the process-global `cli.effort`), so the
     step's own tier is forwarded instead of dropped behind a mismatch WARN."""
     fake_registry = _FakeRegistry()
@@ -772,7 +772,7 @@ def test_dispatch_agentic_forwards_a_declared_effort_on_plain_cli(monkeypatch,
 
 @pytest.mark.parametrize("via", _LEGACY_VIAS)
 def test_dispatch_prompt_forwards_a_declared_effort(monkeypatch, tmp_path, via):
-    """S23a: `dispatch_prompt` had no `effort` at all, so a single-shot stage could not
+    """`dispatch_prompt` had no `effort` at all, so a single-shot stage could not
     express one (a caller passing it fell into `**legacy_kw` and hit TypeError on the
     backend). It now reaches `registry.prompt` -> each backend's own mapping."""
     fake_registry = _FakeRegistry()
@@ -791,7 +791,7 @@ def test_dispatch_prompt_forwards_a_declared_effort(monkeypatch, tmp_path, via):
 
 def test_dispatch_prompt_deepagents_puts_effort_on_the_oneshot_options(
         monkeypatch, tmp_path):
-    """S23a: the one-shot graph already resolves `OneShotOptions.effort` (model tier
+    """The one-shot graph already resolves `OneShotOptions.effort` (model tier
     + the thinking-vs-forced-tool_choice strategy); `prompt()` just never set it."""
     fake = _OneShotHarness(OneShotResult(result_text="harness answer"))
     monkeypatch.setattr(deep, "get_harness", lambda _via: fake)
@@ -880,7 +880,7 @@ def test_dispatch_prompt_sdk_still_forwards_response_model(monkeypatch, tmp_path
 
 def test_dispatch_prompt_openai_lowers_response_model_to_json_schema(monkeypatch,
                                                                      tmp_path):
-    """QP-2: `via: openai` prompt() now gets a schema, where it used to get a ValueError.
+    """`via: openai` prompt() now gets a schema, where it used to get a ValueError.
 
     Every stage that asks for structured output on this route (S7's dedup list, S8's
     chains) previously either lost the unit or fell back to unvalidated free text — the
@@ -1650,7 +1650,7 @@ def _ai(content: str, **metadata) -> AIMessage:
         {"finish_reason": "length"},
         # OpenAI Responses: reports no finish_reason at all.
         {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}},
-        # Anthropic 4.5+: generation reached the context window (a cutoff, not a 400), R8
+        # Messages API, newer models: generation reached the context window (a cutoff, not a 400)
         {"stop_reason": "model_context_window_exceeded"},
     ],
     ids=["anthropic-stop-reason", "openai-finish-reason", "openai-responses-incomplete",
@@ -1786,7 +1786,7 @@ def test_prompt_raises_typed_e005_on_a_still_truncated_reply_without_a_second_ca
     assert excinfo.value.stage == "s8 chain"
     assert fake.budgets == [8000]
     assert COUNTERS.snapshot()[deep.TRUNCATED_REPLIES_COUNTER] == before + 1
-    # A2's fourth detection point: this route's OneShotResult.usage is the
+    # The fourth below-budget detection point: this route's OneShotResult.usage is the
     # single one-shot call's own usage (unlike agentic()'s session-cumulative
     # usage), so `produced=` is accurate here and the below-budget hint fires.
     assert excinfo.value.produced == _HEALTHY_USAGE["output_tokens"]
@@ -1842,7 +1842,7 @@ def test_agentic_truncated_terminal_raises_instead_of_returning_a_partial(
     assert COUNTERS.snapshot()[deep.TRUNCATED_REPLIES_COUNTER] == before + 1
     # `terminal.usage` here is the SESSION-cumulative usage (every turn's
     # tokens, not just the truncated one) -- never placed on `produced=`,
-    # which is a per-attempt contract every other A2 site upholds. The
+    # which is a per-attempt contract every other truncation site upholds. The
     # accurate per-attempt number for this route lives on the discarded
     # attempt's errlog record via CapOutputTokens._log_retry instead.
     assert excinfo.value.produced is None
@@ -1858,7 +1858,7 @@ def test_agentic_clean_terminal_still_returns_text(monkeypatch, tmp_path):
     assert deep.agentic("p", model=_model_node(), cwd=str(tmp_path)) == _HEALTHY_TEXT
 
 
-# ── QP-6: the bounded transient ladder ───────────────────────────────────────
+# ── The bounded transient ladder ──────────────────────────────────────────────
 
 
 @pytest.fixture
@@ -1900,10 +1900,9 @@ def test_retryable_status_is_ridden_out(monkeypatch, tmp_path, _no_sleep):
 def test_transient_prose_under_a_non_retryable_status_is_ridden_out(
     monkeypatch, tmp_path, _no_sleep
 ):
-    """The case the provider SDKs' own retries cannot see: a gateway delivering
-    'Rate limiting temporarily unavailable' inside an HTTP 200 error payload —
-    which cost an S6 verification unit before the shared classifier was used here."""
-    error = _FakeStatusError(200, "Rate limiting temporarily unavailable")
+    """The case the provider SDKs' own retries cannot see: a gateway that reports a
+    transient inside an HTTP 200 error payload."""
+    error = _FakeStatusError(200, "Service temporarily unavailable. Please try again.")
     fake = _FlakyOneShotHarness(error, failures=1)
     monkeypatch.setattr(deep, "get_harness", lambda _via: fake)
 
@@ -2030,8 +2029,8 @@ def test_programming_errors_are_not_retried(monkeypatch, tmp_path, _no_sleep):
 
 
 def test_gateway_response_validation_400_is_ridden_out(monkeypatch, tmp_path, _no_sleep):
-    """The w4 02r threat-t8 loss: the gateway's pydantic rejection of its UPSTREAM model's
-    reply arrived as HTTP 400, no classifier read it as transient, and the unit died on one send."""
+    """A gateway's pydantic rejection of its UPSTREAM model's reply, relayed as HTTP 400, is
+    transient: the unit is retried, not lost on one send."""
     body = sdk_message(400, GATEWAY_RESPONSE_VALIDATION_BODIES["finish_reason"])
     fake = _FlakyOneShotHarness(_FakeStatusError(400, body), failures=1)
     monkeypatch.setattr(deep, "get_harness", lambda _via: fake)
@@ -2086,7 +2085,7 @@ def test_request_shaped_gateway_400_still_fails_on_the_first_send(
     assert _no_sleep == []
 
 
-# ── QP-9: dropped model-node tunables are named, not silently ignored ─────────
+# ── Dropped model-node tunables are named, not silently ignored ──────────────
 
 
 def test_dropped_knobs_warn_once_per_knob(monkeypatch, tmp_path, capsys):
@@ -2119,7 +2118,7 @@ def test_agentic_warns_for_dropped_knobs_too(monkeypatch, tmp_path, capsys):
 
 
 def test_agentic_max_budget_usd_warns_unenforced(monkeypatch, tmp_path, capsys):
-    """E3(b): max_budget_usd is forwarded into StreamingOptions but the
+    """max_budget_usd is forwarded into StreamingOptions but the
     deepagents route applies no spend-cap mechanism -- a profile setting it
     looked applied and silently was not. Must warn once, by name."""
     monkeypatch.setattr(deep, "_WARNED_DROPPED_KNOBS", set())
@@ -2158,7 +2157,7 @@ def test_no_knob_warning_when_the_node_pins_nothing(monkeypatch, tmp_path, capsy
     assert "never sends" not in capsys.readouterr().err
 
 
-# ── DA-5: the recursion-limit subtype is typed, not name-matched ──────────────
+# ── The recursion-limit subtype is typed, not name-matched ───────────────────
 
 
 def test_langgraph_still_exports_the_recursion_error_class():
@@ -2204,7 +2203,7 @@ def test_process_error_defaults_to_not_recursion_limited():
     assert HarnessProcessError("boom").recursion_limited is False
 
 
-# ── DA-10: the streaming recursion limit is a function of the options ─────────
+# ── The streaming recursion limit is a function of the options ──────────────
 
 
 def test_streaming_recursion_limit_is_deterministic_across_builds(monkeypatch, tmp_path):
@@ -2230,9 +2229,9 @@ def test_streaming_recursion_limit_is_deterministic_across_builds(monkeypatch, t
     assert len(threads) == 5  # still a fresh checkpointer thread per session
 
 
-# ── QP-3 / QP-4 / QP-10: what the dispatch seam now delivers per route ────────
+# ── What the dispatch seam delivers per route ─────────────────────────────────
 #
-# Before this batch `tool_builder`/`fact_tools`/`max_output_tokens` were dropped on
+# Previously `tool_builder`/`fact_tools`/`max_output_tokens` were dropped on
 # sdk/openai, so step2.agentic / step4.agentic / step6_verify.graph_tools were
 # deepagents-and-cli-only features whose prompts still described the tools. These pin the
 # wiring; tests/test_tool_adapter.py pins that the wiring is honest.
@@ -2274,7 +2273,7 @@ def test_dispatch_agentic_adapts_tool_builder_for_sdk_and_openai(monkeypatch, tm
 @pytest.mark.parametrize("via", ["sdk", "openai"])
 def test_dispatch_agentic_forwards_max_output_tokens_to_the_raw_loops(monkeypatch,
                                                                      tmp_path, via):
-    """QP-4: both loops capped every turn at 16k while deepagents/cli honoured 64k."""
+    """Both loops capped every turn at 16k while deepagents/cli honoured 64k."""
     fake = _FakeRegistry(result="x" * 400)
     monkeypatch.setattr(deep, "registry", fake)
 
@@ -2369,7 +2368,7 @@ def test_dispatch_agentic_chains_a_callers_own_extra_dispatch(monkeypatch, tmp_p
 
 
 def test_dispatch_agentic_cli_lowers_response_model_to_json_schema(monkeypatch, tmp_path):
-    """QP-10: cli.agentic(json_schema=...) works, so the stage gates may now include it."""
+    """cli.agentic(json_schema=...) works, so the stage gates may now include it."""
     fake = _FakeRegistry(result="x" * 400)
     monkeypatch.setattr(deep, "registry", fake)
 

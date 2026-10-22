@@ -633,7 +633,7 @@ def test_glob_fallback_single_report_still_works(tmp_path: Path) -> None:
 
 
 
-# ── fingerprint-first matching (Phase 2 of the reporting simplification) ─────
+# ── fingerprint-first matching ─────
 
 def _fingerprinted_sarif() -> dict:
     """Two results at the SAME (file, line) — the multi-CWE pileup — each

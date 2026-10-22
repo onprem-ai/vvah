@@ -169,7 +169,7 @@ def run(findings: list[Finding], ctx: ContextPackage, cfg, *,
                              if empty else ""),
         )
 
-    # Windowing is a guard rail: 0% of the 660-report corpus triggers it at defaults.
+    # Windowing is a guard rail: at default budgets it seldom triggers.
     try:
         window = select_window(findings, ctx, cfg)
     except Exception as e:

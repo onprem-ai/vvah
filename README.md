@@ -20,7 +20,7 @@ limitations under the License.
 
 ![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)
 ![Python](https://img.shields.io/badge/python-%E2%89%A5%203.11-blue.svg)
-![Version](https://img.shields.io/badge/version-1.5.0-informational.svg)
+![Version](https://img.shields.io/badge/version-1.5.1-informational.svg)
 ![Output](https://img.shields.io/badge/output-Markdown%20%2B%20SARIF%202.1.0-green.svg)
 
 VVAH is Visa's open-source agentic pipeline for vulnerability discovery,

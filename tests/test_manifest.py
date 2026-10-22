@@ -640,7 +640,7 @@ def test_models_extracts_roles(monkeypatch, tmp_path):
     # provider is null when the profile pins none. resolved_route follows the
     # TRANSPORT: sdk and cli are hard-wired to Anthropic (anthropic.Anthropic
     # client / the `claude` binary), so even these non-claude-named ids — e.g.
-    # a corporate-gateway alias — are honestly recorded as the anthropic route.
+    # an alias id that does not contain "claude" — are recorded as the `anthropic` route.
     assert roles["autoexclude"] == {"id": "model-x", "via": "sdk",
                                     "provider": None,
                                     "resolved_route": "anthropic",
@@ -874,7 +874,7 @@ def test_panel_orchestrator_legacy_openai_via_records_normalized_route(tmp_path)
 
     controls = manifest._effective_scan_controls(cfg)
 
-    # E6: declared_via keeps the raw "openai" spelling visible alongside the
+    # declared_via keeps the raw "openai" spelling visible alongside the
     # normalized "via", so a profile promising "no mixing" is never seen as
     # silently mis-routed with no explanation in the manifest.
     assert controls["validation_panel"]["orchestrator"] == {
@@ -893,7 +893,7 @@ def test_models_validate_role_normalizes_legacy_openai_via(monkeypatch, tmp_path
     _patch_config(monkeypatch, models_obj)
 
     roles = manifest._models(tmp_path / "cfg.yaml")
-    # E6: declared_via pins the pre-normalization "openai" the profile wrote,
+    # declared_via pins the pre-normalization "openai" the profile wrote,
     # distinct from the effective "via" the normalizer rewrote it to.
     assert roles["validate"] == {"id": "gpt-5.5", "via": "deepagents",
                                  "provider": "openai",

@@ -108,11 +108,9 @@ class UnattributedTokens(TypedDict):
 
     Key parity with the per-stage token rows is deliberate and load-bearing:
     the manifest's reconciliation identity is ``Σ stages + unattributed =
-    totals`` for EVERY token key. This bucket originally carried only
-    prompt/completion/calls, so an unmapped phase with cache traffic (the
-    preflight cache probe) left the manifest unreconcilable with itself — one
-    campaign arm's stage rows summed to cache_write 3,838 against totals of
-    9,180, and the 5,342-token gap was reportable nowhere.
+    totals`` for EVERY token key. An unmapped phase with cache traffic (the
+    preflight cache probe) must land here under every key, or the manifest
+    cannot reconcile with itself.
     """
 
     prompt: int

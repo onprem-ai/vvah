@@ -47,6 +47,7 @@ from vvaharness.backends.harness.deepagents.models import (
 from vvaharness.backends.harness.models import OneShotOptions, StreamingOptions
 from vvaharness.backends.llm import tools as _scan_scope
 from vvaharness.util.counters import COUNTERS
+from vvaharness.util.git_paths import is_git_metadata
 
 #: Refusal for a path that escapes the backend's root; only the model's own path is echoed.
 _JAIL_ERROR = "ERROR: path '{path}' is outside the scan root; use a repo-relative path"
@@ -70,7 +71,7 @@ def _filesystem_permissions(
 @lru_cache(maxsize=8)
 def _in_scope_dirs(scope: frozenset[str]) -> frozenset[str]:
     """Every ancestor directory (repo-relative posix) of an in-scope file."""
-    # ls shows only dirs holding in-scope files: an excluded answer key's NAME must not leak
+    # ls shows only dirs holding in-scope files: an excluded file's NAME must not leak
     dirs: set[str] = set()
     for rel in scope:
         parts = rel.split("/")[:-1]
@@ -245,8 +246,45 @@ def _scoped_backend(options: StreamingOptions) -> BackendProtocol:
     return _ScopedReadBackend(root_dir=options.cwd, virtual_mode=True)
 
 
+#: Refusal for a write into repository metadata, whatever the permission globs allowed.
+_GIT_WRITE_REFUSED = "writes into version-control metadata (.git) are refused: {path}"
+
+
 class _StockReadBackend(_PathJail, FilesystemBackend):
     """The S10/S11 "frozen" backend: full stock ``FilesystemBackend`` reach, but a path-traversal/symlink-loop attempt returns ``error=...`` instead of killing the session."""
+
+    # The async variants delegate to these via asyncio.to_thread, so this covers both.
+    def write(self, file_path: str, content: str) -> WriteResult:
+        if is_git_metadata(file_path):
+            return WriteResult(error=_GIT_WRITE_REFUSED.format(path=file_path))
+        return super().write(file_path, content)
+
+    def edit(
+        self,
+        file_path: str,
+        old_string: str,
+        new_string: str,
+        replace_all: bool = False,
+    ) -> EditResult:
+        if is_git_metadata(file_path):
+            return EditResult(error=_GIT_WRITE_REFUSED.format(path=file_path))
+        return super().edit(file_path, old_string, new_string, replace_all)
+
+    def delete(self, file_path: str) -> DeleteResult:
+        if is_git_metadata(file_path):
+            return DeleteResult(error=_GIT_WRITE_REFUSED.format(path=file_path))
+        return super().delete(file_path)
+
+    def upload_files(
+        self, files: list[tuple[str, bytes]]
+    ) -> list[FileUploadResponse]:
+        allowed = [(p, c) for p, c in files if not is_git_metadata(p)]
+        results = iter(super().upload_files(allowed) if allowed else [])
+        return [
+            FileUploadResponse(path=p, error=_GIT_WRITE_REFUSED.format(path=p))
+            if is_git_metadata(p) else next(results)
+            for p, _c in files
+        ]
 
 
 def _session_backend(

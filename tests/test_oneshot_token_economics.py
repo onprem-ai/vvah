@@ -136,7 +136,7 @@ def _run_streaming_graph(monkeypatch, tmp_path) -> dict:
     return captured
 
 
-# ── Task 1: the dead skills block stays off the one-shot system prompt ───────
+# ── Skills block: the dead block stays off the one-shot system prompt ────────
 
 
 def test_oneshot_system_prompt_carries_no_skills_block(monkeypatch, tmp_path) -> None:
@@ -150,7 +150,7 @@ def test_oneshot_system_prompt_carries_no_skills_block(monkeypatch, tmp_path) ->
 
 
 def test_streaming_system_prompt_keeps_skills_block(monkeypatch, tmp_path) -> None:
-    """S10/S11-NEUTRALITY PROOF for Task 1 — this asymmetry is deliberate.
+    """S10/S11-NEUTRALITY PROOF for the skills-block fix — this asymmetry is deliberate.
 
     S10/S11 reach the harness only through ``run_streaming`` /
     ``options/streaming.py``, which still passes ``_skill_sources``'s list
@@ -165,7 +165,7 @@ def test_streaming_system_prompt_keeps_skills_block(monkeypatch, tmp_path) -> No
     assert _NO_SKILLS_TEXT in text
 
 
-# ── Task 2: per-call max_tokens on the one-shot seam ─────────────────────────
+# ── Per-call output cap: max_tokens on the one-shot seam ─────────────────────
 
 
 def test_oneshot_max_output_tokens_binds_model_settings(monkeypatch, tmp_path) -> None:
@@ -182,7 +182,7 @@ def test_oneshot_without_cap_binds_no_max_tokens(monkeypatch, tmp_path) -> None:
 
 
 def test_streaming_binds_no_max_tokens(monkeypatch, tmp_path) -> None:
-    """S10/S11-NEUTRALITY PROOF for Task 2: streaming never gains an output cap.
+    """S10/S11-NEUTRALITY PROOF for the output cap: streaming never gains an output cap.
 
     ``max_output_tokens`` lives on ``OneShotOptions`` only; a streaming model
     call must keep the model's own ceiling (64k Anthropic / uncapped OpenAI).
@@ -233,7 +233,7 @@ def test_cap_middleware_retries_once_doubled_on_a_truncated_reply() -> None:
 
 
 def test_cap_middleware_retry_bounded_by_an_explicit_cap_below_the_harness_ceiling() -> None:
-    """A1: a model's own declared cap (models.<role>.max_tokens), passed as
+    """A model's own declared cap (models.<role>.max_tokens), passed as
     `cap=`, must bound the doubled retry even when it sits well below
     MODEL_MAX_OUTPUT_TOKENS -- doubling all the way to the harness's generic
     64k ceiling would exceed a real, tighter provider cap."""
@@ -330,7 +330,7 @@ def test_cap_middleware_counts_the_discarded_truncated_attempts_usage() -> None:
 
 
 def test_cap_middleware_retry_log_names_the_discarded_attempts_produced_tokens() -> None:
-    """A2: the recovered VVAH-E005 retry warning this middleware logs must
+    """The recovered VVAH-E005 retry warning this middleware logs must
     name what the discarded attempt actually produced (50 output tokens),
     not only the requested max_tokens=1000 it was capped at -- otherwise a
     reasoning model that spent its whole budget on hidden reasoning and a
@@ -394,7 +394,7 @@ def test_oneshot_truncated_call_retries_once_at_doubled_cap(monkeypatch, tmp_pat
 
 # ── CapOutputTokens: a native structured final cut off by the cap is a truncation ───
 # Native (ProviderStrategy) output is parsed INSIDE the model handler, so the cut-off
-# surfaces as StructuredOutputValidationError, never as a clipped result (F11).
+# surfaces as StructuredOutputValidationError, never as a clipped result.
 
 def _cut_off_native_final(meta: dict, out: int = 0):
     from langchain.agents.structured_output import StructuredOutputValidationError
@@ -476,7 +476,7 @@ def test_cap_middleware_at_the_model_cap_reraises_a_cut_off_native_final():
 
 # ── CapOutputTokens: a rejected native final was billed even though it never reaches
 # graph state (langchain raises inside the model node), so the middleware must bank it
-# on EVERY StructuredOutputValidationError arm, not only when it schedules a retry (LG3).
+# on EVERY StructuredOutputValidationError arm, not only when it schedules a retry.
 
 def test_cap_middleware_banks_both_cut_off_native_finals_when_the_retry_is_rejected_too():
     import pytest

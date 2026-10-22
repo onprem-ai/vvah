@@ -106,7 +106,7 @@ def owner_relationship(symbol: Symbol) -> LocalRelationshipType:
 
 
 def same_file_owner(symbol: Symbol, nodes_by_name: dict[str, list[GraphNode]]) -> GraphNode | None:
-    """Deterministic same-file owner lookup; cross-file owners are PR 7."""
+    """Deterministic same-file owner lookup; owners declared in other files are not linked."""
     for candidate in nodes_by_name.get(symbol.owner_name, []):
         if candidate.properties.to_dict().get("filePath") == symbol.file_path:
             return candidate

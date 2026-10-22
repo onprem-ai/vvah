@@ -350,7 +350,7 @@ def test_malicious_justification_renders_inert(tmp_path: Path) -> None:
     assert "&lt;script&gt;" in md
 
 
-# report pinning (#2): read from security-remediation/, survive repeated cycles
+# report pinning: read from security-remediation/, survive repeated cycles
 
 
 def _write_combined(repo: Path, stem: str, md: str = _MD) -> Path:
@@ -401,7 +401,7 @@ def test_explicit_scan_report_md_rebased_to_remediation(tmp_path: Path) -> None:
     assert "validation" not in _props(scan_doc["runs"][0]["results"][0])
 
 
-# fail-closed matching (#3) + path-separator robustness (#6)
+# fail-closed matching + path-separator robustness
 
 
 def _pair(title: str, justification: str, line: int = 134) -> ValidatedFinding:
@@ -440,11 +440,11 @@ def test_loc_match_path_separator_insensitive(tmp_path: Path) -> None:
     assert "validation" in _props(doc["runs"][0]["results"][0])
 
 
-# ── fingerprint-first matching (Phase 2 of the reporting simplification) ─────
+# ── fingerprint-first matching ───────────────────────────────────────────────
 
 def _sarif_with_fingerprints() -> dict:
     """Two results at the SAME (file, line) with different CWEs — the
-    multi-CWE pileup real scans produce (up to 10 at one line observed) —
+    multi-CWE pileup a scan can produce —
     each carrying its inline vvaFindingId/v1 fingerprint."""
     def _res(cwe: str, case_id: str, title: str) -> dict:
         return {

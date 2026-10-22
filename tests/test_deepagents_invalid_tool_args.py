@@ -126,7 +126,7 @@ def test_shape_middleware_writes_one_recovered_row_with_no_content_and_reraises(
     mw = LogInvalidRequestShape(tag="s4 unit1")
 
     def _raiser(_req: ModelRequest) -> ModelResponse:
-        raise ModelInvalidRequestError("image understanding is not enabled for this model")
+        raise ModelInvalidRequestError("image input is not supported for this model")
 
     with pytest.raises(ModelInvalidRequestError):
         mw.wrap_model_call(request, _raiser)

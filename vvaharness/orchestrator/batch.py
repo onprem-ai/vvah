@@ -72,7 +72,7 @@ def _scrub_url_secrets(s: str) -> str:
     return _URL_USERINFO_RX.sub(r"\1***@", s)
 
 
-def _stash_url_for(repo_name: str, base: str) -> str:
+def _clone_url_for(repo_name: str, base: str) -> str:
     """RepoName is the full repo slug — '{base}/{repo_name}.git'."""
     return f"{base.rstrip('/')}/{repo_name}.git"
 
@@ -201,7 +201,7 @@ def _parse_repo_csv(list_file: Path, git_base_url: str | None) -> list[dict]:
                         f"row {lineno}: Path is blank and batch.git_base_url is "
                         f"not set — cannot derive a clone URL")
                     continue
-                ref = _stash_url_for(repo_name, git_base_url)
+                ref = _clone_url_for(repo_name, git_base_url)
             if ref.lstrip().startswith("-"):
                 # A leading "-" would be consumed by `git clone` as an option rather than a URL operand. Reject up front.
                 errors.append(f"row {lineno}: path '{ref}' may not start with '-'")
@@ -430,7 +430,7 @@ def run_batch(list_file: Path, args, cfg) -> int:
         TOKENS.reset()
         STAGES.reset()
         COUNTERS.reset()
-        CACHED_PROVENANCE.reset()  # E4: repo N>1 must not inherit repo 1's cached-stage provenance
+        CACHED_PROVENANCE.reset()  # repo N>1 must not inherit repo 1's cached-stage provenance
         _reset_quality_counters()
         # Without this repo N>1 loses every warn-once, incl. deepagents' "no token usage recorded"
         _reset_warn_once()
@@ -565,7 +565,7 @@ def _run_batch_grouped(entries: list[dict], workspace: Path,
         TOKENS.reset()
         STAGES.reset()
         COUNTERS.reset()
-        CACHED_PROVENANCE.reset()  # E4: same per-repo reset as the other loop above
+        CACHED_PROVENANCE.reset()  # same per-repo reset as the other loop above
         _reset_quality_counters()
         _reset_warn_once()
         _reset_redact_known_values()  # same reason: no cross-app-group secret leakage

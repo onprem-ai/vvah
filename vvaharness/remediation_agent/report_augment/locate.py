@@ -18,6 +18,7 @@ from __future__ import annotations
 import shutil
 from pathlib import Path
 
+from vvaharness.orchestrator.artifacts import artifact_dir
 from vvaharness.remediation_agent.report_parser import (
     REMEDIATION_DIR_NAME,
     SCAN_DIR_NAME,
@@ -62,8 +63,10 @@ def _locate_scan_report(repo: Path,
 
 def _ensure_combined(repo: Path, sarif_src: Path, md_src: Path) -> tuple[Path, Path]:
     """Copy the scan SARIF + MD into ``security-remediation/`` once; return the copies."""
-    dst_dir = repo / REMEDIATION_DIR_NAME
-    dst_dir.mkdir(parents=True, exist_ok=True)
+    # Raises UnsafeArtifactDir on a symlinked/non-directory security-remediation; the sole
+    # caller (augment_reports) treats this best-effort module as never allowed to fail the run.
+    dst_dir = artifact_dir(repo, REMEDIATION_DIR_NAME)
+    dst_dir.mkdir(exist_ok=True)
     sarif_dst = dst_dir / sarif_src.name
     md_dst = dst_dir / md_src.name
     if not sarif_dst.exists():

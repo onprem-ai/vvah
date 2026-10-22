@@ -22,6 +22,7 @@ from pathlib import Path
 from vvaharness.models import FinalReport
 from vvaharness.models.case import FindingCase
 from vvaharness.models.vocab import CaseState
+from vvaharness.orchestrator.artifacts import artifact_dir
 from vvaharness.orchestrator.checkpoints import run_id_for
 from vvaharness.orchestrator.findings_json import (
     findings_json_path,
@@ -148,9 +149,13 @@ class Layout:
 
 
 def prepare_layout(repo_path: Path) -> Layout:
-    """Resolve (and create) the per-repo remediation output dir, reusing the scan pipeline's ``<repo>/checkpoints`` folder rather than a private one."""
-    rem_dir = repo_path / REMEDIATION_DIR_NAME
-    rem_dir.mkdir(parents=True, exist_ok=True)
+    """Resolve (and create) the per-repo remediation output dir, reusing the scan pipeline's ``<repo>/checkpoints`` folder rather than a private one.
+
+    Raises ``UnsafeArtifactDir`` (via ``artifact_dir``) rather than following a
+    committed symlink that would redirect remediation artefacts outside the repo.
+    """
+    rem_dir = artifact_dir(repo_path, REMEDIATION_DIR_NAME)
+    rem_dir.mkdir(exist_ok=True)
     return Layout(
         rem_dir=rem_dir,
         ckpt_dir=repo_path / CHECKPOINTS_DIR_NAME,

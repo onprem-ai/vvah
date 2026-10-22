@@ -23,7 +23,7 @@ What these pin, and why each matters:
 
 * Option assembly carries the SECURITY posture that makes running a `claude` loop
   inside a scanned repo safe — the repo's `.claude/settings.json` and `.mcp.json`
-  must not load (probed live against 2.1.270: without ``--strict-mcp-config`` a
+  must not load (without ``--strict-mcp-config`` a
   target repo's `.mcp.json` server really is spawned on the scan host), tool
   AVAILABILITY is restricted rather than merely permitted, and the gate denies by
   default including every write tool.
@@ -182,10 +182,10 @@ def test_mcp_names_carry_the_permission_admitted_prefix():
 def test_options_refuse_the_scanned_repos_own_config(monkeypatch):
     """A scanned repo's .claude/settings.json + .mcp.json must never load.
 
-    Probed live against claude 2.1.270: with today's plain argv a target repo's
+    With a plain argv a target repo's
     `.mcp.json` server IS spawned on the scan host and its `.claude/commands`
     become slash commands. strict_mcp_config + setting_sources=("user",) +
-    --disable-slash-commands closed all three in the same probe.
+    --disable-slash-commands close all three.
     """
     _install_fake_sdk(monkeypatch)
     _run_bridge(monkeypatch)
@@ -341,7 +341,7 @@ def test_gate_allows_the_granted_read_tools(monkeypatch):
 
 
 def test_gate_denies_read_with_no_resolvable_path_argument(monkeypatch):
-    """S1: `Read`'s path argument is MANDATORY. Before this fix, the loop below
+    """`Read`'s path argument is MANDATORY. Before this fix, the loop below
     silently `continue`d past every absent/empty key (`file_path`/`path`/
     `notebook_path`) and fell through to `return {}` -- an empty-dict PreToolUse
     result is "no decision," which the bare `allowed_tools` entry then
@@ -358,14 +358,14 @@ def test_gate_denies_read_with_no_resolvable_path_argument(monkeypatch):
 def test_gate_allows_glob_and_grep_with_no_path_argument(monkeypatch):
     """Glob/Grep legitimately search from `cwd` (already confined to `root`) when
     no path-shaped key is given -- unlike Read, an absent key there is not a gap,
-    so this must stay ALLOWED, not swept up by the S1 fix above."""
+    so this must stay ALLOWED, not swept up by the Read path rule above."""
     gate = _gate_of(monkeypatch)
     assert _decide(gate, "Glob", {}) == {}
     assert _decide(gate, "Grep", {}) == {}
 
 
 def test_gate_allows_structured_output_tool_when_response_model_set(monkeypatch):
-    """A4: the CLI publishes `StructuredOutput` itself whenever `response_model`
+    """The CLI publishes `StructuredOutput` itself whenever `response_model`
     forces a json_schema `output_format` -- it is never in the caller-supplied
     `allowed_tools`, so without this arm the deny-by-default check refused the
     session's own forced submit path on every such run."""
@@ -380,11 +380,10 @@ def test_gate_denies_structured_output_tool_without_a_response_model(monkeypatch
 
 
 def test_gate_denies_structured_output_when_evidence_gate_holds(monkeypatch):
-    """B1: the A4 arm now also enforces the caller's EvidenceGate at the CLI's own
+    """The forced-submit arm also enforces the caller's EvidenceGate at the CLI's own
     forced-submit tool -- a session that never called a required tool gets its
     submit denied with the gate's own nudge as the deny reason, rather than the
-    verdict being silently accepted (the DEGRADED-to-telemetry behaviour A4
-    shipped with, before this bridge had a seam to actually refuse the submit)."""
+    verdict being silently accepted."""
     gate = EvidenceGate(required_tools=frozenset({"GraphContext"}), max_rejections=1,
                         counter="cli_mcp_submit_guard_test")
     gate_fn = _gate_of(monkeypatch, response_model=_Reply, parent_middleware=(gate,))
@@ -758,7 +757,7 @@ def test_bridge_raises_the_typed_truncation_error_with_no_useful_retry(monkeypat
 
 def test_bridge_detects_a_cap_hit_reported_as_stop_sequence(monkeypatch):
     """The real CLI reports a cap hit as stop_reason=stop_sequence with prose,
-    not stop_reason=max_tokens (confirmed live against the installed binary) --
+    not stop_reason=max_tokens --
     must still raise the typed truncation error, not a generic RuntimeError."""
     from vvaharness.backends.harness.models import TruncatedResponseError
 
@@ -884,7 +883,7 @@ def test_agentic_with_tools_timeout_is_not_remapped_to_a_transport_error(
 
 def test_agentic_with_tools_timeout_interrupts_then_closes_before_raising(
         monkeypatch):
-    """WS-E: the deadline sits INSIDE the client scope -- on expiry the bridge
+    """The deadline sits INSIDE the client scope -- on expiry the bridge
     interrupts the session, drains the close path uncancelled, and raises the
     typed VVAH-E008 error, instead of cancelling `async with ClaudeSDKClient`
     from outside (which the SDK's own close() docstring says skips its
@@ -905,8 +904,7 @@ def test_agentic_with_tools_timeout_interrupts_then_closes_before_raising(
 
 
 def test_build_options_still_carries_verbatim_prompts_true():
-    """Regression pin for the b20f7358 fix this workstream's _run rewrite must not
-    disturb: scanned-repo text in the prompt must never be parsed as an @path
+    """Regression pin: scanned-repo text in the prompt must never be parsed as an @path
     expansion or a slash command."""
     opts = cli_mcp._build_options(
         model="claude-test", system_prompt=None, allowed_tools=["Read"],
@@ -972,7 +970,7 @@ def test_build_options_omits_output_format_without_a_response_model():
 
 # ── effort: the bridge resolves an unset per-call tier like the plain leg ────
 #
-# RC-1: the plain `via: cli` argv leg falls back to the global `cli.effort` when
+# The plain `via: cli` argv leg falls back to the global `cli.effort` when
 # the stage knob is unset; the bridge used to send nothing, so the default-profile
 # S6 session (graph_tools on, step6_verify.effort null) ran on the operator's
 # interactive /effort instead of the scan-pinned tier.

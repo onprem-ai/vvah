@@ -45,13 +45,13 @@ def _ok(name: str) -> ToolMessage:
 
 @tool
 def GraphContext(symbol: str) -> dict:
-    """Graph context lookup, for the B4 withdrawal tests below."""
+    """Graph context lookup, for the withdrawal tests below."""
     return {"symbol": symbol}
 
 
 @tool
 def read_file(file_path: str) -> str:
-    """Read a file, for the B4 withdrawal tests below."""
+    """Read a file, for the withdrawal tests below."""
     return file_path
 
 
@@ -126,7 +126,7 @@ def test_bumps_its_named_counter_on_refusal():
     assert COUNTERS.snapshot().get("test_tool_budget_probe", 0) == before + 1
 
 
-# ── B4: withdrawal, not just refusal ──────────────────────────────────────────
+# ── Withdrawal, not just refusal ──────────────────────────────────────────────
 # Before this, a refusal only refused the CALL: the tool stayed bound on every later
 # request, so a tool-happy model could spend its whole remaining turn budget re-asking
 # for a tool this budget would only refuse again.

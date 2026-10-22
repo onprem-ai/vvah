@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# START GENAI
 """Tests for the batch clone purge's preserve set.
 
 This is a data-loss guard, not a tidiness one. ``_purge_clone`` deletes everything under the

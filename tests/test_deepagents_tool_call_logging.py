@@ -12,10 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""E7: the deepagents route had no per-tool-call stderr line at all (unlike
-sdk.py/openai.py/tool_adapter.py, which all print `tool {name} -> {N} chars`),
-so its tool activity was invisible to a plain stderr read. ``LogToolCalls``
-closes that gap; these tests pin its own behaviour AND that every graph build
+"""The deepagents route prints one stderr line per tool call, like
+sdk.py/openai.py/tool_adapter.py, which all print `tool {name} -> {N} chars`,
+so its tool activity is visible to a plain stderr read. ``LogToolCalls``
+prints that line; these tests pin its own behaviour AND that every graph build
 (oneshot and streaming) wires exactly one instance in, tagged with the
 graph's own ``name``.
 """

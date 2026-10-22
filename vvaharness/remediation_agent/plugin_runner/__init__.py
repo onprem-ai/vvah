@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import threading
 from collections.abc import Coroutine
@@ -33,7 +34,9 @@ from vvaharness.backends.harness import (
     get_harness,
 )
 from vvaharness.backends.harness.deepagents.limits import RECURSION_HEADROOM
+from vvaharness.backends.harness.deepagents.model_call_budget import ModelCallBudget
 from vvaharness.backends.harness.provider_routing import credential_env_overrides
+from vvaharness.backends.harness.repeat_guard import guard_repeats
 from vvaharness.backends.llm.cli import stream_trace
 from vvaharness.backends.llm.deepagents import markers_on, raise_if_refused
 from vvaharness.backends.llm.models import (
@@ -63,6 +66,7 @@ from vvaharness.remediation_agent.plugin_runner.run import (
 )
 from vvaharness.remediation_agent.plugin_runner.trace import dump as _dump
 from vvaharness.remediation_agent.plugin_runner.trace import dump_policy as _dump_policy
+from vvaharness.remediation_agent.policy import describe_escapes, escaping_symlinks
 from vvaharness.remediation_agent.prompts import (
     FIXER_SYSTEM,
     ORCHESTRATOR_SYSTEM,
@@ -111,6 +115,24 @@ def _timeout_of(sr: Any) -> int:
     return int(getattr(sr, "timeout", 3600) or 3600)
 
 
+def _max_model_calls_of(sr: Any) -> int:
+    """`step_remediate.max_model_calls`; <= 0 leaves the session and its fixer unmetered."""
+    return int(getattr(sr, "max_model_calls", 0) or 0)
+
+
+def _remediate_call_budget(sr: Any) -> ModelCallBudget | None:
+    """The fix session's model-call cap, or None when `step_remediate.max_model_calls` <= 0."""
+    limit = _max_model_calls_of(sr)
+    if limit <= 0:
+        return None
+    return ModelCallBudget(
+        limit=limit,
+        outcome_tools=frozenset({RemediationVerdict.__name__}),
+        counter="s10_model_call_budget_final_turn",
+        stage="s10",
+    )
+
+
 def _debug_log(event: str, detail: str = "") -> None:
     """Append a debug line to VVAHARNESS_DEBUG_LOG (no-op when unset)."""
     path = os.environ.get("VVAHARNESS_DEBUG_LOG")
@@ -157,15 +179,15 @@ def _report_recursion_limit(terminal: HarnessResult, options: StreamingOptions) 
         f"(recursion_limit={limit} = step_remediate.max_turns({options.max_turns}) + "
         f"{RECURSION_HEADROOM}). The tool loop was truncated mid-flight after {n_calls} tool "
         f"call(s) / {n_msgs} message(s) (last={shape}), so the agent never reached a final turn "
-        f"and produced NO structured verdict. ACTION: raise step_remediate.max_turns in the "
-        f"profile (e.g. 40 -> 100)."
+        f"and produced NO structured verdict. ACTION: set step_remediate.max_model_calls "
+        f"(e.g. 20) to force a final verdict turn well before this limit; raising max_turns "
+        f"only raises the limit and lengthens the loop."
     )
     console.write(msg)
     _debug_log("RECURSION_LIMIT_HIT", f"limit={limit} tool_calls={n_calls} messages={n_msgs} last={shape}")
 
 
 def _verdict_extraction_prompt() -> str:
-    import json
     schema = json.dumps(RemediationVerdict.model_json_schema(), separators=(",", ":"))
     return (
         "You completed remediation work above but did not emit a structured verdict. "
@@ -231,7 +253,9 @@ async def _consume_deepagents(prompt: str, options: StreamingOptions,
     recursion_error: BaseException | None = None
     refusal: ModelRefusal | None = None
     try:
-        async for message in get_harness("deepagents").run_streaming(prompt, options):
+        stream = guard_repeats(get_harness("deepagents").run_streaming(prompt, options),
+                               stage="s10", route="deepagents")
+        async for message in stream:
             if isinstance(message, HarnessResult):
                 terminal = message
             elif isinstance(message, HarnessAssistantText):
@@ -242,8 +266,11 @@ async def _consume_deepagents(prompt: str, options: StreamingOptions,
                 _debug_log("TOOL_USE", f"{message.name} {str(message.input)[:200]}")
                 if verbose:
                     _dump(f"TOOL → {message.name}", str(message.input))
-            elif verbose and isinstance(message, HarnessToolResult):
-                _dump("TOOL RESULT", str(message.content))
+            elif isinstance(message, HarnessToolResult):
+                # The result text, so a loop on one repeated answer can be triaged from the log
+                _debug_log("TOOL_RESULT", str(message.content)[:200])
+                if verbose:
+                    _dump("TOOL RESULT", str(message.content))
     except Exception as exc:
         # A mid-stream provider block is never salvaged into extraction. Recursion: typed flag
         # primary, string match a belt; `terminal is None` on purpose so it propagates.
@@ -326,6 +353,8 @@ def _invoke_deepagents(user: str, *, model_id: str, repo: Path, mode: str,
                 prompt=FIXER_SYSTEM,
                 tools=fixer_tools,
                 response_model=FixerResult,
+                # The parent's cap, shared by the session's dispatches: a looping fixer reports too
+                max_model_calls=_max_model_calls_of(sr),
             ),
         }
     options = StreamingOptions(
@@ -342,12 +371,17 @@ def _invoke_deepagents(user: str, *, model_id: str, repo: Path, mode: str,
             disallowed_tools=("Bash",),
         ),
         response_model=RemediationVerdict,
+        # Force the verdict tool only to end the session, not on every turn (see the field).
+        force_verdict_only=True,
         allow_writes=fix_mode,
         writable_paths=(str(repo.resolve()),) if fix_mode else (),
         graph_name="remediation",
         agents=agents,
-        parent_middleware=(FixerDispatchGuard(
-            finding_context=user, primary_file=primary_file),) if fix_mode else (),
+        parent_middleware=tuple(m for m in (
+            FixerDispatchGuard(finding_context=user, primary_file=primary_file)
+            if fix_mode else None,
+            _remediate_call_budget(sr),
+        ) if m is not None),
         cache_markers=markers_on(getattr(cfg, "sdk", None)),
     )
     return _run_sync(_consume_deepagents_bounded(
@@ -356,6 +390,8 @@ def _invoke_deepagents(user: str, *, model_id: str, repo: Path, mode: str,
 
 #: One-time notice per process for the degradation via:cli cannot close (see below).
 _WARNED_CLI_REDACTION: set[str] = set()
+#: One-time notice per process for a repo whose symlinks force report-only.
+_WARNED_SYMLINK_ESCAPE: set[str] = set()
 
 
 def _invoke_cli(user: str, *, cfg, repo: Path, mode: str, sr: Any,
@@ -396,6 +432,32 @@ def _invoke_cli(user: str, *, cfg, repo: Path, mode: str, sr: Any,
     )
 
 
+def _symlink_safe_mode(repo: Path, mode: str) -> str:
+    """Return *mode*, downgraded to report-only when *repo* has escaping symlinks.
+
+    A symlink inside the repository that resolves outside it turns any write
+    through it into a host write that no post-hoc control can see: the link
+    object itself never changes, so ``git status`` and ``changed_files_whole_tree``
+    report nothing and ``revert_files`` has no baseline to restore. The hazard
+    is therefore unrecoverable once a write has happened, which makes refusing
+    the writer the only effective control (CWE-59).
+    """
+    if mode != "fix":
+        return mode
+    escapes = escaping_symlinks(repo)
+    if not escapes:
+        return mode
+    warn_once(
+        _WARNED_SYMLINK_ESCAPE, "fix-symlink-escape",
+        "  [remediate] REFUSING fix mode: the repository contains "
+        f"{len(escapes)} symlink(s) resolving outside the checkout "
+        f"({describe_escapes(escapes)}). A write through such a link lands on the host "
+        "and is invisible to the post-gate's git-status proof, so it could be "
+        "neither detected nor reverted. Running report-only instead — remove "
+        "the link(s) or scan a clean copy to enable fix mode.")
+    return "report"
+
+
 def _invoke(target: RemediationTarget, cfg, repo: Path, mode: str,
             verbose: bool = False, *, pre=None, ctx=None) -> Any:
     """Single model call through the configured backend, isolated so tests can monkeypatch one seam."""
@@ -403,6 +465,7 @@ def _invoke(target: RemediationTarget, cfg, repo: Path, mode: str,
     user = _build_user(target, repo, mode, pre=pre, ctx=ctx)
     model_id, via, _ = resolve_model(cfg.models.remediate)
     provider = getattr(cfg.models.remediate, "provider", None)
+    mode = _symlink_safe_mode(repo, mode)
     if via == "deepagents":
         user = _virtualize_deepagents_prompt(user)
     if verbose:

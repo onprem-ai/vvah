@@ -185,7 +185,7 @@ def test_compose_reports_cached_stage_with_null_duration():
     assert entry["tokens"]["prompt"] == 0
 
 
-# ── E4: a cached stage's provenance envelope overrides role_models/TOKENS ──
+# ── a cached stage's provenance envelope overrides role_models/TOKENS ──────
 
 def test_compose_cached_stage_uses_provenance_model_and_tokens():
     """A cached stage with a provenance envelope reports ITS OWN model and
@@ -278,9 +278,9 @@ def test_compose_non_cached_stage_reports_no_config_sha():
 
 
 def test_compose_cached_stage_without_a_provenance_envelope_falls_back():
-    """A legacy checkpoint (written before E4) has no provenance row —
-    compose_stage_section must fall back to role_models/TOKENS exactly as it
-    did before this fix, not treat the absence as an error."""
+    """A legacy checkpoint (written before provenance envelopes) has no provenance row —
+    compose_stage_section must fall back to role_models/TOKENS, as for an uncached
+    stage, not treat the absence as an error."""
     stage_snap = {"s2": st.StageRecord(label="", outcome="cached",
                                        duration_sec=None)}
     entry = st.compose_stage_section(
@@ -443,9 +443,8 @@ def test_unmapped_phases_roll_into_unattributed():
     # assertion pinned only {prompt, completion, calls} — the recorder's
     # convenience subset — while totals.cache_read/cache_write summed ALL phase
     # buckets including unmapped ones. That made the stage rows unreconcilable
-    # against the totals from the manifest alone: one campaign run's rows summed
-    # to 3,838 cache-write against totals of 9,180, and the 5,342 difference
-    # (preflight probe writes) was reportable nowhere.
+    # against the totals from the manifest alone (an unmapped preflight probe's
+    # cache writes were reportable nowhere).
     assert section["totals"]["unattributed"] == {"prompt": 8, "completion": 4,
                                                 "calls": 3, "cache_read": 0,
                                                 "cache_write": 0}
@@ -455,8 +454,7 @@ def test_unmapped_phases_roll_into_unattributed():
 def test_unattributed_is_zero_when_every_phase_maps():
     """The full five-key set must exist (as zeros) on a fully-mapped run, so
     a consumer can rely on the shape without probing for optional keys.
-    Canonical copy — test_telemetry_parity_wave1.py once carried a verbatim
-    duplicate of this pin and now defers to this one."""
+    Canonical copy — test_telemetry_parity.py defers to this one."""
     token_snap = _token_snap({"s7-dedup": _bucket(prompt=5)})
     totals = st.compose_stage_section({}, token_snap, {}, None)["totals"]
     assert totals["unattributed"] == {"prompt": 0, "completion": 0, "calls": 0,

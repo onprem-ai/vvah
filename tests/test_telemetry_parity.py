@@ -12,18 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Wave-1 accounting parity and anomaly-persistence tests.
+"""Accounting parity and anomaly-persistence tests.
 
-Three defects found by the via:deepagents live-test campaign, pinned here so
-they cannot regress:
+Three defects, pinned here so they cannot regress:
 
 1. ``totals.unattributed`` recorded only prompt/completion/calls while the
    token totals summed EVERY phase bucket, so a manifest whose out-of-stage
    calls touched a prompt cache could not be reconciled against itself
-   (opus48: stage cache_write summed to 3,838 against totals of 9,180; the
-   5,342-token preflight-probe delta was reportable nowhere; live in 5 of 12
-   campaign arms). The identity ``Σ stages + unattributed == totals`` must
-   now hold for every token key.
+   (a preflight-probe cache write was reportable nowhere). The identity
+   ``Σ stages + unattributed == totals`` must now hold for every token key.
 
 2. ``completion_absent`` was defeated at source on the openai route:
    ``_normalise_usage`` coerced a null completion count with ``or 0`` BEFORE
@@ -38,8 +35,8 @@ they cannot regress:
 
 Plus a regression guard on the settled ``prompt_tokens`` semantics: headline
 prompt is billable input (fresh + cache-write) and NEVER includes cache
-reads — total input volume is ``prompt_tokens + cache_read_tokens``. An
-earlier analysis wrongly called this double-counting; it is by design.
+reads — total input volume is ``prompt_tokens + cache_read_tokens``. This
+is not double-counting; it is by design.
 
 Everything here is synthetic snapshots and in-process counters — no scan, no
 model call, no filesystem.
@@ -74,7 +71,7 @@ _KEY_TO_TOTAL = {
 # ---------------------------------------------------------------------------
 
 def test_stage_rows_plus_unattributed_reconcile_to_totals_for_every_key():
-    """A run whose unmapped phases carry cache traffic (the opus48 shape:
+    """A run whose unmapped phases carry cache traffic (for example
     preflight probe cache writes) must still reconcile per key from the
     manifest alone."""
     by_phase = {
@@ -105,18 +102,17 @@ def test_stage_rows_plus_unattributed_reconcile_to_totals_for_every_key():
         assert stage_sum + unattributed[key] == totals[total_key], (
             f"Σ stages + unattributed != totals for {key!r}")
 
-    # The concrete campaign gap: unattributed cache_write is the 5,342 delta.
+    # Unattributed cache_write carries the whole unmapped 5,342 delta.
     assert unattributed["cache_write"] == 5_342
     assert unattributed["cache_read"] == 128
 
 
 def test_reconciliation_identity_holds_with_a_cached_stage_carrying_provenance():
-    """E4: a stage loaded from a checkpoint's provenance envelope (tokens this
+    """A stage loaded from a checkpoint's provenance envelope (tokens this
     run's own TOKENS singleton never saw) must still fold into `totals`, or
     the identity above breaks the moment ANY stage is a resume-time cache
-    hit — the exact regression a Fable review caught in the first cut of E4
-    (totals.cost_usd included the envelope's cost while totals.*_tokens did
-    not)."""
+    hit — the regression where totals.cost_usd included the envelope's cost
+    while totals.*_tokens did not)."""
     by_phase = {
         "s4-deepdive": _bucket(prompt=4_000, completion=800,
                                cache_read=1_200, cache_write=1_000, calls=7),
@@ -145,12 +141,9 @@ def test_reconciliation_identity_holds_with_a_cached_stage_carrying_provenance()
     assert totals["prompt_tokens"] == 4_500
 
 
-# ponytail: the zero-case shape pin (unattributed carries the full five-key
-# set even when every phase maps) lives in the module's home suite —
-# tests/test_stage_telemetry.py::test_unattributed_is_zero_when_every_phase_maps
-# — not here. It was duplicated verbatim in both files during the wave-1
-# coordination pass; one copy in the suite a compose_stage_section maintainer
-# actually opens is the one that earns its run time.
+# The zero-case shape pin (unattributed carries the full five-key
+# set even when every phase maps) lives in the module's home suite:
+# tests/test_stage_telemetry.py::test_unattributed_is_zero_when_every_phase_maps.
 
 
 # ---------------------------------------------------------------------------
@@ -160,7 +153,7 @@ def test_reconciliation_identity_holds_with_a_cached_stage_carrying_provenance()
 # the null with `or 0` before TOKENS.add, so completion_absent stayed 0.
 
 def test_null_completion_on_openai_path_increments_completion_absent():
-    """The gemini36-oai preflight shape: usage arrives with an explicit null
+    """An `openai`-route preflight shape: usage arrives with an explicit null
     completion count. The counter — not a silent zero — must record it."""
     TOKENS.add(_normalise_usage({
         "prompt_tokens": 12, "completion_tokens": None, "total_tokens": 12,
@@ -228,8 +221,8 @@ def test_anomaly_totals_are_zero_on_a_clean_run():
 # ---------------------------------------------------------------------------
 
 def test_prompt_tokens_is_billable_input_and_never_includes_cache_reads():
-    """Settled semantics (do NOT 'fix' this as double-counting — that claim
-    was made once and corrected): headline prompt = fresh + cache-write;
+    """Settled semantics (this is not double-counting; do NOT 'fix' it):
+    headline prompt = fresh + cache-write;
     cache reads are tracked separately; total input volume is
     prompt_tokens + cache_read_tokens."""
     c = _TokenCounter()

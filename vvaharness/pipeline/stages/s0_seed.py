@@ -64,7 +64,7 @@ def run(repo_root: str, cfg, ckpt_dir: Path | None = None) -> SeedPackage:
     langs = _filter_step0_languages(detect_languages(all_files), cfg)
     log.info("s0/seed: file walk complete - total=%d excluded=%d in_scope=%d langs=%s",
              len(all_files) + len(excluded), len(excluded), len(in_scope), langs)
-    # Match on source TEXT: graph-node sink matching measures zero recall on library calls
+    # Match on source TEXT: graph-node sink matching misses library calls
     from vvaharness.detect import scan as _detect_scan
     result = _detect_scan(Path(repo_root), sorted(in_scope))
     seed = SeedPackage(

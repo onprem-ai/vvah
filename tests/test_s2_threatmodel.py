@@ -365,7 +365,7 @@ def test_default_timeout_matches_the_registered_default(monkeypatch):
 
 
 def test_ctx_present_prints_no_stray_console_line(monkeypatch, capsys):
-    """E6: an unconditional `[s2] ctx: ...` print used to duplicate the
+    """An unconditional `[s2] ctx: ...` print used to duplicate the
     log.debug call right after it on every run with a ctx — pure console
     noise with no opt-out. Only the gated log.debug form remains."""
     _agentic(monkeypatch, _valid_tm_json())

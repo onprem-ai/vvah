@@ -91,11 +91,11 @@ _SCOPE_ERROR = ("ERROR: path '{path}' is excluded from the scan scope "
 #: Agentic-loop reply to a tool the session never granted (never executed)
 UNGRANTED_TOOL_ERROR = "ERROR: tool '{name}' is not available in this session"
 
-# Binary / data-URI guard: both survive the extension filter; data-URIs made a gateway 400 live
+# Binary / data-URI guard: both survive the extension filter; some gateways reject data URIs
 _BINARY_SNIFF_CHARS = 8192
 _DATA_URI_RX = re.compile(
     r"data:([\w.+-]+/[\w.+-]+);base64,([A-Za-z0-9+/=]*)")
-# The gateway also trips on the bare, case-sensitive text `data:image/` alone: a percent-encoded
+# Some gateways also reject the bare, case-sensitive text `data:image/` alone: a percent-encoded
 # SVG payload or no payload at all. The base64 pass above already removes every form it covers.
 _DATA_URI_IMAGE_RX = re.compile(r"data:image/([\w.+-]*)")
 
@@ -109,7 +109,7 @@ def _is_binary_text(text: str) -> bool:
 
 
 def _elide_data_uris(text: str) -> str:
-    # Neutralise the MARKER, not just the payload (ISS-15): never restore it; replacement has no \n
+    # Neutralise the MARKER, not just the payload: never restore it; replacement has no \n
     text = _DATA_URI_RX.sub(
         lambda m: (f"[data-uri {m.group(1)} elided: {len(m.group(2))} chars]"
                    if m.group(2) else f"[data-uri {m.group(1)} elided]"),

@@ -28,7 +28,7 @@ from vvaharness.validation.ingest.workspace import assert_remediation_applied
 
 def test_touched_file_without_marker_is_accepted(tmp_path) -> None:
     (tmp_path / "fix.py").write_text("def f():\n    return 1\n", encoding="utf-8")
-    # No "# START GENAI" marker anywhere — must NOT raise anymore (no exception == accepted).
+    # No marker comment anywhere: a touched file that exists is accepted (no exception raised).
     assert_remediation_applied(tmp_path, ["fix.py"])
 
 

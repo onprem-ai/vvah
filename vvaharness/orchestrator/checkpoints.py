@@ -60,6 +60,16 @@ def s4_input_kind(checkpoint: dict) -> str:
     return "deepdive"
 
 
+#: Per-unit outcomes meaning no trustworthy result — "guardrail"/"skipped" are excluded since they're deterministic for a given config, so retrying them on --resume alone wouldn't heal them.
+_S4_UNTRUSTED_OUTCOMES = frozenset({"error", "halted", "uninvestigated", "failed"})
+
+
+def s4_stage_complete(checkpoint: dict) -> bool:
+    """Whether an S4 checkpoint has no unit left in an unresolved failure state; False means --resume must not reuse it."""
+    outcomes = checkpoint.get("outcomes", {})
+    return not any(outcome in _S4_UNTRUSTED_OUTCOMES for outcome in outcomes.values())
+
+
 class _S5Ckpt(TypedDict):
     findings: list[Finding]
     pre_dropped: list[DroppedFinding]
@@ -89,7 +99,7 @@ REPO_IDENTITY_STEP = "repo_identity"
 
 class StageProvenance(TypedDict):
     """The model/via/config a detection stage's checkpoint was ACTUALLY produced
-    under, plus that stage's own token bucket (E4).
+    under, plus that stage's own token bucket.
 
     Checkpoints are keyed ``(run_id, step)`` with no model/via/config column
     (``store.py``'s ``checkpoints`` table), so resuming stage N under a
@@ -295,7 +305,7 @@ def save_stage_provenance(ckpt_dir: Path, run_id: str, step: str, *,
                           model: str | None, via: str | None,
                           config_sha256: str | None,
                           tokens: Mapping[str, object]) -> None:
-    """Save *step*'s :class:`StageProvenance` envelope alongside its normal checkpoint row (E4) — a second ``sav..."""
+    """Save *step*'s :class:`StageProvenance` envelope alongside its normal checkpoint row — a second ``sav..."""
     save_ckpt(ckpt_dir, run_id, _provenance_step(step), StageProvenance(
         model=model, via=via, config_sha256=config_sha256,
         tokens=dict(tokens)))

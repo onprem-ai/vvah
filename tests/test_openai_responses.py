@@ -154,7 +154,7 @@ class TestToResponsesRequest:
         assert request["reasoning"] == {"effort": "high"}
 
     def test_reasoning_effort_none_is_never_sent(self):
-        """Owner invariant: 'none' must never reach the Responses wire, even as a defensive
+        """'none' must never reach the Responses wire, even as a defensive
         guard here if some upstream caller ever sets it anyway -- the field is omitted instead."""
         base_kw = {"model": "m", "reasoning_effort": "none"}
         request = oair.to_responses_request([], base_kw, include_encrypted=False)

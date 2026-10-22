@@ -524,8 +524,8 @@ def test_every_stage_shares_one_response_model_route_set():
     They did not. Each hand-wrote its own set and they drifted: s4 and s6 listed
     ``{deepagents, sdk, cli}`` while s2 listed only ``{deepagents, sdk}``, so a
     single scan asked for a schema in S4 and not in S2 on the very same route --
-    and ``openai`` was in none of them, which cost 25 of 27 S4 units on gpt-5.5
-    (unparseable prose) against 0 for the same model on ``via: deepagents``.
+    and ``openai`` was in none of them, so S4 on ``via: openai`` got unparseable
+    prose instead of a schema-bound reply.
 
     The set now lives once in ``backends.llm.models``. This asserts identity, not
     equality: a stage that rebuilds an equal literal would pass an ``==`` check

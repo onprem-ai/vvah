@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""`step6_verify.effort` (S23b): it reaches the primary verification session
+"""`step6_verify.effort` reaches the primary verification session
 only, and a schema rejection the thinking tier provokes gets the shared
 retry-once-without-thinking (`dispatch_or_retry_unforced`, shared with s4).
 

@@ -179,7 +179,7 @@ class SpawnQueryWorkerManager:
     def __init__(self, limits: WorkerPoolLimits | None = None) -> None:
         self._limits = limits or WorkerPoolLimits(1)
         if self._limits.max_workers != 1:
-            raise ValueError("the MVP supports one query worker")
+            raise ValueError("SpawnQueryWorkerManager supports exactly one query worker")
         self._connection: StdioChannel | None = None
         self._process: subprocess.Popen[bytes] | None = None
         self._authorized: dict[str, _AuthorizedSnapshot] = {}

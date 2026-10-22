@@ -93,13 +93,15 @@ the in-process `http_request` tool. See
 [Exploit verification](features.md#exploit-verification-add-live-api-evidence).
 
 > **In-scan S10 edits target files.** S10 and S11 run inside `scan` when a
-> profile enables them; `sdk.yaml` and `full.yaml` do. In-scan S10 always uses
-> `fix` mode. Pass `--stop-after s9` for a detection-only run. See
+> profile enables them; `sdk.yaml` and `full.yaml` do. In-scan S10 uses `fix`
+> mode, or report-only when the target has a symlink that resolves outside
+> it, dangles or loops. Pass `--stop-after s9` for a detection-only run. See
 > [Stages](architecture.md#stages).
 
 S10 and S11 also run as the `remediate` and `validate` commands: `remediate`
-proposes fixes and writes DTOs; `validate` discovers DTOs deterministically and
-then grades them with an agentic panel.
+proposes fixes and writes DTOs; `validate` deterministically discovers the
+DTOs that this machine's S10 recorded, and then grades them with an agentic
+panel.
 
 #### s11 validation personas
 
@@ -192,8 +194,8 @@ quality ranking; other models can be used when they meet the selected route's
 
 | API protocol | Examples tested | Notes |
 |---|---|---|
-| Anthropic Messages | Claude Opus, Sonnet and Mythos | Shipped profiles use Claude Opus and Sonnet for every role except the `full.yaml` exploit-verification `judge`, which uses an OpenAI-compatible model. |
-| OpenAI-compatible | GPT, Grok, Kimi, GLM and Gemini | Tested using OpenAI-compatible API endpoints. |
+| Anthropic Messages | Claude Opus and Sonnet | Shipped profiles use Claude Opus and Sonnet for every role except the `full.yaml` exploit-verification `judge`, which uses an OpenAI-compatible model. |
+| OpenAI-compatible | Models from several vendors | Tested using OpenAI-compatible API endpoints. |
 
 Before production use, validate the exact model, endpoint and route in your
 environment.
@@ -205,11 +207,12 @@ combinations below have specific routing guidance for reliable tool workflows.
 
 | Model and route | Compatibility consideration | Recommended configuration |
 |---|---|---|
-| Gemini via DeepAgents | In tested multi-turn tool sessions, replay may omit required state such as `thought_signature`, causing the next request to fail. | Use direct `via: openai` for tool-using detection or exploit-verification roles that support it. For S10 fix and S11, use another compatible model. Tool-free calls are not affected by this issue. |
+| Models that return opaque per-call tool state via DeepAgents | On Chat Completions the route sends that state back on the same tool call. It does not send back state on the Responses API, or state that the endpoint puts outside the tool call's top-level fields. | Run `vvaharness doctor --config <profile>` before a scan. If a probe line reports VVAH-E006, follow [errors.md](errors.md#vvah-e006-tool-call-state-not-round-tripped). The probe covers the `preprocess`, `threatmodel` and `verify` roles only, so try S10 fix mode and S11 on a test target before you rely on them. |
 | Kimi K2.6, Kimi K2.7 Code or GLM 5.2 via the DeepAgents Responses API | In tested configurations, responses could end before emitting the required tool call. | Keep automatic transport selection: it uses Chat Completions for `kimi-k2.6`, `kimi-k2.7-code` and `glm-5.2`, also behind a `vendor/` gateway prefix. For another Kimi or GLM id, test both transports and pin `use_responses_api`. Pin `use_responses_api: true` for a listed id only after verifying that path on your endpoint. |
+| OpenAI models on direct OpenAI versus DeepAgents/OpenAI routes | In our tested detection runs, OpenAI models performed better through direct `via: openai` than through `via: deepagents, provider: openai`. Route behavior can change scan results; this observation is specific to the models, endpoints and workloads tested. | Prefer `via: openai` for supported detection roles, then run `doctor` and compare representative scans on your endpoint. Use DeepAgents/OpenAI when S10 fix mode, S11 validation or mTLS needs that route. |
 
 See [errors.md](errors.md#vvah-e006-tool-call-state-not-round-tripped) for the
-Gemini diagnostic signature and troubleshooting guidance.
+VVAH-E006 probe outcome and what to do next.
 
 #### Role tiers
 

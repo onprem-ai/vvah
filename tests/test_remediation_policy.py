@@ -611,7 +611,6 @@ def test_post_gate_does_not_revert_preexisting_untracked_forbidden_file(tmp_path
     assert (repo / "setup.py").read_text() == "VERSION = '1.0'  # user's own untracked WIP\n"
 
 
-# START GENAI
 def test_whole_tree_lists_untracked_without_polluting_index(tmp_path):
     """changed_files_whole_tree must surface agent-created untracked files
     (the post-gate's whole-tree ground truth) WITHOUT intent-adding anything
@@ -644,10 +643,8 @@ def test_whole_tree_lists_untracked_without_polluting_index(tmp_path):
     assert "app/new_helper.py" not in tracked, "untracked file was intent-added"
     assert "security-scan/report.json" not in tracked, "harness artifact intent-added"
     assert tracked == ["app/db.py"], f"index polluted: {tracked!r}"
-# END GENAI
 
 
-# START GENAI
 def test_whole_tree_scopes_to_repo_when_nested_in_a_larger_git_repo(tmp_path):
     """A target repo copied in (not cloned) has no .git of its own. `git -C
     <target> status` then silently discovers the ENCLOSING repo's .git and
@@ -671,10 +668,8 @@ def test_whole_tree_scopes_to_repo_when_nested_in_a_larger_git_repo(tmp_path):
     assert "app/new_helper.py" in changed
     assert not any("Jenkinsfile" in f or "unrelated" in f for f in changed), (
         f"leaked a file outside repo's own subtree: {changed!r}")
-# END GENAI
 
 
-# START GENAI
 def test_enforce_post_does_not_leave_intent_to_add_entries(tmp_path):
     """``enforce_post`` -> ``capture_git_diff`` runs ``git add -N`` on the
     whole-tree path list (harness output + any pre-existing untracked user
@@ -723,10 +718,8 @@ def test_enforce_post_does_not_leave_intent_to_add_entries(tmp_path):
     assert "NOTES.txt" not in tracked
     assert not any(line.startswith("A ") for line in status.splitlines()), (
         f"intent-to-add entries leaked into the index:\n{status}")
-# END GENAI
 
 
-# START GENAI
 def test_whole_tree_parses_rename_old_path_with_space_3rd_char(tmp_path):
     """A porcelain ``-z`` rename record carries the ORIGINAL path as a bare
     NUL token with no ``XY `` prefix. The parser must consume it verbatim — an
@@ -750,7 +743,6 @@ def test_whole_tree_parses_rename_old_path_with_space_3rd_char(tmp_path):
     assert "ab cde/x.py" in changed
     # ...and the mangled (prefix-stripped) form must NOT appear.
     assert "cde/x.py" not in changed
-# END GENAI
 
 
 def test_worktree_forbidden_matches_scans_non_git_tree(tmp_path):
@@ -772,7 +764,6 @@ def test_worktree_forbidden_matches_scans_non_git_tree(tmp_path):
     assert _policy.worktree_forbidden_matches(repo, []) == []
 
 
-# START GENAI
 def test_worktree_forbidden_scan_counts_files_not_dirs(tmp_path, monkeypatch):
     """Directory entries from rglob must NOT consume the scan budget. A
     forbidden file nested below more directories than the budget must still be
@@ -790,7 +781,6 @@ def test_worktree_forbidden_scan_counts_files_not_dirs(tmp_path, monkeypatch):
     hits = postgate.worktree_forbidden_matches(repo, ["**/*.env"])
     # Counting dirs (the old bug) breaks after 3 dir entries, missing the file.
     assert "a/b/c/d/e/f/secret.env" in hits
-# END GENAI
 
 
 def test_worktree_forbidden_matches_symlink_loop_terminates(tmp_path):
@@ -1123,7 +1113,7 @@ no authz check
 def _make_scan(tmp_path, report_text):
     repo = tmp_path / "target"
     (repo / "security-scan").mkdir(parents=True)
-    (repo / "security-scan" / "app_20260618T032453Z_report.md").write_text(
+    (repo / "security-scan" / "app_20000101T000000Z_report.md").write_text(
         report_text, encoding="utf-8")
     return repo
 

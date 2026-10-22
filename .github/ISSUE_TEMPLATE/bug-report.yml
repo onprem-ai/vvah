@@ -59,14 +59,14 @@ body:
     attributes:
       label: Model(s) used
       description: "The exact model(s) for the run — copy from the run's run_manifest.json (it records the models/config/timing) or your config models: block. List per-role models if they differ. Enter n/a if not applicable."
-      placeholder: "e.g. claude-opus-4-20250514  ·  or detection=gpt-4.1, validation=claude-sonnet-4"
+      placeholder: "e.g. <model-id>  ·  or detection=<model-id>, validation=<model-id>"
     validations:
       required: true
   - type: input
     id: version
     attributes:
       label: VVAH version / commit
-      placeholder: "e.g. 1.4.0 or a git SHA"
+      placeholder: "e.g. 1.5.1 or a git SHA"
     validations:
       required: true
   - type: input

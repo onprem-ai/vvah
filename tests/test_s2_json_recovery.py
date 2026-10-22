@@ -14,17 +14,14 @@
 
 """s2 threat-model JSON recovery: the bounded repair retry.
 
-Pins the behaviours introduced after repeated runs lost the threat model in
-half the cells they were run in. The failing responses (recorded in the runs'
-errors JSONL under reason=threat_model_parse_failed) showed two distinct
-modes, and every observed arm exhibited the dominant one:
+Pins the bounded repair retry for two failure modes of a threat-model
+reply. Each lands in the errors JSONL under reason=threat_model_parse_failed:
 
   A. Schema-shape slip — syntactically valid JSON whose `assets` items are
-     bare strings ("process integrity, …" / "n/a placeholder replaced
-     below") instead of {name, description, sensitivity} objects. Passes
+     bare strings instead of {name, description, sensitivity} objects. Passes
      `extract_json`, dies in `ThreatModel.model_validate`.
   B. Genuine JSON syntax error early in an abnormally short response
-     (283 completion tokens against a 64,000 cap — NOT truncation).
+     (far below the token cap — NOT truncation).
 
 A single such response used to discard the entire threat model while the
 scan continued at exit 0, silently stripping s3/s4 of threat-derived
@@ -75,12 +72,12 @@ def _valid_response() -> str:
 
 
 def _assets_as_strings_response() -> str:
-    # Failure mode A, verbatim from an observed reply: valid JSON, but `assets`
+    # Failure mode A: valid JSON, but `assets`
     # holds bare strings, so extract_json succeeds and model_validate fails
     # with "Input should be a valid dictionary or instance of Asset".
     return json.dumps({
         "system_context": "A small web app.",
-        "assets": ["process integrity, learner progress, sensitive business data"],
+        "assets": ["session store, user records, audit log"],
         "trust_boundaries": [{"entry_point": "http", "crossing": "unauth -> app",
                               "reachable_assets": []}],
         "threats": [],
@@ -129,7 +126,7 @@ def test_repair_prompt_carries_error_and_original_response(stub_agentic, stub_pr
 
     repair_prompt = stub_prompt.calls[0]["prompt"]
     assert "ValidationError" in repair_prompt
-    assert "process integrity, learner progress" in repair_prompt
+    assert "session store, user records" in repair_prompt
     assert "never a bare string" in repair_prompt
 
 

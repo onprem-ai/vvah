@@ -22,6 +22,7 @@ from importlib.resources import files
 from pathlib import Path
 
 from vvaharness.backends.harness import SubagentDefinition
+from vvaharness.validation.constants.tools import FACT_TOOLS
 from vvaharness.validation.models.persona_report import PersonaReport
 from vvaharness.validation.subagents._frontmatter import parse_frontmatter
 from vvaharness.validation.subagents.models import SubagentFrontmatterMeta
@@ -69,8 +70,18 @@ def load_agents(
     model_overrides: dict[str, str] | None = None,
     tools_override: tuple[str, ...] | None = None,
     prompt_suffix: str | None = None,
+    max_model_calls: int | None = None,
 ) -> dict[str, SubagentDefinition]:
-    """Load subagent definitions from bundled .md files, optionally filtered and overridden."""
+    """Load subagent definitions from bundled .md files, optionally filtered and overridden.
+
+    ``tools_override``, when set, narrows each persona's declared tools to the
+    intersection with the override, but never drops a tool in ``FACT_TOOLS`` —
+    the deterministic fact tools are always granted. A name in the override
+    that the persona doesn't declare is not added, so the override cannot
+    grant a tool (e.g. Bash) the persona was never given.
+
+    ``max_model_calls`` caps each persona's model calls (see SubagentDefinition).
+    """
     wanted: set[str] | None = set(names) if names is not None else None
     overrides = model_overrides or {}
     result: dict[str, SubagentDefinition] = {}
@@ -83,11 +94,18 @@ def load_agents(
         if subagent.name in overrides:
             subagent = replace(subagent, model=overrides[subagent.name])
         if tools_override is not None:
-            subagent = replace(subagent, tools=tools_override)
+            override_set = set(tools_override)
+            narrowed = tuple(
+                t for t in (subagent.tools or ())
+                if t in override_set or t in FACT_TOOLS
+            )
+            subagent = replace(subagent, tools=narrowed)
         if prompt_suffix:
             subagent = replace(
                 subagent, prompt=f"{subagent.prompt.rstrip()}\n\n{prompt_suffix}"
             )
+        # 0 and None both leave the persona unmetered
+        subagent = replace(subagent, max_model_calls=max_model_calls or None)
         result[subagent.name] = subagent
     _assert_all_found(wanted, set(result.keys()))
     return result

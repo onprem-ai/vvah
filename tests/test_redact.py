@@ -491,9 +491,8 @@ def test_strong_keyword_value_always_masked():
 # (the pipeline-wide prose corruption: `me(token: [REDACTED-SECRET]>)`).
 
 def test_angle_payload_after_keyword_is_neither_masked_nor_mangled():
-    # The exact reviewer-reported shape: an angle-bracket payload placeholder
-    # after a keyword must be left verbatim (the report escapes it at render),
-    # never turned into `[REDACTED-SECRET]>)`.
+    # An angle-bracket payload placeholder after a keyword must be left verbatim
+    # (the report escapes it at render), never turned into `[REDACTED-SECRET]>)`.
     raw = "me(token: <payload>) { password }"
     out = redact(raw)
     assert out == raw
@@ -941,7 +940,7 @@ def test_markup_next_to_a_secret_keyword_is_left_alone():
         assert redact(line) == line, line
 
 
-# N9: private_key / passphrase keywords
+# private_key / passphrase keywords
 
 def test_private_key_and_passphrase_keywords_mask_their_values():
     for line in ("private_key = 8f3a9bd2deadbeef01",
@@ -984,7 +983,7 @@ def test_private_key_keyword_does_not_double_mask_a_pem_block():
     text = ("private_key = -----BEGIN RSA PRIVATE KEY-----\n"
             "MIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----")
     out, counts = redact_counts(text)
-    # Two trailing newlines preserve the original 3-line span (C3): the
+    # Two trailing newlines preserve the original 3-line span: the
     # matched block itself contained 2 newlines, so the placeholder now
     # carries 2 along with it rather than collapsing the block to one line.
     assert out == "private_key = [REDACTED-PRIVATE-KEY]\n\n"
@@ -1018,13 +1017,13 @@ def test_markdown_bold_and_pipe_trail_outside_the_mask():
 
 
 # ── SECRET separator widened past bare `:`/`=` ────────────────────────────────
-# Measured: a comparison like `if username == 'admin' and password == 'abcdef1':`
-# shipped its quoted literal verbatim in a real scanned-repo report, because
-# the separator was `\s*[:=]\s*` and a comparison never matched it. Widened to
-# `\s*[!=]?[:=]=?\s*`, which also accepts `==`, `!=`, `:=`, `===` — but ONLY
-# masks through a comparison-shaped separator when the value is quoted (see
-# below): an unquoted RHS there is another identifier being compared
-# (`password == stored_password`), not a credential.
+# A comparison like `password == '<literal>'` kept its quoted literal
+# verbatim while the separator was `\s*[:=]\s*`, because a comparison never
+# matched it. Widened to `\s*[!=]?[:=]=?\s*`, which also accepts `==`, `!=`,
+# `:=`, `===` — but ONLY masks through a comparison-shaped separator when
+# the value is quoted (see below): an unquoted RHS there is another
+# identifier being compared (`password == stored_password`), not a
+# credential.
 
 def test_secret_double_equals_comparison_is_masked():
     out = redact('password == "abcdef123"')
@@ -1126,7 +1125,7 @@ def test_placeholder_and_redacted_tag_regexes_are_reachable_and_match():
     assert not R._REDACTED_TAG_RX.match("hunter2xyz")
 
 
-# ── C1: SECRET separator must not cross a newline; code-shape guard now also
+# ── SECRET separator must not cross a newline; code-shape guard now also
 # applies to a STRONG keyword's dotted-member-call value ──────────────────
 
 def test_secret_separator_does_not_cross_a_newline():
@@ -1150,7 +1149,7 @@ def test_secret_multiline_keyword_value_is_masked():
     assert "hunter2superSecretXYZ" not in out
     assert "[REDACTED-SECRET]" in out
     assert redact.last_counts.get("SECRET") == 1
-    # Line structure preserved, same C3 contract as the PEM-block case.
+    # Line structure preserved, the same contract as the PEM-block case.
     assert out.count("\n") == text.count("\n")
 
 
@@ -1224,11 +1223,11 @@ def test_generic_keyword_dotted_member_call_still_untouched():
     assert redact(text) == text
 
 
-# ── C2: element-wrapped credentials (`<password>…</password>`) ────────────
+# ── Element-wrapped credentials (`<password>…</password>`) ────────────────
 
 def test_xml_wrapped_password_element_is_masked():
-    out = redact("<password>Y3RFgwZP$v6v#D</password>")
-    assert "Y3RFgwZP$v6v#D" not in out
+    out = redact("<password>Synth3t1c$Pw#0rd</password>")
+    assert "Synth3t1c$Pw#0rd" not in out
     assert out == "<password>[REDACTED-SECRET]</password>"
     assert redact.last_counts.get("SECRET") == 1
 
@@ -1251,17 +1250,17 @@ def test_xml_wrapped_placeholder_value_not_redacted():
 
 
 def test_xml_wrapped_credential_mask_is_idempotent():
-    once = redact("<password>Y3RFgwZP$v6v#D</password>")
+    once = redact("<password>Synth3t1c$Pw#0rd</password>")
     assert redact(once) == once
 
 
 def test_xml_wrapped_credential_mismatched_tags_not_masked():
     # A mismatched open/close tag is not a well-formed element -- must not match.
-    text = "<password>Y3RFgwZP$v6v#D</pwd>"
+    text = "<password>Synth3t1c$Pw#0rd</pwd>"
     assert redact(text) == text
 
 
-# ── C3: a multi-line match must not collapse line structure ────────────────
+# ── A multi-line match must not collapse line structure ────────────────────
 
 def test_pem_block_redaction_preserves_line_count():
     pk = ("-----BEGIN RSA PRIVATE KEY-----\n"
@@ -1285,7 +1284,7 @@ def test_pem_block_redaction_is_idempotent_with_preserved_newlines():
     assert redact(once) == once
 
 
-# ── Fable-review followups: C2 sentinel exclusion, C3 partial-replace arms ──
+# ── Sentinel exclusion and partial-replace arms ─────────────────────────────
 
 def test_secret_xml_value_class_excludes_nul_sentinel():
     # Once 10+ prior placeholders exist in one pass, an earlier pattern's

@@ -24,10 +24,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import anyio
 import pytest
 from langchain.agents.structured_output import ToolStrategy
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
@@ -44,11 +46,16 @@ from vvaharness.backends.harness import (
     SubagentDefinition,
 )
 from vvaharness.backends.harness.deepagents.client import DeepAgentHarness
+from vvaharness.backends.harness.deepagents.model_call_budget import ModelCallBudget
 from vvaharness.backends.harness.deepagents.options import build_model, get_subagent_specs
+from vvaharness.backends.harness.deepagents.options import subagents as da_subagents
 from vvaharness.backends.harness.deepagents.options.filesystem import (
     _filesystem_permissions,
     _session_backend,
     _skill_sources,
+)
+from vvaharness.backends.harness.deepagents.options.graph_builder import (
+    _CONNECTION_RETRY_MIDDLEWARE,
 )
 from vvaharness.backends.harness.deepagents.options.response_format import (
     _pydantic_response_format,
@@ -60,6 +67,7 @@ from vvaharness.backends.harness.deepagents.translate import (
     translate_final_state,
     translate_stream_events,
 )
+from vvaharness.backends.harness.repeat_guard import REPEAT_CALL_LIMIT
 from vvaharness.models import Decision, GateStatus
 from vvaharness.validation.constants.artifacts import (
     SYNTHESIZED_GATES_FILENAME,
@@ -72,9 +80,12 @@ from vvaharness.validation.io.persona_report_stash import (
     extract_subagent_reports,
 )
 from vvaharness.validation.models.persona_report import PersonaGateEntry, PersonaReport
+from vvaharness.validation.session import launcher as launcher_mod
+from vvaharness.validation.session.errors import ValidationSessionError
 from vvaharness.validation.session.launcher import (
     _DEFAULT_VALIDATE_ENV_VARS,
     _build_env,
+    _run_and_check,
     _write_host_synthesized_gates,
     _write_validation_outputs,
 )
@@ -265,16 +276,16 @@ _DETECTION_NATIVES = frozenset({"read_file", "grep", "glob"})
 
 @pytest.fixture
 def scoped_repo(tmp_path: Path):
-    """A target with in-scope files, an operator-excluded answer key, VCS
+    """A target with in-scope files, an operator-excluded directory, VCS
     metadata and scanner output; registers the inventory, always deregisters."""
     from vvaharness.backends.llm import tools as lt
 
     (tmp_path / "sub").mkdir()
     (tmp_path / "a.txt").write_text("alpha\nneedle here\n", encoding="utf-8")
     (tmp_path / "sub" / "b.java").write_text("needle in java\n", encoding="utf-8")
-    (tmp_path / "answer-key").mkdir()
-    (tmp_path / "answer-key" / "answers.md").write_text(
-        "needle planted-vuln payload\n", encoding="utf-8")
+    (tmp_path / "excluded").mkdir()
+    (tmp_path / "excluded" / "notes.md").write_text(
+        "needle excluded-only payload\n", encoding="utf-8")
     (tmp_path / ".git").mkdir()
     (tmp_path / ".git" / "config").write_text(
         "url = https://user:tok@host/r.git\n", encoding="utf-8")
@@ -297,7 +308,7 @@ def _detection_backend(root: Path) -> Any:
 def test_detection_read_outside_inventory_refused(scoped_repo: Path) -> None:
     """The excluded-directory case: a real file the operator excluded from the
     scan is refused, and none of its content leaves the backend."""
-    res = _detection_backend(scoped_repo).read("/answer-key/answers.md")
+    res = _detection_backend(scoped_repo).read("/excluded/notes.md")
     assert res.file_data is None
     assert res.error is not None and "excluded from the scan scope" in res.error
 
@@ -305,7 +316,7 @@ def test_detection_read_outside_inventory_refused(scoped_repo: Path) -> None:
 def test_detection_scope_refusal_before_existence(scoped_repo: Path) -> None:
     """An excluded-but-missing path gets the scope error, not "not found" —
     the refusal must not double as an existence oracle."""
-    res = _detection_backend(scoped_repo).read("/answer-key/nope.md")
+    res = _detection_backend(scoped_repo).read("/excluded/nope.md")
     assert res.error is not None and "excluded from the scan scope" in res.error
     assert "not found" not in res.error
 
@@ -320,7 +331,7 @@ def test_detection_grep_confined_to_inventory(scoped_repo: Path) -> None:
     backend = _detection_backend(scoped_repo)
     hits = backend.grep("needle")
     assert {m["path"] for m in hits.matches} == {"/a.txt", "/sub/b.java"}
-    direct = backend.grep("needle", path="/answer-key/answers.md")
+    direct = backend.grep("needle", path="/excluded/notes.md")
     assert direct.matches == []
     assert direct.error is not None and "excluded from the scan scope" in direct.error
 
@@ -366,9 +377,9 @@ def test_frozen_construction_retains_full_reach(scoped_repo: Path) -> None:
     ):
         backend = _session_backend(_fresh_options(scoped_repo, **kwargs))
         assert isinstance(backend, FilesystemBackend)
-        res = backend.read("/answer-key/answers.md")
+        res = backend.read("/excluded/notes.md")
         assert res.error is None
-        assert "planted-vuln" in res.file_data["content"]
+        assert "excluded-only" in res.file_data["content"]
         assert backend.read("/.git/config").error is None
         assert "/security-scan/report.md" in {
             m["path"] for m in backend.grep("prior findings").matches
@@ -408,7 +419,7 @@ def test_subagent_tools_apply_frontmatter_denylist(tmp_path: Path) -> None:
 def test_get_subagent_specs_reader_gets_middleware_in_fix_mode(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
-    """Non-writer subagents must have RedactToolResults even when allow_writes=True (v3_37)."""
+    """Non-writer subagents must have RedactToolResults even when allow_writes=True."""
     import vvaharness.backends.harness.deepagents.options.subagents as da_subagents
     from vvaharness.backends.harness.deepagents.redaction import RedactToolResults
     from vvaharness.backends.harness.models import ToolPolicy
@@ -504,6 +515,46 @@ def test_get_subagent_specs_use_native_deepagents_response_format(
     assert "Agent" not in tool_names
 
 
+def test_get_subagent_specs_attach_a_fresh_model_call_budget_per_capped_persona(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """A capped persona gets a ModelCallBudget keyed to its report tool, inside retry."""
+    monkeypatch.setattr(da_subagents, "build_model_cached", lambda *a, **kw: _FakeChatModel([]))
+    options = _fresh_options(
+        tmp_path,
+        tool_builder=build_validation_tools,
+        fact_tools=DEFAULT_FACT_TOOLS,
+        agents={
+            "security-architect": SubagentDefinition(
+                name="security-architect", description="d", prompt="p",
+                response_model=PersonaReport, max_model_calls=7,
+            ),
+            "penetration-tester": SubagentDefinition(
+                name="penetration-tester", description="d", prompt="p",
+                response_model=PersonaReport,
+            ),
+        },
+    )
+
+    def _budgets(spec: dict) -> list[ModelCallBudget]:
+        return [m for m in spec["middleware"] if isinstance(m, ModelCallBudget)]
+
+    specs = {s["name"]: s for s in get_subagent_specs(options)}
+    capped = specs["security-architect"]
+    (budget,) = _budgets(capped)
+    assert budget._limit == 7
+    assert budget._outcome == frozenset({"PersonaReport"})
+    # Outside the connection retry, so a retried call is not counted twice
+    stack = capped["middleware"]
+    assert stack.index(budget) < stack.index(_CONNECTION_RETRY_MIDDLEWARE)
+    assert _budgets(specs["penetration-tester"]) == []
+    assert _budgets(specs["general-purpose"]) == []
+    # Specs are rebuilt per session; a shared instance would carry one case's count into the next
+    (again,) = _budgets(next(s for s in get_subagent_specs(options)
+                             if s["name"] == "security-architect"))
+    assert again is not budget
+
+
 # Structured output / response format
 
 
@@ -536,11 +587,10 @@ def test_response_format_overrides_a_claude_model_with_no_explicit_provider() ->
 
 
 def test_response_format_takes_no_effort_argument_so_thinking_cannot_unforce_it() -> None:
-    """Adaptive thinking ACCEPTS a forced tool_choice; only the retired
-    thinking.type=enabled shape 400'd on the pair. While this seam dropped
-    `ToolStrategy` whenever effort was set, 26 of 26 S4 units on a small web application lost their
-    structured reply and re-sent a whole session (34 discarded sessions per scan).
-    An `effort` parameter here is the regression, so the signature must not accept one."""
+    """Adaptive thinking accepts a forced tool_choice. If this seam drops
+    `ToolStrategy` whenever effort is set, every unit loses its structured reply
+    and re-sends the whole session, so the signature must not accept an
+    `effort` parameter."""
     import inspect
 
     from vvaharness.backends.harness.deepagents.options.response_format import (
@@ -723,6 +773,27 @@ def test_fix_mode_still_denies_writes_into_git_internals(tmp_path: Path) -> None
         assert _check_fs_permission(perms, "write", path) == "deny", path
     for path in ("/src/app.py", "/fixed.py", "/.env"):
         assert _check_fs_permission(perms, "write", path) == "allow", path
+
+
+@pytest.mark.parametrize("path", ["/.GIT/config", "/.Git/HEAD", "/sub/.gIt/hooks/x"])
+def test_fix_mode_denies_case_variant_git_writes(tmp_path: Path, path: str) -> None:
+    """wcmatch is case-sensitive; a default macOS volume is not, so `.GIT/config`
+    lands on `.git/config`. Both the permission globs and the backend refuse it."""
+    from deepagents.middleware.filesystem import _check_fs_permission
+
+    options = StreamingOptions(
+        model="test", cwd=tmp_path, allow_writes=True,
+        writable_paths=(str(tmp_path),),
+    )
+    assert _check_fs_permission(_filesystem_permissions(options), "write", path) == "deny"
+
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+    backend = _session_backend(options)
+    assert backend.write(path, "[core]\n\tfsmonitor = evil\n").error
+    assert backend.edit(path, "[core]", "[core]\n\tfsmonitor = evil").error
+    assert backend.delete(path).error
+    assert (tmp_path / ".git" / "config").read_text(encoding="utf-8") == "[core]\n"
 
 
 def test_fix_mode_backend_writes_to_disk_and_confines_paths(tmp_path: Path) -> None:
@@ -1020,6 +1091,82 @@ def test_run_and_check_writes_no_outputs_when_session_fails(tmp_path: Path) -> N
     assert not (tmp_path / SYNTHESIZED_GATES_FILENAME).exists()
 
 
+def test_run_and_check_aborts_on_repeated_identical_tool_call(tmp_path: Path) -> None:
+    """A deepagents session repeating one tool call aborts well short of the stage timeout."""
+    class _Harness:
+        async def run_streaming(self, _prompt: str, _options: object) -> Any:
+            # One real call, then the SAME call forever -- never a terminal HarnessResult.
+            for _ in range(REPEAT_CALL_LIMIT + 5):
+                yield HarnessToolUse(
+                    tool_id="t", name="read_file",
+                    input={"file_path": "/app.py", "limit": 1, "offset": 185},
+                )
+
+    async def _run() -> int:
+        return await _run_and_check(
+            harness=_Harness(),  # type: ignore[arg-type]
+            prompt="validate", options=object(),  # type: ignore[arg-type]
+            session_id="s1", log_dir=tmp_path / "logs", workspace=tmp_path,
+            tracking_ids=["t1"],
+        )
+
+    with pytest.raises(ValidationSessionError, match="RepeatedToolCallError") as excinfo:
+        anyio.run(_run)
+    # The session must stop at the guard, not after yielding every one of the extra calls.
+    assert excinfo.value.cause is not None
+    assert excinfo.value.cause.repeats == REPEAT_CALL_LIMIT  # type: ignore[union-attr]
+    assert "VVAH-E009" in str(excinfo.value.cause)
+
+
+def test_run_and_check_tolerates_varied_repeated_tool_calls(tmp_path: Path) -> None:
+    """A session re-reading many DIFFERENT lines must not trip the repeated-call guard."""
+    class _Harness:
+        async def run_streaming(self, _prompt: str, _options: object) -> Any:
+            for i in range(REPEAT_CALL_LIMIT + 5):
+                yield HarnessToolUse(
+                    tool_id=str(i), name="read_file",
+                    input={"file_path": "/app.py", "limit": 1, "offset": i},
+                )
+            yield HarnessResult(subtype="success", result_text="done", structured={
+                "target_jira_status": "In Progress",
+                "findings": [], "synthesized_gates": [],
+            })
+
+    async def _run() -> int:
+        return await _run_and_check(
+            harness=_Harness(),  # type: ignore[arg-type]
+            prompt="validate", options=object(),  # type: ignore[arg-type]
+            session_id="s1", log_dir=tmp_path / "logs", workspace=tmp_path,
+            tracking_ids=["t1"],
+        )
+
+    assert anyio.run(_run) == 0
+
+
+def test_heartbeat_ticker_fires_despite_continuous_activity(monkeypatch: Any) -> None:
+    """The heartbeat ticks on a fixed cadence, even while tool calls keep arriving."""
+    monkeypatch.setattr(launcher_mod, "_HEARTBEAT_SECS", 0.05)
+    state = launcher_mod._HeartbeatState()
+    lines: list[str] = []
+    monkeypatch.setattr(launcher_mod.console, "write", lines.append)
+
+    async def _run() -> None:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(launcher_mod._heartbeat_ticker, state, "case-1", time.monotonic())
+
+            async def _keep_busy() -> None:
+                # Simulated non-converging loop: activity never stops for a full tick.
+                for _ in range(20):
+                    state.last_activity = time.monotonic()
+                    await anyio.sleep(0.01)
+                tg.cancel_scope.cancel()
+
+            tg.start_soon(_keep_busy)
+
+    anyio.run(_run)
+    assert any("[s11] heartbeat" in line for line in lines)
+
+
 def test_run_and_check_names_a_refusal_behind_an_empty_success(tmp_path: Path) -> None:
     import anyio
 
@@ -1138,7 +1285,7 @@ def test_apply_model_env_exports_persona_models_without_openai_rejection(tmp_pat
     assert overrides["penetration_tester_model"] == "gpt-mini"
 
 
-# WS-2: session_id propagation
+# session_id propagation
 
 
 def test_make_terminal_result_propagates_session_id() -> None:
@@ -1187,7 +1334,7 @@ def test_run_and_check_receives_harness_session_init(tmp_path: Path) -> None:
     assert exit_code == 0
 
 
-# WS-3: error wrapping
+# error wrapping
 
 
 def test_translate_stream_events_error_tool_message(tmp_path: Path) -> None:
@@ -1245,7 +1392,7 @@ def test_translate_stream_events_list_content_ai_message() -> None:
     assert texts[0].text == "from list"
 
 
-# WS-6: extract_subagent_reports
+# extract_subagent_reports
 
 def _make_persona_json(persona: str, tracking_id: str, gate_status: str = "pass") -> str:
     return json.dumps({
@@ -1358,7 +1505,7 @@ def test_extract_subagent_reports_folds_unknown_status_to_invalid() -> None:
     assert reports[0].gates[0].status is GateStatus.INVALID
 
 
-# WS-6: synthesize_gates_for_finding
+# synthesize_gates_for_finding
 
 def _make_report(persona: str, tracking_id: str, gate_name: str, status: str) -> PersonaReport:
     return PersonaReport(
@@ -1478,7 +1625,7 @@ def test_synthesize_gates_ignores_non_matching_tracking_id() -> None:
     assert gates == []
 
 
-# WS-6: _write_host_synthesized_gates
+# _write_host_synthesized_gates
 
 
 def test_write_host_synthesized_gates_non_dict_state_is_noop(
@@ -1532,7 +1679,39 @@ def test_write_host_synthesized_gates_writes_synthesized_gates_json(tmp_path: Pa
     assert gates[0]["gates"][0]["confidence"] == "HIGH"
 
 
-# WS-7: diff_facts
+def _console_lines(monkeypatch: Any) -> list[str]:
+    lines: list[str] = []
+    monkeypatch.setattr(launcher_mod.console, "write", lines.append)
+    return lines
+
+
+def _sdk_state(*personas: str) -> dict:
+    return {"sdk_persona_reports": [json.loads(_make_persona_json(p, "t1")) for p in personas]}
+
+
+def test_missing_persona_reports_are_named(tmp_path: Path, monkeypatch: Any) -> None:
+    lines = _console_lines(monkeypatch)
+    _write_host_synthesized_gates(tmp_path, _sdk_state("security-architect"), ["t1"])
+    assert len(lines) == 1
+    assert "no report from cross-repo-analyzer, penetration-tester" in lines[0]
+
+
+def test_no_warning_when_every_persona_reports(tmp_path: Path, monkeypatch: Any) -> None:
+    lines = _console_lines(monkeypatch)
+    state = _sdk_state("security-architect", "penetration-tester", "cross-repo-analyzer")
+    _write_host_synthesized_gates(tmp_path, state, ["t1"])
+    assert lines == []
+    assert (tmp_path / "synthesized_gates.json").exists()
+
+
+def test_no_reports_names_every_persona(tmp_path: Path, monkeypatch: Any) -> None:
+    lines = _console_lines(monkeypatch)
+    _write_host_synthesized_gates(tmp_path, {"sdk_persona_reports": []}, ["t1"])
+    assert "no report from cross-repo-analyzer, penetration-tester, security-architect" in lines[0]
+    assert not (tmp_path / "synthesized_gates.json").exists()
+
+
+# diff_facts
 
 _SIMPLE_DIFF = """\
 --- a/src/auth.py
@@ -1590,3 +1769,129 @@ def test_build_diff_impact_map_no_trust_boundary(tmp_path: Path) -> None:
     impact = build_diff_impact_map(tmp_path)
     assert impact.trust_boundary_touched is False
     assert "src/utils.py" in impact.files_changed
+
+
+# StreamingOptions.timeout on the DeepAgents route
+
+
+def test_run_streaming_without_timeout_is_unaffected(tmp_path: Path, monkeypatch: Any) -> None:
+    """options.timeout left unset (None) must take the original, unbounded code path."""
+    import vvaharness.backends.harness.deepagents.client as da_client
+
+    class _OneEventGraph:
+        async def astream(self, *_a: Any, **_kw: Any) -> Any:
+            yield ((), {"model": {"messages": [AIMessage(content="done")]}})
+
+        async def aget_state(self, *_a: Any, **_kw: Any) -> Any:
+            return SimpleNamespace(values={"messages": [AIMessage(content="done")]})
+
+    monkeypatch.setattr(da_client, "build_streaming_agent", lambda options: (_OneEventGraph(), {}))
+
+    harness = da_client.DeepAgentHarness()
+    options = StreamingOptions(model="gpt-test", cwd=tmp_path, env={})
+
+    async def _collect() -> list[Any]:
+        return [m async for m in harness.run_streaming("prompt", options)]
+
+    messages = _run_sync(_collect())
+    assert any(isinstance(m, HarnessResult) for m in messages)
+
+
+def test_run_streaming_times_out_and_raises_call_timeout_error(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """A graph whose astream() hangs forever must raise CallTimeoutError, not hang the run."""
+    import vvaharness.backends.harness.deepagents.client as da_client
+    from vvaharness.backends.harness.models import CallTimeoutError
+
+    class _HangingGraph:
+        async def astream(self, *_a: Any, **_kw: Any) -> Any:
+            await asyncio.sleep(10)
+            if False:  # pragma: no cover -- keeps this an async generator, never reached
+                yield None
+
+    monkeypatch.setattr(da_client, "build_streaming_agent", lambda options: (_HangingGraph(), {}))
+
+    harness = da_client.DeepAgentHarness()
+    options = StreamingOptions(model="gpt-test", cwd=tmp_path, env={}, timeout=0.02)
+
+    async def _drain() -> None:
+        async for _ in harness.run_streaming("prompt", options):
+            pass
+
+    with pytest.raises(CallTimeoutError) as excinfo:
+        _run_sync(_drain())
+    assert excinfo.value.route == "deepagents"
+    assert excinfo.value.budget_s == options.timeout
+    assert excinfo.value.error_code == "VVAH-E008"
+
+
+def test_stream_session_heartbeat_reports_elapsed_and_per_agent_tool_counts(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """A session that sends one tool call then goes silent must print a heartbeat line
+    naming the case, elapsed/quiet seconds, and a per-agent HarnessToolUse tally --
+    mirroring s6_verify.py's heartbeat pattern."""
+    import anyio
+
+    from vvaharness.validation.session import launcher as launcher_mod
+
+    monkeypatch.setattr(launcher_mod, "_HEARTBEAT_SECS", 0.02)
+    monkeypatch.setattr(launcher_mod, "_BACKSTOP_GRACE_S", 0.05)
+
+    lines: list[str] = []
+    monkeypatch.setattr(launcher_mod.console, "write", lines.append)
+
+    class _OneMessageThenSilentHarness:
+        async def run_streaming(self, _prompt: str, _options: object) -> Any:
+            yield HarnessToolUse(tool_id="t1", name="Read", agent="security-architect")
+            await asyncio.sleep(10)
+            if False:  # pragma: no cover -- keeps this an async generator, never reached
+                yield None
+
+    async def _run() -> None:
+        await launcher_mod._stream_session(
+            _OneMessageThenSilentHarness(),  # type: ignore[arg-type]
+            "validate",
+            StreamingOptions(model="test", cwd=tmp_path, timeout=0.08),
+            session_id="s1",
+            log_dir=tmp_path / "logs",
+            case_label="F-9",
+        )
+
+    with pytest.raises(Exception):  # noqa: PT011, BLE001 -- any HarnessError/ValidationSessionError
+        anyio.run(_run)
+
+    heartbeats = [line for line in lines if "heartbeat" in line]
+    assert heartbeats, f"no heartbeat line printed; captured: {lines}"
+    assert any("F-9" in line for line in heartbeats)
+    assert any("security-architect=1" in line for line in heartbeats)
+
+
+def test_run_streaming_tool_use_loop_also_times_out(tmp_path: Path, monkeypatch: Any) -> None:
+    """A graph that streams forever (never a hang on a single await) still hits the deadline."""
+    import vvaharness.backends.harness.deepagents.client as da_client
+    from vvaharness.backends.harness.models import CallTimeoutError
+
+    class _ForeverGraph:
+        async def astream(self, *_a: Any, **_kw: Any) -> Any:
+            n = 0
+            while True:
+                n += 1
+                yield ((), {"model": {"messages": [AIMessage(
+                    content="",
+                    tool_calls=[{"id": f"tc{n}", "name": "Read", "args": {}}],
+                )]}})
+                await asyncio.sleep(0.005)
+
+    monkeypatch.setattr(da_client, "build_streaming_agent", lambda options: (_ForeverGraph(), {}))
+
+    harness = da_client.DeepAgentHarness()
+    options = StreamingOptions(model="gpt-test", cwd=tmp_path, env={}, timeout=0.05)
+
+    async def _drain() -> None:
+        async for _ in harness.run_streaming("prompt", options):
+            pass
+
+    with pytest.raises(CallTimeoutError):
+        _run_sync(_drain())

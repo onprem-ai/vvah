@@ -112,9 +112,9 @@ def _build_oneshot_graph(options: OneShotOptions) -> CompiledStateGraph:
         # Executor-seam gate: fail closed, since un-advertising alone cannot stop a forged call
         permitted_tool_calls=_oneshot_permitted_tools(options, tools),
         cache_markers=options.cache_markers,
-        # Single-call requests: a tail write is never read back (+5.0M dead S4 writes).
+        # Single-call requests: a tail write is never read back.
         cache_tail=False,
-        # Suffix is dead weight on a single turn: measured +23.5% output, ~530 uncached in per call
+        # Suffix is dead weight on a single turn: it adds output and uncached input on every call
         strip_harness_suffix=True,
         effort=options.effort,
         use_responses_api=options.use_responses_api,

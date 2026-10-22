@@ -322,7 +322,7 @@ def detector_corpus() -> list[MatchSpec]:
         MatchSpec(
             rule_id="detector-form-no-csrf-post",
             role="detector",
-            # Default OFF: ~10% measured precision, blind to global CSRF middleware
+            # Default OFF: low precision, blind to global CSRF middleware
             enabled=False,
             pattern=r"<form\b",
             cwe="CWE-352",
@@ -340,7 +340,7 @@ def detector_corpus() -> list[MatchSpec]:
         MatchSpec(
             rule_id="detector-form-get-password",
             role="detector",
-            # Default OFF: precision not yet measured on a re-scan (sibling rule measured ~10%)
+            # Default OFF: precision not established
             enabled=False,
             pattern=r"<form\b",
             cwe="CWE-598",

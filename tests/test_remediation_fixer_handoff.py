@@ -33,7 +33,7 @@ def _spec() -> str:
     return """VULNERABILITY CONTEXT:
 An attacker controls configFilePath and it reaches Files.readString.
 TARGET FILES:
-src/CaaSTools.java
+src/AppTools.java
 EDIT INSTRUCTIONS:
 Resolve and normalize the path, then reject it unless it remains below configRoot.
 SUCCESS CRITERIA:
@@ -59,7 +59,7 @@ def _result(status: str, call_id: str = "task-1", *, retryable: bool = False) ->
     return ToolMessage(
         json.dumps({
             "status": status,
-            "files_changed": ["src/CaaSTools.java"] if status == "applied" else [],
+            "files_changed": ["src/AppTools.java"] if status == "applied" else [],
             "summary": status,
             "error": "temporary write failure" if status == "tool_error" else "",
             "retryable": retryable,
@@ -89,7 +89,7 @@ def test_deepagents_prompts_leave_schema_enforcement_to_response_format():
 
 def test_guard_refuses_title_only_handoff_without_launching_fixer(capsys):
     guard = FixerDispatchGuard(
-        finding_context="full finding", primary_file="src/CaaSTools.java")
+        finding_context="full finding", primary_file="src/AppTools.java")
     called = 0
 
     def handler(request):
@@ -170,7 +170,7 @@ def test_malformed_dispatch_retry_is_bounded():
 
 def test_guard_forwards_full_spec_and_authoritative_finding_context():
     guard = FixerDispatchGuard(
-        finding_context="ORIGINAL FINDING BODY", primary_file="src/CaaSTools.java")
+        finding_context="ORIGINAL FINDING BODY", primary_file="src/AppTools.java")
     seen = {}
 
     def handler(request):
@@ -186,11 +186,11 @@ def test_guard_forwards_full_spec_and_authoritative_finding_context():
 
 def test_guard_does_not_intercept_unrelated_parent_tools():
     guard = FixerDispatchGuard(
-        finding_context="full finding", primary_file="src/CaaSTools.java")
+        finding_context="full finding", primary_file="src/AppTools.java")
     request = ToolCallRequest(
         tool_call={
             "name": "read_file",
-            "args": {"file_path": "src/CaaSTools.java"},
+            "args": {"file_path": "src/AppTools.java"},
             "id": "read-1",
             "type": "tool_call",
         },
@@ -217,7 +217,7 @@ def test_real_task_dispatch_delivers_complete_context_to_fixer(tmp_path, monkeyp
             "name": "FixerResult",
             "args": {
                 "status": "applied",
-                "files_changed": ["src/CaaSTools.java"],
+                "files_changed": ["src/AppTools.java"],
                 "summary": "bounded both reads",
             },
             "id": "fixer-result-1",
@@ -246,12 +246,12 @@ def test_real_task_dispatch_delivers_complete_context_to_fixer(tmp_path, monkeyp
         sdk=None,
         openai=None,
     )
-    context = "ORIGINAL-FINDING-SENTINEL\nPRIMARY FILE: src/CaaSTools.java"
+    context = "ORIGINAL-FINDING-SENTINEL\nPRIMARY FILE: src/AppTools.java"
 
     plugin_runner._invoke_deepagents(
         context, model_id="claude-test", repo=tmp_path, mode="fix",
         sr=cfg.step_remediate, cfg=cfg, verbose=False,
-        primary_file="src/CaaSTools.java")
+        primary_file="src/AppTools.java")
 
     fixer_inputs = [
         message.content
@@ -267,7 +267,7 @@ def test_real_task_dispatch_delivers_complete_context_to_fixer(tmp_path, monkeyp
 
 def test_completed_noop_is_terminal_and_cannot_be_retried(capsys):
     guard = FixerDispatchGuard(
-        finding_context="full finding", primary_file="src/CaaSTools.java")
+        finding_context="full finding", primary_file="src/AppTools.java")
     calls = 0
 
     def handler(request):
@@ -287,7 +287,7 @@ def test_completed_noop_is_terminal_and_cannot_be_retried(capsys):
 
 def test_one_async_retry_is_allowed_only_for_transient_tool_error(capsys):
     guard = FixerDispatchGuard(
-        finding_context="full finding", primary_file="src/CaaSTools.java")
+        finding_context="full finding", primary_file="src/AppTools.java")
     calls = 0
 
     async def handler(request):

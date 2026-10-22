@@ -186,7 +186,7 @@ def test_legacy_via_keeps_exact_kwargs(monkeypatch):
     # `max_output_tokens` joins the set once the stage forwards its configured
     # ceiling: `via: sdk`/`via: openai` honour it directly (dispatch_agentic's
     # own `if via in ("sdk", "openai"):` arm), unlike `via: cli`, which has no
-    # per-call flag to carry it at all. `effort` joins it too (A5): these two
+    # per-call flag to carry it at all. `effort` joins it too: these two
     # routes used to have it silently consumed as dispatch_agentic's own named
     # parameter and never re-forwarded; s6 itself passes none, so it arrives here
     # as None, but the key is now always present rather than always absent.
@@ -238,8 +238,8 @@ def test_deepagents_unparseable_reply_drops_as_verify_error(monkeypatch):
     _fail_registry(monkeypatch)
     cfg = _cfg(SimpleNamespace(id="claude-test", via="deepagents"))
     repair_tags = []
-    # A verdict token keeps the reply repairable (FIX-4 gates the re-ask on
-    # one being present), while the shape still never parses.
+    # A verdict token keeps the reply repairable (the repair gate requires
+    # one before the re-ask), while the shape still never parses.
     monkeypatch.setattr(_deepagents, "agentic",
                         lambda *_a, **_k: "INCONCLUSIVE at best — no JSON.")
 

@@ -41,11 +41,27 @@ VALIDATABLE_STATES: Final[frozenset[CaseState]] = frozenset({
 
 # Scan output dir: validator only READS the report here; artifacts go under REMEDIATION_DIRNAME.
 SCAN_DIRNAME: Final = "security-scan"
-# Ephemeral staged-workspace dir, joined under <repo>/security-remediation/validation.
-WORKSPACE_DIRNAME: Final = "validation"
 SCAN_REPORT_GLOB: Final = "*_report.sarif"
 
 CLAUDE_DIRNAME: Final = ".claude"
+# Claude Code auto-loads CLAUDE.md as project memory whenever setting_sources includes
+# "project" — which S11's Claude-backend sessions do, to pick up .claude/rules/. A scanned
+# repo's own instruction file (root or nested, any convention below) must never reach the
+# staged workspace, or its content becomes privileged instructions to the S11 judge. This
+# excludes copies inside the staged tree; it does NOT stop Claude Code's ancestor-directory
+# walk from finding a CLAUDE.md above the workspace, which is why the default workspace root
+# also lives outside --repo entirely (validation/cli/__init__.py).
+AGENT_INSTRUCTION_FILENAMES: Final[tuple[str, ...]] = (
+    "CLAUDE.md",
+    "CLAUDE.local.md",
+    "AGENTS.md",
+    "GEMINI.md",
+    ".cursorrules",
+)
+# Tool-server config a scanned repo could use to run its own MCP server inside a session.
+# strict_mcp_config already keeps the session from loading it; excluding it from the staged
+# copy too is defense in depth, not the primary control.
+MCP_CONFIG_FILENAME: Final = ".mcp.json"
 LOGGING_DIRNAME: Final = "logging"
 ORCHESTRATOR_LOG_DIRNAME: Final = "orchestrator"
 SUBAGENTS_LOG_DIRNAME: Final = "subagents"
@@ -116,6 +132,12 @@ DEFAULT_VALIDATION_VIA: Final = "deepagents"
 DEFAULT_MAX_BUDGET_USD: Final = 15.0
 DEFAULT_MAX_FINDINGS: Final = 20
 DEFAULT_EFFORT: Final = EffortLevel.HIGH
+# Whole-session wall clock, seconds; mirrors step_remediate's DEFAULT_TIMEOUT_S.
+DEFAULT_TIMEOUT_S: Final = 3600
+# Per-persona model-call cap (deepagents only); 0 leaves personas unmetered.
+DEFAULT_PERSONA_MAX_MODEL_CALLS: Final = 60
+# Orchestrator model-call cap (deepagents only); 0 leaves it unmetered.
+DEFAULT_ORCHESTRATOR_MAX_MODEL_CALLS: Final = 40
 
 TARGETS_DIRNAME: Final = "targets"
 OUTPUTS_DIRNAME: Final = "outputs"

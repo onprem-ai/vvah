@@ -238,7 +238,7 @@ def _get_client():
                     backend="sdk")
             auth_kw = anthropic_auth_kwargs(key)
             # Read the beta header off what the auth helper actually produced rather than
-            # re-deriving it from the token prefix: SDK-1's merge below must send exactly
+            # re-deriving it from the token prefix: the beta-header merge below must send exactly
             # the value the client was built with, and reading it here means the two can
             # never drift from tls.anthropic_auth_kwargs.
             _client_default_betas = str(
@@ -324,8 +324,8 @@ def _cache_route(client, *, config=None, emit_note: bool = True) -> str:
         return _ROUTE_VERTEX
     if _ANTHROPIC_HOST_RX.search(host):
         return _ROUTE_ANTHROPIC
-    # Failing closed is correct but SILENT: a live scan through an unrecognised gateway sent
-    # ~8.1M prompt tokens uncached with cache_read=0 everywhere, and the only mechanism that names
+    # Failing closed is correct but SILENT: through an unrecognised gateway every prompt token is
+    # billed uncached (cache_read=0 everywhere), and the only mechanism that names
     # the cause (`doctor --cache-probe`) is opt-in. So the fallthrough itself tells the operator,
     # here rather than at a withhold site: all three withhold sites gate through this function, and
     # a note at any one of them is invisible to profiles that exercise only the others.
@@ -529,8 +529,8 @@ def _beta_headers(betas: list[str] | None) -> dict[str, str] | None:
 
 def _is_transient_sdk(error: anthropic.APIStatusError) -> bool:
     """True for a retryable status, or a transient a gateway reported in the message instead."""
-    # The message fallback is what a status set cannot do: a gateway has delivered "Rate limiting
-    # temporarily unavailable" as an APIStatusError with status_code=200. Connection-drop prose is
+    # The message fallback is what a status set cannot do: a gateway can report a transient (a rate
+    # limit, an overload) as an APIStatusError with status_code=200. Connection-drop prose is
     # not matched here — this transport raises dropped sockets as anthropic.APIConnectionError,
     # which has its own retry branch.
     if error.status_code in RETRYABLE_STATUS:
@@ -595,7 +595,7 @@ def _raise_if_refused(msg: anthropic.types.Message, *, tag: str | None) -> None:
 
 
 def _effort_thinking_kwargs(model: str, effort: str | None) -> dict:
-    """Adaptive-thinking kwargs for *effort* on *model*, or ``{}`` (A5 mapping, shared)."""
+    """Adaptive-thinking kwargs for *effort* on *model*, or ``{}`` (the shared effort mapping)."""
     # ONE translation for both ``prompt()`` and ``agentic()``: the ``EffortLevel`` -> thinking
     # mapping ``via: deepagents`` uses (``_anthropic_thinking_kwargs``), skipped for a model
     # already learned to reject thinking. ``None`` yields ``{}`` without importing the mapping, so
@@ -693,7 +693,7 @@ def prompt(
     timeout: int | None = None,
     tag: str | None = None,
     response_model: type[BaseModel] | None = None,
-    # Reasoning-effort tier, same A5 mapping as agentic(); None keeps the request as before.
+    # Reasoning-effort tier, same effort mapping as agentic(); None keeps the request as before.
     effort: str | None = None,
 ) -> str:
     _warn_max_budget_unenforced("prompt", max_budget_usd)
@@ -953,7 +953,7 @@ def prompt(
                 f"(model={model}): {redact(str(e))}\n"
                 f"  cause: {redact(cause_chain(e) or 'no underlying cause reported')}\n"
                 f"  hint: this is a network/TLS/DNS/proxy failure, not an auth/model "
-                f"error. On corp networks set SSL_CERT_FILE to your CA bundle, and "
+                f"error. Behind a TLS-intercepting proxy set SSL_CERT_FILE to your CA bundle, and "
                 f"check HTTPS_PROXY / ANTHROPIC_SDK_BASE_URL."
             ) from e
 
@@ -1229,17 +1229,15 @@ def agentic(
     # before it is accepted as the final answer. Bounded by the gate's own `max_rejections`, NOT
     # by `STRUCTURED_REASK_MAX`, which bounds schema malformation — a different failure.
     submit_guard: Callable[[], str | None] | None = None,
-    # Out-of-loop tool WITHDRAWAL (B4): called at the top of every turn; a returned name
+    # Out-of-loop tool WITHDRAWAL: called at the top of every turn; a returned name
     # is dropped from `base_kw["tools"]` for the remaining turns instead of staying bound
     # so the model can keep spending turns on calls the adapter's budget only refuses.
     # Mirrors `ToolCallBudget.wrap_model_call`'s in-loop withdrawal on `via: deepagents`.
     # `None` keeps every existing caller (none of which passes this) byte-identical.
     exhausted_tools: Callable[[], frozenset[str]] | None = None,
-    # Reasoning-effort tier (A5): this route had NO parameter for it at all -- only
-    # `prompt()`'s `thinking_budget` carried extended thinking, never `agentic()`.
-    # Translated through the same `EffortLevel` vocabulary `via: deepagents` uses
-    # (`_anthropic_thinking_kwargs`) into adaptive-thinking kwargs. `None` (the
-    # default) keeps every existing caller byte-identical.
+    # Reasoning-effort tier, translated through the same `EffortLevel` vocabulary
+    # `via: deepagents` uses (`_anthropic_thinking_kwargs`) into adaptive-thinking
+    # kwargs. `None` (the default) keeps every existing caller byte-identical.
     effort: str | None = None,
 ) -> str:
     turns_cap = int(max_turns) if max_turns else _AGENTIC_MAX_TURNS
@@ -1333,7 +1331,7 @@ def agentic(
     submit_rejects = 0
     # One in-session re-ask per call when a structured session ends on prose (openai.py's twin)
     schema_nudged = False
-    # B4: names already dropped from `base_kw["tools"]`, so the withdrawal below only
+    # Names already dropped from `base_kw["tools"]`, so the withdrawal below only
     # rebuilds the list (and prints) the turn a name is newly exhausted, not every turn.
     withdrawn: frozenset[str] = frozenset()
     for turn in range(1, turns_cap + 1):

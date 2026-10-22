@@ -22,7 +22,7 @@ stripped only from a line that HAD a value — not from a blank assignment::
 
 So a variable left blank *with* an aligned trailing comment — the natural way to
 write an optional setting in a tidy template — was handed to the product as the
-comment text. This shipped, and a live run surfaced it as::
+comment text. Left unchecked, this surfaced as::
 
     WARN [deepagents]: client_cert/key '# mTLS, every via:deepagents role
       (combined PEM)' not found — disabling mTLS
@@ -32,9 +32,8 @@ comment text. This shipped, and a live run surfaced it as::
 Both are TLS settings, so an operator following the documented setup path got
 their CA pin and mTLS silently declined — visibly warned about, but naming a
 comment rather than anything they wrote. python-dotenv 1.2.4 (the current pin's
-floor) fixed the comment-stripping half of this itself, so the test that pinned
-`.env.example`'s parse result against it was retired per its own tripwire's
-instructions once the trap it guarded stopped being reproducible. The second,
+floor) fixed the comment-stripping half of this itself, so no test here pins
+that half. The second,
 quieter half of the original problem — a bare ``K=`` sets the variable to the
 empty string, and ``load_dotenv(override=False)`` still SETS a variable that is
 absent from the environment, shadowing something the operator meant to inherit
@@ -71,15 +70,13 @@ _DELIBERATE_BLANKS = {
 def test_env_example_optional_variables_are_commented_out_not_blank():
     """Optional variables must be commented out, never blank-assigned.
 
-    The other half of the fix the module docstring describes, previously
-    unasserted: a bare ``KEY=`` parses to the EMPTY STRING, and
+    The other half of the problem the module docstring describes: a bare
+    ``KEY=`` parses to the EMPTY STRING, and
     ``load_dotenv`` (``vvaharness/cli/_dotenv.py``, ``override=False``) still SETS a
     variable that is absent from the environment — so a template line the
     operator never touched turns "unset" into "set to ''". For a variable
     like ``SSL_CERT_FILE`` that is a real behaviour change: unset means
-    "system trust", empty means a configured-but-empty path. Reintroducing a
-    blank ``SSL_CERT_FILE=`` with no trailing comment would have kept the
-    comment-as-value test above green; this one catches it.
+    "system trust", empty means a configured-but-empty path.
     """
     assert _ENV_EXAMPLE.is_file(), f"{_ENV_EXAMPLE} not found/readable here"
     parsed = dotenv_values(stream=io.StringIO(

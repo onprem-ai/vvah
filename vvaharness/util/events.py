@@ -137,6 +137,8 @@ class Event(StrEnum):
                        "the step")
     CKPT_SCHEMA_MISMATCH = ("checkpoint schema mismatch, likely an incompatible tool version; "
                             "re-running the step")
+    CKPT_STAGE_DEGRADED = ("a cached stage checkpoint recorded unresolved unit failure(s); "
+                           "re-running the step instead of resuming a degraded result")
     REPLAY_TOO_LARGE = "replay bundle exceeds the cap; not persisted"
     REPLAY_STORED_TOO_LARGE = "the stored replay bundle exceeds the cap; ignoring it"
     REPLAY_PRUNE_FAILED = "could not prune replay bundles"
@@ -167,6 +169,8 @@ class Event(StrEnum):
     BATCH_MARKER_WRITE_FAILED = "could not write the stage marker"
     CASE_PATH_OUTSIDE_ROOT = "case path resolves outside the case root; ignoring it"
     CASE_RECORD_UNREADABLE = "not a readable case record; ignoring it"
+    CASE_ROOT_UNSAFE = ("the remediation case directory is a symlink or not a directory; "
+                        "skipping the rollup")
     CVE_FEED_UNREADABLE = "could not load the CVE feed; continuing with no injected CVEs"
     CVE_FEED_RECORDS_SKIPPED = "skipped malformed CVE record(s)"
     DESIGN_CONTROLS_UNREADABLE = ("could not load the controls file; continuing with no injected "

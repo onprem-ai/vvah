@@ -17,12 +17,15 @@
 from __future__ import annotations
 
 import shutil
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
+from vvaharness.util import console
 from vvaharness.validation.constants.artifacts import (
+    AGENT_INSTRUCTION_FILENAMES,
     APP_DIRNAME,
     DIFF_FILENAME,
+    MCP_CONFIG_FILENAME,
     REMEDIATION_DIRNAME,
     SCAN_DIRNAME,
 )
@@ -38,14 +41,67 @@ _IGNORE = shutil.ignore_patterns(
     "__pycache__",
     "*.pyc",
     "node_modules",
+    MCP_CONFIG_FILENAME,
+    *AGENT_INSTRUCTION_FILENAMES,
 )
+
+
+def _link_rel(repo: Path, candidate: Path) -> Path:
+    """*candidate*'s path relative to *repo*, falling back to the absolute path.
+
+    Only used to format a log line, so a candidate outside *repo* (which ``relative_to``
+    refuses) still gets a usable message instead of raising.
+    """
+    try:
+        return candidate.relative_to(repo)
+    except ValueError:
+        return candidate
+
+
+def _link_escape_reason(candidate: Path, root: Path) -> str | None:
+    """Why *candidate* (already known to be a symlink) must be skipped, or ``None``.
+
+    ``root`` is *repo*, already resolved once by the caller.
+    """
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError:
+        return "dangling (missing target)"
+    return None if resolved.is_relative_to(root) else "outside repository"
+
+
+def _ignore_escaping_links(repo: Path) -> Callable[[str, list[str]], set[str]]:
+    """Build a ``copytree`` ``ignore`` callback.
+
+    Returns the static exclude list (``_IGNORE``) above, plus any symlink that is dangling
+    or resolves outside *repo*. ``shutil.copytree`` with ``symlinks=False`` (the default,
+    unchanged here) DEREFERENCES every symlink it copies, so without this a link pointing
+    outside the repo (or at nothing) either leaks foreign content into the staged workspace
+    or raises mid-copy. A link that resolves INSIDE the repo is left alone and copied by
+    value, same as before.
+    """
+    root = repo.resolve()
+
+    def ignore(src_dir: str, names: list[str]) -> set[str]:
+        skip = set(_IGNORE(src_dir, names))
+        candidates = (Path(src_dir) / name for name in names if name not in skip)
+        links = [c for c in candidates if c.is_symlink()]
+        for candidate in links:
+            reason = _link_escape_reason(candidate, root)
+            if reason is not None:
+                rel = _link_rel(repo, candidate)
+                console.write(f"  [s11] staging: skipped link {rel} -> {reason}")
+                skip.add(candidate.name)
+        return skip
+
+    return ignore
 
 
 def stage_workspace(repo: Path, workspace: Path, diff: str) -> None:
     """Copy the repo into the workspace by value (never hardlinks); drop the diff at its root."""
     if workspace.exists():
         shutil.rmtree(workspace)
-    shutil.copytree(repo, workspace, ignore=_IGNORE)
+    shutil.copytree(repo, workspace, ignore=_ignore_escaping_links(repo))
     (workspace / DIFF_FILENAME).write_text(diff, encoding="utf-8", newline="")
 
 

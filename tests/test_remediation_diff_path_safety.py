@@ -67,7 +67,6 @@ def test_safe_repo_path_rejects_symlink_escape(tmp_path: Path) -> None:
     assert _safe_repo_path(repo, "link.txt") is None
 
 
-# START GENAI
 def test_safe_repo_path_rejects_unc_and_drive(tmp_path: Path) -> None:
     """UNC and Windows drive-letter refs are host-rooted and must be
     rejected on ANY platform — Path.is_absolute() only flags them when running
@@ -143,7 +142,6 @@ def test_capture_git_diff_pins_deterministic_safe_git_options(
     diff_command = next(command for command, _ in calls if "diff" in command)
     assert "--no-ext-diff" in diff_command
     assert diff_command[-3:] == ["--no-ext-diff", "--", "app/x.py"]
-# END GENAI
 
 
 def test_snapshot_skips_absolute_path(tmp_path: Path) -> None:

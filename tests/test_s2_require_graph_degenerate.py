@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Pinning tests for consolidated-fixlist item B3, s2's half.
+"""Pinning tests for s2's degenerate-graph stand-down.
 
 `step2.require_graph` always demanded `GRAPH_TOOL_NAMES` from the model
 whenever a graph handle existed at all — even a handle whose graph was
@@ -178,7 +178,7 @@ def test_require_tool_call_rejects_a_schema_reply_until_a_tool_runs(monkeypatch)
 
 
 def test_relent_warns_once_per_counter(capsys):
-    """The owner's disclosure ask: a relent must be visible on the console, once.
+    """A relent must be visible on the console, once.
 
     Calls `_premature` directly (not `wrap_model_call`): that method's own retry loop keeps
     re-invoking the handler until the gate relents, so a single `wrap_model_call` with a

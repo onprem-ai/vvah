@@ -27,7 +27,7 @@ from vvaharness.pipeline.stages.s8 import facts as _facts
 from vvaharness.report.cwe import cwe_name
 from vvaharness.util.counters import COUNTERS
 
-# Broader tells ("even if", bare "either") fire on ordinary prose; the narrow set still caught 5/6
+# Broader tells ("even if", bare "either") fire on ordinary prose; the narrow set keeps the real hedges
 _HEDGE_RX = re.compile(
     r"(?i)\b(even without|future maintainer|alternatively\b)")
 
@@ -39,7 +39,7 @@ _HEDGE_NOTE = ("_Note: this chain's own narrative suggests its steps may be "
 def location_key(ranked, step: int) -> tuple[str, int]:
     """The one-code-fact key: two findings at one (file, line_start) are one fact."""
     f = ranked[step].finding
-    # Not line_end (defaults 0, s6 rewrites it); whole-range overlap flagged 13 of 48, soundly
+    # Not line_end (defaults 0, s6 rewrites it); whole-range overlap flags sound chains
     return (f.file, f.line_start)
 
 
@@ -182,7 +182,7 @@ def annotate_hedges(narrative: str) -> tuple[str, bool]:
     return f"{narrative}\n\n{_HEDGE_NOTE}".strip(), True
 
 
-# Annotate-only: control_absence (not a CWE list) flags ~half of chains, which shipped CRITICAL
+# Annotate-only: control_absence (not a CWE list) flags many chains, so it notes rather than drops
 
 
 def hardening_steps(steps: list[int], ranked) -> list[int]:
@@ -323,7 +323,7 @@ def _survivor_key(chain) -> tuple:
 
 def dedup_chains(chains: list) -> tuple[list, int, list[tuple[int, int]]]:
     """``(kept, merged_count, related_pairs)`` — merge identical chains, relate near ones."""
-    # Equal ordered step lists only: zero false-merge risk, and it fires zero times on every sample
+    # Equal ordered step lists only: zero false-merge risk
     best: dict[tuple, int] = {}
     for i, c in enumerate(chains):
         key = tuple(c.steps)
@@ -332,7 +332,7 @@ def dedup_chains(chains: list) -> tuple[list, int, list[tuple[int, int]]]:
             best[key] = i
     kept = [chains[i] for i in sorted(best.values())]
 
-    # 114 measured pairs share a terminal step from a different entry: related, never merged
+    # Chains that share a terminal step from a different entry are related, never merged
     related: list[tuple[int, int]] = []
     for (a, ca), (b, cb) in itertools.combinations(enumerate(kept), 2):
         # The terminal step satisfies "shares a step", so no separate intersection test is needed

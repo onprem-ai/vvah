@@ -18,7 +18,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vvaharness"
-version = "1.5.0"
+version = "1.5.1"
 description = "Visa's open-source harness for autonomous vulnerability discovery and validation, using large language models"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -31,8 +31,8 @@ dependencies = [
     # typed kwargs (client-side TypeError if passed top-level) -- the HTTP API
     # itself still honours them via extra_body, which is the officially
     # documented path. backends/llm/sdk.py routes temperature through
-    # extra_body for this reason; its reactive 400-handler (a model rejecting
-    # the value server-side) only ever saw a live request once that fix landed.
+    # extra_body for this reason; its reactive 400-handler covers a model that
+    # rejects the value server-side.
     "anthropic>=1.11.0,<2.0",
     "openai>=3.22.1,<4",
     "httpx>=0.28.1,<1",
@@ -106,9 +106,9 @@ vvaharness = [
     "config/profiles/*.yaml",
     "exploit_verification/payloads/templates/*.yaml",
     # Explicit allowlist — do NOT use a broad rules/*.yaml glob. Org-specific
-    # overlays (e.g. *.kb.yaml harvested from internal reviews) must live
-    # OUTSIDE the package and be referenced by path, never packaged. See
-    # vvaharness/rules/__init__.py and rules/README.md.
+    # overlays (for example a *.kb.yaml built from your own review history)
+    # must live OUTSIDE the package and be referenced by path, never packaged.
+    # See vvaharness/rules/__init__.py.
     "rules/generic.kb.yaml",
     "rules/README.md",
     "sdk/README.md",
@@ -116,12 +116,9 @@ vvaharness = [
     "validation/prompts/*.md",
     "validation/subagents/*.md",
     "validation/claude_config/**/*",
-    # The detection lenses. Absent from this allowlist, EVERY installed build
-    # shipped an empty `skills/` holding only its `__init__.py`, so
-    # `skills.skill_names()` returned `()` and skill injection was a silent
-    # no-op -- while `s4/prompts.py` still told the model all 17 lenses were
-    # readable at `.vvaharness/skills/<name>/SKILL.md`. Only a run from a source
-    # checkout had them. Enumerated by file rather than as `skills/**/*` so
+    # The detection lenses. Without these entries an installed build ships an
+    # empty `skills/` package, so `skills.skill_names()` returns `()` and skill
+    # injection does nothing. Enumerated by file rather than as `skills/**/*` so
     # `__pycache__` stays out; `test_packaging.py` fails if a new skill asset
     # extension appears without a pattern here.
     "skills/*/SKILL.md",
@@ -142,15 +139,13 @@ vvaharness = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
-# Lint gate: per-package ``ruff.toml`` files, one per package held to the standard
-# (``vvaharness/validation/ruff.toml`` was the first, ``vvaharness/backends/harness/``
-# the second). Deliberately NOT configured here: a root ``[tool.ruff]`` would become the
-# nearest config for every legacy package too, and those report ~219 findings that no
-# single change should be sweeping.
+# Lint gate: per-package ``ruff.toml`` files, one per package held to the standard.
+# Deliberately NOT configured here: a root ``[tool.ruff]`` would become the nearest
+# config for every package not yet held to the standard.
 
 # Typing gate. Scoped to the packages held to this standard; the rest of the
 # tree predates it. venvPath/venv are load-bearing -- without them pyright
-# resolves no langchain/langgraph/deepagents and reports 17 phantom
+# resolves no langchain/langgraph/deepagents and reports false
 # reportMissingImports for packages that are in fact installed.
 [tool.pyright]
 include = ["vvaharness/validation", "vvaharness/backends/harness", "vvaharness/models",

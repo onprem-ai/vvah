@@ -20,6 +20,7 @@ from pathlib import Path
 
 from vvaharness.remediation_agent.artifacts.diff import _norm_path, _safe_repo_path
 from vvaharness.util import logs
+from vvaharness.util.git_paths import is_git_metadata
 
 log = logs.get_logger(__name__)
 
@@ -60,6 +61,10 @@ def revert_files(repo: Path, files: list[str],
         if _safe_repo_path(repo, raw) is None:
             log.warning("refusing to revert out-of-repo path %r (escapes %s)",
                         raw, repo)
+            continue
+        # Repository metadata is never deleted or rewritten, whatever the baseline or verdict says
+        if is_git_metadata(rel):
+            log.warning("refusing to revert .git-owned path %r", rel)
             continue
         p = repo / rel
         try:

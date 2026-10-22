@@ -60,9 +60,9 @@ def test_exclusion_rules_sca_is_handled_elsewhere():
 
 
 def test_group_f_keeps_benchmark_corpora_in_scope():
-    # The whole benchmark corpus is self-documented "intentionally vulnerable".
-    # Without group F, rules A and B would let S6 drop every finding on every
-    # benchmark repo, which silently zeroes the eval rather than failing it.
+    # A benchmark or training repo documents itself as "intentionally vulnerable".
+    # Without group F, rules A and B would let S6 drop every finding on such a
+    # repo instead of reporting it.
     block = prompts.EXCLUSION_RULES
     assert "do NOT apply" in block
     assert "benchmark" in block.lower()

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# VisaVulnerabilityAgenticHarness .gitattributes
+# vvaharness .gitattributes
 
 # Normalize line endings on commit; check out platform-native.
 * text=auto

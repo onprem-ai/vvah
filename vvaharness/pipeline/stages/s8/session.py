@@ -42,7 +42,7 @@ from vvaharness.util.config import knob
 from vvaharness.util.response_quality import dispatch_or_retry_unforced, stage_floors
 from vvaharness.util.tokens import estimate_tokens
 
-# VVAH-E003 floors under the shortest real reply (~110 chars/~28 tok); all-discarded: run()'s check
+# VVAH-E003 floors sit under the shortest valid reply; all-discarded: run()'s check
 MIN_RESPONSE_CHARS = 90
 MIN_RESPONSE_TOKENS = 15
 TAG = "s8 chain"

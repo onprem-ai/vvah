@@ -26,11 +26,14 @@ import weakref
 from pathlib import Path
 from typing import Any, Final
 
+import anthropic
+import httpx2
 import langchain_anthropic
+import openai
 from langchain_anthropic import ChatAnthropic
 from langchain_core.language_models import BaseChatModel
-from langchain_openai import ChatOpenAI
 
+from vvaharness.backends.harness.deepagents import tool_choice_rejection
 from vvaharness.backends.harness.deepagents.limits import (
     MODEL_MAX_OUTPUT_TOKENS,
     MODEL_MAX_RETRIES,
@@ -49,6 +52,7 @@ from vvaharness.backends.harness.deepagents.models import (
     openai_key,
 )
 from vvaharness.backends.harness.deepagents.options.forcing import ForcingChatAnthropic
+from vvaharness.backends.harness.deepagents.options.tool_call_state import ToolCallStateChatOpenAI
 from vvaharness.backends.harness.models import EffortLevel
 from vvaharness.backends.harness.provider_routing import (
     TRANSPORT_CHAT_COMPLETIONS,
@@ -75,16 +79,12 @@ from vvaharness.backends.llm.tls import (
     scoped_no_proxy_env,
     warn_verify_disabled,
 )
+from vvaharness.orchestrator.config_paths import _resolve_against
 from vvaharness.util import logs
 from vvaharness.util.events import Event
 from vvaharness.util.warn_once import warn_once
 
 log = logs.get_logger(__name__)
-
-try:
-    import httpx2
-except ImportError:
-    httpx2 = None  # type: ignore[assignment]
 
 #: Stamp on TLS_VERIFY_VAR/NO_PROXY_VAR so the reader can tell a config carrier from an ambient one
 _TLS_VERIFY_STAMP = "vvaharness-config:"
@@ -174,10 +174,6 @@ def _resolve_cert_path(path: str, cfg_dir: Path | None) -> str:
     # Must use _resolve_against for its UNC refusal, or a planted config leaks creds over SMB
     if cfg_dir is None:
         return path
-    from vvaharness.orchestrator.config_paths import (  # noqa: PLC0415 — lazy: keeps vvaharness.config off this module's import path
-        _resolve_against,
-    )
-
     return _resolve_against(cfg_dir, path)
 
 
@@ -218,8 +214,6 @@ def _ssl_context(
 ) -> ssl.SSLContext | None:
     """Return an SSL context for the configured TLS material, or None when there is none."""
     # Bad CA RAISES, bad chain warns; never pass cert= to create_ssl_context (httpx2 2.13.1)
-    if httpx2 is None:
-        return None
     verify = _resolve_verify(env, allow_ambient=allow_ambient_ca)
     cert = _client_cert(env)
     if verify is None and cert is None:
@@ -240,8 +234,6 @@ def _inject_anthropic_clients(chat: ChatAnthropic, ssl_context: ssl.SSLContext |
     # No http_client field: a kwarg breaks every call, so seed __dict__; fail CLOSED, not unpinned
     sync_http = None
     try:
-        import anthropic  # noqa: PLC0415 — lazy: only needed once TLS material is configured
-
         params = dict(chat._client_params)
         if is_anthropic_oauth_token(token):
             # auth_token and api_key are mutually exclusive on anthropic.Client; OAuth
@@ -302,6 +294,10 @@ _NO_REASONING_EFFORT: set[tuple[str, str]] = EFFORT_REJECTIONS.tiers
 #: TRANSPORT_MEMORY.chat_only (same set object) so the openai route and this client share one
 #: memory; the name stays so every existing `.add`/`in`/`.discard` reference keeps working.
 _CHAT_COMPLETIONS_ONLY_MODELS: set[str] = TRANSPORT_MEMORY.chat_only
+
+#: Anthropic ids that reject a forced tool_choice with a 400. Alias of tool_choice_rejection's
+#: set (same object), which ForceVerdictOnly and the client learn into.
+_FORCED_TOOL_CHOICE_UNSUPPORTED_MODELS: set[str] = tool_choice_rejection.UNSUPPORTED_MODELS
 
 _RESPONSES_BROKEN_MODELS: frozenset[str] = frozenset({
     "kimi-k2.6",
@@ -392,9 +388,8 @@ def _anthropic_thinking_kwargs(effort: str | None, *, in_prompt: bool = False) -
     mapped = _ANTHROPIC_EFFORT_MAP.get(parsed) if parsed is not None else None
     if mapped is None:
         return {"thinking": {"type": "disabled"}} if in_prompt else {}
-    # Thinking volume is FLAT across effort tiers (measured: low 2266, medium 2226, high 2168
-    # thinking tokens), so the tier is not a latency dial -- only disabling is. Keeping
-    # output_config.effort is what preserves depth, and it is also the fastest arm measured.
+    # Thinking volume is FLAT across effort tiers, so the tier is not a latency dial -- only
+    # disabling is. Keeping output_config.effort is what preserves depth.
     if in_prompt:
         return {"thinking": {"type": "disabled"}, "output_config": {"effort": mapped}}
     return {"thinking": {"type": "adaptive"}, "output_config": {"effort": mapped}}
@@ -497,26 +492,22 @@ def build_model(
                 _inject_anthropic_clients(chat, ssl_context, token or "", timeout=request_timeout)
         return chat
     # OpenAI-compatible endpoints; transport per resolve_use_responses_api.
-    http_client = http_async_client = None
+    # Always inject our own clients: langchain_openai's shared client cache is not event-loop safe.
+    client_kwargs: dict[str, Any] = {"timeout": request_timeout}
+    if ssl_context is not None:
+        client_kwargs["verify"] = ssl_context
+    with scoped_no_proxy_env(no_proxy):
+        http_client = openai.DefaultHttpxClient(**client_kwargs)
+        http_async_client = openai.DefaultAsyncHttpxClient(**client_kwargs)
+    # () silences a spurious proxy-shadow warning; our explicit clients never apply socket options.
     socket_options_kwargs: dict[str, Any] = {}
-    if ssl_context is not None or no_proxy:
-        import openai  # noqa: PLC0415 — lazy: only needed once TLS/no_proxy material is configured
-
-        # The SDK's own defaults (what an un-injected client gets), verify aside.
-        client_kwargs: dict[str, Any] = {"timeout": request_timeout}
-        if ssl_context is not None:
-            client_kwargs["verify"] = ssl_context
-        with scoped_no_proxy_env(no_proxy):
-            http_client = openai.DefaultHttpxClient(**client_kwargs)
-            http_async_client = openai.DefaultAsyncHttpxClient(**client_kwargs)
-        # () silences a spurious warning on this shape only; NEVER the global TCP_KEEPALIVE switch
-        if "http_socket_options" in ChatOpenAI.model_fields:
-            socket_options_kwargs["http_socket_options"] = ()
+    if "http_socket_options" in ToolCallStateChatOpenAI.model_fields:
+        socket_options_kwargs["http_socket_options"] = ()
     resolved_transport = bool(resolve_use_responses_api(model_id, provider, use_responses_api))
     effort_kwargs = _openai_effort_kwargs(
         model_id, effort, think_in_prompt=think_in_prompt, resolved_transport=resolved_transport)
     transport_kwargs = _transport_kwargs(resolved_transport)
-    return ChatOpenAI(
+    return ToolCallStateChatOpenAI(
         model=model_id,
         api_key=openai_key(env),  # type: ignore[arg-type]
         base_url=openai_base(env),

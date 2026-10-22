@@ -16,9 +16,9 @@
 
 deepagents' ``create_deep_agent`` appends a model-keyed system-prompt suffix
 ("harness profile") with no public opt-out. On the tool-less one-shot path
-that agentic guidance measured +23.5% output tokens on sonnet-class models
-(a prose preamble that breaks the respond-only-with-JSON contract) and ~530
-uncached input tokens per call on every model, so ``_create_agent`` blanks
+that agentic guidance adds output tokens (a prose preamble that breaks the
+respond-only-with-JSON contract) and uncached input tokens on every call, so
+``_create_agent`` blanks
 every profile's suffix — and only the suffix — around one-shot builds.
 Streaming builds (S10 fix mode, S11 validation) are unstripped and their
 prompts stay byte-identical; ``_BUILD_LOCK`` keeps a concurrent streaming

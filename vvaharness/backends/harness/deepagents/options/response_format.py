@@ -21,6 +21,9 @@ from typing import Any
 from langchain.agents.structured_output import ToolStrategy
 from pydantic import BaseModel, Field, create_model
 
+from vvaharness.backends.harness.deepagents.options.model_building import (
+    _FORCED_TOOL_CHOICE_UNSUPPORTED_MODELS,
+)
 from vvaharness.backends.harness.models import OneShotOptions
 from vvaharness.backends.harness.provider_routing import routes_to_anthropic
 from vvaharness.backends.llm.models import with_submit_instruction
@@ -28,6 +31,7 @@ from vvaharness.util.counters import COUNTERS
 from vvaharness.util.warn_once import warn_once
 
 _WARNED_DROPS: set[str] = set()
+_WARNED_UNSUPPORTED: set[str] = set()
 
 
 def _pydantic_response_format(schema: dict[str, Any]) -> type[BaseModel]:
@@ -50,8 +54,9 @@ def _pydantic_response_format(schema: dict[str, Any]) -> type[BaseModel]:
 
 
 def _strategy_for(schema: type, model_id: str, provider: str | None) -> ToolStrategy | type:
-    """Force tool-calling on the Anthropic route; every other route gets the bare schema."""
-    if routes_to_anthropic(model_id, provider):
+    """Force tool-calling on Anthropic unless the model rejects it; else the bare schema."""
+    if (routes_to_anthropic(model_id, provider)
+            and model_id not in _FORCED_TOOL_CHOICE_UNSUPPORTED_MODELS):
         return ToolStrategy(schema=schema)
     return schema
 
@@ -93,21 +98,48 @@ def _warn_tool_choice_dropped(model: object) -> None:
         "by this hook.")
 
 
+def _forcing_unsupported(model: object) -> bool:
+    """True when this model is known (seeded, or learned this process) to reject forcing."""
+    return _model_tag(model) in _FORCED_TOOL_CHOICE_UNSUPPORTED_MODELS
+
+
+def _warn_tool_choice_unsupported(model: object) -> None:
+    """Name, once per model, that it is not sent a forced tool_choice."""
+    tag = _model_tag(model)
+    warn_once(
+        _WARNED_UNSUPPORTED, tag,
+        f"WARN [deepagents]: {tag} rejects a forced tool_choice (\"tool\"/\"any\") with a 400 "
+        "on this gateway, so for the rest of this process it gets the bare response schema "
+        "(langchain then uses the provider's native structured output where the model "
+        "supports it) plus a textual submit instruction in the system prompt, instead of a "
+        "forced tool call. A reply that skips the outcome is re-asked in-session by the "
+        "stage's own evidence or plan gate, not by this hook.")
+
+
+def _tool_name_for(response_model: type) -> str:
+    """The tool name `ToolStrategy` would use for *response_model*, even if downgraded to bare."""
+    return ToolStrategy(schema=response_model).schema_specs[0].name
+
+
 def submit_instructed_prompt(
     system_prompt: str | None, model: object, response_model: type | None,
     response_format: object,
 ) -> str | None:
-    """*system_prompt*, with the submit instruction appended when forcing will be dropped.
+    """*system_prompt*, with the submit instruction appended when forcing is dropped.
 
-    `ToolStrategy` names its tool after the schema class itself (`schema_specs[0].name`), not
-    the shared `RESPONSE_MODEL_TOOL_NAME` sdk/openai use — `_strategy_for` always wraps exactly
-    one class, never a union, so there is exactly one spec to read.
+    Forcing is dropped client-side under manual thinking, or server-side as a learned rejection.
     """
-    if response_model is None or not forcing_dropped_under_thinking(model, response_format):
+    if response_model is None:
         return system_prompt
-    COUNTERS.bump("deepagents_tool_choice_dropped")
-    _warn_tool_choice_dropped(model)
-    tool_name = response_format.schema_specs[0].name
+    if forcing_dropped_under_thinking(model, response_format):
+        COUNTERS.bump("deepagents_tool_choice_dropped")
+        _warn_tool_choice_dropped(model)
+    elif _forcing_unsupported(model):
+        COUNTERS.bump("deepagents_tool_choice_unsupported")
+        _warn_tool_choice_unsupported(model)
+    else:
+        return system_prompt
+    tool_name = _tool_name_for(response_model)
     return with_submit_instruction(system_prompt, response_model, tool_name=tool_name)
 
 

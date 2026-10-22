@@ -88,7 +88,7 @@ def test_sqli_time_based_confirms_medium():
 
 
 def test_sqli_time_based_confirms_on_delta_over_a_fast_baseline():
-    # F5: baseline-relative — a 5s payload over a fast baseline is a real delta.
+    # Baseline-relative — a 5s payload over a fast baseline is a real delta.
     tx = [_rec(label="__baseline__", elapsed=0.2),
           _rec(label="time_based_mysql_5s", elapsed=5.1, params={"p": "' AND SLEEP(5)"})]
     v = _c(tx, "sqli")
@@ -96,7 +96,7 @@ def test_sqli_time_based_confirms_on_delta_over_a_fast_baseline():
 
 
 def test_sqli_time_based_not_confirmed_when_baseline_is_equally_slow():
-    # F5: a naturally slow endpoint (heavy query / cold start) must not read as an injected
+    # A naturally slow endpoint (heavy query / cold start) must not read as an injected
     # sleep. With an equally-slow baseline the payload adds no meaningful delta → no tell.
     tx = [_rec(label="__baseline__", elapsed=5.0),
           _rec(label="time_based_mysql_5s", elapsed=5.2, params={"p": "' AND SLEEP(5)"})]
@@ -177,7 +177,7 @@ def test_sqli_time_based_margin_never_exceeds_what_a_payload_injects():
 
 
 def test_sqli_error_not_confirmed_when_it_is_only_the_reflected_payload():
-    # F6: an app that mirrors the request back must not self-fire the SQL-error tell — the
+    # An app that mirrors the request back must not self-fire the SQL-error tell — the
     # error signature has to be the target's, not the payload echoed.
     err = "you have an error in your SQL syntax"
     v = _c([_rec(text=f"echo: {err}", params={"p": f"1' {err}"})], "sqli")
@@ -190,7 +190,7 @@ def test_xss_marker_reflected_confirms():
 
 
 def test_xss_reflection_reports_the_content_type_for_the_judge():
-    # F1: the tell still fires (the reflection is a fact), but it reports the response
+    # The tell still fires (the reflection is a fact), but it reports the response
     # Content-Type so the judge rules on context — a marker echoed into application/json is
     # not XSS, and that call is the judge's, not a hardcoded allowlist's in the oracle.
     v = _c([_rec(text=f'{{"name":"{M.xss}"}}', params={"p": M.xss},
@@ -390,7 +390,7 @@ def test_authz_rejects_an_empty_response_as_data(body):
     """"Returned 200 with data" is the whole claim, so an empty-ish body must not
     satisfy it. A handler that falls off the end without returning serialises to
     ``null`` — four bytes that are truthy as a string and mean the opposite of data
-    disclosure. Regression: three false confirmations rested on a 200 ``null``."""
+    disclosure. Regression: false confirmations rested on a 200 ``null``."""
     assert _c(_authz_pair(text=body), "authz").status != "CONFIRMED"
 
 
@@ -552,10 +552,9 @@ def test_cookies_missing_flags_confirms():
 # counts when the finding actually claims that class of defect.
 
 def test_headers_tell_rejected_for_an_unrelated_finding():
-    # the real regression: a Dockerfile CA-trust finding "confirmed" because the
-    # host was missing X-Frame-Options
-    f = _Finding(title="Unverified CA certificates copied into container trust store",
-                 description="COPY certs/ into the OS trust store with no integrity check",
+    # a finding unrelated to headers must not confirm because the host lacks X-Frame-Options
+    f = _Finding(title="TLS certificate verification disabled in an HTTP client",
+                 description="verify=False on every outbound request",
                  cwe="CWE-295")
     v = _c([_rec(label="__baseline__", status=200, headers={"Content-Type": "text/html"})],
            "headers", finding=f)

@@ -338,7 +338,7 @@ def test_suspicious_set_respects_flags():
 
 
 def test_promotion_reason_names_the_key_never_the_value():
-    """N8: the "promoted" reason reaches the report appendix and the run
+    """The "promoted" reason reaches the report appendix and the run
     manifest, where an 80-char verbatim capture beats the write-boundary
     redactor's keyword anchoring — so it must reference the KEY/rule only."""
     from vvaharness.scope.configs import _promotion_reason

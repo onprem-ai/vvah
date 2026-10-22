@@ -115,7 +115,7 @@ def test_semgrep_without_rule_files_still_contributes_tools_and_triage() -> None
 
 
 def test_the_triage_subagent_is_granted_exactly_the_semgrep_tools() -> None:
-    """A subagent told to call a tool it was not granted is the #79-class failure."""
+    """A subagent told to call a tool it was not granted is the absent-tool failure."""
     triage = SemgrepPlugin().contribute().subagents[0]
     assert triage.tools == SEMGREP_TOOL_NAMES
 

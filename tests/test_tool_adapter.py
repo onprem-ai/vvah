@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""QP-3 TRUE AGENTIC PARITY: the in-process langchain-tool adapter for sdk/openai.
+"""Agentic parity: the in-process langchain-tool adapter for sdk/openai.
 
 These tests pin the four parity claims the module's docstring makes, because each is a
 claim about QUALITY that a scan cannot observe for itself:
@@ -316,10 +316,10 @@ def test_the_degradation_warning_fires_once_per_route_and_stage(tmp_path, capsys
     assert capsys.readouterr().err == ""
 
 
-# ── EvidenceGate: B1's submit_guard seam — enforced, not just reported ───────
+# ── EvidenceGate: the submit_guard seam — enforced, not just reported ───────
 
 def test_submit_guard_holds_when_no_required_tool_was_called(tmp_path):
-    """B1: unlike the old telemetry-only path, `submit_guard` gives sdk/openai's
+    """Unlike the old telemetry-only path, `submit_guard` gives sdk/openai's
     forced-submit arm text to hand back and re-ask, exactly as ToolCallBudget's
     `refusal_for` gives the budget arm text — same instance, same counter."""
     gate = EvidenceGate(required_tools=frozenset({"Probe"}), max_rejections=1,
@@ -349,7 +349,7 @@ def test_submit_guard_allows_once_dispatch_fed_the_required_tool(tmp_path):
 
 
 def test_exhausted_tools_reports_a_spent_budget(tmp_path):
-    """B4: fed to `sdk.agentic`/`openai.agentic` so they withdraw the name instead of
+    """Fed to `sdk.agentic`/`openai.agentic` so they withdraw the name instead of
     letting the model keep spending turns on calls `dispatch` will only refuse."""
     budget = ToolCallBudget(frozenset({"Probe"}), limit=1,
                             counter="t_adapter_exhausted")

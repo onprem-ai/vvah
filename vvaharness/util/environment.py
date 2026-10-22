@@ -780,8 +780,8 @@ def tls_check() -> Check:
         return Check("TLS / CA cert", WARN,
                      f"{host} presents a certificate the system trust store does "
                      f"not accept — this machine reaches it through a private CA "
-                     f"(an internal gateway or a TLS-intercepting corporate "
-                     f"proxy), so you need your org's CA bundle.{hint}")
+                     f"(a TLS-intercepting proxy or a private endpoint), so you "
+                     f"need your org's CA bundle.{hint}")
     except Exception as e:  # noqa: BLE001 — DNS/timeout/proxy: can't decide here
         return Check("TLS / CA cert", WARN,
                      f"could not verify {host}:{port} ({type(e).__name__}) — "

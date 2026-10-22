@@ -34,7 +34,7 @@ classifiers = [
 ]
 # Keep native backend and grammar versions exact; upgrades require the full conformance suite.
 dependencies = [
-  "arcadedb-embedded==26.8.1",
+  "arcadedb-embedded==26.10.1",
   "tree-sitter==0.25.2",
   "tree-sitter-go==0.25.0",
   "tree-sitter-python==0.25.0",

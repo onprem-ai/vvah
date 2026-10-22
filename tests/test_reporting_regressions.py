@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Regression pins for the 2026-09 reporting fix batch: single-source CVSS
+"""Regression pins for report rendering: single-source CVSS
 arithmetic, findings.json contract hardening, and the renderer's
 one-line/heading/profile fixes. The fence-aware parser and the loud
 findings.json read live in test_s9_typed_sarif.py / test_findings_json.py."""
@@ -106,7 +106,7 @@ def test_app_profile_renders_without_a_threat_model():
     assert "`APP-7`" in md
 
 
-# E2g — without a CMDB/app-context object, appcontext.offensive_priority_for
+# Without a CMDB/app-context object, appcontext.offensive_priority_for
 # can never reach P1/P2 (both require app.externally_facing); a reader who
 # never sees that structural cap could mistake every P3/P4 for an individual
 # low-priority assessment.
@@ -123,7 +123,7 @@ def test_app_profile_present_omits_the_offensive_priority_cap_note():
     assert "No CMDB/application context was supplied" not in md
 
 
-# E2f — the threat model's "Open questions" can carry a model-authored
+# The threat model's "Open questions" can carry a model-authored
 # figure ("23 files were not reviewed") that reads like the deterministic
 # s3_unreachable_files count this same report renders elsewhere, but is a
 # guess, not a computed number. Labelled so the two are never mistaken for
@@ -201,12 +201,12 @@ def test_demote_neutralizes_setext_h1_and_tracks_fence_types():
     assert "**outside fence**" in demoted
 
 
-# ── COR-9/ALT-6: fence-safe escaping on the report-render path ────────────────
+# ── fence-safe escaping on the report-render path ─────────────────────────────
 
 def test_unclosed_fence_cannot_disable_angle_escaping():
     """A fence counts only when opened AND closed: a truncated reply's
     trailing ``` used to flip the walker into its raw branch, shipping a raw
-    `<img onerror>` (COR-9). The dangling opener is also closed so it cannot
+    `<img onerror>`. The dangling opener is also closed so it cannot
     swallow the rest of the report document."""
     out = _demote_md_headings("a\n```\n<img src=x onerror=alert(1)>",
                               escape_angles=True)
@@ -222,7 +222,7 @@ def test_properly_closed_fence_content_stays_raw_even_when_escaping():
     assert _demote_md_headings(text, escape_angles=True) == text
 
 
-# E2d — an INLINE single-backtick span gets the same exemption as a fenced
+# An INLINE single-backtick span gets the same exemption as a fenced
 # block: escape_angles used to run over the whole line, corrupting a code
 # value quoted inline rather than fenced.
 
@@ -239,7 +239,7 @@ def test_angle_escaping_still_applies_outside_the_inline_span():
 
 
 def test_finding_prose_escapes_angles_like_chain_prose():
-    """COR-20/ALT-6: description/impact/exploit_scenario/recommendation are
+    """Description/impact/exploit_scenario/recommendation are
     model prose exactly like the chain narrative — same escaping. Legit
     generic-type prose stays readable (entity-escaped), and the raw bytes
     still ship in the machine artifact."""
@@ -265,7 +265,7 @@ def test_unclosed_fence_payload_in_description_ships_escaped():
 def test_folded_chain_cell_starting_with_a_fence_still_escapes():
     """The folded one-line cells (entry_reachability, mechanism) use the
     plain translate escaper: a value beginning with ``` matched the walker's
-    fence branch after folding and skipped escaping entirely (COR-9)."""
+    fence branch after folding and skipped escaping entirely."""
     rep = _chain_report([_chain(
         entry_reachability="```\n<img src=x onerror=alert(1)>")])
     md = rep.to_markdown()
@@ -288,7 +288,7 @@ def test_snippet_content_itself_stays_raw():
 
 
 def test_ev_repro_backticks_cannot_close_its_code_span():
-    """N14: the repro is verbatim target-derived text in a code span; the span
+    """The repro is verbatim target-derived text in a code span; the span
     delimiter must outrun any backtick run inside it, and the content must
     stay copy-pasteable (no lookalike fold)."""
     md = _report([_finding(ev_status="CONFIRMED",
@@ -297,7 +297,7 @@ def test_ev_repro_backticks_cannot_close_its_code_span():
 
 
 def test_cvss_vector_render_is_grammar_gated():
-    """N12: a value matching the CVSS 3.x grammar renders as today; anything
+    """A value matching the CVSS 3.x grammar renders unchanged; anything
     else is treated like every other untrusted one-liner (span it cannot
     close) instead of shipping raw."""
     ok = _report([_finding(cvss_vector=_VEC, cvss_score=None)]).to_markdown()
@@ -307,7 +307,7 @@ def test_cvss_vector_render_is_grammar_gated():
     assert "`` x` ![beacon](http://evil) ``" in hostile
 
 
-# E2b — a numeric CVSS score renders unconditionally today, even for a
+# Without the gate, a numeric CVSS score renders unconditionally, even for a
 # finding the adversarial pass went on to REFUTE (verdict FALSE_POSITIVE,
 # e.g. via exploit-verification rescue keeping a static-rejected row in the
 # report). The bare number then reads as "this is how bad the confirmed
@@ -332,7 +332,7 @@ def test_cvss_score_renders_plainly_for_a_true_positive_verdict():
 
 
 def test_scope_appendix_folds_hostile_repo_names():
-    """SEC-R4/N10: repo-controlled names in the scan-scope appendix get the
+    """Repo-controlled names in the scan-scope appendix get the
     same _md_cell + backtick-fold discipline as every other path render — a
     directory literally named ``evil`![x](http://e)`` must not close its code
     span and go live."""
@@ -384,7 +384,7 @@ def test_manifest_counters_block_is_redacted(tmp_path, monkeypatch):
 
 
 # ── exploit-chain rendering: ordinals, quality line, escaping, segregation ────
-# Structured chain-quality fields (Phase 0 DTO) are rendered here; the s8 logic
+# Structured chain-quality fields are rendered here; the s8 logic
 # that populates them lives in test_s8_validate.py. Synthetic fixtures only.
 
 from vvaharness.models.scan.findings import Chain, LinkEvidence  # noqa: E402
@@ -475,7 +475,7 @@ def test_disclosure_annotations_alone_do_not_segregate_a_chain():
 
 def test_severity_sentence_is_read_off_the_producers_decision():
     """One bool used to cover two opposite decisions and the renderer's
-    re-derivation worded both edges wrong (COR-19). The sentence now comes
+    re-derivation worded both edges wrong. The sentence now comes
     straight from ``severity_decision``: a withheld lift NEVER claims a cap,
     a cap never claims a withheld lift, and "" says nothing at all."""
     crits = [_finding(title="A", severity=Severity.CRITICAL),
@@ -496,7 +496,7 @@ def test_severity_sentence_is_read_off_the_producers_decision():
 
 
 def test_severity_sentence_stays_truthful_on_the_old_wrong_wording_edges():
-    """The two COR-19 edge cases the derived sentence got wrong.
+    """The two edge cases the derived sentence got wrong.
 
     A chain rated ABOVE its constituents with a withheld lift used to print
     "not raised to (LOW)" — asserting a promotion to a band below itself; and
@@ -545,7 +545,7 @@ def test_no_chains_copy_reports_removals_without_independence_claim():
     assert "independent" not in md
 
 
-# ── F3: prose the chain pass never checked is disclosed, never parsed ─────────
+# ── prose the chain pass never checked is disclosed, never parsed ─────────────
 
 CAVEAT = ("_Only chain entries the chain pass submitted are checked; a path the "
           "summary or a finding's Exploitability note above describes without one "
@@ -623,7 +623,7 @@ def test_chain_pass_caveat_prints_once_in_both_branches_and_never_without_a_pass
     assert md.index(CAVEAT) < md.index("### Chain 1")
 
 
-# ── posture channel subsection (WS-G4) ────────────────────────────────────────
+# ── posture channel subsection ────────────────────────────────────────────────
 
 def test_posture_channel_off_interleaves_as_before():
     findings = [_finding(title="AppBug"), _finding(title="DepPosture",
@@ -735,7 +735,7 @@ def test_verification_line_splits_the_total_when_posture_findings_are_separate()
     assert "application-defect +" not in plain
 
 
-# ── scan-health hollow signal (WS-B1 render half) ─────────────────────────────
+# ── scan-health hollow signal (renderer) ──────────────────────────────────────
 
 def _hollow_metrics():
     """Metrics of an exit-0-but-empty scan: a non-empty repo whose threat-model
@@ -751,7 +751,7 @@ def test_scan_health_renders_the_hollow_signal():
 
 
 def test_hollow_shifts_to_false_when_raw_findings_counts_detector_adds():
-    """Pins the accepted semantic shift (owner decision, see scan.py): raw_findings_count
+    """Pins the accepted semantic shift (by design, see scan.py): raw_findings_count
     now counts everything that entered verification (s4 survivors PLUS s5's
     detector-minted rows), not only the s4-only snapshot. A run where s4 found
     nothing but the deterministic detector pass minted findings that were all
@@ -816,7 +816,7 @@ def test_scan_health_renders_when_only_coverage_degraded_fires():
 
 
 def test_scan_health_zero_analysis_names_the_reverify_wave_when_present():
-    """E2a: s6's re-verify wave can mint origin="s6_discovered" findings even
+    """s6's re-verify wave can mint origin="s6_discovered" findings even
     on a zero-analysis run — those are a MODEL's judgement, not a rule
     match, so naming only "a deterministic detector" would understate what
     actually produced this report."""
@@ -836,7 +836,7 @@ def test_scan_health_s6_undetermined_bullet_states_the_magnitude():
              for r in ("VERIFY_ERROR", "GUARDRAIL_BLOCKED", "VERIFY_ERROR",
                        "FALSE_POSITIVE")]
     # true_positive_count/false_positive_count set to match this fixture's
-    # own findings/drops (E1: both this bullet and ## Verification's
+    # own findings/drops (both this bullet and ## Verification's
     # confirmation-rate line now read the SAME (tp, fp) pair off ScanMetrics).
     rep = _report([_finding()], dropped=drops,
                   metrics=_covered_metrics(true_positive_count=1,
@@ -889,7 +889,7 @@ def test_scan_health_absent_when_no_coverage_reason_fires():
 
 
 def test_verifier_confirmation_rate_reads_tp_and_fp_from_scanmetrics():
-    """E1: the confirmation rate is TP/(TP+FP) off ScanMetrics.{true_positive_count,
+    """The confirmation rate is TP/(TP+FP) off ScanMetrics.{true_positive_count,
     false_positive_count} — never raw_findings_count, whose pool mixes two
     different populations (s6-discovered rows/clones in the numerator only,
     s7 duplicates in the denominator only). raw_findings_count is still
@@ -914,7 +914,7 @@ def test_verifier_confirmation_rate_falls_back_without_metrics():
 
 
 def test_verifier_confirmation_rate_line_discloses_its_population():
-    """F7: the ratio is the verifier grading harness-generated candidates; the
+    """The ratio is the verifier grading harness-generated candidates; the
     report must say so on the line itself and never call it precision."""
     from vvaharness.models import ScanMetrics
     md = _report([], metrics=ScanMetrics(true_positive_count=98,
@@ -929,7 +929,7 @@ def test_verifier_confirmation_rate_line_discloses_its_population():
 
 
 def test_verifier_confirmation_rate_is_na_without_verdicts():
-    """F7: zero TRUE/FALSE verdicts is not a 0% confirmation rate — a hollow
+    """Zero TRUE/FALSE verdicts is not a 0% confirmation rate — a hollow
     scan must not read as "the verifier rejected everything"."""
     md = _report([], metrics=_hollow_metrics(), raw_findings_count=0).to_markdown()
     assert "- Verifier confirmation rate: n/a (no TRUE_POSITIVE/FALSE_POSITIVE verdicts)" in md
@@ -979,7 +979,7 @@ def test_remediation_keeps_everything_when_nothing_was_stamped():
 
 
 def test_channel_filter_drops_only_normalized_posture():
-    """COR-12/SEC-R6 decided direction: ONLY a channel normalising
+    """ONLY a channel normalising
     (strip/casefold) to "posture" is dropped. "main", "Main", junk and empty
     are all kept and remediated — the same fail-safe direction as the report
     renderer, so a model-invented stamp can never demote a finding out of
@@ -1010,7 +1010,7 @@ def test_typed_discovery_drops_posture_targets():
     assert targets[0].index == 2
 
 
-# ── F8: the ## Verification block reconciles from its own numbers ────────────
+# ── the ## Verification block reconciles from its own numbers ────────────────
 # raw_findings_count is the S6 input; true_positive_count also counts the rows
 # the verifier minted itself (origin == "s6_discovered", is_repeat_clone), so
 # A > raw is by design. The block must name every such term, so a reader can
@@ -1024,16 +1024,16 @@ def _drop(reason, chunk_id="c1", canonical_idx=None):
 
 
 def test_verification_block_discloses_verifier_minted_true_positives():
-    """F8: 94 true positives beside 84 raw findings is only readable once the
-    block says how many of the 94 the verifier minted during verification."""
+    """12 true positives beside 10 raw findings is only readable once the
+    block says how many of the 12 the verifier minted during verification."""
     from vvaharness.models import ScanMetrics
-    m = ScanMetrics(true_positive_count=94, false_positive_count=4,
-                    discovered_true_positive_count=14,
+    m = ScanMetrics(true_positive_count=12, false_positive_count=4,
+                    discovered_true_positive_count=3,
                     repeat_clone_true_positive_count=0)
-    md = _report([_finding()], raw_findings_count=84, metrics=m).to_markdown()
-    assert "- Raw findings (pre-verification): 84" in md
-    assert "- Verified true positives: 94 → 1 reported after dedup" in md
-    assert ("  - of which 14 verifier-discovered and 0 repeat-site clone(s) — "
+    md = _report([_finding()], raw_findings_count=10, metrics=m).to_markdown()
+    assert "- Raw findings (pre-verification): 10" in md
+    assert "- Verified true positives: 12 → 1 reported after dedup" in md
+    assert ("  - of which 3 verifier-discovered and 0 repeat-site clone(s) — "
             "minted during verification, so not in the raw count") in md
 
 

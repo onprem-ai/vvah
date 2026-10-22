@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 from collections.abc import AsyncIterator
 from typing import cast
@@ -48,6 +50,7 @@ from vvaharness.backends.harness.models import (
     OneShotResult,
     StreamingOptions,
 )
+from vvaharness.backends.llm.models import TIMEOUT_STOP_GRACE_SECONDS, call_timeout_error
 from vvaharness.util.tokens import TOKENS, TokenUsage
 
 
@@ -106,6 +109,15 @@ def _extract_sdk_persona_reports(session_id: str, cwd: object) -> list[dict]:
         return []
     else:
         return reports
+
+
+def _merge_persona_reports(submitted: list[dict], scraped: list[dict]) -> list[dict]:
+    """Submitted reports plus scraped ones for personas that did not submit."""
+    def key(report: dict) -> tuple:
+        return (report.get("persona"), report.get("tracking_id"))
+
+    have = {key(r) for r in submitted}
+    return [*submitted, *(r for r in scraped if key(r) not in have)]
 
 
 def _wrap_sdk_error(e: Exception) -> Exception:
@@ -188,27 +200,80 @@ class ClaudeHarness(Harness):
             # No marker seam on the Agent SDK query path; the prefix is content.
             prompt = options.cache_prefix + prompt
 
+        def _translate_message(message: object) -> list[HarnessMessage]:
+            """Translate one SDK message, attaching persona reports to a terminal result."""
+            translated_list: list[HarnessMessage] = []
+            for translated in translate(message, options.response_model):
+                if isinstance(translated, HarnessResult):
+                    # Collector FIRST (validated at submit); scraper is only a fallback
+                    persona_dicts = collector.reports if collector else []
+                    expected = len(options.agents) if options.agents else 1
+                    if len(persona_dicts) < expected and translated.session_id:
+                        persona_dicts = _merge_persona_reports(
+                            persona_dicts,
+                            _extract_sdk_persona_reports(
+                                translated.session_id, options.cwd),
+                        )
+                    if persona_dicts:
+                        translated.state = {"sdk_persona_reports": persona_dicts}
+                translated_list.append(translated)
+            return translated_list
+
         async def _gen() -> AsyncIterator[HarnessMessage]:
+            # expired: set when OUR deadline (not an inner TimeoutError) fires; checked
+            # AFTER the client context closes, so the raise never reaches __aexit__ while
+            # a cancellation is in flight (see agent_sdk.drain_until_result).
+            expired = False
             try:
                 async with ClaudeSDKClient(options=sdk_opts) as client:
                     await client.query(prompt)
-                    async for message in client.receive_response():
-                        for translated in translate(message, options.response_model):
-                            if isinstance(translated, HarnessResult):
-                                # Collector FIRST (validated at submit); scraper is only a fallback
-                                persona_dicts = collector.reports if collector else []
-                                if not persona_dicts and translated.session_id:
-                                    persona_dicts = _extract_sdk_persona_reports(
-                                        translated.session_id, options.cwd
-                                    )
-                                if persona_dicts:
-                                    translated.state = {"sdk_persona_reports": persona_dicts}
-                            yield translated
+                    if options.timeout:
+                        loop = asyncio.get_running_loop()
+                        deadline = loop.time() + options.timeout
+                        iterator = client.receive_response().__aiter__()
+                        while True:
+                            # A fresh Timeout cm per anext(): the deadline is one shared
+                            # instant, but bounding only the await (never the yield below)
+                            # means the clock never spans control handed back to the caller.
+                            cm = asyncio.timeout_at(deadline)
+                            try:
+                                async with cm:
+                                    message = await iterator.__anext__()
+                            except StopAsyncIteration:
+                                break
+                            except TimeoutError:
+                                # .expired() tells OUR deadline apart from a TimeoutError
+                                # raised inside the session itself.
+                                if not cm.expired():
+                                    raise
+                                expired = True
+                                break
+                            for translated in _translate_message(message):
+                                yield translated
+                        if expired:
+                            with contextlib.suppress(Exception):
+                                await client.interrupt()
+                            # Grace drain: give the interrupted session a chance to
+                            # settle before __aexit__ runs with no cancellation pending.
+                            with contextlib.suppress(TimeoutError):
+                                async with asyncio.timeout(TIMEOUT_STOP_GRACE_SECONDS):
+                                    async for _ in client.receive_response():
+                                        pass
+                    else:
+                        async for message in client.receive_response():
+                            for translated in _translate_message(message):
+                                yield translated
             except CLINotFoundError:
                 raise HarnessCLINotFoundError(
                     "Claude CLI binary not found"
                 ) from None
             except (ProcessError, CLIConnectionError, CLIJSONDecodeError, MessageParseError) as e:
                 raise _wrap_sdk_error(e) from e
+            if expired:
+                # Raised OUTSIDE the client's `async with`: __aexit__ already ran clean.
+                raise call_timeout_error(
+                    stage=options.graph_name, route="claude", budget_s=options.timeout,
+                    effort=options.effort,
+                    cause_text=f"claude session exceeded {options.timeout:g}s")
 
         return _gen()

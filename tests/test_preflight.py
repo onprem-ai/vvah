@@ -184,8 +184,7 @@ def test_check_backends_genuine_auth_error_still_fails(monkeypatch):
 # Gateway check must be gated on active routing, exactly like doctor
 # (environment.config_check) already gates it — otherwise a profile that
 # never talks to Anthropic can fail check_backends() on a stray JWT-shaped
-# ANTHROPIC_API_KEY it never reads, while doctor reports clean. TEST-GAP-001 /
-# TEST-GAP-002.
+# ANTHROPIC_API_KEY it never reads, while doctor reports clean.
 
 def _clear_anthropic(monkeypatch):
     for v in ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"):
@@ -229,8 +228,8 @@ def test_check_backends_still_blocks_gateway_gap_for_anthropic_deepagents_role(
 
 def test_doctor_and_scan_agree_for_openai_only_profile_with_jwt_key_present(
         monkeypatch, tmp_path):
-    """The exact reported symptom (2026-09-02): `doctor` reported '26 ok, 0
-    blocking issues' but `scan` immediately exited on the gateway ERROR, for a
+    """Regression: `doctor` reported no blocking issues but `scan`
+    immediately exited on the gateway ERROR, for a
     profile that only routes via OpenAI. doctor's config_check() already
     gated the gateway check on active routing; check_backends() must agree —
     run both against the SAME profile and assert neither blocks."""
@@ -1274,7 +1273,7 @@ def test_configure_backends_fallback_flag_refused_with_cli(monkeypatch, tmp_path
 # graph_annotate — visible to preflight only when step0.callgraph_detection
 # selects the LLM annotator; in rules mode (taint.yaml's shipped shape) its
 # model is never called at runtime, so probing it would fatally fail a config
-# that scans fine today (§14.5 guard).
+# that scans fine (rules-mode guard).
 
 _TAINT_SHAPE = (
     "models:\n"
@@ -2018,7 +2017,7 @@ def test_upstream_message_keeps_the_wrapper_hint_when_it_differs_from_the_body()
 
 
 def test_probe_failure_diagnostic_names_the_effort_tier_sent(monkeypatch, capsys):
-    """#3 Option 1: the failed-probe diagnostic names the effort tier that was actually sent,
+    """The failed-probe diagnostic names the effort tier that was actually sent,
     so a report naming "preflight failed" also says at which reasoning tier."""
     node = SimpleNamespace(id="m", via="openai")
     monkeypatch.setattr(pf, "_iter_model_roles", lambda _cfg: [("chain", node)])

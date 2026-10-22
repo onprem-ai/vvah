@@ -30,7 +30,7 @@ log = logs.get_logger(__name__)
 csv.field_size_limit(2**31 - 1)
 
 
-# AI-SAST temporal preset: E=Proof-of-Concept, RL=Official-fix, RC=Confirmed.
+# SAST temporal preset: E=Proof-of-Concept, RL=Official-fix, RC=Confirmed.
 SAST_E, SAST_RL, SAST_RC = "P", "O", "C"
 
 KW_CODE_KNOWLEDGE = (

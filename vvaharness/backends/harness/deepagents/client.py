@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 from collections.abc import AsyncIterator
 from typing import NamedTuple, cast
@@ -36,8 +37,14 @@ from vvaharness.backends.harness.deepagents.options import (
 )
 from vvaharness.backends.harness.deepagents.options.model_building import (
     _CHAT_COMPLETIONS_ONLY_MODELS,
+    _FORCED_TOOL_CHOICE_UNSUPPORTED_MODELS,
     _openai_effort_kwargs,
     resolve_use_responses_api,
+)
+from vvaharness.backends.harness.deepagents.tool_choice_rejection import (
+    is_tool_choice_unsupported_rejection,
+    learn_tool_choice_unsupported,
+    rejected_model,
 )
 from vvaharness.backends.harness.deepagents.translate import (
     make_terminal_result,
@@ -68,6 +75,7 @@ from vvaharness.backends.llm.models import (
     SERVER_ERROR_STATUS,
     TRANSPORT_MEMORY,
     _tiers_key,
+    call_timeout_error,
     classify_effort_rejection,
     is_model_refusal_rejection,
     is_responses_shape_rejection,
@@ -103,6 +111,41 @@ _THOUGHT_SIGNATURE_MARKER = "thought_signature"
 def _is_reasoning_effort_rejection(exc: Exception) -> bool:
     """Whether *exc* is the gateway rejecting the effort field or tier."""
     return classify_effort_rejection(exc) is not None
+
+
+async def _bounded_astream_events(
+    stream: AsyncIterator[object], timeout: float | None, graph_name: str, effort: str | None,
+) -> AsyncIterator[object]:
+    """Yield *stream*'s events, bounded by *timeout* seconds; raise CallTimeoutError on expiry.
+
+    ``timeout`` falsy (None or <=0) is unbounded -- the original, unchanged code path. When
+    bounded, a fresh ``timeout_at`` cm per anext() shares one deadline instant but bounds only
+    the await (never a yield to the caller), and DeepAgents has no subprocess, so cancelling it
+    from outside is safe -- raise straight away, no interrupt/grace drain (contrast ClaudeHarness).
+    """
+    if not timeout:
+        async for event in stream:
+            yield event
+        return
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    iterator = stream.__aiter__()
+    while True:
+        cm = asyncio.timeout_at(deadline)
+        try:
+            async with cm:
+                event = await anext(iterator)
+        except StopAsyncIteration:
+            return
+        except TimeoutError:
+            # .expired() tells OUR deadline apart from a TimeoutError raised inside the session.
+            if not cm.expired():
+                raise
+            raise call_timeout_error(
+                stage=graph_name, route="deepagents", budget_s=timeout, effort=effort,
+                cause_text=f"deepagents session exceeded {timeout:g}s",
+            ) from None
+        yield event
 
 
 def _sent_effort_tier(options: SessionOptions) -> str | None:
@@ -249,8 +292,13 @@ async def _recover_oneshot_exception(
 ) -> OneShotResult:
     """Handle a run_oneshot failure that is not an effort rejection.
 
-    Tries the server-error probe, then the Responses-shape fallback to Chat Completions.
+    Tries the forced-tool_choice fallback, then the server-error probe, then the
+    Responses-shape fallback to Chat Completions.
     """
+    if unforced := _rejecting_models(exc, options):
+        # Bounded: learning flips _strategy_for's choice, so the re-entry cannot come back here
+        learn_tool_choice_unsupported(*unforced)
+        return await harness.run_oneshot(prompt, options)
     if sent_tier is not None and _is_persistent_server_error(exc):
         content = _marked_content(prompt, options.cache_prefix)
         probed_result = await _probe_server_error_oneshot(options, content, sent_tier, exc)
@@ -324,6 +372,51 @@ def _is_missing_thought_signature(exc: Exception) -> bool:
             return True
     stderr = str(getattr(exc, "stderr", "") or "")
     return "400" in stderr and _THOUGHT_SIGNATURE_MARKER in stderr.lower()
+
+
+def _forcing_candidates(options: SessionOptions) -> tuple[str, ...]:
+    """The parent's and every subagent's model that is still sent a forced tool_choice."""
+    agents = getattr(options, "agents", None) or {}
+    ids = [options.model, *(getattr(a, "model", None) or options.model for a in agents.values())]
+    return tuple(dict.fromkeys(
+        m for m in ids
+        if m and m not in _FORCED_TOOL_CHOICE_UNSUPPORTED_MODELS
+        and routes_to_anthropic(m, options.model_provider)))
+
+
+def _rejecting_models(exc: Exception, options: SessionOptions) -> tuple[str, ...]:
+    """The models to learn from a forced-tool_choice 400 in *exc*; () when it is not one."""
+    if not (candidates := _forcing_candidates(options)):
+        return ()
+    if not is_tool_choice_unsupported_rejection(exc):
+        return ()
+    # The request names the rejecting model; only when it is lost is every candidate learned
+    model = rejected_model(exc)
+    return (model,) if model in candidates else candidates
+
+
+def _relearned_for_rerun(error: Exception, options: StreamingOptions, sent_tier: str | None,
+                         usage_acc: UsageAccumulator) -> bool:
+    """Learn a tool_choice or effort rejection from a streaming *error*; True to re-run once."""
+    if unforced := _rejecting_models(error, options):
+        learn_tool_choice_unsupported(*unforced)
+        return True
+    if sent_tier is None or (effort_cls := classify_effort_rejection(error)) is None:
+        return False
+    if _tools_off_exhausted(options.model, sent_tier, effort_cls):
+        EFFORT_REJECTIONS.tiers.add(
+            _tiers_key(options.model, REASONING_OFF, _effort_transport(options)))
+        _bank_partial_usage(usage_acc)
+        raise HarnessProcessError(
+            f"DeepAgents stream failed: model {options.model!r} rejects "
+            f"reasoning_effort alongside tools at every value, including "
+            f"'none'.",
+            exit_code=1,
+            stderr=str(error),
+        ) from error
+    _step_down_reasoning_effort(
+        options.model, sent_tier, effort_cls, error, transport=_effort_transport(options))
+    return True
 
 
 def _should_fall_back(exc: Exception, options: SessionOptions) -> bool:
@@ -476,13 +569,17 @@ class DeepAgentHarness(Harness):
             try:
                 yield HarnessSessionInit(session_id=session_id)
                 # subgraphs=True surfaces each persona's steps as (namespace, payload) tuples.
-                async for event in graph.astream(
+                stream = graph.astream(
                     {"messages": [HumanMessage(
                         content=_marked_content(prompt, options.cache_prefix))]},
                     config=runnable_config,
                     stream_mode="updates",
                     subgraphs=True,
-                ):
+                )
+                bounded_stream = _bounded_astream_events(
+                    stream, options.timeout, options.graph_name, options.effort
+                )
+                async for event in bounded_stream:
                     usage_acc.add_event(event)
                     async for message in translate_stream_events(
                         event, seen_tool_ids, ns_to_agent
@@ -497,22 +594,7 @@ class DeepAgentHarness(Harness):
             except HarnessError:
                 raise
             except Exception as error:
-                if (sent_tier is not None
-                        and (effort_cls := classify_effort_rejection(error)) is not None):
-                    if _tools_off_exhausted(options.model, sent_tier, effort_cls):
-                        EFFORT_REJECTIONS.tiers.add(
-                            _tiers_key(options.model, REASONING_OFF, _effort_transport(options)))
-                        _bank_partial_usage(usage_acc)
-                        raise HarnessProcessError(
-                            f"DeepAgents stream failed: model {options.model!r} rejects "
-                            f"reasoning_effort alongside tools at every value, including "
-                            f"'none'.",
-                            exit_code=1,
-                            stderr=str(error),
-                        ) from error
-                    _step_down_reasoning_effort(
-                        options.model, sent_tier, effort_cls, error,
-                        transport=_effort_transport(options))
+                if _relearned_for_rerun(error, options, sent_tier, usage_acc):
                     _bank_partial_usage(usage_acc)
                     async for message in self.run_streaming(prompt, options):
                         yield message

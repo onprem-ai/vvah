@@ -94,9 +94,8 @@ def test_graph_sinks_in_community_filters_by_module_membership():
 
 
 def test_every_granted_graph_tool_is_named_in_the_s2_prompt():
-    """A granted-but-unadvertised tool is never called: s2's prompt said "4 tools"
-    and named 4, and over 26 repos GraphContext/GraphImpact were called 0 times
-    while the 4 named ones took all 45 calls."""
+    """A granted-but-unadvertised tool is never called, so every granted graph tool
+    must be named in the s2 prompt."""
     from vvaharness.pipeline.stages import s2
 
     line = s2._GRAPH_TOOLS_SYSTEM_LINE
@@ -148,7 +147,7 @@ def test_cli_with_the_bridge_knob_off_cannot(capsys):
 
 @pytest.mark.parametrize("via", ["sdk", "openai"])
 def test_sdk_and_openai_agentic_leg_now_carries_caller_tools(via, capsys):
-    """QP-3: the in-process tool adapter delivers the six graph tools on both raw loops.
+    """The in-process tool adapter delivers the six graph tools on both raw loops.
 
     These two used to be refused, which withheld the builders AND the system-prompt
     paragraph — honest, but it meant step2.graph_tools simply did not exist on half the
@@ -185,7 +184,7 @@ def test_ambiguous_symbol_hint_names_duplication_not_absence():
     builder = build_graph_tool_builder(_ctx(graph_handle=handle))
     (context_tool,) = builder(_options(("GraphContext",)), allowed_tools=None)
 
-    out = context_tool.invoke({"file": "dsvpwa/handlers.py", "symbol": "post"})
+    out = context_tool.invoke({"file": "app/handlers.py", "symbol": "post"})
     assert "several symbols named" in out["hint"]
     assert "holds no symbol" not in out["hint"]
 
@@ -244,12 +243,12 @@ def test_graph_context_line_selects_one_of_two_same_name_definitions():
     builder = build_graph_tool_builder(_ctx(graph_handle=handle))
     (context_tool,) = builder(_options(("GraphContext",)), allowed_tools=None)
 
-    ambiguous = context_tool.invoke({"file": "dsvpwa/handlers.py", "symbol": "find"})
+    ambiguous = context_tool.invoke({"file": "app/handlers.py", "symbol": "find"})
     assert "error" in ambiguous
 
     picked = context_tool.invoke(
-        {"file": "dsvpwa/handlers.py", "symbol": "find", "line": 40})
-    assert picked["symbol"] == "dsvpwa/handlers.py::find@40"
+        {"file": "app/handlers.py", "symbol": "find", "line": 40})
+    assert picked["symbol"] == "app/handlers.py::find@40"
 
 
 @pytest.mark.parametrize("name", [

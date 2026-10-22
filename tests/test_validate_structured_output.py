@@ -18,7 +18,7 @@ The agent has no Write tool: it returns a ``ValidationOutput`` and the host writ
 ``validation_report.json`` / ``synthesized_gates.json``. That needs the Claude SDK to
 be told an output schema, which is what these tests pin. A streaming session without
 ``output_format`` returns free-form text, the host writes nothing, and the run reports
-UNVERIFIABLE with no indication why -- the exact regression test 6 guards.
+UNVERIFIABLE with no indication why -- the regression these tests guard.
 
 Offline and deterministic: no network, no LLM, no subprocess.
 """

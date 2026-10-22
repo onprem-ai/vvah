@@ -21,6 +21,7 @@ import sys
 from vvaharness.models.case import Attempt
 from vvaharness.models.derive import state_of
 from vvaharness.models.vocab import CaseState
+from vvaharness.orchestrator.artifacts import artifact_dir
 from vvaharness.orchestrator.checkpoints import save_ckpt
 from vvaharness.remediation_agent import policy as _policy
 from vvaharness.remediation_agent.interactive.keys import (
@@ -48,18 +49,24 @@ log = logs.get_logger(__name__)
 def _remediate_one(target, *, report_path, rem_dir, ckpt_dir, run_id,
                    cfg, mode, verbose=False, policy_ctx=None) -> bool:
     """Run the agent for one finding, checkpoint it, and mark it done; never raises, returns False on failure so the menu keeps running."""
-    out_dir = rem_dir / target.slug
     step = step_key_of(target, cfg)
     label = redact(target.label)
     try:
+        # Guarded here (inside the broad except below) so a planted symlinked slug dir
+        # fails only this finding, not the whole interactive session.
+        out_dir = artifact_dir(rem_dir, target.slug)
         # Verbose stays plain; else stage()'s TTY gate keeps spinners out of non-TTY output
         animate = False if verbose else None
         with stage(label, n=target.index, total=None, animate=animate):
             remediation = apply_plugin(target, out_dir, cfg=cfg, repo=rem_dir.parent,
                                        mode=mode, verbose=verbose,
                                        policy_ctx=policy_ctx)
-            save_ckpt(ckpt_dir, run_id, step,
-                      checkpoint_record(target, out_dir, remediation))
+            # Bind the finding identity into the checkpoint so S11 discovery's state-store
+            # provenance check (vvaharness.remediation_agent.provenance.owned_cases) can
+            # trust this case the same way the standalone/in-scan remediate paths do.
+            record = {**checkpoint_record(target, out_dir, remediation),
+                      "finding_id": target.case_id}
+            save_ckpt(ckpt_dir, run_id, step, record)
 
         # Mirror discovery.completed_case_ids so a declined attempt shows no done mark next session
         state = state_of([Attempt(ordinal=1, remediation=remediation)])

@@ -128,7 +128,7 @@ def test_dispatch_agentic_legacy_matches_the_mapper_call_shape(spies):
     assert "sdk_cfg" not in sent and "openai_cfg" not in sent
 
 
-# S23a: both wrappers forward `effort` on every route (they used to drop it even
+# Both wrappers forward `effort` on every route (they used to drop it even
 # where the underlying route accepts it); `None` adds nothing to a legacy call.
 
 _ALL_VIAS = ["cli", "sdk", "openai", "deepagents"]

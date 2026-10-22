@@ -574,8 +574,7 @@ def _meta_from_wire(payload: dict) -> dict:
     return dict(_create_usage_metadata(_wire_usage(payload)))
 
 
-# The gateway's observed write-shape (live probe: turn-1 of an agentic
-# session): flat creation AND the nested TTL breakdown, both ints.
+# A write-shape usage payload: flat creation AND the nested TTL breakdown, both ints.
 _GATEWAY_WRITE_SHAPE = {
     "input_tokens": 3,
     "output_tokens": 59,
@@ -584,7 +583,7 @@ _GATEWAY_WRITE_SHAPE = {
     "cache_creation": {"ephemeral_5m_input_tokens": 1115, "ephemeral_1h_input_tokens": 0},
 }
 
-# The gateway's observed no-write shape: every cache count an explicit zero.
+# A no-write usage payload: every cache count an explicit zero.
 _GATEWAY_NOWRITE_SHAPE = {
     "input_tokens": 4556,
     "output_tokens": 111,
@@ -686,8 +685,8 @@ def test_upstream_lenient_null_nested_values_typeerror_tripwire():
     # Upstream tripwire, not our contract: through the SDK's LENIENT response
     # parse a gateway may hand langchain a CacheCreation whose values are
     # None, and _create_usage_metadata (langchain-anthropic 1.7.x) raises
-    # TypeError before any usage reaches this package. Our gateway sends
-    # ints (live-verified), so this cannot fire in practice. If an upgrade
+    # TypeError before any usage reaches this package. Real responses carry
+    # ints, so this cannot fire in practice. If an upgrade
     # makes this test fail, the upstream bug was fixed — delete the pin.
     shape = {
         "input_tokens": 3,

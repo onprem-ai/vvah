@@ -39,6 +39,9 @@ class ValidateOverrides(TypedDict, total=False):
     max_turns: int
     max_budget_usd: float | None
     max_findings: int | None
+    timeout: int
+    max_model_calls: int
+    orchestrator_max_model_calls: int
     security_architect_model: str
     penetration_tester_model: str
     cross_repo_analyzer_model: str

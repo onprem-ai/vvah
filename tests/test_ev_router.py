@@ -227,12 +227,12 @@ def test_unmapped_route_bound_findings_are_surfaced_as_a_coverage_gap(
     # A live-testable finding with no endpoint in the collection must not vanish
     # silently into static — EV names it and its route so the operator can add it.
     _fake_map(monkeypatch, [])                  # eligible, but the collection has no route
-    f = _f(title="IDOR on /admin/report/{saId}")
+    f = _f(title="IDOR on /admin/report/{reportId}")
     R.run([f], _ctx(), _cfg())
     err = capsys.readouterr().err
     assert "coverage gap: 1 live-testable finding(s) have NO matching endpoint" in err
     assert "no endpoint for app.py:1" in err
-    assert "IDOR on /admin/report/{saId}" in err
+    assert "IDOR on /admin/report/{reportId}" in err
 
 
 def test_posture_routed_through_map_passive(monkeypatch, spy_static):

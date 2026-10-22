@@ -221,7 +221,7 @@ def _replay_leg(user: str, cfg: object, repo_root: str, system_prompt: str,
                 transcript: Transcript) -> str:
     """Re-asks for the threat model with no tools, from the transcript the killed session reached."""
     # LOWEST effort: the reasoning already happened in the killed session and is IN the transcript,
-    # so a high budget pays for it twice -- effort=high cost ~110s of a 237s s2 when measured.
+    # so a high budget pays for the same reasoning twice.
     s2 = getattr(cfg, "step2", None)
     COUNTERS.bump("s2_deadline_replay")
     started = time.monotonic()

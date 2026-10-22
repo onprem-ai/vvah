@@ -35,6 +35,7 @@ from vvaharness.backends.llm.models import (
 )
 from vvaharness.report.redact import redact_counts
 from vvaharness.util import console
+from vvaharness.util.git_paths import is_git_metadata
 from vvaharness.util.tokens import TOKENS, TokenUsage
 
 if TYPE_CHECKING:
@@ -181,6 +182,9 @@ def _build_options(*, model: str, system_prompt: str | None,
                     return _deny(f"{tool_name} target {raw!r} is outside the "
                                  f"repository root, unresolvable, or a symlink — "
                                  f"edits are confined to {root}")
+                if is_git_metadata(resolved.relative_to(root)):
+                    return _deny(f"{tool_name} target {raw!r} is version-control "
+                                 f"metadata (.git), which remediation never edits.")
                 # Hand the SDK the resolved path, not the raw name, so an alias can't redirect it.
                 safe_input = dict(tool_input)
                 safe_input[key_used] = str(resolved)
@@ -209,7 +213,13 @@ def _build_options(*, model: str, system_prompt: str | None,
         env=_sdk_env(),
         # The PreToolUse hook above is the live gate; permission_mode/allowed_tools set availability
         permission_mode="default",
-        setting_sources=None,
+        # "user" only: a scanned repo's own .claude/settings.json can never re-grant Bash or
+        # register a host hook into this Edit/Write-capable session (mirrors the via:cli
+        # route's --setting-sources user).
+        setting_sources=["user"],
+        # Without this, a target repo's own .mcp.json server would be spawned into this
+        # session (mirrors cli_mcp.py's strict_mcp_config=True).
+        strict_mcp_config=True,
         allowed_tools=list(allowed_tools),
         hooks=hooks,
         # Finding text/code snippets reach this prompt; verbatim keeps them from being

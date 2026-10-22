@@ -324,7 +324,7 @@ def test_malformed_repeat_lines_cost_the_site_never_the_unit():
     assert sorted(f.line_start for f in findings) == [10, 40, 70]
 
 
-# ── D3: CWE fan-out sibling gate (rules.families.same_weakness) ─────────────
+# ── CWE fan-out sibling gate (rules.families.same_weakness) ─────────────
 
 def _cfg(max_extra_cwes: int | None = None) -> SimpleNamespace:
     step4 = SimpleNamespace() if max_extra_cwes is None else SimpleNamespace(

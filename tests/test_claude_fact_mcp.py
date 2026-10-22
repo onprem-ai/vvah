@@ -36,14 +36,36 @@ import json
 import os
 from pathlib import Path
 
+import claude_agent_sdk as sdk
 import pytest
+from claude_agent_sdk import AgentDefinition, ClaudeAgentOptions, ClaudeSDKClient, ResultMessage
+from pydantic import BaseModel
 
 from vvaharness.backends.harness.capabilities import capabilities_for
-from vvaharness.backends.harness.models import FactToolSpec, StreamingOptions
+from vvaharness.backends.harness.claude import client as claude_client
+from vvaharness.backends.harness.claude import facts
+from vvaharness.backends.harness.claude import options as claude_options
+from vvaharness.backends.harness.claude.client import _merge_persona_reports
+from vvaharness.backends.harness.claude.options import (
+    _sanitize_schema,
+    _to_agent_definition,
+    build_streaming_sdk_options,
+)
+from vvaharness.backends.harness.models import (
+    MCP_TOOL_PREFIX,
+    FactToolSpec,
+    StreamingOptions,
+    SubagentDefinition,
+)
+from vvaharness.validation.config import load_config
 from vvaharness.validation.constants.tools import FACT_TOOLS
+from vvaharness.validation.io.persona_report_stash import extract_subagent_reports
+from vvaharness.validation.models import Manifest
+from vvaharness.validation.models.persona_report import PersonaReport
+from vvaharness.validation.session.launcher import build_validation_options
+from vvaharness.validation.session.setup import validation_write_gate
+from vvaharness.validation.tools.deep_tools import _fact_tools
 from vvaharness.validation.tools.fact_specs import build_validation_fact_specs
-
-facts = pytest.importorskip("vvaharness.backends.harness.claude.facts")
 
 
 # ── anti-drift: the two descriptions of the same five tools ──────────────────
@@ -62,8 +84,6 @@ def test_fact_specs_cover_exactly_the_registered_fact_tools(tmp_path):
 
 def test_fact_specs_match_deep_tools(tmp_path):
     """The langchain set and the spec set must expose the same names and arity."""
-    from vvaharness.validation.tools.deep_tools import _fact_tools
-
     lc_tools = _fact_tools(StreamingOptions(model="m", cwd=tmp_path),
                            set(FACT_TOOLS))
     lc_by_name = {t.name: t for t in lc_tools}
@@ -77,10 +97,8 @@ def test_fact_specs_match_deep_tools(tmp_path):
 
 def test_the_two_server_name_constants_agree():
     """options.py duplicates the name to avoid an import cycle; pin them equal."""
-    from vvaharness.backends.harness.claude import options
-
-    assert options.FACT_SERVER_NAME == facts.SERVER_NAME
-    assert options.FACT_TOOL_PREFIX == facts.TOOL_PREFIX
+    assert claude_options.FACT_SERVER_NAME == facts.SERVER_NAME
+    assert claude_options.FACT_TOOL_PREFIX == facts.TOOL_PREFIX
 
 
 # ── name rewriting: the grant that silently matches nothing ──────────────────
@@ -103,11 +121,58 @@ def test_rewriting_preserves_none_as_no_override():
     assert facts.rewrite_tool_names([], FACT_TOOLS) == []
 
 
+def test_persona_agent_definition_can_reach_the_submit_tool():
+    """A persona's AgentDefinition.tools must list the submit tool, not just the bridge.
+
+    bridged_tools only tells rewrite_tool_names which BARE names in the persona's
+    own list to translate to their mcp__ form; the submit tool is never in a
+    persona's own declared tools (it is appended by the prompt suffix, not the
+    frontmatter), so a rewrite-only pass drops it and the persona can never submit.
+    """
+    subagent = SubagentDefinition(
+        name="security-architect", description="d", prompt="p",
+        tools=("Read", "Grep", "Glob", *FACT_TOOLS))
+    bridged = [*FACT_TOOLS, facts.SUBMIT_TOOL]
+
+    agent_def = _to_agent_definition(subagent, bridged_tools=bridged)
+
+    assert facts.mcp_name(facts.SUBMIT_TOOL) in agent_def.tools
+
+
+def test_submit_tool_not_added_twice_if_already_present():
+    submit_name = facts.mcp_name(facts.SUBMIT_TOOL)
+    subagent = SubagentDefinition(
+        name="security-architect", description="d", prompt="p",
+        tools=("Read", submit_name))
+
+    agent_def = _to_agent_definition(subagent, bridged_tools=[facts.SUBMIT_TOOL])
+
+    assert agent_def.tools.count(submit_name) == 1
+
+
+def test_submit_tool_not_added_when_not_bridged():
+    """A session with no fact server bridges nothing; the submit tool must not appear."""
+    subagent = SubagentDefinition(
+        name="security-architect", description="d", prompt="p",
+        tools=("Read", "Grep"))
+
+    agent_def = _to_agent_definition(subagent, bridged_tools=())
+
+    assert facts.mcp_name(facts.SUBMIT_TOOL) not in agent_def.tools
+
+
+def test_submit_tool_not_added_when_tools_is_none():
+    """tools=None means unrestricted in the SDK's own terms; adding one entry would narrow it."""
+    subagent = SubagentDefinition(
+        name="security-architect", description="d", prompt="p", tools=None)
+
+    agent_def = _to_agent_definition(subagent, bridged_tools=[facts.SUBMIT_TOOL])
+
+    assert agent_def.tools is None
+
+
 def test_names_the_permission_gate_already_admits():
     """`mcp__` is what backends/harness/permissions.py lets through the write gate."""
-    from vvaharness.backends.harness.models import MCP_TOOL_PREFIX
-    from vvaharness.validation.session.setup import validation_write_gate
-
     assert facts.TOOL_PREFIX.startswith(MCP_TOOL_PREFIX)
     gate = validation_write_gate(Path("/ws"))
     for bare in (*FACT_TOOLS, facts.SUBMIT_TOOL):
@@ -184,9 +249,6 @@ def test_a_fact_tool_receives_its_arguments_as_keywords():
 
 # ── SubmitPersonaReport: validate-on-submit with retry ───────────────────────
 
-from pydantic import BaseModel  # noqa: E402 — after the importorskip above
-
-
 class _Gate(BaseModel):
     gate_name: str
     status: str
@@ -248,8 +310,6 @@ def test_reports_from_different_personas_both_survive():
 
 def test_the_submit_schema_has_no_dialect_declaration():
     """The CLI validates schemas as draft-07 and fails at startup on a newer $schema."""
-    from vvaharness.backends.harness.claude.options import _sanitize_schema
-
     assert "$schema" not in _sanitize_schema(_Report.model_json_schema())
 
 
@@ -261,8 +321,6 @@ def _streaming(tmp_path, specs=(), agents=None):
 
 
 def test_options_attach_the_server_and_allowlist_its_tools(tmp_path):
-    from vvaharness.backends.harness.claude.options import build_streaming_sdk_options
-
     server, names, _ = facts.build_fact_mcp([_spec()], report_model=None)
     opts = build_streaming_sdk_options(
         _streaming(tmp_path), fact_server=server, fact_tool_names=names)
@@ -276,17 +334,12 @@ def test_options_attach_the_server_and_allowlist_its_tools(tmp_path):
 
 def test_options_are_unchanged_when_no_specs_are_supplied(tmp_path):
     """Every session that sets no fact_tool_specs must behave exactly as before."""
-    from vvaharness.backends.harness.claude.options import build_streaming_sdk_options
-
     opts = build_streaming_sdk_options(_streaming(tmp_path))
     assert not opts.mcp_servers
     assert not opts.strict_mcp_config
 
 
 def test_agent_definitions_get_the_prefixed_names(tmp_path):
-    from vvaharness.backends.harness.claude.options import build_streaming_sdk_options
-    from vvaharness.backends.harness.models import SubagentDefinition
-
     server, names, _ = facts.build_fact_mcp(
         build_validation_fact_specs(tmp_path), report_model=_Report)
     agents = {"security-architect": SubagentDefinition(
@@ -301,6 +354,138 @@ def test_agent_definitions_get_the_prefixed_names(tmp_path):
     assert "Read" in granted, "non-bridged names pass through"
 
 
+_PERSONAS = ("security-architect", "penetration-tester", "cross-repo-analyzer")
+
+
+def _persona_agents():
+    return {name: SubagentDefinition(name=name, description="d", prompt="p",
+                                     tools=("Read", "DiffTouched"))
+            for name in _PERSONAS}
+
+
+def _dispatch_hook(tmp_path, report_model=_Report):
+    server, names, _ = facts.build_fact_mcp(
+        build_validation_fact_specs(tmp_path), report_model=report_model)
+    opts = build_streaming_sdk_options(
+        _streaming(tmp_path, agents=_persona_agents()), fact_server=server,
+        fact_tool_names=names)
+    matchers = (opts.hooks or {}).get("PreToolUse", [])
+    return matchers[-1] if matchers else None
+
+
+def _call_hook(matcher, tool_name, tool_input):
+    return asyncio.run(matcher.hooks[0](
+        {"hook_event_name": "PreToolUse", "tool_name": tool_name,
+         "tool_input": tool_input, "tool_use_id": "t"}, "t", None))
+
+
+@pytest.mark.parametrize("tool_name", ["Agent", "Task"])
+@pytest.mark.parametrize("background", [None, True])
+def test_persona_dispatch_runs_in_the_foreground(tmp_path, tool_name, background):
+    matcher = _dispatch_hook(tmp_path)
+    tool_input = {"subagent_type": "penetration-tester", "prompt": "p",
+                  "description": "d"}
+    if background is not None:
+        tool_input["run_in_background"] = background
+    out = _call_hook(matcher, tool_name, tool_input)
+    specific = out["hookSpecificOutput"]
+    assert specific["updatedInput"] == {**tool_input, "run_in_background": False}
+    assert specific["permissionDecision"] == "allow"
+    assert tool_name in matcher.matcher.split("|")
+
+
+@pytest.mark.parametrize(("tool_name", "tool_input"), [
+    ("Read", {"file_path": "a.py"}),
+    ("Agent", {"subagent_type": "general-purpose", "prompt": "p"}),
+    ("Agent", {"subagent_type": "security-architect", "prompt": "p",
+               "run_in_background": False}),
+])
+def test_other_calls_pass_through_the_dispatch_hook(tmp_path, tool_name, tool_input):
+    assert _call_hook(_dispatch_hook(tmp_path), tool_name, tool_input) == {}
+
+
+def test_no_dispatch_hook_without_the_submit_tool(tmp_path):
+    assert _dispatch_hook(tmp_path, report_model=None) is None
+
+
+def test_no_dispatch_hook_without_personas(tmp_path):
+    server, names, _ = facts.build_fact_mcp([_spec()], report_model=_Report)
+    opts = build_streaming_sdk_options(
+        _streaming(tmp_path), fact_server=server, fact_tool_names=names)
+    assert not (opts.hooks or {}).get("PreToolUse")
+
+
+def test_submitted_reports_are_merged_with_scraped_ones():
+    submitted = [_valid_report("security-architect")]
+    scraped = [_valid_report("security-architect"), _valid_report("penetration-tester")]
+    scraped[0]["gates"] = []
+    merged = _merge_persona_reports(submitted, scraped)
+    assert [r["persona"] for r in merged] == ["security-architect", "penetration-tester"]
+    assert merged[0] is submitted[0]
+
+
+def _run_streaming_with(monkeypatch, tmp_path, submitted, scraped):
+    collector = facts.PersonaReportCollector()
+    for report in submitted:
+        collector.add(report)
+    scrape_calls: list[str] = []
+
+    def fake_scrape(session_id, _cwd):
+        scrape_calls.append(session_id)
+        return scraped
+
+    class _Client:
+        def __init__(self, *, options):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def query(self, prompt):
+            return None
+
+        async def receive_response(self):
+            yield sdk.ResultMessage(
+                subtype="success", duration_ms=1, duration_api_ms=1,
+                is_error=False, num_turns=1, session_id="s",
+                total_cost_usd=0.0, usage=None, result="done")
+
+    monkeypatch.setattr(claude_client, "ClaudeSDKClient", _Client)
+    monkeypatch.setattr(claude_client, "build_fact_mcp",
+                        lambda *_a, **_k: (None, [], collector))
+    monkeypatch.setattr(claude_client, "_extract_sdk_persona_reports", fake_scrape)
+    options = StreamingOptions(model="m", cwd=tmp_path, env={},
+                               fact_tool_specs=(_spec(),), agents=_persona_agents())
+
+    async def _collect():
+        return [m async for m in claude_client.ClaudeHarness().run_streaming("p", options)]
+
+    result = next(m for m in asyncio.run(_collect()) if getattr(m, "kind", None) == "result")
+    return result.state["sdk_persona_reports"], scrape_calls
+
+
+def test_a_partial_collector_still_reads_the_other_personas_transcripts(
+        monkeypatch, tmp_path):
+    reports, scrape_calls = _run_streaming_with(
+        monkeypatch, tmp_path,
+        submitted=[_valid_report("security-architect")],
+        scraped=[_valid_report(p) for p in _PERSONAS])
+    assert scrape_calls == ["s"]
+    assert sorted(r["persona"] for r in reports) == sorted(_PERSONAS)
+
+
+def test_a_full_collector_skips_the_transcript_scrape(monkeypatch, tmp_path):
+    reports, scrape_calls = _run_streaming_with(
+        monkeypatch, tmp_path,
+        submitted=[_valid_report(p) for p in _PERSONAS],
+        scraped=[])
+    assert scrape_calls == []
+    assert len(reports) == len(_PERSONAS)
+
+
 # ── the collector is preferred over the transcript scraper ───────────────────
 
 def test_capability_flip_covers_both_claude_aliases():
@@ -313,9 +498,6 @@ def test_capability_flip_covers_both_claude_aliases():
 def test_the_stash_reads_the_collector_output_with_no_changes():
     """persona_report_stash already branches on state["sdk_persona_reports"], so the
     collector plugs into the existing host-synthesis path unchanged."""
-    from vvaharness.validation.io.persona_report_stash import extract_subagent_reports
-    from vvaharness.validation.models.persona_report import PersonaReport
-
     report = {
         "persona": "security-architect", "tracking_id": "T-1",
         "gates": [{"gate_name": "root_cause", "status": "pass",
@@ -331,10 +513,6 @@ def test_the_stash_reads_the_collector_output_with_no_changes():
 def test_the_launcher_supplies_both_seams(tmp_path):
     """deepagents consumes tool_builder/fact_tools; Claude consumes fact_tool_specs.
     Each backend ignores the other's, so both are passed unconditionally."""
-    from vvaharness.validation.config import load_config
-    from vvaharness.validation.models import Manifest
-    from vvaharness.validation.session.launcher import build_validation_options
-
     options = build_validation_options(
         config=load_config(), manifest=Manifest(case_id="T", session_id="s"),
         workspace=tmp_path, output_dir=tmp_path / "out", system_prompt=None)
@@ -357,7 +535,7 @@ def test_the_claude_path_gets_the_submission_prompt_suffix():
            "set VVAH_REAL_CLI_TESTS=1 to run",
 )
 def test_real_binary_grants_session_mcp_tools_to_an_agents_subagent(tmp_path):
-    """MERGE GATE for the returns_schema_validated_reports flip.
+    """Real-binary check behind returns_schema_validated_reports.
 
     Everything else about this design is statically verifiable; this is not. If the CLI
     granted session-level sdk-MCP tools only to the top-level session and not to an
@@ -365,17 +543,10 @@ def test_real_binary_grants_session_mcp_tools_to_an_agents_subagent(tmp_path):
     would synthesize from nothing, and validation would fail closed to UNVERIFIABLE.
     (``AgentDefinition.mcpServers`` exists as the fallback lever if that ever changes.)
 
-    Run recorded on claude 2.1.270: the subagent called BOTH
+    The property under test: the subagent calls BOTH
     mcp__facts__DiffTouched and mcp__facts__SubmitPersonaReport, and the submitted
-    payload arrived in this process — which is what justified the flip.
+    payload arrives in this process.
     """
-    from claude_agent_sdk import (
-        AgentDefinition,
-        ClaudeAgentOptions,
-        ClaudeSDKClient,
-        ResultMessage,
-    )
-
     called: list[str] = []
     server, names, collector = facts.build_fact_mcp(
         [_spec("DiffTouched", fn=lambda: called.append("DiffTouched") or ["a.py"])],
@@ -410,7 +581,7 @@ def test_real_binary_grants_session_mcp_tools_to_an_agents_subagent(tmp_path):
     asyncio.run(_run())
     # Membership, not an exact count: the property under test is "a subagent CAN reach a
     # session-level MCP tool", and how many times a model chooses to call one is not a
-    # contract. Observed runs called DiffTouched twice before submitting.
+    # contract.
     assert "DiffTouched" in called, "the subagent could not call a session MCP tool"
     assert len(collector) >= 1, "the subagent could not submit through the tool"
     assert collector.reports[0]["persona"] == "security-architect"

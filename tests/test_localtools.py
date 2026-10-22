@@ -336,8 +336,8 @@ def test_execute_read_clean_file_unchanged(repo):
 
 # Binary / data-URI guard: binary content must never reach the packed text as
 # mojibake, and a base64 data-URI must be neutralised (visibly) rather than
-# shipped verbatim — a gateway was observed sniffing prompt text for the
-# `data:<type>;base64,` marker and rejecting whole requests even when the
+# shipped verbatim — some endpoints reject a whole request whose prompt text
+# carries the `data:<type>;base64,` marker, even when the
 # payload was an empty template placeholder, so the marker itself must not
 # survive, for ANY payload, while the media type stays legible to a reader.
 
@@ -372,10 +372,8 @@ def test_sanitize_packed_text_neutralises_short_data_uri():
 
 
 def test_sanitize_packed_text_neutralises_observed_trigger():
-    # The exact live trigger (ISS-15): a template placeholder with NO payload.
-    # The gateway sniffed the bare `data:image/jpeg;base64,` marker in prompt
-    # text and 400-rejected the request, so the marker itself must not survive
-    # even when there is nothing after it to elide.
+    # A template placeholder with NO payload: the bare `data:image/jpeg;base64,`
+    # marker must not survive even when there is nothing after it to elide.
     src = "<img src='data:image/jpeg;base64,{{img_str}}'"
     out = lt.sanitize_packed_text(src)
     assert "data:image" not in out and ";base64," not in out
@@ -388,7 +386,7 @@ def test_sanitize_packed_text_neutralises_observed_trigger():
     "a bare data:image/png token with no payload",
 ])
 def test_sanitize_packed_text_elides_non_base64_image_uri_forms(src):
-    # The gateway trips on the exact text `data:image/` alone, with or without a base64 payload.
+    # The text `data:image/` alone must be elided, with or without a base64 payload.
     out = lt.sanitize_packed_text(src)
     assert "data:image/" not in out
     assert "elided" in out
@@ -513,7 +511,7 @@ def test_grep_scope_refusal_before_existence_oracle(scoped):
 
 def test_grep_no_existence_oracle_for_sensitive_paths(scoped):
     # Probe the confinement-critical targets: VCS metadata, checkpoint state,
-    # the scanner's own output, and an operator-excluded answer-key stand-in.
+    # the scanner's own output, and an operator-excluded directory.
     (scoped / ".git").mkdir()
     (scoped / ".git" / "config").write_text("[core]\n", encoding="utf-8")
     (scoped / "checkpoints").mkdir()
@@ -521,14 +519,14 @@ def test_grep_no_existence_oracle_for_sensitive_paths(scoped):
     (scoped / "security-scan").mkdir()
     (scoped / "security-scan" / "report.md").write_text("findings\n",
                                                         encoding="utf-8")
-    (scoped / "answers").mkdir()
-    (scoped / "answers" / "key.md").write_text("planted vulns\n",
-                                               encoding="utf-8")
+    (scoped / "private").mkdir()
+    (scoped / "private" / "notes.md").write_text("private notes\n",
+                                                 encoding="utf-8")
     for exists, missing in [
         (".git/config", ".git/nope"),
         ("checkpoints/s1.json", "checkpoints/nope.json"),
         ("security-scan/report.md", "security-scan/nope.md"),
-        ("answers/key.md", "answers/nope.md"),
+        ("private/notes.md", "private/nope.md"),
         ("checkpoints", "checkpoints-nope"),          # directory probes too
     ]:
         a = lt._grep(scoped, ".", path=exists)

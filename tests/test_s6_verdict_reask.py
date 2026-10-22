@@ -12,13 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Wave-1 tests for the S6 one-shot parse-repair re-ask, on the s6 package.
+"""Tests for the S6 one-shot parse-repair re-ask, on the s6 package.
 
 The old monolithic S6 dropped a finding the instant its regex verdict parse
-failed — which the live-test campaign proved discards *committed* true
+failed, which discards *committed* true
 positives (a `TRUE_POSITIVE (confidence: 9/10) — Confirmed:` reply that only
-missed the contract's shape; an unauthenticated arbitrary-file-write RCE in
-a scanned application's API module). The structured contract keeps the same recovery: when a session
+missed the contract's shape). The structured contract keeps the same recovery: when a session
 reply does not parse as `VerificationOutcomes`, `verify_batch`
 (s6/session.py) makes exactly one bounded repair re-ask (`repair_prompt` in
 s6/prompts.py) before falling through to the VERIFY_ERROR drop.
@@ -45,13 +44,13 @@ from vvaharness.util.counters import COUNTERS
 def _finding(**kw) -> Finding:
     base = dict(
         chunk_id="chunk-01",
-        file="introduction/apis.py",
+        file="app/handlers.py",
         line_start=61,
         line_end=61,
         vuln_class=VulnClass.INJECTION,
         title="Unauthenticated arbitrary file write",
         description="attacker POST fields written straight to a .py file",
-        code_snippet="f.write(log_code)",
+        code_snippet="f.write(body)",
         )
     base.update(kw)
     return Finding(**base)
@@ -85,7 +84,7 @@ def _outcomes_json(verdict="TRUE_POSITIVE", confidence=9,
 
 # A conforming repair reply in the contract's shape.
 _REPAIRED_TP = _outcomes_json()
-# The exact campaign loss: a committed TP stated in prose, so the structured
+# The loss this pins: a committed TP stated in prose, so the structured
 # parser (correctly) rejects it — no JSON anywhere for extract_json to salvage.
 _COMMITTED_PROSE_TP = "TRUE_POSITIVE (confidence: 9/10) — Confirmed: reachable and unauth\n"
 
@@ -154,7 +153,7 @@ def test_reask_happens_at_most_once(monkeypatch):
 # 3. A reply still unparseable after the re-ask keeps the VERIFY_ERROR drop —
 #    the recovery attempt precedes the drop, not replaces it
 #    (models/scan/report.py counts VERIFY_ERROR separately from false positives).
-#    The primary carries a verdict token so it clears FIX-4's repair gate.
+#    The primary carries a verdict token so it clears the verdict-token repair gate.
 
 def test_still_unparseable_after_reask_drops_verify_error(monkeypatch):
     _patch_dispatch(monkeypatch,
@@ -184,7 +183,7 @@ def test_parseable_first_reply_triggers_no_reask(monkeypatch):
 
 
 # 5. A verdict-free (empty / hard-truncated) primary reply makes NO repair
-#    call (FIX-4): the re-ask says "restate, do NOT reconsider" and lists the
+#    call: the re-ask says "restate, do NOT reconsider" and lists the
 #    required finding ids, so a fresh call cannot restate a conclusion that
 #    was never reached — it would FABRICATE one. Straight to VERIFY_ERROR,
 #    exactly as the old regex path did.
@@ -207,8 +206,8 @@ def test_verdict_free_primary_makes_no_repair_call(monkeypatch):
 #    returning TRUE_POSITIVE. The old per-finding path rejected the flip as
 #    inconsistent; the batched contract CANNOT — a batch's prose verdict
 #    tokens are not attributable to individual findings, so there is no
-#    parsed primary verdict to compare against. FIX-4 deliberately shipped
-#    the fabrication gate only; flip adoption is the accepted cost of
+#    parsed primary verdict to compare against. The repair gate deliberately
+#    blocks fabrication only; flip adoption is the accepted cost of
 #    recovering committed verdicts at all (see test 7, where adoption is the
 #    legitimate disambiguation).
 
@@ -224,9 +223,9 @@ def test_repair_adopts_a_flipped_verdict_accepted_batch_cost(monkeypatch):
     assert verified[0].verdict == "TRUE_POSITIVE"
 
 
-# 7. A primary that discusses BOTH verdicts in prose (the 3-of-4 real campaign
-#    shape) never committed to the contract's shape, so the repair is the
-#    legitimate disambiguation and its committed verdict is adopted.
+# 7. A primary that discusses BOTH verdicts in prose never committed to the
+#    contract's shape, so the repair is the legitimate disambiguation and
+#    its committed verdict is adopted.
 
 def test_repair_disambiguates_prose_mentioning_both_verdicts(monkeypatch):
     _patch_dispatch(monkeypatch,
@@ -245,10 +244,8 @@ def test_repair_disambiguates_prose_mentioning_both_verdicts(monkeypatch):
 #    floors (150 chars / 30 tokens). `_dispatch` wraps the primary session in
 #    stage_floors(min_chars=40, min_tokens=10), so the backend quality gate
 #    (simulated here — faking dispatch_agentic bypasses the real one) must NOT
-#    WARN or emit a recovered errlog record for a short valid reply. NOTE: the
-#    repair dispatch in verify_batch has NO stage_floors wrap at HEAD, so the
-#    same short reply on the repair path would trip the default floors — that
-#    gap is reported on the fix list, not pinned here.
+#    WARN or emit a recovered errlog record for a short valid reply. The
+#    repair dispatch carries its own stage_floors scope (s6/session.py).
 
 def test_short_conforming_structured_reply_not_flagged_degenerate(monkeypatch, capsys):
     from vvaharness.pipeline.stages.s6 import session as s6_session

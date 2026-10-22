@@ -53,9 +53,9 @@ _CWE_TO_CLASS: dict[int, VulnClass] = {
     200: VulnClass.INFO_LEAK, 209: VulnClass.INFO_LEAK, 532: VulnClass.INFO_LEAK,
     22: VulnClass.LOGIC, 287: VulnClass.LOGIC, 306: VulnClass.LOGIC,
     352: VulnClass.LOGIC, 862: VulnClass.LOGIC, 863: VulnClass.LOGIC,
-    # Widened against 3,522 real results from 140 Semgrep reports, where 44 CWEs were
-    # unmapped and 49% of findings folded to OTHER. Only added where the CWE *is* the class; a
-    # CWE the 12-member enum genuinely cannot express keeps OTHER and carries vuln_class_label.
+    # Widened so common Semgrep CWEs map to a class instead of folding to OTHER.
+    # Only added where the CWE *is* the class; a CWE the 12-member enum genuinely cannot
+    # express keeps OTHER and carries vuln_class_label.
     88: VulnClass.INJECTION, 117: VulnClass.INJECTION, 470: VulnClass.INJECTION,
     943: VulnClass.INJECTION, 1336: VulnClass.INJECTION,
     704: VulnClass.TYPE_CONFUSION,

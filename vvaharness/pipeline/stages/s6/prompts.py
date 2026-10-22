@@ -321,7 +321,7 @@ def _finding_block(fid: str, f: Finding) -> str:
             f"{snippet_block}")
 
 
-#: Measured: "do not leave members empty" read as "spread evenly" and cost 21 TP; ask for proportion
+#: "do not leave members empty" read as "spread evenly", so the clause asks for proportion
 def _batch_duty(ids: list[str], files: list[str]) -> str:
     """The clause that keeps a shared session from giving its findings one collective verdict."""
     where = files[0] if len(files) == 1 else f"{len(files)} files"

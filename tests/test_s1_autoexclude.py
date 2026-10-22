@@ -359,7 +359,7 @@ def test_run_empty_model_reply_writes_empty_overlay(tmp_path, monkeypatch, capsy
 
 
 # --------------------------------------------------------------------------
-# §9.4 contract preservation: the fenced-YAML reply survives the
+# Contract preservation: the fenced-YAML reply survives the
 # `via: deepagents` route end-to-end.
 #
 # Unlike the tests above, this does NOT stub dispatch_prompt(): the harness is
@@ -438,10 +438,9 @@ def test_run_parses_fenced_yaml_through_deepagents_route(tmp_path, monkeypatch):
 
 # --------------------------------------------------------------------------
 # VVAH-E003 floors: run() scopes stage-appropriate min_chars AND min_tokens
-# around its dispatch, because a legitimately short (~120-150 char, ~31-46
-# output-token) YAML overlay tripped the global 150-char floor in live
-# testing and straddles the global 30-token floor — a spurious WARN + errlog
-# entry, and at 3 consecutive a DegenerateResponseError that scan.py degrades
+# around its dispatch, because a legitimately short YAML overlay trips the
+# global 150-char floor and straddles the global 30-token floor — a spurious
+# WARN + errlog entry, and at 3 consecutive a DegenerateResponseError that scan.py degrades
 # to silently dropping the exclusion overlay. The backends call
 # check_response_quality(stage=tag, output_tokens=<provider usage>) with no
 # min_chars, so the fake dispatch below does exactly that, simulating any of
@@ -449,7 +448,7 @@ def test_run_parses_fenced_yaml_through_deepagents_route(tmp_path, monkeypatch):
 # --------------------------------------------------------------------------
 
 # A valid, short overlay reply: correct answer, yet under the 150-char global
-# floor — the exact live-testing misfire.
+# floor — the misfire the stage floors prevent.
 _SHORT_VALID_REPLY = (
     "```yaml\n"
     "exclude_dirs:\n"
@@ -869,7 +868,7 @@ def test_empty_scope_gate_still_runs_after_veto(tmp_path, monkeypatch,
 
 
 # --------------------------------------------------------------------------
-# COR-21 — veto GAPS: compound/unmapped template suffixes, and the
+# Veto GAPS: compound/unmapped template suffixes, and the
 # disproportionate veto that made a vendored build dir permanently
 # unexcludable. Plus the fenced-reply shapes that used to no-op the overlay.
 # --------------------------------------------------------------------------
@@ -1141,7 +1140,7 @@ def test_aggressive_overlay_warning_names_an_actual_removed_file(tmp_path,
 
 
 # --------------------------------------------------------------------------
-# run() — secret-bearing-containment veto (D6a): the CONTENT-based complement
+# run() — secret-bearing-containment veto: the CONTENT-based complement
 # of the filename-only key-material veto above. A path-scoped glob/dir like
 # 'db/**' names no key-material filename and holds no server-side template,
 # so neither existing veto sees it, even when the files it removes carry
@@ -1198,8 +1197,8 @@ def test_client_sink_glob_veto_exempts_vendor_segment(tmp_path, monkeypatch,
 
 
 # --------------------------------------------------------------------------
-# run() — language-erasure veto (D6c): before this fix, this was the one
-# veto in vet_overlay with no counter or errlog record at all.
+# run() — language-erasure veto: like every other veto in vet_overlay, it
+# records a counter and an errlog entry.
 # --------------------------------------------------------------------------
 
 def test_language_veto_has_counter_and_errlog(tmp_path, monkeypatch, capsys):
@@ -1219,7 +1218,7 @@ def test_language_veto_has_counter_and_errlog(tmp_path, monkeypatch, capsys):
 
 
 # --------------------------------------------------------------------------
-# _SYSTEM prompt (D6d): the EXCLUDE list's "migration SQL dumps" directly
+# _SYSTEM prompt: the EXCLUDE list's "migration SQL dumps" directly
 # contradicted the NEVER EXCLUDE list's "Database migration scripts" --
 # nothing in the prompt told the model which instruction to follow.
 # --------------------------------------------------------------------------

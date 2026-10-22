@@ -16,8 +16,11 @@
 
 from __future__ import annotations
 
+import shutil
+import tempfile
 from collections.abc import MutableMapping
 from pathlib import Path
+from typing import NamedTuple
 
 import yaml
 from pydantic import ValidationError
@@ -35,9 +38,11 @@ from vvaharness.validation.cli._run import Selection, ValidationRunResult, run_v
 from vvaharness.validation.cli.args import ValidateArgs
 from vvaharness.validation.config import Config, load_config
 from vvaharness.validation.config.overrides import ValidateOverrides
-from vvaharness.validation.constants.artifacts import REMEDIATION_DIRNAME, WORKSPACE_DIRNAME
 from vvaharness.validation.ingest.errors import IngestError
 from vvaharness.validation.session.errors import ValidationSessionError
+
+#: Prefix for the default ephemeral workspace, matching case_api.validate_case's own tempdir.
+_WORKSPACE_PREFIX = "vvah-validate-"
 
 # Failures we can describe cleanly to the operator (no raw traceback).
 _KNOWN_ERRORS = (
@@ -74,20 +79,51 @@ def _is_nonempty_dir(path: Path) -> bool:
     return path.is_dir() and any(path.iterdir())
 
 
-def _check_path_guards(args: ValidateArgs) -> str | None:
-    """Return an operator error if a path arg is invalid (UNC/network, or a non-empty workspace)."""
+def _network_path_error(args: ValidateArgs) -> str | None:
+    """Operator error when --workspace or --repo is a network/UNC path, else None."""
     for flag, path in (("--workspace", args.workspace), ("--repo", args.repo)):
         if path is not None and is_network_path(path):
             return (
                 f"validate: {flag} {path!r} is a network/UNC path; "
                 f"refusing (reading it could leak credentials over SMB)"
             )
-    if args.workspace is not None and _is_nonempty_dir(args.workspace):
-        return (
-            f"validate: --workspace {args.workspace} is not empty; it is treated as ephemeral "
-            f"and removed on completion. Pass a new or empty path."
-        )
     return None
+
+
+def _workspace_inside_repo_error(args: ValidateArgs) -> str | None:
+    """Operator error when --workspace resolves inside --repo, else None.
+
+    Claude Code's ancestor-directory settings walk would otherwise load the target's own
+    CLAUDE.md as privileged instructions for the S11 judge.
+    """
+    if args.workspace is None:
+        return None
+    if not args.workspace.resolve().is_relative_to(args.repo.resolve()):
+        return None
+    return (
+        f"validate: --workspace {args.workspace} is inside --repo {args.repo}; "
+        "Claude Code's ancestor-directory settings walk would then load the target's "
+        "own CLAUDE.md as privileged instructions. Pass a path outside the repository."
+    )
+
+
+def _nonempty_workspace_error(args: ValidateArgs) -> str | None:
+    """Operator error when --workspace is a pre-existing non-empty directory, else None."""
+    if args.workspace is None or not _is_nonempty_dir(args.workspace):
+        return None
+    return (
+        f"validate: --workspace {args.workspace} is not empty; it is treated as "
+        f"ephemeral and removed on completion. Pass a new or empty path."
+    )
+
+
+def _check_path_guards(args: ValidateArgs) -> str | None:
+    """Return an operator error if a path arg is invalid: network, inside --repo, or non-empty."""
+    return (
+        _network_path_error(args)
+        or _workspace_inside_repo_error(args)
+        or _nonempty_workspace_error(args)
+    )
 
 
 def _trusted_model_env(args: ValidateArgs) -> ModelEnvResult:
@@ -101,6 +137,75 @@ def _trusted_model_env(args: ValidateArgs) -> ModelEnvResult:
     return _apply_model_env(cfg_path)
 
 
+class _WorkspacePlan(NamedTuple):
+    """Resolved staging root for one validation run, or a refusal to report instead."""
+
+    workspace_root: Path
+    owns_workspace: bool
+    error: str | None
+
+
+def _resolve_workspace_plan(args: ValidateArgs, repo: Path) -> _WorkspacePlan:
+    """Resolve the staging root: the operator's --workspace, or a fresh temp dir.
+
+    Outside *repo* — never <repo>/security-remediation/validation. Inside the
+    repo, Claude Code's ancestor-directory settings walk would load the target's own
+    CLAUDE.md as privileged instructions for the S11 judge.
+    """
+    if args.workspace is not None:
+        return _WorkspacePlan(args.workspace.resolve(), owns_workspace=False, error=None)
+    workspace_root = Path(tempfile.mkdtemp(prefix=_WORKSPACE_PREFIX)).resolve()
+    if not workspace_root.is_relative_to(repo):
+        return _WorkspacePlan(workspace_root, owns_workspace=True, error=None)
+    # Defensive: only reachable via a TMPDIR pointed inside --repo; _check_path_guards
+    # already refused an explicit --workspace inside the repo.
+    shutil.rmtree(workspace_root, ignore_errors=True)
+    error = (
+        f"validate: the default workspace {workspace_root} resolved inside --repo "
+        f"{repo} (check $TMPDIR); Claude Code's ancestor-directory settings walk "
+        "would then load the target's own CLAUDE.md. Pass --workspace pointing "
+        "outside the repository."
+    )
+    return _WorkspacePlan(workspace_root, owns_workspace=True, error=error)
+
+
+def _preflight(args: ValidateArgs) -> tuple[int, ValidateOverrides]:
+    """Resolve the model env, then the persona/path refusals; rc=0 only when all pass.
+
+    Both refusals run before load_config, so nothing is staged and nothing spent.
+    """
+    rc, overrides = _trusted_model_env(args)
+    if rc != 0:
+        return rc, overrides
+    for code, err in ((2, _check_persona_vendors(overrides)), (1, _check_path_guards(args))):
+        if err:
+            console.write(err)
+            return code, overrides
+    return 0, overrides
+
+
+def _run_validation_cleaning_up(
+    *, repo: Path, args: ValidateArgs, config: Config, plan: _WorkspacePlan,
+) -> ValidationRunResult:
+    """Run validation, then remove the staging root iff we created it ourselves.
+
+    run_validation's own cleanup is skipped on its early-return paths (ingest error,
+    nothing to validate); when we own the default tempdir, remove it here so it never
+    leaks under the OS temp root, on every path including an exception.
+    """
+    try:
+        return run_validation(
+            repo=repo,
+            selection=_resolve_selection(args, config),
+            workspace_root=plan.workspace_root,
+            config=config,
+            report_md=args.scan_report,
+        )
+    finally:
+        if plan.owns_workspace:
+            shutil.rmtree(plan.workspace_root, ignore_errors=True)
+
+
 def _dispatch(
     argv: list[str] | None,
     *,
@@ -108,27 +213,17 @@ def _dispatch(
 ) -> int:
     """Parse args, resolve model, build config, and run validation; return exit code."""
     args = ValidateArgs.of(_build_parser().parse_args(argv))
-    rc, overrides = _trusted_model_env(args)
+    rc, overrides = _preflight(args)
     if rc != 0:
         return rc
-    # Both refusals run before load_config, so nothing is staged and nothing spent.
-    for code, err in ((2, _check_persona_vendors(overrides)), (1, _check_path_guards(args))):
-        if err:
-            console.write(err)
-            return code
     config = load_config(overrides=overrides)
     # Resolve to absolute so the Write gate and report reader agree on one path.
     repo: Path = args.repo.resolve()
-    workspace_root: Path = (
-        args.workspace or (repo / REMEDIATION_DIRNAME / WORKSPACE_DIRNAME)
-    ).resolve()
-    result = run_validation(
-        repo=repo,
-        selection=_resolve_selection(args, config),
-        workspace_root=workspace_root,
-        config=config,
-        report_md=args.scan_report,
-    )
+    plan = _resolve_workspace_plan(args, repo)
+    if plan.error:
+        console.write(plan.error)
+        return 1
+    result = _run_validation_cleaning_up(repo=repo, args=args, config=config, plan=plan)
     if progress is not None:
         _record_progress(result, progress)
     # Progress sink lets the in-process scan wrapper avoid rereading stale case artifacts

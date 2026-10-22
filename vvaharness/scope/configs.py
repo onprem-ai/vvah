@@ -99,7 +99,7 @@ _REASON_KEY_RX = re.compile(r"[A-Za-z0-9_.\-]+(?=[ \t]*[:=])")
 
 def _promotion_reason(entry: str) -> str:
     """The human "promoted because" reason for one `_suspicious_set` entry."""
-    # The entry embeds raw matched text incl. the secret VALUE (N8), so name only the KEY here
+    # The entry embeds raw matched text incl. the secret VALUE, so name only the KEY here
     label, _, hit = entry.partition(":")
     m = _REASON_KEY_RX.match(hit)
     if m:
@@ -150,7 +150,7 @@ def _dedup_configs(files: list[str], repo_root: Path, cfg) -> tuple[list[str], d
     want_sec = dd["promote_on_secret_hit"]
     want_ins = dd["promote_on_insecure_value"]
 
-    # Pass 1 DISCARDS bodies after hashing (RAM scaled with count); parallel: Windows I/O ~6-8x
+    # Pass 1 DISCARDS bodies after hashing (RAM must not scale with count); parallel: I/O-bound, a large win on Windows
     def _hash(rel: str):
         p = repo_root / rel
         try:

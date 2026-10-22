@@ -53,7 +53,7 @@ log = logs.get_logger(__name__)
 _DEFAULT_MIN_CHARS = 150
 _DEFAULT_MIN_TOKENS = 30
 _DEGENERATE_MAX_CONSECUTIVE = 3
-# VVAH-E003 reply head: 55 records from one run were un-root-causable without it; keep it small
+# VVAH-E003 reply head: without it a degenerate reply cannot be root-caused; keep it small
 _RAW_HEAD_CHARS = 300
 
 # ── State ────────────────────────────────────────────────────────────────────
@@ -297,11 +297,11 @@ def dispatch_or_retry_unforced(dispatch: Callable[..., str], label: str, *,
                                resend_refusal: bool = False,
                                may_resend_refusal: Callable[[], bool] | None = None) -> str:
     """*dispatch*'s reply; a schema rejection or an at-cap clip gets one resend without the tier."""
-    # effort can leave the tool unforced on some routes (a prose end lost 25/25 S4 units), and the
-    # tier's thinking is billed inside the same output budget, so a clip the backend could not
-    # double (E005, retried=0) has one lever left: the same budget with no tier sent (always-on
-    # models then think at their default effort). *effort* is the tier the resend actually
-    # removes from the request (deepagents.droppable_effort).
+    # effort can leave the tool unforced on some routes (the reply ends in prose and the unit is
+    # lost), and the tier's thinking is billed inside the same output budget, so a clip the
+    # backend could not double (E005, retried=0) has one lever left: the same budget with no tier
+    # sent (always-on models then think at their default effort). *effort* is the tier the resend
+    # actually removes from the request (deepagents.droppable_effort).
     # *resend_refusal*: the call's first ModelRefusal gets one identical resend, vetoed when
     # *may_resend_refusal* answers False; the only refusal retry (GuardrailBlocked vetoes the rest).
     if resend_refusal:

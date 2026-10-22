@@ -18,8 +18,8 @@ docs.oasis-open.org/sarif/sarif/v2.1.0). Validated surface: a synthetic
 degraded run, covering the scan-health invocation block on top of the
 regular result/rule/taxonomy shapes.
 
-First catch (2026-09-25): the CWE taxonomy GUID was not a valid RFC-4122
-UUID (variant nibble), failing every guid-typed field in every document.
+Pins, for example, that the CWE taxonomy GUID is a valid RFC-4122 UUID
+(variant nibble); an invalid one fails every guid-typed field in every document.
 """
 from __future__ import annotations
 

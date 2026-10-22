@@ -383,8 +383,8 @@ def test_gate_helper_failure_is_unknowable_not_false(monkeypatch):
 # _cache_probe_targets — dedup, and deepagents stays out of scope. Not because
 # the route skips prompt()/TOKENS — detection deepagents roles DO go through
 # prompt() and DO record tokens — but because it is deliberately cache-neutral
-# (Spec §12: it places no cache markers at all), so there is nothing for a
-# cache probe to measure. _PROMPT_VIAS is deliberately not widened (Spec §9.7).
+# (it places no cache markers at all), so there is nothing for a
+# cache probe to measure. _PROMPT_VIAS is deliberately not widened.
 # ─────────────────────────────────────────────────────────────────────────────
 
 def test_targets_dedupe_by_model_and_via(monkeypatch):

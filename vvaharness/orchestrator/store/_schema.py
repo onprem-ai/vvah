@@ -37,7 +37,7 @@ CREATE TABLE IF NOT EXISTS checkpoints (
   PRIMARY KEY (run_id, step)
 );
 
--- Exploit-verification replay bundles: the confirming exchange for each live-verified
+-- Exploit-verification replay bundles: the confirming exchange for each exploit-verified
 -- finding, kept so a later `ev-replay` (a SEPARATE invocation, after the fix is
 -- deployed) can re-send it and re-decide. Deliberately NOT a `checkpoints` row: unlike
 -- resume state, these must SURVIVE a fresh rescan's reset_run() so replay works after a

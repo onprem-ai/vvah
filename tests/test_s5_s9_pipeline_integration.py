@@ -12,13 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""S5→S9 integration, for the CURRENT stage layout on this branch.
-
-#289's 83d4a53c added an S5-to-S9 integration test built for the OLD
-#290-era stage layout (``s5_prefilter``/``s7_chain_prep`` style). That test
-is not on this branch and does not match its stages — S5 enrich/re-anchor,
-S6 batched typed verify, S7 dedup, S8 chains, S9 typed SARIF — so it is not
-ported; this is a fresh test for the layout that actually exists here.
+"""S5→S9 integration for the current stage layout: S5 enrich/re-anchor,
+S6 batched typed verify, S7 dedup, S8 chains, S9 typed SARIF.
 
 Runs one planted, header-anchored finding through all five stages and
 checks it survives to the final SARIF with the right CWE, the right
@@ -50,8 +45,8 @@ from vvaharness.util.counters import COUNTERS
 # Provenance markers, planted so each survives (or does not) a distinct hop:
 # _MARKER_DESC rides in from S4/S5 untouched by any stage; _MARKER_NOTES is
 # minted by the mocked S8 call and must reach the SARIF description too.
-_MARKER_DESC = "VVAH-L12-INTEGRATION-MARKER: string-concatenated SQL reaches cursor.execute"
-_MARKER_NOTES = "VVAH-L12-INTEGRATION-MARKER-CHAIN-NOTES"
+_MARKER_DESC = "PLANTED-INTEGRATION-MARKER: string-concatenated SQL reaches cursor.execute"
+_MARKER_NOTES = "PLANTED-INTEGRATION-MARKER-CHAIN-NOTES"
 _GOOD_CVSS = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
 
 # Same decorated-handler shape test_s5_reanchor.py's fixtures use: header at

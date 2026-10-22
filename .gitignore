@@ -13,7 +13,7 @@
 # limitations under the License.
 
 # ─────────────────────────────────────────────────────────────────────────
-#  VisaVulnerabilityAgenticHarness .gitignore — hardened for a PUBLIC repo.
+#  vvaharness .gitignore — hardened for a public repo.
 #  Goal: secrets, internal data, and runtime artifacts can never be committed.
 #  Template files (*.example) are explicitly re-included.
 # ─────────────────────────────────────────────────────────────────────────
@@ -41,18 +41,17 @@
 # Local config override (machine-specific keys / endpoints; never published)
 config.local.yaml
 
-# Personal per-developer Claude Code instructions — never published
+# Local agent instruction overrides — never published
 CLAUDE.local.md
 
-# CMDB export (real app data: externally-facing/PCI/PAN/PII flags, internal
-# app ids; each user supplies their own). Ignore the real file, keep only the
-# *.example.csv template.
+# CMDB export (your organisation's app data: exposure, PCI, PAN, PII flags
+# and app ids). Ignore the real file, keep the *.example.csv template.
 inputs/cmdb*.csv
 !inputs/cmdb*.example.csv
-# Batch repo list (real internal clone URLs / hosts / app ids).
+# Batch repo list (your clone URLs, hosts and app ids).
 inputs/repos*.csv
 !inputs/repos*.example.csv
-# Design-controls (describes internal security architecture in `notes`).
+# Design-controls file (your security architecture notes).
 inputs/design_controls*.yaml
 !inputs/design_controls*.example.yaml
 # Live CVE feeds — keep only the *.example.json templates.
@@ -82,15 +81,11 @@ htmlcov/
 build/
 dist/
 .venv/
-# Also match a bare `.venv` with no slash: worktree agents symlink the main checkout's venv
-# so pyright can resolve langchain/deepagents. Without this, `.venv/` (directories only)
-# leaves the symlink untracked, the agent deletes it, and re-measures 42 phantom
-# reportMissingImports as if they were the baseline.
+# Also match a bare `.venv` (a symlink to a venv has no trailing slash, so `.venv/` alone misses it).
 .venv
 .venv.*
 venv/
-# uv lockfile: not shipped; installs resolve dependency versions fresh
-# (pip is the supported installer).
+# uv lockfile: not shipped; installs resolve dependency versions fresh.
 uv.lock
 *.log
 *.jsonl
@@ -126,11 +121,10 @@ node_modules/
 
 # user-local config override (copied from a profile) — never commit
 config.yaml
-# Serena MCP/LSP local tool config -- machine-local, not project config
+# Local code-intelligence tool config — machine-local, never commit
 .serena/
 
-# live-test scratch rig (model profiles, target copies, per-run state/work dirs,
-# run logs and scan DBs). Local only — never commit.
+# Local scratch directory for manual test runs — never commit.
 livetest/
 
 # ── Local service logs

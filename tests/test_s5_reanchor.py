@@ -202,7 +202,7 @@ def test_own_sink_ref_wins_over_pattern_candidates(tmp_path):
 
 
 def test_own_sink_ref_naming_the_header_falls_through_to_pattern_search(tmp_path):
-    # D1: s4's sink_ref names line 5 -- the finding's OWN header/decorator
+    # s4's sink_ref names line 5 -- the finding's OWN header/decorator
     # line, exactly the mis-anchor this pass exists to fix -- rather than a
     # real sink elsewhere. Accepting that as "already at sink" would disable
     # the pattern-candidate backstop for the one case it matters most; the
@@ -219,7 +219,7 @@ def test_own_sink_ref_naming_the_header_falls_through_to_pattern_search(tmp_path
 def test_own_sink_ref_equal_to_a_one_line_suites_header_stays_put(tmp_path):
     # The one-line-suite exemption applies to own_sink too: the header IS the
     # body's own line here (`def f(): run(x)`), so sink == header is the
-    # CORRECT candidate -- not the D1 mis-anchor the previous test covers.
+    # CORRECT candidate -- not the header mis-anchor the previous test covers.
     rel = _write(tmp_path, "one.py", "def f(q, cur): cur.execute(q)\n")
     before = _finding(rel, 1, line_end=1, sink_ref=f"{rel}:1")
     out = _reanchorer(tmp_path).apply(before)

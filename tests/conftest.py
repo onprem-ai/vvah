@@ -305,7 +305,7 @@ def _reset_response_quality_counters():
 def _reset_stage_recorder():
     from vvaharness.util.stage_telemetry import CACHED_PROVENANCE, STAGES
     STAGES.reset()
-    CACHED_PROVENANCE.reset()  # E4: same per-test isolation as STAGES
+    CACHED_PROVENANCE.reset()  # same per-test isolation as STAGES
     yield
     STAGES.reset()
     CACHED_PROVENANCE.reset()

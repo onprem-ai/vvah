@@ -341,7 +341,7 @@ _ROOT = "/build/ci/checkout"
 
 
 def test_semgreps_absolute_paths_resolve_against_the_graphs_relative_ones() -> None:
-    """Semgrep reports absolute paths; the graph stores repo-relative. Live-caught regression.
+    """Semgrep reports absolute paths; the graph stores repo-relative. Regression pin.
 
     Without normalisation every finding fell through to a minted SemgrepLocation, so FLAGGED_BY
     never reached a symbol and GraphSemgrepSinkCallers could never answer reachability. The

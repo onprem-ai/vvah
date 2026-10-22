@@ -191,10 +191,9 @@ def _render_pipeline_diagnostics(report, *,
         lines.append(
             f"- **Tool-call replays rejected for missing per-turn state on "
             f"the deepagents route: {m.deepagents_tool_state_not_roundtripped}** "
-            "(VVAH-E006) — the model requires opaque per-turn state (e.g. a "
-            "thought_signature) on a replayed tool call that this route's "
-            "transport does not carry across turns; the owning unit failed "
-            "loudly. Route this model's tool-using role(s) via: openai instead."
+            "(VVAH-E006) — the endpoint rejected a replayed tool call as missing "
+            "its per-call state; the owning unit failed loudly. Run the doctor "
+            "probe for the affected role and see docs/errors.md."
         )
 
     # The counter token is verbatim so it matches the route's WARN

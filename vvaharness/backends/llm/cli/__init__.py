@@ -108,6 +108,7 @@ from vvaharness.backends.llm.cli.retry import (
 )
 from vvaharness.backends.llm.cli.session import (
     _AGENTIC_TIMEOUT,
+    _GIT_WRITE_DENY_RULES,
     _READ_DENY_DIRS,
     _WARNED_CAPS,
     _bare_tool_names,
@@ -176,6 +177,7 @@ __all__ = [
     "_AGENTIC_TIMEOUT",
     "_AUTH_FAILURE",
     "_CLAUDE_CMD",
+    "_GIT_WRITE_DENY_RULES",
     "_NEW_GROUP_KW",
     "_NO_REFUSAL_RESEND_ENV",
     "_PARSED_USAGE_CACHE_KEYS",

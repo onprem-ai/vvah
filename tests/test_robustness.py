@@ -452,7 +452,7 @@ def test_stage_errlog_attribution_is_boundary_aware():
 def test_stage_with_only_recovered_records_closes_plain_completed(capsys):
     """THE dilution guard: a stage whose only records are recovered
     transients (a parse whose repair retry succeeded) closes as a plain
-    success. Every banked healthy live run logs such records in s4 — if they
+    success. A healthy run commonly logs such records in s4 — if they
     flipped the outcome, completed_with_errors would fire on essentially
     every run and operators would learn to ignore it, the exact failure mode
     the marker exists to end. RECOVERED must not flip; only LOST does."""

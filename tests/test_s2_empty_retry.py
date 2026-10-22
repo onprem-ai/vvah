@@ -271,9 +271,9 @@ def test_zero_threats_on_an_empty_repo_with_a_clean_reply_does_not_retry(stub_ag
 # The harness's structured-output validator and s2's own `_parse_threat_model`
 # catch the same defect -- a ThreatModel the model emitted that does not
 # validate -- but only the parser had a recovery path, so WHICH LAYER noticed
-# decided whether the run kept its threat model. Observed live: one route lost
-# all 27 threats to a StructuredOutputValidationError and shipped only its
-# detector rows, while the same model on another route recovered and continued.
+# decided whether the run kept its threat model: a validator rejection lost
+# every threat and shipped only the detector rows, while the parser path
+# recovered and continued.
 # ─────────────────────────────────────────────────────────────────────────────
 
 class StructuredOutputValidationError(Exception):
@@ -318,8 +318,8 @@ def test_the_structured_retry_drops_thinking_to_restore_the_forced_tool_call(
 
     via: deepagents drops a FORCED tool_choice whenever thinking is on (langchain-
     anthropic), so an `effort` that turns thinking on downgrades structured output to
-    advertised-but-not-forced -- and a session free not to call the tool can end on prose. A real
-    scan lost its whole threat model this way twice in a row, taking s3 to 0 units.
+    advertised-but-not-forced -- and a session free not to call the tool can end on prose,
+    losing the whole threat model and taking s3 to 0 units.
     """
     stub_agentic.set_response("s2", _raise_then(
         StructuredOutputValidationError("threats.0.impact: invalid"),
@@ -437,7 +437,7 @@ def test_an_at_cap_truncation_without_effort_is_not_retried(stub_agentic, tmp_pa
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# F11: the retry print is the shared seam's (cause named, redacted), not a private twin's
+# The retry print is the shared seam's (cause named, redacted), not a private twin's
 # ─────────────────────────────────────────────────────────────────────────────
 
 def test_the_structured_retry_print_comes_from_the_shared_seam(stub_agentic, tmp_path, capsys):
@@ -481,7 +481,7 @@ def _stub_threats_response(claim: str = "placeholder") -> str:
 
 def test_a_threat_reaching_no_inventory_file_retries_like_an_empty_model(
         stub_agentic, stub_prompt, tmp_path):
-    """The reported grok run: one threat, no surface s3 could mint a unit from."""
+    """One threat, no surface s3 could mint a unit from."""
     stub_agentic.set_response("s2", _stub_threats_response())
     stub_prompt.set_response("s2", _threats_response())
     tm = s2.run(str(tmp_path), "repo", _cfg(), [], [], ctx=_ctx(tmp_path))

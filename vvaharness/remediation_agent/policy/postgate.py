@@ -29,6 +29,7 @@ from vvaharness.remediation_agent.artifacts.diff import (
 from vvaharness.remediation_agent.models import RemediationVerdict
 from vvaharness.remediation_agent.policy.context import PolicyContext
 from vvaharness.remediation_agent.policy.decide import PreResult
+from vvaharness.remediation_agent.policy.patch_content import scan_added_lines
 from vvaharness.remediation_agent.policy.revert import revert_files
 from vvaharness.remediation_agent.policy.workflow_refs import (
     introduced_unsafe_workflow_refs,
@@ -37,6 +38,7 @@ from vvaharness.remediation_agent.policy_gate import cap_verdict, inspect_diff
 from vvaharness.remediation_agent.policy_gate.matching import _glob_match
 from vvaharness.remediation_agent.target import RemediationTarget
 from vvaharness.util import console
+from vvaharness.util.git_paths import is_git_metadata
 
 # Cap the worktree glob (non-git fallback) so a huge target can't pin the post-gate.
 _WORKTREE_SCAN_MAX = 20000
@@ -124,6 +126,9 @@ def enforce_post(ctx: PolicyContext, target: RemediationTarget,
         whole_tree = [f for f in whole_tree if _norm_path(f) not in unchanged_norm]
         worktree_forbidden = [f for f in worktree_forbidden
                               if _norm_path(f) not in unchanged_norm]
+        # A path the verdict merely names is a claim, not an edit; .git names stay a policy hit
+        changed = [f for f in changed
+                   if is_git_metadata(f) or _norm_path(f) not in unchanged_norm]
 
     # Scope the diff to reported + whole-tree paths so omitted files still render into the synthesized (non-git) baseline.
     diff_scope = list(dict.fromkeys([*changed, *whole_tree]))
@@ -144,7 +149,11 @@ def enforce_post(ctx: PolicyContext, target: RemediationTarget,
             matched.append(g)
 
     unsafe_refs = introduced_unsafe_workflow_refs(repo, before_snapshot)
-    bad = list(dict.fromkeys([*forbidden, *unsafe_refs]))
+
+    # The path gates above bound only WHERE the fixer wrote; _gates_ok below is
+    # the agent's own self-report. Neither looks at the patch content.
+    unsafe_content = scan_added_lines(diff)
+    bad = list(dict.fromkeys([*forbidden, *unsafe_refs, *unsafe_content]))
 
     ceiling = pre.decision.action
     if not bad:
@@ -173,19 +182,41 @@ def enforce_post(ctx: PolicyContext, target: RemediationTarget,
             "Policy post-gate rejected unverified reusable-workflow refs "
             f"({detail}). S10 must use a commit already established by the "
             "repository or decline the fix; it must never invent a SHA.")
+    if unsafe_content:
+        detail = "; ".join(
+            f"{path}: {', '.join(hits)}"
+            for path, hits in sorted(unsafe_content.items()))
+        notes.append(
+            "Policy post-gate rejected patch content that added forbidden "
+            f"constructs ({detail}). A remediation patch must not introduce "
+            "auth bypasses, dynamic code execution, network egress, "
+            "credential reads, or shells; this may indicate prompt injection "
+            "from the scanned source.")
+    refused = [f for f in bad if is_git_metadata(f)]
+    if refused:
+        notes.append("Refused to revert version-control metadata, inspect "
+                     f"manually: {', '.join(refused)}.")
     note = (
         f"{' '.join(notes)} Reverted {len(reverted)} file(s): "
         f"{', '.join(reverted)}. Route to a human."
     )
     verdict.remaining_risks = list(verdict.remaining_risks) + [note]
     # Post-gate revert is a PARTIAL outcome, so route to a human rather than marking Denied (the pre-gate owns that terminal state).
-    if unsafe_refs:
+    # A content hit is treated as terminally as an invented SHA: the patch is
+    # not merely out of scope, its contents are untrustworthy.
+    if unsafe_refs or unsafe_content:
         verdict.verdict = "Not Fixed"
     elif verdict.verdict in ("Fixed", "Partially Fixed"):
         verdict.verdict = "Needs Review"
     verdict.summary = (verdict.summary + " " if verdict.summary else "") + note
     console.write(f"    [policy] post-gate rejected and reverted {len(reverted)} "
                   f"unsafe edit(s): {', '.join(reverted)}")
+    if unsafe_refs:
+        reason = "unsafe_workflow_reference"
+    elif unsafe_content:
+        reason = "unsafe_patch_content"
+    else:
+        reason = None
     return PostResult(reverted=reverted, matched_globs=sorted(set(matched)),
                       downgraded=True, final_verdict="REJECT",
-                      reason="unsafe_workflow_reference" if unsafe_refs else None)
+                      reason=reason)

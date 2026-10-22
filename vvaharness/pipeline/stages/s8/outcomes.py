@@ -758,7 +758,7 @@ def hydrate_report(data: ChainReport, ctx, findings, dropped,
         if pairs:
             # Counted as PAIRS, the unit the relation was measured in.
             COUNTERS.bump("s8_chain_near_duplicate", len(pairs))
-        # Keyed on the TERMINAL step, not a chain ordinal, so it survives the sort; 6 refs, not 15
+        # Keyed on the TERMINAL step, not a chain ordinal, so it survives the sort
         siblings: dict[int, int] = {}
         for a, b in pairs:
             siblings[a] = siblings.get(a, 0) + 1

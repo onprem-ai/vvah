@@ -137,15 +137,35 @@ vvaharness scan --repo /path/to/target --stop-after s9 [--config <profile>]
 > `--remediate` enables it on any profile. Run it only when the user asks, on a
 > clean working tree they can review. `--stop-after s9` skips S10 and S11 with
 > any profile, even with `--remediate`.
+>
+> If the target has a symlink that points outside it, dangles or loops, S10
+> prints `[remediate] REFUSING fix mode` and runs report-only: it proposes
+> fixes and edits no source file on `via: sdk`, `via: openai` and
+> `via: deepagents`. On `via: cli`, list only `Read` and `Grep` in
+> `step_remediate.allowed_tools` before you run S10 on that route, because
+> report-only there keeps every listed tool. Report that to the user, and
+> offer to scan a copy without the link. Do not delete the link without
+> asking. *Why:* the link is part of the user's checkout.
 
 - `--remediate` enables S10 only. In-scan S11 needs `step_validate.enabled: true`;
   there is no scan `--validate` flag.
 - `vvaharness remediate --repo <path>` remediates a prior scan's findings. Its
   default is fix mode, which edits source; `--mode report-only` proposes fixes
-  without edits.
+  without edits on `via: sdk`, `via: openai` and `via: deepagents`. On
+  `via: cli`, list only `Read` and `Grep` in `step_remediate.allowed_tools`
+  first, because that route keeps every listed tool in report-only too.
 - `vvaharness validate --repo <path>` runs an adversarial review panel over
   applied fixes. It never edits source; it writes its verdicts under
   `<repo>/security-remediation/`. Re-runs skip validated findings.
+- `validate` judges only cases that `remediate` or in-scan S10 recorded on
+  this machine for the same path. It skips other cases with `no S10 record
+  for this case`. A new scan without `--resume` clears those records, so run
+  `validate` before the next scan. *Why:* a case file committed to the
+  repository is untrusted input.
+- Leave `validate --workspace` unset, or pass a new or empty directory outside
+  the repository; otherwise `validate` exits `1`. *Why:* a workspace inside
+  the repository loads the target's own `CLAUDE.md` as instructions for the
+  review panel.
 
 ## Exploit verification (Beta — API only)
 

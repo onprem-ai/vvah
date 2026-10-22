@@ -884,7 +884,7 @@ def test_all_deepagents_roles_pass_config_gate(monkeypatch, tmp_path):
 
 
 def test_detection_deepagents_credential_gap_blocks(monkeypatch, tmp_path):
-    """§7.4: a credential gap on a DETECTION deepagents role is a blocking
+    """A credential gap on a DETECTION deepagents role is a blocking
     FAIL in doctor's static pass — the twin of preflight's fatal abort."""
     for v in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
         monkeypatch.delenv(v, raising=False)
@@ -915,7 +915,7 @@ def test_post_scan_deepagents_credential_gap_warns(monkeypatch, tmp_path):
 
 
 def test_deepagents_anthropic_gateway_gap_blocks(monkeypatch, tmp_path):
-    """§7.4: a deepagents-Anthropic profile with a JWT-shaped
+    """A deepagents-Anthropic profile with a JWT-shaped
     ANTHROPIC_API_KEY and no base URL must hit the gateway FAIL in the static
     pass — previously that check ran only when a via:sdk role was present."""
     _clear_anthropic(monkeypatch)
@@ -942,7 +942,7 @@ def test_deepagents_openai_route_skips_gateway_check(monkeypatch, tmp_path):
 
 
 def test_graph_annotate_skipped_in_rules_mode(monkeypatch, tmp_path):
-    """§14.5 guard, doctor side: taint.yaml's shape (graph_annotate configured
+    """Rules-mode guard, doctor side: taint.yaml's shape (graph_annotate configured
     but callgraph_detection: rules) contributes no backend and no credential
     check, because the model is never called at runtime."""
     for v in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
@@ -980,7 +980,7 @@ def test_graph_annotate_checked_in_llm_mode(monkeypatch, tmp_path):
 
 
 def test_role_resolution_is_one_definition():
-    """§7.5/§19.1: doctor resolves roles through the same _iter_model_roles
+    """Doctor resolves roles through the same _iter_model_roles
     preflight uses — no local role-list copy and no hand-rolled validate
     unwrap that could drift from scan again."""
     from vvaharness.orchestrator import config_paths
@@ -1026,7 +1026,7 @@ def test_config_check_sdk_fallback_refused_with_cli(monkeypatch, tmp_path):
 
 
 def test_config_check_unwraps_validate_no_phantom_cli(monkeypatch, tmp_path):
-    """§19.1 regression: the raw `validate` wrapper node has no .via, so the
+    """Regression: the raw `validate` wrapper node has no .via, so the
     old hand-rolled walk injected a phantom `cli` backend, flipping sdk_sole
     off and making doctor demand a credential preflight does not. Doctor must
     report exactly the backends the roles actually use."""
@@ -1068,7 +1068,7 @@ def test_config_check_gap_confined_to_post_scan_is_advisory(monkeypatch, tmp_pat
 
 
 def test_deepagents_detection_role_accepts_config_api_key(monkeypatch, tmp_path):
-    """§7.7/§19.1: the runtime exports cfg.sdk.api_key as ANTHROPIC_API_KEY
+    """The runtime exports cfg.sdk.api_key as ANTHROPIC_API_KEY
     for a deepagents-Anthropic role (credential_env_overrides), so doctor must
     accept a profile-bound key — an sdk.yaml user's ANTHROPIC_SDK_API_KEY,
     resolved through `sdk.api_key: ${ANTHROPIC_SDK_API_KEY}`, is a valid
@@ -1131,8 +1131,7 @@ def test_deepagents_s1_roles_are_valid(monkeypatch, tmp_path):
 
 def test_validate_flag_on_rejects_openai_backend(monkeypatch, tmp_path):
     # Clear the ambient credential: this asserts the MISSING-credential WARN,
-    # which a developer/CI shell exporting OPENAI_API_KEY would otherwise mask
-    # (same environment-dependence class as the §19.3 test fixes).
+    # which a developer/CI shell exporting OPENAI_API_KEY would otherwise mask.
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.setattr(env.shutil, "which", lambda c: "/usr/bin/claude")
     cfg = tmp_path / "p.yaml"

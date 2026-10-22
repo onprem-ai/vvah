@@ -14,19 +14,19 @@
 
 """Inbound source redaction in s4 (_redact_source).
 
-Source code is packed verbatim into the s4 deep-dive prompt. A provider /
-gateway PII guard rejects requests that contain live PII (e.g. US SSNs), so
-the code MUST be scrubbed before it leaves the process. Historically this hook
-masked card numbers only; these tests lock in that SSNs, credentials and keys
-are masked too, and that line structure is preserved.
+Source code is packed verbatim into the s4 deep-dive prompt. Some model
+endpoints reject requests that contain PII (e.g. US SSNs), so the code MUST
+be scrubbed before it leaves the process. These tests lock in that card
+numbers, SSNs, credentials and keys are masked, and that line structure is
+preserved.
 
 All values below are synthetic test data — the canonical public test SSN
 078-05-1120 and well-known test PAN 4111-1111-1111-1111. Offline/deterministic.
 
 _redact_source is also the shared choke point where every s4 loader turns
 file bytes into prompt text, so the binary/data-URI guard
-(backends.llm.tools.sanitize_packed_text) runs there too — a gateway was
-observed rejecting whole s4 requests over an embedded data:image URI. The
+(backends.llm.tools.sanitize_packed_text) runs there too — an embedded
+data: URI can make an endpoint reject the whole request. The
 packing tests below go through _load_files_full, the real packing path.
 """
 import pytest
@@ -131,9 +131,9 @@ def test_short_digit_run_left_untouched():
 # ── Binary / data-URI guard at the packing choke point ──────────────────────
 
 def test_packed_data_uri_payload_elided_markup_retained(tmp_path):
-    # The live failure: a lab template's <img src='data:image/jpeg;base64,…'>
-    # made a gateway 400 the whole request. The gateway sniffs the MARKER text,
-    # not the payload, so the marker must not survive either — eliding only the
+    # A template's <img src='data:image/jpeg;base64,…'> can make an endpoint
+    # reject the whole request. An endpoint can match the MARKER text, not the
+    # payload, so the marker must not survive either — eliding only the
     # payload left the request still rejectable. The media type stays legible
     # and the surrounding markup survives so the model still sees the template.
     blob = "QUJD" * 1000
@@ -233,7 +233,7 @@ def test_redact_source_diagnostic_keyed_on_stage_and_file_together(capsys):
     assert "[s8] redacted" in s8_out
 
 
-# ── C4: _load_files_full (the packing path itself, not just _redact_source)
+# ── _load_files_full (the packing path itself, not just _redact_source)
 # must forward the caller's real stage. s6's inline_source path
 # (s6/session.py::_load_code) reuses this exact function; unparametrized it
 # always tagged the diagnostic "[s4]" even when s6 was the caller, and

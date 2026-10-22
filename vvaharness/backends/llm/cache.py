@@ -22,7 +22,7 @@ from vvaharness.report.redact import redact
 from vvaharness.util import console
 from vvaharness.util.tokens import TOKENS, unparsed_cache_keys
 
-# Margin on the ESTIMATE, not the floor: estimator under-counts ~1.35x, a refusal re-sends ~7% of s4
+# Margin on the ESTIMATE, not the floor: the estimator under-counts; a refusal re-sends part of s4
 CACHE_EST_MARGIN = 1.35
 
 # Falsey kill-switch spellings: PyYAML parses unquoted `cache_markers: off` as the bool False

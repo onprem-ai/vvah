@@ -110,7 +110,7 @@ def test_default_counter_name_still_renames_its_usage_tally():
 
 
 def test_first_refusal_warns_once_per_family(capsys):
-    """The owner's second ask: a refused call must be visible on the console, once."""
+    """A refused call must be visible on the console, once."""
     from vvaharness.util.warn_once import reset_warn_once_registries
     reset_warn_once_registries()
     b = ToolCallBudget(frozenset({"GraphContext"}), limit=1,

@@ -253,7 +253,7 @@ def test_run_uncovered_findings_default_to_their_own_carried_severity(monkeypatc
     _patch_prompt(monkeypatch, payload)
     rep = s8_chain.run(findings, _ctx(), _Cfg())
 
-    # B was never ranked -> auto-added at its OWN carried severity (D2: the
+    # B was never ranked -> auto-added at its OWN carried severity (the
     # third leg is the finding's detection-time label, not a blanket INFO
     # floor -- `_finding()` defaults to MEDIUM with no CVSS/VulContextSeverity
     # band, so that is what final_severity falls through to here).
@@ -289,7 +289,7 @@ def test_unreadable_ranked_entry_is_an_unrecovered_error_not_a_sparse_ranking(mo
 
 
 def test_ranked_entry_blank_severity_keeps_the_carried_severity(monkeypatch):
-    """7.2: a RANKED entry's blank severity ("LEAVE EMPTY unless overriding") is the schema's
+    """A RANKED entry's blank severity ("LEAVE EMPTY unless overriding") is the schema's
     own instruction, not an asserted INFO. On a finding with no CVSS/VulContextSeverity band,
     it must fall through to the finding's own carried severity -- the same third leg the
     omitted-finding path uses -- not a blanket INFO."""
@@ -397,7 +397,7 @@ def test_null_lists_do_not_crash(monkeypatch):
     rep = s8_chain.run(findings, _ctx(), _Cfg())
     assert rep.degraded is True
     assert len(rep.findings) == 1
-    # D2: the deterministic floor's third leg is the finding's own carried
+    # The deterministic floor's third leg is the finding's own carried
     # severity, not a blanket INFO -- `_finding()` has no CVSS/
     # VulContextSeverity band, so this falls through to its MEDIUM default.
     assert rep.findings[0].severity is Severity.MEDIUM
@@ -464,7 +464,7 @@ def test_dropped_canonical_idx_not_remapped_when_hydration_fails(monkeypatch):
 
 
 def test_deterministic_floor_restores_severity_after_partial_hydration(monkeypatch):
-    """D2 follow-up (Fable review): ranked_finding stamps `finding.severity`
+    """ranked_finding stamps `finding.severity`
     in place, so a hydrate_report that stamps SOME findings before raising
     must not leak that partial stamp into the deterministic floor's own-
     severity third leg -- every finding must ship at its ORIGINAL carried
@@ -496,7 +496,7 @@ def test_run_llm_failure_returns_unranked_report(monkeypatch, capsys):
 
     rep = s8_chain.run(findings, _ctx(), _Cfg(), raw_findings_count=2)
     assert len(rep.findings) == 2
-    # D2: the deterministic floor's third leg is each finding's own carried
+    # The deterministic floor's third leg is each finding's own carried
     # severity (MEDIUM, `_finding()`'s default with no CVSS/
     # VulContextSeverity band), not a blanket INFO.
     assert all(rf.severity is Severity.MEDIUM for rf in rep.findings)
@@ -581,7 +581,7 @@ def test_run_unparseable_response_returns_unranked_report(monkeypatch):
     _patch_prompt(monkeypatch, "this is not json at all {{{")
     rep = s8_chain.run(findings, _ctx(), _Cfg())
     assert len(rep.findings) == 1
-    # D2: the deterministic floor's third leg is the finding's own carried
+    # The deterministic floor's third leg is the finding's own carried
     # severity, not a blanket INFO.
     assert rep.findings[0].severity is Severity.MEDIUM
     assert "reply unparseable" in rep.degraded_reason
@@ -698,7 +698,7 @@ def test_no_findings_without_metrics_stays_clean(monkeypatch):
     assert rep.summary == "No findings survived adversarial verification."
 
 
-# ── item 1: the executive summary is remapped through the SAME id table ────
+# ── the executive summary is remapped through the SAME id table ────
 
 def test_summary_prose_ids_are_remapped_like_a_chain_narrative(monkeypatch):
     """The executive summary is model prose exactly like a chain's narrative
@@ -723,7 +723,7 @@ def test_summary_prose_ids_are_remapped_like_a_chain_narrative(monkeypatch):
     assert rep.summary == "The root cause is #1; see #2 for the sink it feeds."
 
 
-# ── E2c: exploitability_notes is model prose too, and must go through the
+# ── exploitability_notes is model prose too, and must go through the
 # same id remap as the summary/chain surfaces ─────────────────────────────
 
 def test_exploitability_notes_prose_ids_are_remapped(monkeypatch):
@@ -755,7 +755,7 @@ def test_exploitability_notes_prose_ids_are_remapped(monkeypatch):
     assert by_title["A"].finding.exploitability_notes == "Also feeds #1's sink downstream."
 
 
-# ── item 2: a run of ids joined by "/" remaps as a whole, or not at all ────
+# ── a run of ids joined by "/" remaps as a whole, or not at all ────
 
 def test_id_run_in_a_chain_title_remaps_as_a_whole_or_not_at_all(monkeypatch):
     """"f0/f1" in a chain title must become "#1/#2" together — never a
@@ -801,7 +801,7 @@ def test_id_run_with_one_unresolvable_id_is_left_entirely_unmapped(monkeypatch):
     assert "#" not in chain.narrative.split("\n")[0]
 
 
-# ── item 4: a prose/CVSS severity disagreement is a structured field ───────
+# ── a prose/CVSS severity disagreement is a structured field ───────
 
 def test_severity_prose_mismatch_helper_flags_disagreement_only():
     assert s8.severity_prose_mismatch(Severity.CRITICAL, Severity.CRITICAL) == ""
@@ -871,7 +871,7 @@ def test_no_mismatch_flag_when_the_models_label_is_unparseable(monkeypatch):
     assert rep.findings[0].finding.severity_prose_mismatch == ""
 
 
-# ── item 5: the hedge note is unconditional, unlike every other ───────────
+# ── the hedge note is unconditional, unlike every other ───────────
 # ── quality_annotations note (which chain_quality_checks does gate) ────────
 
 class _Step8ChecksOff:
@@ -907,7 +907,7 @@ def test_hedge_note_is_appended_even_when_quality_checks_are_off(monkeypatch):
     assert "independently sufficient" in on_chain.narrative
 
 
-# ── item 6: coerce_sev accepts a bare CVSS-style numeric score ─────────────
+# ── coerce_sev accepts a bare CVSS-style numeric score ─────────────
 
 def test_coerce_sev_accepts_a_bare_numeric_score():
     assert s8.coerce_sev("9.8") is Severity.CRITICAL
@@ -959,7 +959,7 @@ def test_coerce_sev_numeric_path_reused_at_chain_and_finding_level(monkeypatch):
     assert rep.chains[0].severity is Severity.CRITICAL   # chain-level "9.8"
 
 
-# ── F3: the chain reply commits `chains` before the summary; the drop tally rides the dump ──
+# ── the chain reply commits `chains` before the summary; the drop tally rides the dump ──
 
 
 def test_chain_report_schema_commits_chains_before_the_summary_and_hides_the_carrier():
@@ -1054,8 +1054,8 @@ def test_a_refused_chain_call_states_the_plain_reason(monkeypatch):
 
 
 def test_s8_at_cap_clip_resends_once_over_half_the_window(monkeypatch):
-    """F9-2: an at-cap TruncatedResponseError (retried=0) gets ONE resend over the stronger
-    half of the rank prefix, with allow_resend=False, instead of ships-nothing today."""
+    """An at-cap TruncatedResponseError (retried=0) gets ONE resend over the stronger
+    half of the rank prefix, with allow_resend=False, instead of shipping nothing."""
     findings = [_finding(10, title="A"), _finding(20, title="B"),
                 _finding(30, title="C"), _finding(40, title="D")]
     calls = []

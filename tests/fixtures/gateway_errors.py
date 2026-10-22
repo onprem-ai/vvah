@@ -16,7 +16,7 @@
 
 from typing import Final
 
-#: A gateway's pydantic rejection of its UPSTREAM model's reply, relayed as HTTP 400 (02r, C5-A)
+#: A gateway's pydantic rejection of its UPSTREAM model's reply, relayed as HTTP 400
 GATEWAY_RESPONSE_VALIDATION_BODIES: Final[dict[str, str]] = {
     "finish_reason": (
         "Could not process the query for model m. Error: 1 validation error for ChatCompletion\n"

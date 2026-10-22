@@ -1282,7 +1282,7 @@ def test_format_cli_error_redacts_before_tailing():
 #
 # Two distinct output-budget failures on this route, both previously invisible:
 #
-#  (A) The CLI errors with its own cap message. Probed live on 2.1.270: the
+#  (A) The CLI errors with its own cap message: the
 #      terminal event carries api_error_status **null** (not 400) and
 #      stop_reason "stop_sequence", so neither field identifies it — the prose is
 #      the only signal, which is why the pattern is one shared constant. This
@@ -1290,8 +1290,7 @@ def test_format_cli_error_redacts_before_tailing():
 #      retried once at a doubled budget and then raised a typed VVAH-E005.
 #
 #  (B) The CLI does NOT error: it continues the reply across turns and `result`
-#      holds only the LAST turn. Measured live: 5417 of 19092 stitched chars, and
-#      4902 of 13965 on a second probe — the reply's whole beginning gone, with
+#      holds only the LAST turn — the reply's whole beginning gone, with
 #      is_error false and terminal_reason "completed". prompt() runs `--tools ""`
 #      so nothing else can produce a second turn; the text is recovered.
 
@@ -1763,7 +1762,7 @@ def test_usage_line_is_unchanged_without_the_new_fields(capsys):
 def test_a_proxy_classification_names_its_own_evidence():
     """VVAH-E002 must say WHAT matched, not just print the head of the blob.
 
-    A real scan raised "[VVAH-E002] Proxy/network error" whose message body was the
+    A scan can raise "[VVAH-E002] Proxy/network error" whose message body is the
     CLI's stream-json `init` event -- session_id, tools, model -- in which none of
     the proxy patterns appear, because the message is `blob[:400]` while the match
     sat further down. With `\b407\b` able to fire on any standalone 407 (a path, an
@@ -1804,7 +1803,7 @@ def test_a_407_status_is_evidence_enough():
     assert evidence and "407" in evidence
 
 
-# S23a: a per-call `effort` overrides the process-global `cli.effort` on both
+# A per-call `effort` overrides the process-global `cli.effort` on both
 # call shapes; `None` keeps the global, and an unknown tier never reaches argv.
 
 def test_prompt_per_call_effort_overrides_the_global(monkeypatch):

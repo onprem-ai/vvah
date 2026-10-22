@@ -257,7 +257,7 @@ def _walk_repo(repo_root: str, cfg) -> tuple[list[str], dict]:
     return sorted(out), excluded
 
 
-# Collapses ~5,000 per-env config copies to one per shape-cluster; only if the secret regex clears
+# Collapses many per-env config copies to one per shape-cluster; only if the secret regex clears
 
 _DEDUP_DEFAULTS = {
     "enabled": True,

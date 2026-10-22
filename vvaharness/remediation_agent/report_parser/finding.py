@@ -37,7 +37,7 @@ class Finding:
 
     @property
     def slug(self) -> str:
-        """Stable, filesystem-safe folder name, e.g. ``01_stored-jql-injection``."""
+        """Stable, filesystem-safe folder name, e.g. ``01_stored-query-injection``."""
         base = re.sub(r"[^a-z0-9]+", "-", self.title.lower()).strip("-")
         base = base[:60].rstrip("-") or "finding"
         return f"{self.index:02d}_{base}"

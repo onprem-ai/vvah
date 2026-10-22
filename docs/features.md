@@ -221,7 +221,10 @@ loaded from a prior report):
 > edits `repo`. Copy the target first, and review the diff before you merge it.
 > The [remediation policy](#remediation-policy) gates `vvaharness remediate`
 > and in-scan S10 runs. `mode="report-only"` returns a proposal without
-> editing files.
+> editing files on `via: sdk`, `via: openai` and `via: deepagents`. On
+> `via: cli`, list only `Read` and `Grep` in `step_remediate.allowed_tools`
+> before you call it with `mode="report-only"`, because that route keeps
+> every listed tool.
 
 ```python
 from pathlib import Path
@@ -235,7 +238,9 @@ for change in proposal.changes:
 ```
 
 A report-only proposal describes the fix in `summary`, `changes`, and
-`recommendations`. Its `diff` is empty, because no file changed.
+`recommendations`. Its `diff` is empty, because no file changed on
+`via: sdk`, `via: openai` and `via: deepagents`; see the `via: cli` note
+above.
 
 Programmatic validation needs a recorded diff, because the reviewers judge that
 diff against the current checkout. Validate a fix-mode result, which records the diff of the
@@ -249,6 +254,13 @@ fixed = remediate(finding, repo=repo)
 verdict = validate(finding, fixed, repo=repo)
 print(verdict)
 ```
+
+`remediate()` also records its case in this machine's state store, as the CLI
+does, so a later `vvaharness validate` on the same checkout trusts that case.
+It refuses a symlinked `security-remediation/` or case directory with
+`UnsafeArtifactDir`, a `RuntimeError` subclass. It runs no policy gate, so
+the path gates and the patch content check do not apply; run fix mode on a
+copy of the target.
 
 To validate a patch that you applied yourself, attach its unified diff first:
 `validate(finding, proposal.model_copy(update={"diff": patch_text}), repo=repo)`.
@@ -321,7 +333,7 @@ the tool bridge confine file access.
 
 ```yaml
 models:
-  deepdive: {id: claude-sonnet-4-6, via: cli}
+  deepdive: {id: <cli-model-id>, via: cli}
 cli:
   mcp_tools: true
   restricted: true
@@ -349,7 +361,7 @@ product's Python SDK entry point.
 
 ```yaml
 models:
-  deepdive: {id: claude-sonnet-4-6, via: sdk}
+  deepdive: {id: <sdk-model-id>, via: sdk}
 sdk:
   api_key: ${ANTHROPIC_SDK_API_KEY}
   verify_ssl: true
@@ -383,7 +395,7 @@ set `openai.base_url` for an approved compatible endpoint.
 
 ```yaml
 models:
-  deepdive: {id: gpt-4.1, via: openai}
+  deepdive: {id: <openai-compatible-model-id>, via: openai}
 openai:
   api_key: ${OPENAI_API_KEY}
   verify_ssl: true
@@ -407,7 +419,7 @@ Explicit `provider` avoids misrouting custom or namespaced model IDs.
 
 ```yaml
 models:
-  deepdive: {id: claude-sonnet-4-6, via: deepagents, provider: anthropic}
+  deepdive: {id: <messages-api-model-id>, via: deepagents, provider: anthropic}
 sdk:
   api_key: ${ANTHROPIC_SDK_API_KEY}
   verify_ssl: true
@@ -419,9 +431,14 @@ vvaharness scan --repo "$TARGET" \
 ```
 
 For DeepAgents/OpenAI, set the role to
-`{id: gpt-4.1, via: deepagents, provider: openai}` and use the `openai` block
-with `OPENAI_API_KEY`. Responses is normally used, with model-specific
-exceptions; `use_responses_api: false` on the role explicitly selects Chat.
+`{id: <openai-compatible-model-id>, via: deepagents, provider: openai}` and
+use the `openai` block with `OPENAI_API_KEY`. Responses is normally used, with
+model-specific exceptions; `use_responses_api: false` on the role explicitly
+selects Chat. On Chat, the route sends back the per-call state that some
+models put on a tool call. If the doctor probe reports `VVAH-E006` and shows
+no "retrying on Chat Completions" warning for the model, pin
+`use_responses_api: false` on the role and run the doctor probe again; see
+[errors.md](errors.md#vvah-e006-tool-call-state-not-round-tripped).
 Post-scan validation uses standard provider environment credentials, so check
 that phase's authentication separately from detection.
 
@@ -434,6 +451,7 @@ that phase's authentication separately from detection.
 | Mutual TLS | Direct SDK detection supports `sdk.client_cert`; DeepAgents detection forwards matching transport TLS settings | DeepAgents S10/S11 and Claude-backed post-scan launchers do not inherit all detection TLS carriers; verify each phase separately |
 | Spend | No global cap. Claude Agent SDK sessions, and `claude` CLI builds that support the flag, enforce `max_budget_usd`; raw SDK/OpenAI and DeepAgents do not | Limit scope, turns, deadlines, and concurrency, because dollar settings are not universal controls |
 | Agent limits | Raw SDK/OpenAI count turns; the CLI uses `--max-turns` when the build supports it, else a turn watchdog; DeepAgents streaming uses `max_turns + 900` supersteps, not a model-turn ceiling | `max_model_calls` applies to supported DeepAgents sessions, not raw SDK/OpenAI. For raw routes use turn/deadline bounds; stage deadlines include `step2.deadline`, `step4.deadline`, and `step6_verify.batch_deadline`. None is a global spend cap |
+| S10/S11 session clock | `step_remediate.timeout` and `step_validate.timeout` (3600 s in every shipped profile) are whole-session wall clocks on every route. S11 on `cli` and `sdk`, and S10 fix mode on `sdk`, interrupt the Agent SDK session and allow a short grace period. S10 on `cli` stops the `claude` process, then resumes it once for its answer and, failing that, runs it once more. S10 report-only on `sdk`, and S10 on `openai`, start no turn after the budget. `deepagents` cancels its stream at once. A backstop stops an S11 session 40 s after its clock if its route did not | `max_turns` is not an S10/S11 ceiling on `deepagents`; `timeout` is. S10 on `cli` scales the clock by the `cli.effort` tier and can run one more full session after a timeout, so one finding can take more than twice its clock. `0` or an unset value uses 3600 s |
 | Caching | SDK/OpenAI detection reads top-level `cache_markers`; DeepAgents detection reads `sdk.cache_markers`; Claude manages its own caching | Controls and cached billing differ by route/phase |
 
 ## Discover: Find and Prioritize Weaknesses
@@ -550,9 +568,18 @@ attempts too; inspect case outcomes rather than expecting a new fix.
 | `openai` | Supported | Unsupported | Use DeepAgents/OpenAI for editing; exit zero does not prove a fix |
 | `deepagents` | Supported | Native fixer subagent | Read-only orchestrator delegates edits |
 
-Policy gates can deny edits or roll back forbidden-path changes; they do not
-prove patch correctness or prevent all prompt-injection outcomes. Verbose
-diagnostics and patches can contain sensitive source material.
+On every route, S10 refuses writes into `.git`. On `via: cli` that refusal
+needs a `claude` build that supports `--disallowedTools`; an older build only
+prints a warning, and the post-gate never reverts `.git`, so upgrade the CLI
+before you run fix mode. S10 also runs report-only, and prints
+`[remediate] REFUSING fix mode`, while the target contains a symlink that
+resolves outside it, dangles or loops. Remove those links, or remediate a
+clean copy, to get edits.
+
+Policy gates can deny edits, roll back forbidden-path changes, and reject a
+patch whose added lines introduce an unsafe construct; they
+do not prove patch correctness or prevent all prompt-injection outcomes.
+Verbose diagnostics and patches can contain sensitive source material.
 
 ```sh
 # Enables S10 fix mode; S11 still requires separate configuration.
@@ -569,6 +596,28 @@ The bundled policy routes edits to
 version-control metadata, hooks, and CI/build automation to human review.
 Forbidden-path changes are subject to rollback. Unloadable policy denies edits;
 a missing configured policy path can fall back to the bundled policy.
+
+The post-gate also reads every code line a patch adds to a Python, Java,
+Kotlin, Scala, Groovy, JavaScript, TypeScript, C#, Go, Ruby, PHP, C, C++ or
+Rust file, or to a shell or PowerShell script. A line that adds an
+authentication bypass, disabled TLS verification, dynamic code execution,
+network egress, a credential read or a reverse shell rejects the patch: S10
+reverts each file that has such a line and records the finding as
+`Not Fixed`, with `policy_reason: unsafe_patch_content` in
+`evidence/triage.json`. The other files of that patch stay edited, so review
+them too. The check
+exists because the fixer reads untrusted source, and a prompt-injected fixer
+can stay inside the allowed paths. The case summary names each rejected
+construct; read it before you act on the finding. The check does not read
+other file types, such as Swift, Dart, YAML and Markdown.
+
+The post-gate checks the changes `git status` reports and the files the
+fixer names, in both modes, so it is not limited to the files the fixer
+reports. It can revert an uncommitted change or delete a new file you did not
+commit. Commit your own changes, or stash them with
+`git stash --include-untracked`, before you run `remediate`, so the post-gate
+judges only the fixer's edits.
+See [fix-mode controls](security.md#remediation-s10-fix-mode-trust-model).
 
 The bundled emergency switch `VVAHARNESS_REMEDIATE_DISABLE=1` or a
 `.vvaharness-remediate-off` sentinel in the invocation directory forces guidance
@@ -597,13 +646,21 @@ vvaharness validate --repo "$TARGET" --config "$PROFILE" --max-findings 10
 vvaharness validate --repo "$TARGET" --config "$PROFILE" --finding CASE_ID
 ```
 
-CLI validation discovers eligible DTOs under `security-remediation/`, stages the
-current checkout, and runs a read-only panel. It does not apply patches, build
-the application, run tests, or reproduce attacks. `--all` bypasses the cap;
-repeat `--finding` for exact cases. Automatic selection skips already-validated
-cases. A named case that is missing or not validatable stops the run with exit
-`1`. Staging is removed afterward; verdict metadata and optional redacted transcripts
-persist.
+CLI validation discovers eligible DTOs under `security-remediation/` that this
+machine's S10 recorded in the state store, because a committed DTO is
+untrusted input. It stages the current checkout in a new directory under the
+OS temp directory (or under `--workspace`), outside the repository, and runs
+a read-only panel. The staged copy leaves out `CLAUDE.md`, `CLAUDE.local.md`,
+`AGENTS.md`, `GEMINI.md`, `.cursorrules` and `.mcp.json` in every directory,
+and links that dangle or leave the repository, because those files can give a
+model instructions or expose files outside the target.
+
+It does not apply patches, build the application, run tests, or reproduce
+attacks. `--all` bypasses the
+cap; repeat `--finding` for exact cases. Automatic selection skips
+already-validated cases. A named case that is missing, not validatable, or
+without an S10 record on this machine stops the run with exit `1`. Staging is
+removed afterward; verdict metadata and optional redacted transcripts persist.
 
 | Route | Runtime | Prerequisite |
 | --- | --- | --- |
@@ -615,8 +672,9 @@ Personas share the orchestrator's backend/provider; overrides change model IDs,
 not independent transports. Cross-vendor panels are refused. All-inconclusive
 runs and mixed runs with at least one validated case can exit zero despite
 unresolved or failed cases: inspect every verdict. Exit `3` means no case
-validated and at least one verdict derived `failed`; execution/pre-validation
-failures return nonzero.
+validated and at least one verdict derived `failed`; execution and
+pre-validation failures return nonzero, and a session that reaches
+`step_validate.timeout` counts as an execution failure.
 
 In-scan validation needs `step_validate.enabled: true`. `--remediate` enables
 S10 only; there is no scan `--validate` flag. Standalone commands work with
@@ -851,7 +909,7 @@ state with the same access controls as source.
 | No global spend cap; loops vary by route | Preview scope, use smaller targets, set phase-appropriate limits |
 | CLI flags/tool scopes are not a host sandbox | Use trusted targets or a disposable environment; review readiness warnings |
 | Shipped profiles disable discovery shell execution; validation does not build/test | Enabling DeepAgents `step2.bash` or `step4.bash` permits shell execution without an OS sandbox. Use a disposable environment; EV needs an already-running target |
-| HTTP 401 or environment-wide proxy failures | Repair the credential or network path, run `doctor`, then rerun without `--resume`, because a resume keeps the halted S4 units and S6 `VERIFY_ERROR` results from the failed run |
+| HTTP 401 or environment-wide proxy failures | Repair the credential or network path, run `doctor`, then rerun without `--resume`. A resume re-runs S4 after a halted unit, but it can keep S6 `VERIFY_ERROR` results from the failed run |
 | S8 may fall back to deterministic reporting | Read diagnostics; a report does not prove every enrichment call succeeded |
 | Profiles/overlays change defaults | Use explicit trusted config; inspect stage enablement |
 | Bundled Java runtime/native wheels | Check platform support and third-party terms before distribution |

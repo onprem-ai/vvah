@@ -113,7 +113,7 @@ def call_with_guards(fn: Callable[..., Any], request: EngineRequest) -> GuardedC
         raw = _call_engine(fn, request, pre)
     except Exception as exc:  # noqa: BLE001 — a timeout/crash is a case outcome, not a bug
         return _engine_failed(request, exc, pre_call_dirty, pre_call_snapshot,
-                              pre, meta, started, spend_before)
+                              snapshot, pre, meta, started, spend_before)
     return GuardedCall(verdict=_pr._coerce_verdict(raw, request.target),
                        snapshot=snapshot, pre=pre, meta=meta, started=started,
                        spend_before=spend_before,
@@ -121,7 +121,8 @@ def call_with_guards(fn: Callable[..., Any], request: EngineRequest) -> GuardedC
 
 
 def _engine_failed(request: EngineRequest, exc: Exception, pre_call_dirty: list[str],
-                   pre_call_snapshot: dict[str, str | None], pre: Any, meta: dict,
+                   pre_call_snapshot: dict[str, str | None],
+                   snapshot: dict[str, str | None], pre: Any, meta: dict,
                    started: datetime, spend_before: Spend) -> GuardedCall:
     """The engine call itself raised: revert whatever changed since *pre_call_snapshot* (by content, restoring to that snapshot rather than HEAD, so an earlier case's still-uncommitted fix on the same path survives) so the half-applied edit isn't mistaken for a real fix."""
     now_dirty = artifacts.changed_files_whole_tree(request.repo)
@@ -130,13 +131,15 @@ def _engine_failed(request: EngineRequest, exc: Exception, pre_call_dirty: list[
     to_revert = list(dict.fromkeys([*changed_during_call, *new_untracked]))
     reverted = (_policy.revert_files(request.repo, to_revert, pre_call_snapshot)
                if to_revert else [])
+    detail = getattr(exc, "stderr", None) or str(exc)
     console.write(
         f"    [guard] engine call failed for finding {request.target.index} "
-        f"({type(exc).__name__}: {exc}); reverted {len(reverted)} in-flight edit(s)")
+        f"({type(exc).__name__}: {detail}); reverted {len(reverted)} in-flight edit(s)")
     verdict = RemediationVerdict(
         finding_index=request.target.index, verdict="Not Fixed", gates=Gates(),
         changes=[], summary=f"remediation session failed: {type(exc).__name__}: {exc}")
-    return GuardedCall(verdict=verdict, snapshot={}, pre=pre, meta=meta,
+    # An empty baseline reads every pre-existing forbidden file (all of .git) as this call's edit
+    return GuardedCall(verdict=verdict, snapshot=snapshot, pre=pre, meta=meta,
                        started=started, spend_before=spend_before)
 
 

@@ -36,13 +36,13 @@ different tool surface:
 |---|---|---|---|
 | `cli` | Only when a stage's `allowed_tools` names `Bash`; a stage that runs over the MCP bridge also needs `step2.bash`/`step4.bash: true`. No shipped profile does either | Native `claude` tools. Plain subprocess sessions return results **raw** (no redaction hook); sessions that carry a stage's own tools run over the MCP bridge, whose hook masks native tool results (best effort) | Target directory when the installed CLI supports the configured confinement flags; see below |
 | `sdk` — detection | None | Read/Glob/Grep; Read and Grep results redacted (Glob returns paths only) | Scanned file inventory (jail, below) |
-| `sdk` — S10 fix mode | None (Bash denied) | Claude Agent SDK Read/Grep plus Edit/Write; Read/Grep results redacted (best effort) | Edits: repository root. Reads: permission scope, not a resolved-path jail |
-| `sdk` / `cli` — S11 validation | None | Claude Agent SDK Read/Grep/Glob plus persona dispatch; results returned **raw** (no redaction hook) | Staged copy as working directory, never modified. Reads: permission scope, not a resolved-path jail |
+| `sdk` — S10 fix mode | None (Bash denied) | Agent SDK Read/Grep plus Edit/Write; Read/Grep results redacted (best effort) | Edits: repository root, never `.git`. Reads: permission scope, not a resolved-path jail |
+| `sdk` / `cli` — S11 validation | None | Agent SDK Read/Grep/Glob, the five read-only fact tools and persona dispatch; results returned **raw** (no redaction hook) | Staged copy in a temporary directory outside the repository, as working directory; never modified. Reads: permission scope, not a resolved-path jail |
 | `openai` | None | Read/Glob/Grep; Read and Grep results redacted (Glob returns paths only) | Scanned file inventory (jail, below) |
 | `deepagents` — single-shot detection | None | **Zero tools** — every filesystem tool and the `task` sub-agent dispatch tool withheld from every model request | n/a — the packed prompt is the only egress |
 | `deepagents` — agentic detection (S2, S4, and the static S6 verifier) | None by default; S2/S4 add `execute` (not path-jailed) only when `step2.bash`/`step4.bash` is `true` — no shipped profile sets it | Read-only `read_file`/`grep`/`glob`; `read_file` and `grep` results redacted | Scanned file inventory (jail, below) |
-| `deepagents` — S10 fix mode | None | Read plus repo-confined writes (`write_file`/`edit_file`); orchestrator reads redacted, the `fixer` sub-agent's reads **not** — see below | Whole repo |
-| `deepagents` — S11 validation | None | Read-only Read/Grep/Glob plus deterministic read-only helpers; Read and Grep results redacted | Whole repo (staged), never modified |
+| `deepagents` — S10 fix mode | None | Read plus repo-confined writes (`write_file`/`edit_file`); orchestrator reads redacted, the `fixer` sub-agent's reads **not** — see below | Whole repo. Edits: never `.git` |
+| `deepagents` — S11 validation | None | Read-only Read/Grep/Glob plus the five read-only fact tools; Read and Grep results redacted | Staged copy in a temporary directory outside the repository; never modified |
 
 ### Local code graph
 
@@ -201,12 +201,12 @@ S10 fix-mode prompts as carrying unmasked repository content.
 
 > **Warning:** `max_budget_usd` is a **no-op** on the raw `sdk` loop and on
 > `openai` (and forwarded but not enforced on `deepagents`). It is enforced on
-> Claude Agent SDK sessions (S10 fix mode on `sdk`, S11 on `sdk`/`cli`, the
+> Agent SDK sessions (S10 fix mode on `sdk`, S11 on `sdk`/`cli`, the
 > `cli` MCP bridge) and on `cli` builds that advertise the flag. On the raw
 > `sdk` loop and `openai`, use the hard `max_turns` cap and stage deadlines. On
 > `deepagents`, `max_turns` is a recursion-budget floor; bound work with
 > model-call and token limits plus stage deadlines. Do not rely on a dollar cap
-> outside those Claude sessions.
+> outside those sessions and builds.
 
 ### Agentic allowlist validation
 
@@ -265,14 +265,18 @@ model — and that layer applies the same file-inventory restriction as the
 `sdk`/`openai` loop above: once s1 registers its inventory, the built-in
 `read_file`/`grep`/`glob` tools (the only tools these roles are granted)
 refuse anything outside it, and the VCS/scan-output directory names are
-refused unconditionally, with or without a registered inventory. The frozen post-scan stages
-(S10 fix mode and S11 validation) deliberately keep their filesystem rooted
-at the whole repo: applying and validating remediations legitimately needs
-reach beyond the detection inventory.
+refused unconditionally, with or without a registered inventory. The post-scan stages
+deliberately keep a wider filesystem root: S10 works on the whole
+repository in both modes, and S11 validation works on a staged copy of it. Applying and
+validating remediations legitimately needs reach beyond the detection
+inventory.
 
 On `via: cli`, the plain subprocess route passes `--restricted` by default
-(`cli.restricted: true`) to confine file tools to the working directory, and
-adds `Read` deny rules for the VCS and scan-output directories. The MCP bridge
+(`cli.restricted: true`) to confine file tools to the working directory, adds
+`Read` deny rules for the VCS and scan-output directories, and adds `Edit` and
+`Write` deny rules for `.git` in every letter case, because a write into
+`.git` can run commands on the host. These rules do not bind `Bash`, so keep
+`Bash` out of `allowed_tools`. The MCP bridge
 cannot use that flag; it applies case-insensitive deny rules plus a `PreToolUse`
 hook that resolves the path arguments of Read, Glob, and Grep against the
 repository root.
@@ -321,53 +325,62 @@ scan a narrower `--repo` subtree. See
 [`USER_GUIDE.md` → Checkpoints and resume](USER_GUIDE.md#checkpoints-and-resume) for the resume-cost detail and
 for S4's separate, per-stage checkpoint granularity.
 
+## Remediation (S10 fix mode) trust model
+
+S10 fix mode is the only stage that edits target source, and it reads
+untrusted source while it edits. These controls limit what a
+prompt-injected fixer can change. They are narrow, so review every applied
+fix as a diff.
+
+| Control | What it does | What you do |
+|---|---|---|
+| No writes into `.git` | On `sdk` and `deepagents`, refuses a write into any path with a `.git` component, in every letter case, including a worktree or submodule `.git` file, because a hook there runs commands on the host. On `via: cli`, deny rules do the same when the `claude` build supports `--disallowedTools`; an older build only warns. | Update an older `claude` CLI before you run fix mode on `via: cli`. |
+| Report-only on escaping symlinks | A symlink that points outside the target, dangles or loops makes S10 print `[remediate] REFUSING fix mode` and run report-only, because the post-gate cannot see a write through such a link. The check skips `.git`, `node_modules`, virtual-environment and Python cache directories, and reads at most 20,000 files. | On `via: cli`, list only `Read` and `Grep` in `step_remediate.allowed_tools`: report-only there keeps the listed tools. |
+| Patch content check | Reverts each file where a patch adds an authentication bypass, disabled TLS verification, dynamic code execution, network egress, a credential read or a reverse shell, and records the finding as `Not Fixed`. It reads only Python, Java, Kotlin, Scala, Groovy, JavaScript, TypeScript, C#, Go, Ruby, PHP, C, C++ and Rust files, and shell and PowerShell scripts. | Review the other files of that patch: they stay edited. |
+| Path gates | Revert each edit to a path that the remediation policy forbids. They check the changes that `git status` reports and the files that the fixer names, and they never revert a change inside `.git`. | None. |
+| No repository settings | On `via: sdk`, the fix session loads only the operator's user-level settings and starts no MCP server from the target. On `via: cli`, S10 passes `--setting-sources user` and `--strict-mcp-config` when the build supports them. | None. |
+
+> [!WARNING]
+> **Start S10 on a clean tree.** The post-gate treats your own uncommitted
+> changes as fixer edits, in fix mode and in report-only mode. It can revert
+> a change of yours or delete a new file that you did not commit. Commit
+> your changes, or run `git stash --include-untracked`, before you run S10.
+
+The content check and the path gates form the post-gate. It runs on the
+`scan` and `remediate` commands when `step_remediate.enforce_policy` is
+`true`, the default in every shipped profile. The Python `remediate()` API
+runs no post-gate; the `.git` refusal and the symlink check still apply.
+Run the Python API on a copy of the target.
+
 ## Validation (`validate` command) trust model
 
-`vvaharness validate` runs an agentic adversarial panel over the remediation
-DTOs the `remediate` command produced. It reads the repo to judge each fix but
-**never** modifies the scanned checkout, so its guard rails centre on the
-agent's permission sandbox. (For an overview of the panel, runtime requirements,
-and verdicts, see [validation](features.md#validate-review-fixes-independently); this section covers the trust
-model only.)
+`vvaharness validate` and in-scan S11 run a read-only adversarial panel
+over the cases that S10 produced. The panel never modifies the target's
+source: it writes only under `security-remediation/`, and nothing it
+produces is applied. For the panel and its verdicts, see
+[validation](features.md#validate-review-fixes-independently).
 
-- **Read-only sessions.** Parent and persona agents can inspect the staged repo
-  with Read/Grep/Glob and dispatch personas, but receive no Write/Edit/Bash.
-  DeepAgents also exposes deterministic read-only diff, changed-line, impact,
-  pattern-scan, and test-inventory helpers. Agents return structured output;
-  host code alone writes temporary `validation_report.json` /
-  `synthesized_gates.json`, updates the DTO, and removes the workspace. No
-  target build or test is executed.
-- **Know which endpoint receives finding data.** `models.validate.orchestrator` resolves to
-  `via: cli`, `via: sdk`, or `via: deepagents`, and a legacy `via: openai` value is
-  routed to `via: deepagents` with the OpenAI provider when the step starts. The
-  panel's egress target is therefore the *provider*, not the `via:` spelling: a
-  `deepagents` role with `provider: openai` sends finding data to an
-  OpenAI-compatible endpoint. **The shipped `default.yaml` stays on Anthropic**
-  (`{id: claude-opus-5, via: deepagents, provider: anthropic}`), so validation
-  data does not leave an Anthropic endpoint by default. To keep it that way,
-  leave the validate role on `via: cli` / `via: sdk`, or on `via: deepagents`
-  with `provider: anthropic`; repointing it at an OpenAI provider route changes
-  the egress target. If your policy permits an approved OpenAI-compatible gateway,
-  pin it with `OPENAI_BASE_URL`. `vvaharness doctor` prints the resolved backend
-  and discloses routing (`via:openai routed to deepagents`).
-- **Adversarial panel.** Three always-on personas — a `security-architect`, a
-  `penetration-tester`, and a `cross-repo-analyzer` (a completeness/regression
-  auditor) — review each fix. The
-  panel's shared launch prompt is primed with per-CWE bypass cheatsheets from
-  `inputs/validator_hints.yaml` under the current working directory (the
-  penetration-tester is their primary consumer) so weak or partial fixes are
-  scored down rather than rubber-stamped. Run `validate` from a directory outside
-  the target repository, so that the target cannot supply these hints.
-- **Closed results are not silently re-graded.** A DTO whose host verdict was
-  FIXED derives the terminal `validated` state, which is *not* in the
-  validatable set — a repeated `validate` skips it. Non-passing or inconclusive
-  verdicts derive `failed` or `open`, which **stay re-validatable** on the next
-  run (so a corrected patch re-drives with no manual DTO edit). `--resume` may
-  reuse a matching checkpoint only for a DTO that is still in a validatable
-  state; terminal `validated` DTOs are filtered out before checkpoint lookup.
-- **Read-only against the repo.** Nothing the panel produces is auto-applied;
-  the verdict (decision, score, and per-gate assessments) is written to the
-  latest attempt's `verdict` in each `finding_case.json` for human review.
+| Control | What it does | Why |
+|---|---|---|
+| Read-only sessions | Agents get Read, Grep and Glob, the five read-only fact tools and persona dispatch, but no Write, Edit or Bash. On `cli` and `sdk`, `step_validate.allowed_tools` narrows Read, Grep and Glob; it cannot remove the fact tools or add a tool. Host code alone writes the reports and updates the case, and no target build or test runs. | A panel that reads untrusted code must not change it. |
+| Only cases this machine remediated | A case qualifies only when the state store, outside the repository, holds its S10 record for the same case id and case directory. Other cases are skipped before the `max_findings` cap and before `--finding` selection. | `security-remediation/` is inside the repository, so a committed case file is untrusted input and must not take a real case's slot. |
+| Staged copy without agent instruction files | The copy sits in a temporary directory outside the repository. It leaves out `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `GEMINI.md`, `.cursorrules` and `.mcp.json` in every directory, and skips links that dangle or resolve outside the repository. `validate` refuses a `--workspace` inside the repository. | On `cli` and `sdk`, the session reads `CLAUDE.md` from its working directory and every parent directory. |
+| Bounded sessions | `step_validate.timeout` ends each session on every route; see [VVAH-E008](errors.md#vvah-e008-call-timed-out). | A hung session must not hold the run. |
+| Closed cases stay closed | A `FIXED` verdict makes the case `validated`, and later runs skip it. A `failed` or `open` case stays re-validatable, and `--resume` reuses a checkpoint only for such a case. | A corrected patch is judged again without a manual edit. |
+
+> [!IMPORTANT]
+> **Know which endpoint receives finding data.** The panel sends finding
+> data to the provider of `models.validate.orchestrator`, not to the
+> `via:` value. A `via: openai` role runs on `via: deepagents` with
+> `provider: openai`. Every shipped profile runs validation on
+> `provider: anthropic` or `via: sdk`; a role that you point at an
+> OpenAI-compatible provider changes the egress target. `vvaharness doctor`
+> prints the resolved backend.
+
+The panel's prompt also lists known bypasses for each finding's CWE, read
+from `inputs/validator_hints.yaml` in the current working directory. Run
+`validate` from a directory outside the target, so that the target cannot
+supply these hints.
 
 ## Redaction (`vvaharness/report/redact.py`)
 
@@ -523,10 +536,15 @@ are willing to send to your model provider.
 Prompts carry no credential and no `base_url`. On `via: deepagents` and the
 `sdk`/`openai` detection loops, file references are repository-relative, because
 an absolute path names your filesystem layout and account without telling the
-model anything it can use. Sessions that run through the Claude CLI or the Claude
-Agent SDK (`via: cli`, S10 fix mode on `sdk`, S11 on `sdk`/`cli`) work from the
-absolute repository path, so that path can reach the model endpoint. If the path
-must stay private, scan a checkout whose path does not name an account.
+model anything it can use. Sessions that run through the `claude` CLI or the
+Agent SDK work from an absolute path, so that path can reach the model
+endpoint: `via: cli` and S10 fix mode on `sdk` use the repository path, and
+S11 on `sdk`/`cli` uses its staged copy, by default under the OS temp
+directory. On `sdk` and `openai`, the S10 prompt also contains the repository
+path that you gave with `--repo`. If a path
+must stay private, scan a checkout whose path does not name an account, and
+point `TMPDIR` (or `validate --workspace`) at a directory whose path does not
+name one either.
 
 ### Prompts are written to stderr under `llm_debug`
 
@@ -603,7 +621,8 @@ rather than repeat, the sections above; layer them.
 - **Scan a copy, not a live working tree.** Point the tool at a fresh checkout or
   snapshot, and don't run a fix-mode scan while other processes are modifying the
   same files. Review applied fixes as a diff before merging — vvaharness does not
-  build or test the patched tree.
+  build or test the patched tree. Remove symlinks that point outside the
+  checkout, dangle or loop, because S10 runs report-only while it finds one.
 - **Enforce the endpoint and git-host choice at the perimeter.** *Data sent to the
   LLM provider* covers picking an approved endpoint in config; for a less-trusted
   target also restrict the scanner host at an egress proxy or firewall to only

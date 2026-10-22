@@ -27,7 +27,12 @@ from vvaharness.models.case import FindingCase
 from vvaharness.models.derive import state_of, verdict_state
 from vvaharness.models.verdict import Verdict
 from vvaharness.models.vocab import CaseState
-from vvaharness.orchestrator.artifacts import CASE_DIR_NAME, CASE_FILE_NAME
+from vvaharness.orchestrator.artifacts import (
+    CASE_DIR_NAME,
+    CASE_FILE_NAME,
+    UnsafeArtifactDir,
+    artifact_dir,
+)
 from vvaharness.util.events import Event
 
 log = logs.get_logger(__name__)
@@ -83,9 +88,16 @@ def rollup_for(repo: Path | str) -> dict:
     cases = 0
     states: dict[str, int] = {}
     decisions: dict[str, int] = {}
-    case_root = Path(repo) / CASE_DIR_NAME
+    try:
+        case_root = artifact_dir(repo, CASE_DIR_NAME)
+    except UnsafeArtifactDir as exc:
+        # Best-effort reader (same tree discover_cases guards): warn and skip, never raise.
+        log.warning(Event.CASE_ROOT_UNSAFE, repo=str(repo), detail=str(exc))
+        return {}
+    if not case_root.is_dir():
+        return {}
     # s11 case_loader.discover_cases glob: DISCOVERED not VALIDATED; deliberately unfiltered by age
-    for path in Path(repo).glob(f"{CASE_DIR_NAME}/*/{CASE_FILE_NAME}"):
+    for path in case_root.glob(f"*/{CASE_FILE_NAME}"):
         try:
             # is_file() stats without opening: a planted device node/FIFO is skipped, not blocked on
             if not path.is_file():

@@ -14,9 +14,9 @@
 
 """Deterministic facts injected into S8's prompt.
 
-Each case is a defect class from a graded 48-chain baseline where 23 chains did
-not hold — every one because the chaining pass was shown prose it could not
-check. Synthetic fixtures only; these pin the extractors, not a scan.
+Each case pins a defect class in chain output: the chaining pass was shown
+prose it could not check. Synthetic fixtures only; these pin the extractors,
+not a scan.
 """
 from __future__ import annotations
 
@@ -42,7 +42,7 @@ def _finding(**over) -> Finding:
     return Finding(**fields)
 
 
-# ── A2: snippet backfill — 13.6% of findings ship none ──────────────────────
+# ── snippet backfill — a finding may ship without a snippet ──────────────────────
 
 def test_missing_snippet_is_read_from_source(tmp_path):
     (tmp_path / "mod.py").write_text(
@@ -75,7 +75,7 @@ def test_oversized_snippet_is_capped():
     assert len(out) < 1400 and out.endswith("(snippet truncated)")
 
 
-# ── snippet redaction — both paths, or 86% of snippets ship verbatim ────────
+# ── snippet redaction — both paths ────────
 
 _SENSITIVE = "key = 'AKIAIOSFODNN7EXAMPLE'\nssn = '123-45-6789'\n"
 
@@ -116,7 +116,7 @@ def test_decorator_prologue_is_off_by_default(tmp_path):
 
 
 def test_decorator_prologue_widens_a_finding_supplied_snippet(tmp_path):
-    """86% of findings arrive with their own snippet cut at the function body —
+    """Most findings arrive with their own snippet cut at the function body —
     the registration line is exactly what those are missing."""
     (tmp_path / "views.py").write_text(
         "@requires_auth\n@app.get('/x')\ndef x():\n    pass\n", encoding="utf-8")
@@ -190,7 +190,7 @@ def test_decorator_prologue_on_line_one_reads_nothing(tmp_path):
     assert snippet_for(f, tmp_path, include_decorators=True) == "def x():\n    pass"
 
 
-# ── A5: co-location — one line cannot be two steps of a path ────────────────
+# ── co-location — one line cannot be two steps of a path ────────────────
 
 def test_same_location_findings_are_grouped():
     findings = [_finding(file="app.py", line_start=111),
@@ -214,7 +214,7 @@ def test_distinct_locations_are_not_grouped():
     assert same_location_groups(findings, ["f0", "f1"]) == []
 
 
-# ── A6: exposure — reachability is a deployment property ────────────────────
+# ── exposure — reachability is a deployment property ────────────────────
 
 def test_loopback_bind_is_reported(tmp_path):
     (tmp_path / "srv.py").write_text(

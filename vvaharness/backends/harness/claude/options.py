@@ -16,13 +16,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from typing import Literal, cast
+from collections.abc import Collection, Mapping, Sequence
+from typing import Any, Literal, cast
 
 from claude_agent_sdk import (
     AgentDefinition,
     CanUseTool,
     ClaudeAgentOptions,
+    HookMatcher,
     PermissionResultAllow,
     PermissionResultDeny,
     ToolPermissionContext,
@@ -42,6 +43,7 @@ from vvaharness.backends.llm.cli import _NO_REFUSAL_RESEND_ENV
 # Duplicated, not imported from .facts, to break a cycle; pinned equal by test_claude_fact_mcp
 FACT_SERVER_NAME = "facts"
 FACT_TOOL_PREFIX = f"mcp__{FACT_SERVER_NAME}__"
+SUBAGENT_DISPATCH_TOOLS = ("Agent", "Task")
 
 _SdkEffort = Literal["low", "medium", "high", "xhigh", "max"]
 
@@ -85,20 +87,67 @@ def _to_agent_definition(subagent: SubagentDefinition, *,
                          bridged_tools: Sequence[str] = ()) -> AgentDefinition:
     """Convert a SubagentDefinition to the SDK AgentDefinition shape."""
     from vvaharness.backends.harness.claude.facts import (  # noqa: PLC0415 — avoid an import cycle
+        SUBMIT_TOOL,
+        mcp_name,
         rewrite_tool_names,
     )
+
+    tools = rewrite_tool_names(
+        list(subagent.tools) if subagent.tools is not None else None,
+        bridged_tools)
+    if tools is not None and SUBMIT_TOOL in bridged_tools:
+        submit_name = mcp_name(SUBMIT_TOOL)
+        if submit_name not in tools:
+            tools = [*tools, submit_name]
 
     return AgentDefinition(
         description=subagent.description,
         prompt=subagent.prompt,
-        tools=rewrite_tool_names(
-            list(subagent.tools) if subagent.tools is not None else None,
-            bridged_tools),
+        tools=tools,
         disallowedTools=list(subagent.disallowed_tools)
             if subagent.disallowed_tools is not None else None,
         model=subagent.model,
         skills=list(subagent.skills) if subagent.skills is not None else None,
     )
+
+
+def _foreground_subagent_hook(agent_names: Collection[str]) -> Any:
+    """PreToolUse hook that runs dispatches of the named subagents in the foreground."""
+    names = frozenset(agent_names)
+
+    async def hook(input_data: Any, _tool_use_id: str | None,
+                   _context: Any) -> dict[str, Any]:
+        tool_input = (input_data or {}).get("tool_input") or {}
+        if ((input_data or {}).get("tool_name") not in SUBAGENT_DISPATCH_TOOLS
+                or tool_input.get("subagent_type") not in names
+                or tool_input.get("run_in_background") is False):
+            return {}
+        return {"hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "allow",
+            "updatedInput": {**tool_input, "run_in_background": False},
+        }}
+
+    return hook
+
+
+def _apply_foreground_subagents(opts: ClaudeAgentOptions, options: StreamingOptions,
+                                fact_tool_names: Sequence[str]) -> None:
+    """Keep persona dispatches blocking when personas report through the submit tool."""
+    from vvaharness.backends.harness.claude.facts import (  # noqa: PLC0415
+        SUBMIT_TOOL,
+        mcp_name,
+    )
+
+    if not options.agents or mcp_name(SUBMIT_TOOL) not in fact_tool_names:
+        return
+    hooks = dict(opts.hooks or {})
+    hooks["PreToolUse"] = [
+        *hooks.get("PreToolUse", []),
+        HookMatcher(matcher="|".join(SUBAGENT_DISPATCH_TOOLS),
+                    hooks=[_foreground_subagent_hook(options.agents)]),
+    ]
+    opts.hooks = hooks
 
 
 def _build_output_format(schema: Mapping[str, object]) -> dict[str, object]:
@@ -203,4 +252,5 @@ def build_streaming_sdk_options(
     _apply_agents(opts, options, bridged_tools=[
         name.removeprefix(FACT_TOOL_PREFIX) for name in fact_tool_names
     ])
+    _apply_foreground_subagents(opts, options, fact_tool_names)
     return opts

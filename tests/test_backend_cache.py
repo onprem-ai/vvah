@@ -388,9 +388,9 @@ def test_cache_route_none_forces_no_markers_even_on_anthropic(monkeypatch):
 
 
 def test_cache_route_override_enables_markers_on_a_corporate_gateway(monkeypatch):
-    # End-to-end: the exact customer configuration the knob exists for — a
-    # corporate gateway that honours cache_control but can never be
-    # recognised by hostname. Both markers engage once the operator opts in.
+    # End-to-end: the configuration the knob exists for — a gateway that honours
+    # cache_control but can never be recognised by hostname. Both markers engage
+    # once the operator opts in.
     sdk.configure(cache_route="anthropic")
     rec = _install_sdk_client(monkeypatch,
                               base_url="https://gateway.mycorp.internal/")
@@ -495,7 +495,7 @@ def test_below_minimum_prefix_yields_no_breakpoint(monkeypatch):
 
 
 def test_system_sized_prose_and_schema_block_is_marked_for_opus_4_7(monkeypatch):
-    # Requirement (a): a block shaped like s4's real SYSTEM (~8 KB of mixed
+    # A block shaped like s4's real SYSTEM (~8 KB of mixed
     # prose and JSON schema) MUST be marked for claude-opus-4-7. Everything
     # asserted here is a fact about OUR gate: the content-aware estimate
     # times the boundary margin clears the model's 2,048 floor, so the marker
@@ -523,7 +523,7 @@ def test_system_sized_prose_and_schema_block_is_marked_for_opus_4_7(monkeypatch)
 
 
 def test_prose_block_below_the_minimum_is_not_marked(monkeypatch):
-    # Requirement (b): a genuinely small prose block — well under the floor
+    # A genuinely small prose block — well under the floor
     # even after the boundary margin — must NOT be marked. Marking it would
     # spend one of the four breakpoint slots while the API silently caches
     # nothing.

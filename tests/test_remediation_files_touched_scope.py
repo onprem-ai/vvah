@@ -68,7 +68,7 @@ def _cfg():
 def test_files_touched_excludes_scan_output_and_earlier_cases(tmp_path, monkeypatch):
     """Three cases in one run: case 01 fixes app/db.py, case 02 fixes a
     DIFFERENT file (app/cmd.py), case 03 declines with no edit. Reproduces
-    the ticket's 01/02/.../05 run: detection has already written
+    a multi-case run: detection has already written
     security-scan/ before S10 starts, and each case leaves its own
     security-remediation/<NN>/ directory behind for the next case to see."""
     repo = tmp_path / "repo"

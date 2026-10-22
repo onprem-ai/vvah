@@ -30,7 +30,7 @@ _HEADER_RE = re.compile(
     r"(<!--\s*remediation-agent:done\s*-->)?\s*$",
     re.IGNORECASE,
 )
-# The ``**File:** `routers/jira.py:174-174``` line emitted under each header.
+# The ``**File:** `routers/search.py:174-174``` line emitted under each header.
 _FILE_RE = re.compile(r"^\*\*File:\*\*\s*`([^`]+)`")
 
 

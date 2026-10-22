@@ -220,7 +220,7 @@ def _warn_deepagents_tuned_max_turns(cfg) -> None:
                             f"{_STARVED_TURN_CEILING} starved S2 on repos of real size; the "
                             f"stage can exhaust its budget, fail, and leave the scan reporting "
                             f"success with near-zero findings."),
-                    remedy=(f"raise {stage_key}.max_turns (60 completed a 145-file repo), or "
+                    remedy=(f"raise {stage_key}.max_turns (for example to 60), or "
                             f"route models.{role} via deepagents where max_turns does not bind"))
 
 

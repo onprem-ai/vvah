@@ -376,6 +376,7 @@ step_remediate:
   top_n_findings: 20
   max_budget_usd: 10.0
   max_turns: 40
+  max_model_calls: 20                 # the last call keeps only the verdict (0 = unmetered)
   timeout: 3600
   allowed_tools:
     - Read
@@ -389,9 +390,13 @@ step_validate:
   max_turns: 50
   max_budget_usd: 15.0
   max_findings: 20
+  timeout: 3600
+  max_model_calls: 60                # per reviewer persona, then a forced final report turn; 0 = unmetered
+  orchestrator_max_model_calls: 40   # the same cap for the orchestrator that dispatches them
   allowed_tools:
     - Read
     - Grep
+    - Glob
 
 inject:
   cve_file:       ../../../inputs/known_cves.json

@@ -12,10 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Grammar-agnostic type-binding inference for the core languages.
+"""Grammar-agnostic type-binding inference for every supported language.
 
-Pattern-match constructs (Rust if-let, Kotlin when, C# is-patterns) do not
-occur in the core five grammars and land with their language batches.
+Pattern-match constructs (Rust if-let, Kotlin when, C# is-patterns) are not
+handled explicitly.
 """
 
 from __future__ import annotations

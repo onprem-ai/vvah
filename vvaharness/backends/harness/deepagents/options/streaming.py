@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING
 
 from langgraph.graph.state import CompiledStateGraph
 
+from vvaharness.backends.harness.deepagents.force_verdict_only import ForceVerdictOnly
 from vvaharness.backends.harness.deepagents.limits import RECURSION_HEADROOM
 from vvaharness.backends.harness.deepagents.models import (
     ALL_NATIVE_TOOLS,
@@ -117,7 +118,8 @@ def _build_streaming_graph(options: StreamingOptions) -> CompiledStateGraph:
         cache_markers=options.cache_markers,
         # Agentic sessions re-read the marked tail every turn; keep it on.
         cache_tail=True,
-        parent_middleware=options.parent_middleware,
+        parent_middleware=(*options.parent_middleware,
+                           *((ForceVerdictOnly(),) if options.force_verdict_only else ())),
         effort=options.effort,
         use_responses_api=options.use_responses_api,
     )

@@ -47,6 +47,7 @@ from vvaharness.util import console, logs
 from vvaharness.util import errlog as _errlog
 from vvaharness.util.counters import COUNTERS
 from vvaharness.util.events import Event
+from vvaharness.util.git_paths import git_dir_spellings
 from vvaharness.util.tokens import TOKENS
 from vvaharness.util.warn_once import warn_once
 
@@ -79,6 +80,14 @@ _RESUME_EXIT_GRACE_S: Final = 5
 #: Never-read dirs; a deliberate literal copy of tools._ALWAYS_EXCLUDED_DIRS, pinned by test
 _READ_DENY_DIRS: Final[tuple[str, ...]] = (".git", ".hg", ".svn",
                                           "checkpoints", "security-scan")
+
+#: A .git/config write is RCE; the CLI's rule matcher is case-sensitive, so list every spelling
+_GIT_WRITE_DENY_RULES: Final[tuple[str, ...]] = tuple(
+    f"{tool}({where}{d}{tail})"
+    for d in git_dir_spellings()
+    for tool in ("Edit", "Write")
+    for where in ("./", "**/")
+    for tail in ("", "/**"))
 
 #: Fallback wall clock only: hardcoding it made `step2.timeout` never apply on this branch
 _AGENTIC_TIMEOUT: Final = 3600
@@ -288,7 +297,8 @@ def _confinement_argv(*, allowed_tools, disallowed_tools,
               "running with none. Upgrade the CLI.")
     # `--restricted` cannot exclude in-repo `.git`; Read() rules only, so Grep can still match there
     deny = [*(str(t) for t in (disallowed_tools or ())),
-            *(f"Read(./{d}/**)" for d in _READ_DENY_DIRS)]
+            *(f"Read(./{d}/**)" for d in _READ_DENY_DIRS),
+            *_GIT_WRITE_DENY_RULES]
     if deny:
         _gate("disallowed_tools", ["--disallowedTools", *deny],
               f"cannot deny {deny} explicitly.")

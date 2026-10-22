@@ -107,7 +107,7 @@ def test_repaired_reply_closes_stage_plain_completed(monkeypatch):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# D5 — the within-unit canonical_key dedup collapses duplicate rows silently.
+# The within-unit canonical_key dedup must not collapse duplicate rows silently.
 # Pins that the collapse is counted (COUNTERS) and surfaced (stats out-param
 # consumed by s4_deepdive.py's console lines), not just dropped.
 # ─────────────────────────────────────────────────────────────────────────────

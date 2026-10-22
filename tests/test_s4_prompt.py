@@ -35,7 +35,7 @@ from vvaharness.pipeline.stages.s4.prompts import (
 )
 
 # All six graph tools are bound (s4/session.py uses GRAPH_TOOL_NAMES); the
-# prompt must advertise every one — the same drift 8f63607e fixed for S2.
+# prompt must advertise every one — the same drift the S2 prompt guards against.
 _BUILT_TOOL_NAMES = {"CweGuidance", *GRAPH_TOOL_NAMES}
 _OTHER_DESIGN_TOOL_NAMES = (
     "TraceLocalFlow", "SubgraphSchema", "FindFunction",
@@ -51,16 +51,16 @@ def _assert_names_no_graph_tool(text: str) -> None:
 
 def _full_unit(size: UnitSize = UnitSize.SMALL) -> InvestigationUnit:
     return InvestigationUnit(
-        id="threat-t8", threat="A single shared bearer token grants full access.",
-        surface="routers/repo_credentials.py bearer-guarded routes",
-        actor="remote_unauth", asset="repository credentials",
+        id="threat-t3", threat="A single shared API token grants full access.",
+        surface="routers/admin.py token-guarded routes",
+        actor="remote_unauth", asset="admin API tokens",
         impact="critical", likelihood="possible",
         controls="HTTPBearer scheme; token loaded from .env; 503 if unset.",
-        evidence="core/config.py Settings.repo_credentials_token is a single Optional[str].",
-        file_ids=["routers/repo_credentials.py", "core/config.py"],
+        evidence="core/config.py Settings.admin_token is a single Optional[str].",
+        file_ids=["routers/admin.py", "core/config.py"],
         sinks=[Sink(file="core/config.py", line=12, function="getenv",
                      snippet="token = os.getenv('TOKEN')", cwe=["CWE-306"])],
-        entry_points=[EntryPoint(file="routers/repo_credentials.py", function="get_credentials",
+        entry_points=[EntryPoint(file="routers/admin.py", function="list_tokens",
                                   kind="network", reachable_from_unauth=True)],
         related_cves=["CVE-2024-0001"],
         cwes=["CWE-306"], communities=["auth"], risk_rank=1, size=size,
@@ -200,15 +200,15 @@ def test_batch_prompt_names_graph_tools_only_when_graph_is_present(code, call_bu
 
 def test_initial_prompt_renders_every_populated_field():
     p = build_initial_prompt(_full_unit(), code="def f(): pass")
-    assert "threat-t8" in p
+    assert "threat-t3" in p
     assert "remote_unauth" in p
-    assert "A single shared bearer token grants full access." in p
-    assert "routers/repo_credentials.py bearer-guarded routes" in p
-    assert "repository credentials" in p
+    assert "A single shared API token grants full access." in p
+    assert "routers/admin.py token-guarded routes" in p
+    assert "admin API tokens" in p
     assert "ALREADY IN PLACE: HTTPBearer scheme" in p
     assert "WHERE S2 SAW IT: core/config.py" in p
     assert "KNOWN SINKS IN THESE FILES:" in p and "CWE-306" in p
-    assert "ENTRY POINTS:" in p and "[unauth]" in p and "get_credentials" in p
+    assert "ENTRY POINTS:" in p and "[unauth]" in p and "list_tokens" in p
     assert "KNOWN CVEs" in p and "CVE-2024-0001" in p
     assert "SOURCE CODE:" in p and "def f(): pass" in p
     assert "CALL-GRAPH NEIGHBOURHOODS" in p and "auth" in p
@@ -247,7 +247,7 @@ def test_large_unit_gets_no_inlined_source():
     p = build_initial_prompt(unit, code=None)
     assert "SOURCE CODE:" not in p
     assert "FILES (2):" in p
-    assert "routers/repo_credentials.py" in p and "core/config.py" in p
+    assert "routers/admin.py" in p and "core/config.py" in p
     assert "Read every path" in p
     assert "no source was inlined" in p
     assert "[lines" not in p
@@ -284,13 +284,13 @@ Work your plan, make all four passes, then report the outcome object."""
 
 
 def test_prompt_names_no_tool_the_session_cannot_execute() -> None:
-    """The #79-class guard: naming an absent tool instructs the model to call nothing."""
+    """The absent-tool guard: naming an absent tool instructs the model to call nothing."""
     clear_plugin_graph_tools()
     assert "GraphSemgrep" not in build_system_prompt(graph=True)
 
 
 def test_prompt_names_every_plugin_tool_the_session_does_advertise() -> None:
-    """The inverse, live-caught: 4 semgrep tools were advertised and drew 0 calls over 2 scans."""
+    """The inverse: a plugin tool that is advertised but never named in the prompt draws no calls."""
     clear_plugin_graph_tools()
     register_graph_tools({"GraphThingOne": lambda gtx: None, "GraphThingTwo": lambda gtx: None})
     try:

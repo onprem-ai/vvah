@@ -380,7 +380,7 @@ def _run_wave(batches: list[list[Item]], ctx: ContextPackage, cfg, tools,
                 try:
                     outcomes = fut.result()
                 except GuardrailBlocked as e:
-                    # An org-guardrail trip counts once toward the abort gate whether it's split
+                    # A content-guardrail trip counts once toward the abort gate whether it's split
                     # or dropped; a model refusal never does
                     guardrail_hits, gate_label = guardrail_gate_hit(
                         e, guardrail_hits, guardrail_gate)

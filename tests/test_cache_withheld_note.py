@@ -14,10 +14,10 @@
 
 """Offline tests for the one-time "cache markers withheld" operator note.
 
-A live run through an unrecognised gateway sent millions of prompt tokens
-uncached (cache_read=0/cache_write=0 at every stage) and nothing at scan time
-said why, even though one config line (`cache_route: anthropic`) would have
-restored caching. The note under test is emitted by sdk._cache_route()'s
+Through an unrecognised gateway every prompt token goes uncached
+(cache_read=0/cache_write=0 at every stage), and without this note nothing at
+scan time says why, even though one config line (`cache_route: anthropic`)
+restores caching. The note under test is emitted by sdk._cache_route()'s
 auto-detection fallthrough — the single point every marker withhold site
 passes through — and must:
 

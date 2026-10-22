@@ -14,11 +14,10 @@
 
 """Least-privilege enforcement on the detection one-shot path.
 
-Complements the executor-reality probes in
-``tests/test_oneshot_task_executor_gate.py`` (which pinned the PRE-FIX gap:
-forged tool_calls execute, and a ``task``-dispatched sub-agent read returns
-UNREDACTED) and ``tests/test_oneshot_mutating_tool_gate.py`` (which pinned the
-pre-existing refusals of the four mutating tools). This file pins the FIX,
+Complements ``tests/test_oneshot_task_executor_gate.py`` (forged tool_calls are
+refused, though the tool node still holds ``task`` and every native) and
+``tests/test_oneshot_mutating_tool_gate.py`` (the lower-layer refusals of the
+four mutating tools). This file pins the enforcement,
 which has two independent layers:
 
 1. ``PermitTools`` (``vvaharness/backends/harness/deepagents/permit_tools.py``)

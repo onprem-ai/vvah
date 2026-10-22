@@ -50,7 +50,7 @@ def test_prefix_cache_class_deepagents_follows_model_routing():
         "deepagents", model_id="glm-5.2") == PREFIX_CACHE_IMPLICIT
 
 
-# ── require_graph degenerate-graph stand-down (consolidated-fixlist B3) ──────
+# ── require_graph degenerate-graph stand-down ──────
 #
 # `step4.require_graph` used to always demand `GRAPH_TOOL_NAMES` from `_gate`,
 # even with `ctx.graph_handle is None` — a set of tools `graph_tools.py`'s

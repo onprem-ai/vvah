@@ -31,8 +31,8 @@ from vvaharness.remediation_agent.policy.workflow_refs import (
 from vvaharness.remediation_agent.policy_gate import RemediationGate
 from vvaharness.remediation_agent.report_parser import parse_findings
 
-_WORKFLOW = ".github/workflows/cicd_pipeline.yaml"
-_CALLEE = "visa/reusable/.github/workflows/security.yml"
+_WORKFLOW = ".github/workflows/ci.yml"
+_CALLEE = "example-org/reusable-workflows/.github/workflows/security.yml"
 _REALISTIC_SHA = "0123456789abcdef0123456789abcdef01234567"
 _ZERO_SHA = "0" * 40
 _REPORT = f"""# Agentic SAST — app

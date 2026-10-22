@@ -311,7 +311,7 @@ def test_resume_after_s5_continues_at_s6(tmp_path, monkeypatch):
 
 def test_resume_across_a_config_switch_does_not_misattribute_a_cached_stage(
         tmp_path, monkeypatch):
-    """E4: a --resume under a DIFFERENT --config must report a cached
+    """A --resume under a DIFFERENT --config must report a cached
     stage's model/via as what its checkpoint was ACTUALLY produced under,
     never blended into the resume's own (possibly different) config."""
     monkeypatch.setenv("VVAHARNESS_STATE_DIR", str(tmp_path / "state"))
@@ -350,7 +350,7 @@ def test_resume_across_a_config_switch_does_not_misattribute_a_cached_stage(
 
 def test_successful_ingest_upload_is_checkpointed_and_resume_skips(
         tmp_path, monkeypatch):
-    """FIX-2: a successful upload saves the "ingest" checkpoint (unregistered,
+    """A successful upload saves the "ingest" checkpoint (unregistered,
     this raised KeyError and crashed the scan after the artifacts were written)
     and a --resume must not re-send the same pair."""
     monkeypatch.setenv("VVAHARNESS_STATE_DIR", str(tmp_path / "state"))
@@ -390,7 +390,7 @@ def test_successful_ingest_upload_is_checkpointed_and_resume_skips(
 
 
 def test_legacy_4tuple_s7_resume_appends_degraded_reason(tmp_path, monkeypatch):
-    """FIX-3: a pre-branch 4-tuple s7 row loses the S5 drop audit; the report
+    """A legacy 4-tuple s7 row loses the S5 drop audit; the report
     must say so, APPENDED to (never replacing) any reason S8 already wrote.
 
     load_ckpt itself refuses a 4-tuple at HEAD (strict 5-tuple schema), so the
@@ -422,7 +422,7 @@ def test_legacy_4tuple_s7_resume_appends_degraded_reason(tmp_path, monkeypatch):
 
     assert report.degraded_reason == (
         "chain call failed; s5 drop audit unavailable (legacy checkpoint)")
-    # VVAH-E0xx: degraded_reason text is invisible downstream unless
+    # degraded_reason text is invisible downstream unless
     # `degraded` is also True -- the Markdown/SARIF renderers gate on the
     # flag, not the string (report.py's Scan Health section, typed_sarif.py's
     # toolExecutionNotifications).
@@ -436,7 +436,7 @@ def test_legacy_4tuple_s7_resume_appends_degraded_reason(tmp_path, monkeypatch):
 
 
 def test_s2_hard_failure_folds_into_degraded_reason(tmp_path, monkeypatch):
-    """E5: degraded_reason used to name only an s8-level failure. s2's own
+    """degraded_reason used to name only an s8-level failure. s2's own
     except-handler (scan.py) already logs the exception and continues with
     tm=None -- everything downstream is starved of a real threat model --
     but that never reached this field. Same "; "-append discipline as
@@ -465,7 +465,7 @@ def test_s2_hard_failure_folds_into_degraded_reason(tmp_path, monkeypatch):
         _args(config_path, resume=False, stop_after="s8"), cfg)
 
     assert report.degraded_reason == "s2 failed: RuntimeError: boom"
-    # VVAH-E0xx: a full s2 failure must also flip `degraded`, same as
+    # A full s2 failure must also flip `degraded`, same as
     # legacy_s7_note above, or the reason text never reaches the rendered
     # Markdown/SARIF output.
     assert report.degraded is True
@@ -529,7 +529,7 @@ def test_resume_that_reruns_s2_reruns_every_downstream_stage_and_lists_the_new_t
 
 
 def test_resume_that_fails_s2_still_cascades_s3_onward(tmp_path, monkeypatch):
-    """QA gap: s2_reran used to flip True only after s2.run() returned successfully, so
+    """s2_reran used to flip True only after s2.run() returned successfully, so
     an s2 that throws ON THE RESUME ITSELF (not the initial run) left s2_reran False and let
     s3..s8 reuse checkpoints built from the PREVIOUS threat model -- the same silent staleness
     the cascade exists to prevent, just reached via a crash instead of an empty result."""
@@ -785,6 +785,23 @@ def test_resume_that_reruns_s4_reruns_s7_even_from_its_own_cache(tmp_path, monke
     assert calls == ["s4", "s5", "s6", "s7"]
 
 
+def test_resume_does_not_reuse_an_s4_checkpoint_with_an_unresolved_unit_failure(
+        tmp_path, monkeypatch, capsys):
+    """A halted/error/uninvestigated/failed unit outcome must force s4 (and everything downstream) to rerun on --resume, not silently republish an empty/degraded result with no warning."""
+    from vvaharness.orchestrator.checkpoints import save_ckpt
+
+    repo, cfg, config_path, run_id, calls = _seed_resume_cascade(tmp_path, monkeypatch)
+    # Simulate a credential expiring mid-s4: lands as a halted unit, same as a real auth/transport halt.
+    save_ckpt(None, run_id, "s4", {"findings": [], "outcomes": {"chunk-01": "halted"}})
+
+    calls.clear()
+    scan.scan_repo(repo, "repo", None,
+                   _args(config_path, resume=True, stop_after="s7"), cfg)
+
+    assert calls == ["s4", "s5", "s6", "s7"]
+    assert "unresolved unit failure" in capsys.readouterr().err
+
+
 def test_resume_that_reruns_s7_reruns_s8(tmp_path, monkeypatch):
     """A rerun s7 produces new canonical findings a cached s8 report would never see. s5/s6 stay
     cached here -- deleting only the s7 row doesn't touch their own (s4_resumed / s5_resumed)
@@ -898,7 +915,7 @@ def test_resume_does_not_trust_s6_without_s5(tmp_path, monkeypatch):
 def test_resume_refuses_checkpoints_written_for_a_different_head(tmp_path,
                                                                 monkeypatch,
                                                                 capsys):
-    """N19: run_id is a pure function of the resolved PATH, and the batch staging
+    """run_id is a pure function of the resolved PATH, and the batch staging
     layer legitimately re-clones a DIFFERENT ref into the SAME dest. Without a
     provenance binding, --resume republished the previous tree's findings under
     the new repository's name. HEAD is recorded at scan start and a mismatch
@@ -1029,7 +1046,7 @@ def test_resume_revets_a_stale_unvetted_autoexclude_overlay(tmp_path,
 
 def test_missing_ingest_ca_bundle_skips_the_upload_instead_of_disabling_tls(
         tmp_path, monkeypatch, capsys):
-    """N16: `ingest_verify: /path/to/ca.pem` asks for STRICTER-than-default
+    """`ingest_verify: /path/to/ca.pem` asks for STRICTER-than-default
     verification. A path that does not resolve used to degrade to verify=False,
     so the bearer token plus the whole findings report went out over an
     unverified channel. It must fail CLOSED — `ingest_verify: false` stays the
@@ -1056,7 +1073,7 @@ def test_missing_ingest_ca_bundle_skips_the_upload_instead_of_disabling_tls(
 
 
 def test_verified_counts_partition_verified_by_provenance():
-    """F8: (TRUE_POSITIVE, verifier-discovered, repeat clone, kept without a
+    """Counts (TRUE_POSITIVE, verifier-discovered, repeat clone, kept without a
     verdict) off the typed fields the ledger check reads; the last is an
     EV-rescued row (verdict None/FALSE_POSITIVE), in the report but not a TP."""
     verified = [_finding(verdict="TRUE_POSITIVE"),
@@ -1067,7 +1084,7 @@ def test_verified_counts_partition_verified_by_provenance():
 
 
 def test_metrics_build_receives_verified_counts(tmp_path, monkeypatch):
-    """The three F8 ScanMetrics fields are filled on the one production
+    """The three verified-count ScanMetrics fields are filled on the one production
     build() call every route reaches, beside true_positive_count."""
     monkeypatch.setenv("VVAHARNESS_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.setenv("VVAHARNESS_NO_LOCAL_CONFIG", "1")

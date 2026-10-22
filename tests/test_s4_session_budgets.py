@@ -94,7 +94,7 @@ def test_investigate_unit_explicit_null_max_tokens_still_dispatches_default(monk
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# fix/s4-s6-graph-tool-duty-gate: build_system_prompt() used to unconditionally
+# build_system_prompt() used to unconditionally
 # include the six-graph-tools duty regardless of whether a graph was actually
 # registered on the session (graph_tools.py's `_graph_tools` builds an empty
 # tool list when `ctx.graph_handle is None`, the same as `_ctx()` here) --

@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# START GENAI
 """Tests for the typed scan result on disk (and the case ids the emitter stamps from it).
 
 The point of ``findings.json`` is that a second process no longer has to re-parse the rendered
@@ -136,8 +135,100 @@ def test_security_scan_as_a_regular_file_is_refused(tmp_path):
         write_findings_json(_report(), repo)
 
 
+# security-remediation/ gets the same symlink refusal security-scan/ already has,
+# on every path that writes or discovers through it.
+
+
+def _symlinked_remediation_repo(tmp_path):
+    """A repo whose ``security-remediation`` is a committed symlink pointing outside it."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    (repo / "security-remediation").symlink_to(outside, target_is_directory=True)
+    return repo, outside
+
+
+def test_symlinked_security_remediation_raises_on_prepare_layout(tmp_path):
+    """The standalone/SDK remediate entry point refuses a symlinked artefact dir."""
+    from vvaharness.remediation_agent.discovery import prepare_layout
+
+    repo, outside = _symlinked_remediation_repo(tmp_path)
+    with pytest.raises(UnsafeArtifactDir, match="symbolic link"):
+        prepare_layout(repo)
+    assert list(outside.iterdir()) == []
+
+
+def test_symlinked_security_remediation_raises_on_in_scan_run_remediation(tmp_path):
+    """The in-scan S10 writer refuses the same way; scan.py's preflight turns this into a
+    disabled-stage message rather than letting it reach the operator as a traceback."""
+    from types import SimpleNamespace
+
+    from vvaharness.orchestrator import scan
+
+    repo, outside = _symlinked_remediation_repo(tmp_path)
+    with pytest.raises(UnsafeArtifactDir, match="symbolic link"):
+        scan._run_remediation(
+            SimpleNamespace(findings=[]), repo, object(), tmp_path / "ck", "run-1"
+        )
+    assert list(outside.iterdir()) == []
+
+
+def test_symlinked_security_remediation_disables_s10_preflight(tmp_path):
+    """_remediate_preflight turns the same refusal into a disable string, scan.py's
+    established pattern for a non-fatal S10 gate."""
+    from types import SimpleNamespace
+
+    from vvaharness.orchestrator import scan
+
+    repo, _outside = _symlinked_remediation_repo(tmp_path)
+    cfg = SimpleNamespace(models=SimpleNamespace(remediate="x"))
+    args = SimpleNamespace(force=False)
+    err = scan._remediate_preflight(cfg, args, repo, SimpleNamespace(findings=[], git_sha=None))
+    assert err and "symbolic link" in err
+
+
+def test_symlinked_security_remediation_raises_on_s11_discovery(tmp_path):
+    """S11's discover_cases refuses the same shape of symlink, rather than following it."""
+    from vvaharness.validation.ingest.case_loader import discover_cases
+
+    repo, outside = _symlinked_remediation_repo(tmp_path)
+    with pytest.raises(UnsafeArtifactDir, match="symbolic link"):
+        discover_cases(repo)
+    assert list(outside.iterdir()) == []
+
+
+def test_symlinked_slug_raises_on_remediate_one(tmp_path):
+    """A real security-remediation/ whose per-finding <slug> is itself a planted symlink is
+    refused by remediate_one, uncaught — tampering evidence, not an ordinary per-finding
+    failure the one-bad-finding guard should swallow."""
+    from vvaharness.models import Finding
+    from vvaharness.remediation_agent.discovery import Layout
+    from vvaharness.remediation_agent.options import RemediateOptions
+    from vvaharness.remediation_agent.runner import remediate_one
+    from vvaharness.remediation_agent.target import RemediationTarget
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    rem_dir = repo / "security-remediation"
+    rem_dir.mkdir()
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    finding = Finding(title="SQLi", file="app/db.py", line_start=10, vuln_class="injection")
+    target = RemediationTarget(finding=finding, index=1)
+    (rem_dir / target.slug).symlink_to(outside, target_is_directory=True)
+    layout = Layout(rem_dir=rem_dir, ckpt_dir=repo / "checkpoints", run_id="run-1")
+
+    with pytest.raises(UnsafeArtifactDir, match="symbolic link"):
+        remediate_one(
+            target, idx=1, total=1, layout=layout, cfg=object(), repo_path=repo,
+            opts=RemediateOptions(resume=False, mode="fix"),
+        )
+    assert list(outside.iterdir()) == []
+
+
 def test_case_ids_are_stamped_inline_by_the_typed_emitter(tmp_path):
-    """The stamping guarantee is structural since WS3b: build_sarif reads
+    """The stamping guarantee is structural: build_sarif reads
     case_id off the same Finding object each result is built from, so an id
     can never land on the wrong result. Exercised end to end with a
     same-bucket mint collision (two CWE-89 findings in app/db.py)."""

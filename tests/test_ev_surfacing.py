@@ -89,8 +89,7 @@ def test_verdict_with_no_confidence_does_not_render_literal_none():
     # A rescued/reconsidered finding can carry a verdict with
     # verdict_confidence never set (router.py's rescue path leaves it None for an
     # undetermined outcome). Before the guard this rendered the literal string
-    # "confidence: None/10" next to a real EV confidence — the exact defect
-    # reported in the ticket.
+    # "confidence: None/10" next to a real EV confidence.
     f = _finding(verdict="FALSE_POSITIVE", verdict_confidence=None,
                  verdict_reason="static verifier (reconsidered): still leaning FP",
                  ev_status="CONFIRMED", ev_method="deterministic-backed",

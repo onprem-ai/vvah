@@ -226,7 +226,7 @@ def _run_sync(
         cancelled = future.cancel()
         # concurrent.futures.TimeoutError IS builtins.TimeoutError on 3.11: cancelled=True is the
         # only way to tell "the deadline was hit" apart from "the coroutine itself raised this".
-        # ponytail: a sub-millisecond window exists where the coroutine finishes between result()'s
+        # A sub-millisecond window exists where the coroutine finishes between result()'s
         # raise and this cancel() call, making a genuine deadline-expiry look like cancelled=False
         # too — accepted; the call still fails loudly (bare TimeoutError), just without VVAH-E008.
         if isinstance(exc, TimeoutError) and cancelled:
@@ -1019,9 +1019,8 @@ def dispatch_prompt(
         tool_builder=tool_builder, fact_tools=fact_tools,
         parent_middleware=parent_middleware, max_turns=max_turns, effort=effort,
         timeout=timeout,
-        # Measured on s8: WITHOUT this the one-shot legs still thought adaptively and spent 26,175
-        # output tokens (328s at 80 tok/s) to emit ~1,200 tokens of payload. dispatch_agentic read
-        # this knob from its first commit; this leg did not, so every one-shot stage missed the fix.
+        # Without this, a one-shot leg still thinks adaptively and spends most of its output
+        # budget on reasoning; dispatch_agentic reads the same knob.
         think_in_prompt=think_in_prompt_enabled(cfg),
     )
 
@@ -1238,7 +1237,7 @@ def dispatch_agentic(
             if via == "cli":
                 legacy_kw["json_schema"] = _json_schema_of(response_model)
             elif via in ("sdk", "openai"):
-                # Raising here cost 25 of 27 S4 units on gpt-5.5 as unparseable prose
+                # Raising here would lose S4 units as unparseable prose
                 legacy_kw["response_model"] = response_model
             else:
                 raise ValueError(

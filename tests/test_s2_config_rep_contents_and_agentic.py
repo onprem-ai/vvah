@@ -12,9 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Phase-9 s2 behaviour: config-rep CONTENTS and the agentic dispatch.
+"""s2 behaviour: config-rep CONTENTS and the agentic dispatch.
 
-Covers the two halves of the Spec §13 change to the threat-model stage:
+Covers two halves of the threat-model stage:
 
 1. Representative config files are packed as redacted, length-capped
    CONTENTS — capped per file at `step2.max_config_rep_chars`, limited to
@@ -25,8 +25,7 @@ Covers the two halves of the Spec §13 change to the threat-model stage:
 2. The threat-model call is agentic unconditionally: `_threatmodel_call`
    always takes the `agentic()` shape. It forwards
    `allowed_tools`/`max_turns`/`max_output_tokens` (`step2.max_tokens`, via
-   `knob()` — a QA cycle falsified the original "no route needs it"
-   assumption; see `_threatmodel_call`'s docstring) and must NOT forward
+   `knob()`, because some routes need an explicit output ceiling) and must NOT forward
    `temperature`/`thinking_budget` (`registry.agentic()` discards extras).
    The allowlist guard is via-aware, exactly as s1/s6: `via: cli` honours the
    allowlist verbatim (Bash there is a shipped, documented capability); on
@@ -206,7 +205,7 @@ def test_config_rep_header_no_longer_overclaims(tmp_path):
 
 def test_config_rep_chars_zero_means_no_bodies(tmp_path):
     """`0` survives `_cap_int` as a legitimate operator choice: emit no
-    bodies at all, keeping the block path-only as it was before Phase 9."""
+    bodies at all, keeping the block path-only."""
     (tmp_path / "c.yml").write_text("k: value-that-must-not-appear\n",
                                     encoding="utf-8")
     ctx = make_ctx(repo_root=str(tmp_path), all_files=["c.yml"])

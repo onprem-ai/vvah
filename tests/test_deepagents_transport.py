@@ -43,7 +43,7 @@ from typing import ClassVar, cast
 import pytest
 from fixtures.deepagents_scaffolding import fake_model
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, BaseMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_openai import ChatOpenAI
 from langgraph.graph.state import CompiledStateGraph
@@ -65,6 +65,10 @@ from vvaharness.backends.harness.deepagents.options.model_building import (
 )
 from vvaharness.backends.harness.deepagents.options.streaming import (
     build_streaming_agent,
+)
+from vvaharness.backends.harness.deepagents.options.tool_call_state import (
+    TOOL_CALL_STATE_KEY,
+    TOOL_STATE_CAPTURED_COUNTER,
 )
 from vvaharness.backends.harness.models import (
     HarnessProcessError,
@@ -175,8 +179,8 @@ def test_build_model_anthropic_route_is_untouched() -> None:
 
 def test_build_model_anthropic_carries_the_429_retry_ladder() -> None:
     """The deepagents Anthropic client's SDK-layer retries match sdk.py/openai.py's
-    own literal ``max_retries=2`` (each keeps its own literal deliberately — see
-    "keep our 429 retry depth" in git log — so this constant is checked against
+    own literal ``max_retries=2`` (each keeps its own literal deliberately, so this
+    constant is checked against
     the shared 9-sends-worst-case budget, not against a second literal to drift
     against)."""
     chat = build_model("claude-sonnet-4-6", _ANTHROPIC_ENV, "anthropic")
@@ -347,7 +351,7 @@ def test_oneshot_unproven_model_never_falls_back_on_a_cyber_policy_block(
     from fixtures.gateway_errors import real_openai_error
 
     block = real_openai_error(400, {"code": 400, "error": (
-        "Could not process the query for model gpt-5.5. Error: Error code: 400 - {'error': "
+        "Upstream request failed for model m. Error: Error code: 400 - {'error': "
         "{'message': 'This content was flagged for possible cybersecurity risk.', "
         "'type': 'invalid_request_error', 'param': None, 'code': 'cyber_policy'}}")})
     graph = _ScriptedOneshotGraph([block])
@@ -550,7 +554,7 @@ def test_streaming_config_pinned_transport_never_falls_back(
 def test_streaming_generic_failure_banks_the_tokens_already_streamed(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """E3: this arm reaches neither a re-delegated retry (which banks via
+    """This arm reaches neither a re-delegated retry (which banks via
     `_bank_partial_usage`) nor `make_terminal_result` (which banks on its
     own) — a generic, non-fallback, non-recursion-limit failure used to
     drop the tokens this attempt already streamed and was billed for."""
@@ -624,7 +628,7 @@ def test_first_call_fallback_rebuilds_through_the_real_model_cache(
     back to the retry and fail this test by looping on the same error.
     """
     _TransportProbeChatOpenAI.constructions.clear()
-    monkeypatch.setattr(model_building, "ChatOpenAI", _TransportProbeChatOpenAI)
+    monkeypatch.setattr(model_building, "ToolCallStateChatOpenAI", _TransportProbeChatOpenAI)
     harness = da_client.DeepAgentHarness()
 
     options = OneShotOptions(
@@ -638,6 +642,44 @@ def test_first_call_fallback_rebuilds_through_the_real_model_cache(
     assert not result.is_error
     assert _TransportProbeChatOpenAI.constructions == [True, False]
     assert "gpt-5.5" in model_building._CHAT_COMPLETIONS_ONLY_MODELS
+
+
+# Per-call tool state — captured on Chat Completions ingest, replayed on the same call only
+
+
+def test_build_model_replays_an_unknown_tool_call_field_on_chat_completions() -> None:
+    """A reply without an extra field matches the stock request; an extra tool-call field
+    replays on its own call only, is counted once, and never sends the state key."""
+    chat = _as_openai(build_model("gpt-5.5", _ENV, "openai", use_responses_api=False))
+    extra = {"vendor": {"signature": "c2ln"}}
+
+    def reply(with_extra: bool) -> dict:
+        calls = [{"id": cid, "type": "function", "function": {"name": "grep", "arguments": "{}"}}
+                 for cid in ("call_a", "call_b")]
+        if with_extra:
+            calls[0]["extra_content"] = extra
+        return {"id": "cc-1", "object": "chat.completion", "created": 0, "model": "gpt-5.5",
+                "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+                    "role": "assistant", "content": None, "tool_calls": calls}}]}
+
+    def history(ai: BaseMessage) -> list[BaseMessage]:
+        return [HumanMessage("go"), ai, ToolMessage("a", tool_call_id="call_a"),
+                ToolMessage("b", tool_call_id="call_b")]
+
+    before = COUNTERS.get(TOOL_STATE_CAPTURED_COUNTER)
+    plain = chat._create_chat_result(reply(False)).generations[0].message
+    assert COUNTERS.get(TOOL_STATE_CAPTURED_COUNTER) == before
+    stock_plain = ChatOpenAI._create_chat_result(chat, reply(False)).generations[0].message
+    assert chat._get_request_payload(history(plain)) == ChatOpenAI._get_request_payload(
+        chat, history(stock_plain))
+
+    ai = chat._create_chat_result(reply(True)).generations[0].message
+    assert COUNTERS.get(TOOL_STATE_CAPTURED_COUNTER) == before + 1
+    wire = chat._get_request_payload(history(ai))["messages"]
+    sent = wire[1]["tool_calls"]
+    assert sent[0]["extra_content"] == extra
+    assert "extra_content" not in sent[1]
+    assert all(TOOL_CALL_STATE_KEY not in message for message in wire)
 
 
 # _is_missing_thought_signature — detector shape, cause-chain-only, .stderr fallback

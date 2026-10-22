@@ -27,7 +27,7 @@ class MyPlugin:
 `VvahPlugin` is `runtime_checkable`, so conformance is the contract. There is no base
 class to inherit and nothing to register at import time.
 
-## The three seams a plugin fills today
+## The three seams a plugin can fill
 
 | seam | field | reaches |
 | --- | --- | --- |
@@ -118,8 +118,13 @@ scan runs at all.
 
 > [!WARNING]
 > **`remediate()` defaults to `mode="fix"` and edits target source.** Pass
-> `mode="report-only"` to get a proposed patch with no edits, review it, and apply it yourself.
+> `mode="report-only"` to get a proposed patch with no edits on `via: sdk`,
+> `via: openai` and `via: deepagents`; review it, and apply it yourself. On
+> `via: cli`, list only `Read` and `Grep` in `step_remediate.allowed_tools`
+> first, because that route keeps every listed tool in report-only too.
 
+- **`remediate()` runs no policy gate.** The path gates and the patch content check apply
+  only to the `remediate` command and in-scan S10, so run fix mode on a copy of the target.
 - **`sdk.validate(finding, remediation, *, repo, config=None)` is implemented**
   and returns a `Verdict`. It copies `repo` as it is into a temporary workspace, writes
   `remediation.diff` there as `diff.patch` for review, runs S11 and cleans up without writing
@@ -132,9 +137,9 @@ scan runs at all.
   `vvaharness.validation.case_api`.
 - Handled session failures are inconclusive, not proof of a fix.
 - The public wrapper uses default DeepAgents validation settings and needs its dependencies
-  and Anthropic authentication. Its `config` argument supplies only the parent directory; it
-  does not parse YAML backend/model settings. Lower-level typed validation configuration
-  supports other routes.
+  and credentials for its default model route. Its `config` argument supplies only the
+  parent directory; it does not parse YAML backend/model settings. Lower-level typed
+  validation configuration supports other routes.
 - Both calls spend model tokens and send target source to the configured model provider.
 
 ## Current limitations

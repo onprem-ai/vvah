@@ -80,8 +80,6 @@ class ProjectConfig:
     def add_dependency(self, dependency: DependencyRecord) -> None:
         """Record one dependency per (source, name); the first record wins.
 
-        The Go loader appends every record and its pipeline tolerates
-        duplicate-ID dependency nodes; the Python stable-ID contract cannot.
         Loaders emit production sections before dev/peer/optional and follow
         walker file order, so first-record-wins keeps production precedence
         deterministically for every manifest family.

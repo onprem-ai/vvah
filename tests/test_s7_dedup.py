@@ -207,7 +207,7 @@ def test_attach_duplicates_dedupes_identical_locations():
 
 
 # --------------------------------------------------------------------------
-# §9.4 contract preservation: DedupDecisions survives the `via: deepagents`
+# Contract preservation: DedupDecisions survives the `via: deepagents`
 # route end-to-end.
 #
 # This deliberately does NOT stub dispatch_prompt(): the harness is faked at
@@ -487,7 +487,7 @@ def test_the_default_label_keeps_s7_attribution(monkeypatch, tmp_path):
 
 
 def test_semantic_pass_never_collapses_across_different_cwes(monkeypatch):
-    """The e2e run merged 19 of 23 across different CWEs: a CSRF gap onto a
+    """A semantic collapse must never merge different CWEs: a CSRF gap onto a
     debug-mode leak, cleartext passwords onto an auth bypass."""
     a = _f("app.py", 50, 50)
     b = _f("app.py", 58, 58)

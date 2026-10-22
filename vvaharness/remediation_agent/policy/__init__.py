@@ -27,12 +27,20 @@ from vvaharness.remediation_agent.policy.decide import (
     guidance_verdict,
     pre_decision,
 )
+from vvaharness.remediation_agent.policy.patch_content import (
+    scan_added_lines,
+    undeclared_edited_files,
+)
 from vvaharness.remediation_agent.policy.postgate import (
     PostResult,
     enforce_post,
     worktree_forbidden_matches,
 )
 from vvaharness.remediation_agent.policy.revert import revert_files
+from vvaharness.remediation_agent.policy.symlink_jail import (
+    describe_escapes,
+    escaping_symlinks,
+)
 from vvaharness.remediation_agent.policy.workflow_refs import (
     introduced_unsafe_workflow_refs,
     workflow_snapshot_paths,
@@ -43,12 +51,16 @@ __all__ = [
     "PostResult",
     "PreResult",
     "build_context",
+    "describe_escapes",
     "enforce_post",
+    "escaping_symlinks",
     "guidance_verdict",
     "introduced_unsafe_workflow_refs",
     "policy_enabled",
     "pre_decision",
     "revert_files",
+    "scan_added_lines",
+    "undeclared_edited_files",
     "workflow_snapshot_paths",
     "worktree_forbidden_matches",
 ]

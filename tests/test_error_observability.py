@@ -237,7 +237,7 @@ class TestTruncatedResponseError:
         assert "produced=15000" in str(err)
 
     def test_produced_far_below_requested_adds_the_third_message_arm(self):
-        """A2: <half of requested reads as a gateway cap or hidden reasoning
+        """<half of requested reads as a gateway cap or hidden reasoning
         consumption, not genuinely long output, and the message must say so
         by name -- naming the model.<role>.max_tokens knob to fix it."""
         err = TruncatedResponseError(
@@ -470,10 +470,8 @@ class TestCheckResponseQuality:
     def test_errlog_record_carries_raw_head_of_the_reply(self, errlog_path):
         """The record must store the reply's head, not just its lengths.
 
-        A live run produced 55 VVAH-E003 records that could not be
-        root-caused from the artifact: the record said "15 chars" and two
-        independent analysts could only *guess* whether the reply was a
-        valid-but-empty JSON or a refusal. The raw_head makes the next
+        Without the reply head, a VVAH-E003 record that says "15 chars" cannot
+        tell a valid-but-empty JSON reply from a refusal. The raw_head makes each
         occurrence diagnosable without reproducing the run.
         """
         reply = '{"findings": []}'
@@ -605,7 +603,7 @@ class TestResetCounters:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# A3 — is_structured_output_failure() (lifted from s2's private copy so s6
+# is_structured_output_failure() (lifted from s2's private copy so s6
 # can share the identical predicate)
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -674,7 +672,7 @@ class TestIsStructuredOutputFailure:
 
 
 class TestDispatchOrRetryUnforced:
-    """S23a: moved from s4 next to the predicate so every forced-schema stage shares it."""
+    """Lives next to the predicate so every forced-schema stage shares it."""
 
     def test_retries_once_without_thinking_and_counts_under_the_stage(self):
         from vvaharness.util.counters import COUNTERS
@@ -849,7 +847,7 @@ class TestDispatchOrRetryUnforced:
          "finish=max_output_tokens"),
     ], ids=["anthropic", "openai-chat", "openai-responses"])
     def test_the_retry_print_names_the_root_cause_and_finish_marker(self, capsys, meta, marker):
-        """F11: a log must tell prose from a cut-off from a validator failure, on every route."""
+        """A log must tell prose from a cut-off from a validator failure, on every route."""
         from vvaharness.util.counters import COUNTERS
 
         def dispatch(*, drop_thinking):

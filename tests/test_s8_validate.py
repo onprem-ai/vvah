@@ -14,10 +14,8 @@
 
 """S8's deterministic chain gates.
 
-Each test encodes a defect class measured on a 48-chain graded baseline where
-23 chains did not hold. Synthetic fixtures throughout — no recorded scan
-artifacts (those cannot ship), so these pin the mechanism rather than replaying
-a scan.
+Each test pins a defect class in chain output. Synthetic fixtures
+throughout, so these pin the mechanism rather than replaying a scan.
 """
 from __future__ import annotations
 
@@ -84,9 +82,9 @@ def test_distinct_locations_are_untouched():
 
 
 def test_overlapping_but_not_identical_ranges_are_kept():
-    """Range OVERLAP was measured and rejected as a signal: it flagged 13 of 48
-    chains, including sound ones whose Dockerfile/compose hops sit near each
-    other. Only an exact location match is a duplicate."""
+    """Range OVERLAP is rejected as a signal: it flags sound chains whose
+    Dockerfile/compose hops sit near each other. Only an exact location match is
+    a duplicate."""
     ranked = [_Ranked(_finding("compose.yml", 4, 10)),
               _Ranked(_finding("compose.yml", 8, 9))]
     kept, dupes = collapse_same_location([0, 1], ranked)
@@ -404,9 +402,8 @@ def test_same_location_chain_is_dropped_end_to_end(monkeypatch, tmp_path):
 def test_unresolvable_citation_annotates_but_keeps_the_chain(monkeypatch, tmp_path):
     """A real attack path must not be deleted over its documentation. Every hop
     is an independently verified finding, and an unresolvable citation proves
-    only a bad path/line — the one fabricated chain in the graded baseline
-    cited a line that genuinely exists, so dropping here buys nothing and
-    risks a false negative."""
+    only a bad path/line — a fabricated chain can cite a line that genuinely
+    exists, so dropping here buys nothing and risks a false negative."""
     (tmp_path / "app.py").write_text("\n" * 20, encoding="utf-8")
     findings = [_finding("app.py", 10, 12, "A"), _finding("app.py", 40, 42, "B")]
     _patch(monkeypatch, {
@@ -462,7 +459,7 @@ def test_preconditions_reach_the_rendered_report(monkeypatch, tmp_path):
 
 
 # ── regression: gates must fail at CHAIN granularity, never report-wide ──────
-# The review found each of these dropping a sound chain — or the whole report.
+# Each of these used to drop a sound chain — or the whole report.
 
 def test_hallucinated_middle_id_keeps_the_real_chain(monkeypatch, tmp_path):
     """A chain [f0, f99, f1] with complete, resolvable link evidence must ship
@@ -765,7 +762,7 @@ def test_packed_citation_resolves_consistently_in_gate_and_output(monkeypatch, t
     assert (link.file, link.line) == ("app.py", 41)
 
 
-# ── F3: parse-time drops and an absent `chains` key are disclosed on every route ──
+# ── parse-time drops and an absent `chains` key are disclosed on every route ──
 
 _CAVEAT = ("_Only chain entries the chain pass submitted are checked; a path the "
            "summary or a finding's Exploitability note above describes without one "

@@ -1159,7 +1159,7 @@ def test_s6_truncated_retry_counters_reach_metrics():
 
 
 def test_build_populates_stage_structured_retry_and_repair_counters(tmp_path):
-    """F11: every counter dispatch_or_retry_unforced and the stages' repair seams bump reaches
+    """Every counter dispatch_or_retry_unforced and the stages' repair seams bump reaches
     ScanMetrics, not only run_manifest.counters."""
     COUNTERS.bump("s4_structured_retry_attempted", 3)
     COUNTERS.bump("s7_structured_retry_recovered")
@@ -1180,7 +1180,7 @@ def test_build_reads_s2_surface_files_dropped_counter(tmp_path):
     COUNTERS.bump("s2_surface_files_dropped", 2)
     assert _min_build(tmp_path).s2_surface_files_dropped == 2
 def test_build_copies_verifier_minted_and_rescued_counts(tmp_path):
-    # F8: the ## Verification block's reconciling terms travel with the other
+    # The ## Verification block's reconciling terms travel with the other
     # funnel numbers, computed in scan.py from typed fields (never COUNTERS).
     m = _min_build(tmp_path, discovered_tp=3, clone_tp=2, ev_rescued=1)
     assert m.discovered_true_positive_count == 3

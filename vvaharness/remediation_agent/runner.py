@@ -22,6 +22,7 @@ from pathlib import Path
 
 from vvaharness.backends.llm.registry import resolve as resolve_model
 from vvaharness.models import RemediationKind
+from vvaharness.orchestrator.artifacts import artifact_dir
 from vvaharness.orchestrator.checkpoints import (
     REMEDIATE_PREFIX,
     load_ckpt,
@@ -95,9 +96,8 @@ def _finding_identity(target: RemediationTarget) -> str:
 def remediate_one(target: RemediationTarget, *, idx: int, total: int, layout: Layout,
                   cfg, repo_path: Path, opts: RemediateOptions,
                   policy_ctx=None, _results: list[_Result] | None = None) -> bool:
-    """Process a single finding: skip-if-cached (resume), otherwise run the agent and checkpoint the result; one bad finding never aborts the run."""
+    """Process a single finding: skip-if-cached (resume), otherwise run the agent and checkpoint the result; one bad finding never aborts the run — EXCEPT a symlinked artefact directory, which is tampering evidence and is let through to the caller rather than silently skipped (``UnsafeArtifactDir`` is deliberately not in the ``except`` below)."""
     label = redact(target.label)
-    out_dir = layout.rem_dir / target.slug
     step = step_key_of(target, cfg)
     fid = _finding_identity(target)
 
@@ -113,6 +113,10 @@ def remediate_one(target: RemediationTarget, *, idx: int, total: int, layout: La
             if _results is not None:
                 _results.append(cached_result)
             return True
+
+    # Raises UnsafeArtifactDir, uncaught, on a symlinked <slug> — same "raised, not worked
+    # around" posture as prepare_layout and _run_remediation's security-remediation guard.
+    out_dir = artifact_dir(layout.rem_dir, target.slug)
 
     try:
         # Verbose stays plain; else stage()'s TTY gate keeps spinners out of redirected S10 logs

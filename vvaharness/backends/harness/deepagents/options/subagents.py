@@ -26,13 +26,18 @@ from langchain.agents.middleware.types import AgentMiddleware
 from langchain_core.tools import BaseTool
 
 from vvaharness.backends.harness.deepagents.exclude_tools import ExcludeTools
+from vvaharness.backends.harness.deepagents.force_verdict_only import ForceVerdictOnly
+from vvaharness.backends.harness.deepagents.model_call_budget import ModelCallBudget
 from vvaharness.backends.harness.deepagents.models import DELETE_TOOL_NAME, SubagentSpec
 from vvaharness.backends.harness.deepagents.options.filesystem import _skill_sources
 from vvaharness.backends.harness.deepagents.options.graph_builder import (
     _CONNECTION_RETRY_MIDDLEWARE,
 )
 from vvaharness.backends.harness.deepagents.options.model_building import build_model_cached
-from vvaharness.backends.harness.deepagents.options.response_format import _strategy_for
+from vvaharness.backends.harness.deepagents.options.response_format import (
+    _strategy_for,
+    _tool_name_for,
+)
 from vvaharness.backends.harness.deepagents.permit_tools import PermitTools
 from vvaharness.backends.harness.deepagents.prompt_caching import BlockMarkerPromptCaching
 from vvaharness.backends.harness.deepagents.redaction import read_only_middleware
@@ -108,10 +113,24 @@ def _permitted_for_spec(
     return frozenset(native | {t.name for t in tools})
 
 
+def _subagent_budget(subagent: SubagentDefinition) -> ModelCallBudget | None:
+    """A fresh model-call cap for *subagent* (specs are rebuilt per session), or None for none."""
+    limit = subagent.max_model_calls or 0
+    if limit <= 0:
+        return None
+    outcome = (frozenset({_tool_name_for(subagent.response_model)})
+               if subagent.response_model is not None else frozenset())
+    return ModelCallBudget(
+        limit=limit, outcome_tools=outcome,
+        counter=f"subagent_model_call_budget_final_turn[{subagent.name}]",
+    )
+
+
 def _spec_middleware(
-    tool_names: Sequence[str], tools: Sequence[BaseTool], options: object
+    tool_names: Sequence[str], tools: Sequence[BaseTool], options: object,
+    budget: ModelCallBudget | None = None,
 ) -> list[AgentMiddleware]:
-    """Middleware for one sub-agent spec: redaction/exclusion plus the executor gate."""
+    """Middleware for one sub-agent spec: redaction/exclusion, the executor gate, its budget."""
     # Redaction keyed per sub-agent, never on session allow_writes; PermitTools gates this tier too
     middleware: list[AgentMiddleware]
     if set(tool_names) & MUTATING_TOOLS:
@@ -120,6 +139,10 @@ def _spec_middleware(
         middleware = read_only_middleware()
     if getattr(options, "permitted_tool_calls", None) is not None:
         middleware.append(PermitTools(_permitted_for_spec(tool_names, tools)))
+    # Budget outermost of the two, so its final turn reaches ForceVerdictOnly tools-withdrawn;
+    # both sit outside the connection retry, so a retried call is not counted twice
+    verdict_only = ForceVerdictOnly() if getattr(options, "force_verdict_only", False) else None
+    middleware.extend(m for m in (budget, verdict_only) if m is not None)
     # Per-spec middleware merges into each sub-agent's stack, so every persona gets the markers
     middleware.append(
         BlockMarkerPromptCaching(enabled=bool(getattr(options, "cache_markers", True)))
@@ -159,7 +182,9 @@ def get_subagent_specs(
             "model": subagent_model,
             "tools": tools,
         }
-        spec["middleware"] = _spec_middleware(tool_names, tools, options)
+        spec["middleware"] = _spec_middleware(
+            tool_names, tools, options, budget=_subagent_budget(subagent)
+        )
         sources = _skill_sources(getattr(options, "skill_root", None), options.cwd)
         if sources:
             spec["skills"] = sources

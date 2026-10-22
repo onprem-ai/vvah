@@ -24,6 +24,7 @@ import pytest
 from pydantic import ValidationError
 
 from vvaharness.models import Finding, FindingCase, Remediation, RemediationKind
+from vvaharness.orchestrator.checkpoints import run_id_for, save_ckpt
 from vvaharness.validation.cli import _resolve_selection
 from vvaharness.validation.cli._run import Selection
 from vvaharness.validation.cli.args import ValidateArgs
@@ -31,6 +32,7 @@ from vvaharness.validation.ingest.case_loader import (
     LoadedCase,
     _cvss_score,
     _top_by_cvss,
+    discover_cases,
     select_cases,
 )
 from vvaharness.validation.ingest.errors import IngestError
@@ -188,3 +190,100 @@ def test_selected_cases_are_announced_with_their_state(
     """Each selected case is logged with its DERIVED state, never a stored status string."""
     select_cases(repo, ["f-crit"], max_findings=None)
     assert "validate: selected f-crit (state=remediated)" in capsys.readouterr().err
+
+
+# owned-case provenance filter: a case on disk is only trusted when THIS run's
+# S10 wrote a matching remediate_<digest> row to the out-of-repo state store.
+
+
+def _own(repo: Path, case_id: str, out_dir: Path) -> None:
+    """Save the S10 provenance row owned_cases() reads; mirrors runner.remediate_one's
+    checkpoint shape (only finding_id/artifact_dir matter to the ownership match)."""
+    save_ckpt(repo / "checkpoints", run_id_for(repo), f"remediate_{case_id}",
+              {"finding_id": case_id, "artifact_dir": str(out_dir.resolve())})
+
+
+def _owned(repo: Path):
+    from vvaharness.remediation_agent.provenance import owned_cases
+    return owned_cases(run_id_for(repo))
+
+
+def test_owned_filter_rejects_a_planted_case_with_no_store_row(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A planted case with CVSS 10 and no S10 record is skipped; a store-backed case is kept,
+    even though the planted one would otherwise win the CVSS sort."""
+    _write_case(repo, "f-planted", 10.0)
+    _own(repo, "f-crit", repo / "security-remediation" / "f-crit")
+
+    got = select_cases(repo, None, max_findings=1, owned=_owned(repo))
+
+    assert [c.case_id for c in got] == ["f-crit"]
+    assert "skipping" in capsys.readouterr().err
+
+
+def test_owned_filter_rejects_case_id_reuse_under_a_different_slug(repo: Path) -> None:
+    """A planted case that reuses a REAL case id under a different slug directory is not
+    selected: ownership matches on (case_id, resolved slug dir), not case_id alone."""
+    real_dir = repo / "security-remediation" / "f-crit"
+    _own(repo, "f-crit", real_dir)
+    planted_dir = repo / "security-remediation" / "f-planted-reuse"
+    planted_dir.mkdir(parents=True)
+    _case("f-crit", 9.9).write(planted_dir / "finding_case.json")
+
+    got = select_cases(repo, None, max_findings=None, owned=_owned(repo))
+
+    assert [c.path.parent for c in got] == [real_dir]
+
+
+def test_owned_filter_applies_before_the_cvss_cap(repo: Path) -> None:
+    """The filter runs before --max-findings trims the pool, so a planted high-CVSS case
+    cannot take a real case's slot even when the cap would otherwise admit it."""
+    _write_case(repo, "f-planted", 11.0)
+    _own(repo, "f-crit", repo / "security-remediation" / "f-crit")
+    _own(repo, "f-high", repo / "security-remediation" / "f-high")
+
+    got = select_cases(repo, None, max_findings=2, owned=_owned(repo))
+
+    assert {c.case_id for c in got} == {"f-crit", "f-high"}
+
+
+def test_owned_filter_none_disables_filtering(repo: Path) -> None:
+    """owned=None (the default) keeps today's behaviour: no provenance filtering at all."""
+    got = select_cases(repo, None, max_findings=None, owned=None)
+    assert len(got) == 3
+
+
+def test_symlinked_finding_case_json_is_not_selected(repo: Path) -> None:
+    """A symlinked finding_case.json (planted so a committed link redirects the read
+    elsewhere) is excluded by discover_cases, so select_cases never sees it either."""
+    import os
+
+    outside = repo.parent / "outside"
+    outside.mkdir()
+    target = outside / "finding_case.json"
+    _case("f-outside", 9.9).write(target)
+    linked_dir = repo / "security-remediation" / "f-linked"
+    linked_dir.mkdir(parents=True)
+    os.symlink(target, linked_dir / "finding_case.json")
+
+    discovered = discover_cases(repo)
+
+    assert all(p.parent.name != "f-linked" for p in discovered)
+    assert "f-outside" not in {c.case_id for c in select_cases(repo, None, max_findings=None)}
+
+
+def test_symlinked_slug_directory_is_not_selected(repo: Path) -> None:
+    """A real case file sitting behind a symlinked <slug> directory (the dir itself is the
+    link, not the file) is excluded too."""
+    import os
+
+    outside = repo.parent / "outside_dir"
+    outside.mkdir()
+    _case("f-outside-dir", 9.9).write(outside / "finding_case.json")
+    os.symlink(outside, repo / "security-remediation" / "f-linked-dir",
+               target_is_directory=True)
+
+    discovered = discover_cases(repo)
+
+    assert all(p.parent.name != "f-linked-dir" for p in discovered)

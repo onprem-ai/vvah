@@ -104,8 +104,8 @@ def _dropped() -> DroppedFinding:
                                                severity=Severity.LOW,
                                                exploitability_notes="e")])),
     ("s9", "/out/report.sarif"),
-    # Not a stage: the post-S9 ingest-upload marker scan.py saves. Unregistered
-    # until FIX-2 it made every successful upload crash the scan with KeyError.
+    # Not a stage: the post-S9 ingest-upload marker scan.py saves. Unregistered,
+    # it would make every successful upload crash the scan with KeyError.
     ("ingest", True),
 ])
 def test_checkpoint_roundtrips_legit_payloads(tmp_path, step, obj):
@@ -159,7 +159,7 @@ def test_s3_taskmanifest_threats_without_unit_survives_the_resume_roundtrip(
     assert got == manifest
 
 
-# ── E4: stage provenance envelope ────────────────────────────────────────────
+# ── stage provenance envelope ────────────────────────────────────────────────
 
 def test_stage_provenance_roundtrips(tmp_path):
     """save_stage_provenance/load_stage_provenance round-trip through the
@@ -183,8 +183,8 @@ def test_stage_provenance_roundtrips(tmp_path):
 
 def test_stage_provenance_absent_for_a_never_saved_step():
     """A step with no provenance row (never saved, or a legacy checkpoint
-    written before E4) loads as None — the caller's cue to fall back to
-    today's role_models/TOKENS-based attribution, never an error."""
+    written before provenance envelopes existed) loads as None — the caller's cue to fall back to
+    the current role_models/TOKENS-based attribution, never an error."""
     assert ck.load_stage_provenance(None, RID, "s2") is None
 
 
@@ -911,3 +911,21 @@ def test_repair_never_loosens_an_already_tight_default_root(tmp_path, monkeypatc
 
     assert _mode(default) == 0o700
     assert "tightened" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("outcome", ["error", "halted", "uninvestigated", "failed"])
+def test_s4_stage_complete_is_false_for_any_unresolved_unit_failure(outcome):
+    """An unresolved unit failure must not let --resume trust the checkpoint as a finished stage."""
+    assert not ck.s4_stage_complete(
+        {"findings": [], "outcomes": {"a": "completed", "b": outcome}})
+
+
+@pytest.mark.parametrize("outcome", ["completed", "skipped", "guardrail"])
+def test_s4_stage_complete_is_true_for_benign_outcomes(outcome):
+    """Deterministic-for-the-config outcomes are not retry-worthy on a plain --resume."""
+    assert ck.s4_stage_complete(
+        {"findings": [], "outcomes": {"a": "completed", "b": outcome}})
+
+
+def test_s4_stage_complete_true_for_empty_outcomes():
+    assert ck.s4_stage_complete({"findings": [], "outcomes": {}})

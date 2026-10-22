@@ -104,7 +104,7 @@ def test_a_stream_schema_rejection_retries_once_without_thinking(monkeypatch):
     `effort` can leave the outcome tool unforced (via: deepagents drops forcing
     under thinking; a via: sdk model may reject it), so the session can end on prose. That raises out of the
     stream BEFORE reduce_outcomes, so the json-repair path never runs and the unit
-    is lost outright -- observed as 25 of 25 units lost on one repo.
+    is lost outright.
     """
     efforts = []
 
@@ -128,7 +128,7 @@ def test_a_stream_schema_rejection_retries_once_without_thinking(monkeypatch):
 def test_the_batch_path_gets_the_same_retry(monkeypatch):
     """`batch_size > 1` routes through investigate_batch, a separate dispatch site.
 
-    Every shipped profile the sweep uses sets `step4.batch_size` above 1, so this
+    Most shipped profiles set `step4.batch_size` above 1, so this
     -- not the single-unit path -- is where most sessions actually go.
     """
     efforts = []
@@ -322,7 +322,7 @@ def test_the_batch_path_gets_the_same_truncation_retry(monkeypatch):
 
 
 def test_s4_with_no_effort_still_resamples_a_schema_rejection_once(monkeypatch):
-    """F11 pin: S4, like S2, re-samples once even with no tier to drop.
+    """S4, like S2, re-samples once even with no tier to drop.
 
     A rejection raised BY THE STREAM bypasses reduce_outcomes and the json-repair, so
     S4 has no fallback and the unit would be lost outright. S6/S7/S8 gate their retry

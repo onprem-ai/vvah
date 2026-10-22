@@ -30,6 +30,7 @@ from langchain_core.tools import BaseTool
 from langgraph.graph.state import CompiledStateGraph
 
 from vvaharness.backends.harness.models import NATIVE_WRITE_TOOLS
+from vvaharness.util.git_paths import git_dir_spellings
 from vvaharness.util.tokens import TokenUsage
 
 #: Environment variables OpenSSL/httpx read for a custom CA bundle.
@@ -113,10 +114,12 @@ READ_ONLY_PERMISSIONS: list[FilesystemPermission] = [
 ]
 
 #: A .git/config write is RCE (core.fsmonitor/sshCommand), so deny even a write-enabled session
+#: wcmatch is case-sensitive, so every letter-case spelling of .git is listed
 GIT_INTERNALS_DENY: list[FilesystemPermission] = [
     FilesystemPermission(
         operations=["write"],
-        paths=["/.git", "/.git/**", "/**/.git", "/**/.git/**"],
+        paths=[p for d in git_dir_spellings()
+               for p in (f"/{d}", f"/{d}/**", f"/**/{d}", f"/**/{d}/**")],
         mode="deny",
     ),
 ]

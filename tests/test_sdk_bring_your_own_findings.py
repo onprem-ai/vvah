@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Route 3: a Semgrep scan's findings become the S4 checkpoint a resumed scan reads at S5."""
+"""Bring-your-own findings: Semgrep findings become the S4 checkpoint a resumed scan reads at S5."""
 from __future__ import annotations
 
 import json
@@ -113,7 +113,7 @@ def _findings() -> list[Finding]:
 
 
 def test_injected_findings_land_in_the_s4_checkpoint_a_resume_reads(tmp_path: Path) -> None:
-    """The whole of route 3: what inject_findings writes is what scan.py's resume loads at s4."""
+    """The whole handoff: what inject_findings writes is what scan.py's resume loads at s4."""
     repo = tmp_path / "app"
     repo.mkdir()
     handoff = inject_findings(repo, _findings())
@@ -181,7 +181,7 @@ def test_injecting_also_seeds_s2_and_s3_so_discovery_does_not_silently_rerun(tmp
     """scan_repo gates each stage on its OWN checkpoint, so seeding s4 alone still RUNS s2.
 
     s2 is agentic. A caller who said "use my findings" and got billed for a threat model has been
-    surprised by us, not by the pipeline. Measured live before the fix: s2 ran on every resume."""
+    surprised by us, not by the pipeline. Without the seed, s2 runs on every resume."""
     repo = tmp_path / "app"
     repo.mkdir()
     handoff = inject_findings(repo, _findings())
@@ -203,7 +203,7 @@ def test_skip_discovery_false_leaves_the_real_threat_model_to_run(tmp_path) -> N
 def test_repo_relative_conversion_is_what_s5_can_actually_resolve(tmp_path) -> None:
     """Semgrep given an absolute target emits absolute paths, and S5 drops every one of them.
 
-    Live evidence: 10 injected findings, `[s5-enrich] 10 -> 0 (10 excluded)`, 0 verified."""
+    Without conversion, S5 excludes every injected finding, and none reaches verification."""
     root = tmp_path / "app"
     root.mkdir()
     doc = {"results": [_result("py.sqli", f"{root}/db.py", 9, ["CWE-89"])]}
@@ -219,7 +219,7 @@ def test_repo_relative_conversion_is_what_s5_can_actually_resolve(tmp_path) -> N
     (["CWE-798"], VulnClass.INFO_LEAK),
 ])
 def test_a_cwe_that_IS_a_vuln_class_maps_to_it(cwe, expected) -> None:
-    """Widened against 3,522 real results where 44 CWEs were unmapped and 49% folded to OTHER."""
+    """Common Semgrep CWEs map to a class instead of folding to OTHER."""
     assert findings_from_semgrep({"results": [_result("r", "a.py", 1, cwe)]})[0].vuln_class is (
         expected)
 

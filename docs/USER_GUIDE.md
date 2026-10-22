@@ -267,15 +267,38 @@ There is no scan `--validate` flag, and `--remediate` does not enable S11.
 
 Validation runs in two phases. Discovery is deterministic and spends nothing:
 it locates each finding's DTO under
-`<repo>/security-remediation/<NN_slug>/finding_case.json`. Then the S11 agentic
-adversarial panel writes its verdict into the most recent attempt's `verdict`
-in that file. The case `state` follows the verdict. `open`, `remediated` and
-`failed` cases are validatable; `validated` and `pending` cases are not; a
-`declined` case is validatable only when it was declined as not applicable
-(see [features.md](features.md#validate-review-fixes-independently)). In-scan and standalone, validation
-covers the top `step_validate.max_findings` validatable cases by CVSS;
-`--finding` and `--all` lift that cap. Re-runs are idempotent, so the next run
-re-validates a corrected patch with no manual DTO edit.
+`<repo>/security-remediation/<NN_slug>/finding_case.json` and keeps only the
+DTOs that S10 recorded in this machine's state store for this checkout path,
+because a DTO committed to the repository is untrusted input. Then the S11
+agentic adversarial panel writes its verdict into the most recent attempt's
+`verdict` in that file. The case `state` follows the verdict. `open`,
+`remediated` and `failed` cases are validatable; `validated` and `pending`
+cases are not; a `declined` case is validatable only when it was declined as
+not applicable (see
+[features.md](features.md#validate-review-fixes-independently)). In-scan and
+standalone, validation covers the top `step_validate.max_findings`
+validatable cases by CVSS; `--finding` and `--all` lift that cap. Re-runs are
+idempotent, so the next run re-validates a corrected patch with no manual DTO
+edit.
+
+> [!IMPORTANT]
+> **Validate with the state store and checkout path that remediation used,
+> before the next fresh scan.** The state store is `$VVAHARNESS_STATE_DIR` on
+> this machine. `validate` skips a DTO that has no S10 record and prints a
+> `skipping <dir>: no S10 record …` line. With `--finding`, such a DTO fails
+> as `requested finding ids not found`. When no DTO has a record, `validate`
+> exits `1`. These events delete the S10 records:
+>
+> - a scan without `--resume`;
+> - a `--resume` after `HEAD` moved;
+> - `vvaharness gc`, which by default removes runs older than 5 days or beyond
+>   the 100 most recent;
+> - a later `remediate` run, which keeps only the records of the current
+>   vvaharness version, model and route for the findings in its report.
+>
+> In-scan S11 applies the same rule, so a scan that runs S11 without S10, and
+> without `--resume`, exits `1` when DTOs exist. To validate such a DTO, run
+> `remediate` for it again on this machine.
 
 ```bash
 # vvaharness requires Python >=3.11 — no extra install needed
@@ -289,7 +312,7 @@ vvaharness validate --repo /path/to/target
 | `--finding <id>` | Validate this finding id (repeatable); these exact ids only, no cap. |
 | `--all` | Validate every finding in a validatable state, bypassing the `max_findings` cap. `validated` and `pending` cases remain excluded. |
 | `--max-findings <n>` | Cap to the top-N validatable findings by CVSS (overrides `step_validate.max_findings`). |
-| `--workspace <path>` | Staging root for per-finding copies. **Ephemeral** — removed on completion; a non-empty path is refused. Default `<repo>/security-remediation/validation`. |
+| `--workspace <path>` | Staging root for per-finding copies. **Ephemeral** — removed on completion. Pass a new or empty path outside `--repo`. A non-empty path exits `1`. A path inside `--repo` exits `1`, because on `cli` and `sdk` the session reads `CLAUDE.md` from its working directory and every parent directory. Default: a new `vvah-validate-*` directory under the OS temp directory (`TMPDIR`, `TEMP` or `TMP`); `validate` exits `1` when that resolves inside `--repo`. |
 | `--resume` | Reuse a matching cached validation checkpoint for each selected validatable finding. Terminal `validated` DTOs are excluded by status whether or not this flag is present. |
 | `--scan-report <file>` | Combined report (`.md`) to enrich with validation results; defaults to the newest report under `<repo>/security-remediation/`. |
 
@@ -346,7 +369,12 @@ vvaharness remediate --repo /path/to/target --top 10 -i --mode report-only
 
 In fix mode the shipped tool set is `Read`, `Grep`, `Edit` and `Write`
 (`step_remediate.allowed_tools`, cwd-confined). **Bash is always removed**, so a
-prompt-injected agent cannot reach a host shell.
+prompt-injected agent cannot reach a host shell. Writes into `.git` are
+refused on every route; on `via: cli` this needs a `claude` build that
+supports `--disallowedTools`, and an older build prints a `[cli] WARN` line
+and does not refuse them. If the target has a symlink that resolves outside
+it, dangles or loops, S10 runs report-only and prints
+`[remediate] REFUSING fix mode`; remove the links to get edits.
 
 **See [features.md](features.md#remediate-propose-or-apply-fixes)** for the full reference — modes, the
 `step_remediate` knobs, the policy gate, and the kill-switch.
@@ -388,7 +416,10 @@ Each stage checkpoints to the SQLite state DB at
 `run_id` derives from the resolved absolute target path, so one checkout has one set of
 checkpoints. `--resume` skips stages whose checkpoints are still valid. A scan
 **without** `--resume` clears that run's checkpoints first, so a fresh scan
-never inherits stale state.
+never inherits stale state. These rows also hold the S10 records that
+`validate` uses to trust a DTO. When a fresh scan, a `--resume` after `HEAD`
+moved, or `gc` deletes them, `validate` skips the existing DTOs until
+remediation runs again.
 
 > [!WARNING]
 > `--resume` **trusts that the source is unchanged.** It compares only the git
@@ -401,10 +432,14 @@ never inherits stale state.
 Checkpoint granularity is **per stage, not per chunk**. S4 deep-dive runs
 every chunk and saves one checkpoint only after all of them finish, so a scan
 interrupted mid-S4 resumes S0–S3 from checkpoints but re-runs S4 **in full**,
-however many of its chunks had already completed. S0 and S1 each reload their
-own checkpoint. **From S2 on, a re-run stage invalidates every later stage
-through S8, for the rest of that resume**: S3, S4, S5, S6,
-S7 and S8 are each only ever reusable when the stage they depend on was itself
+however many of its chunks had already completed. An S4 checkpoint is not
+reused either when any unit in it ended `error`, `halted`, `failed` or
+`uninvestigated`: the scan prints `[ckpt] s4 checkpoint has unresolved unit
+failure(s)` and runs S4 again in full, so a unit that fails the same way each
+time makes every resume repeat S4. S0 and S1 each reload their own
+checkpoint. **From S2 on, a re-run stage invalidates every later stage
+through S8, for the rest of that resume**: S3, S4, S5, S6, S7 and S8 are each
+only ever reusable when the stage they depend on was itself
 restored rather than re-run, so a fresh S2 or S3 cascades through to S8 in the
 same invocation instead of leaving later stages pinned to a stale threat model
 or manifest. Coverage is unaffected — the re-run reviews the same code — but
@@ -482,15 +517,15 @@ provider, so it runs and needs `OPENAI_API_KEY`. Remediation fix mode supports
 `via: openai` is limited to `--mode report-only`.
 ```yaml
 models:
-  deepdive:   {id: claude-opus-4-8,  via: sdk}     # SDK on a public Opus
-  verify:     {id: claude-sonnet-4-6, via: cli}    # ← flip one role to the CLI
-  threatmodel: {id: gpt-4o,          via: openai}  # ← or to OpenAI
+  deepdive:    {id: <sdk-model-id>, via: sdk}                   # SDK route
+  verify:      {id: <cli-model-id>, via: cli}                   # ← flip one role to the CLI
+  threatmodel: {id: <openai-compatible-model-id>, via: openai}  # ← or to the openai route
   # …autoexclude, preprocess, decompose, dedup, chain…
   validate:
-    orchestrator: {id: gpt-5.5, via: deepagents, provider: openai}
+    orchestrator: {id: <openai-compatible-model-id>, via: deepagents, provider: openai}
 ```
 - `id` is whatever your endpoint accepts (a public id, a dated id, or a CLI
-  alias like `sonnet`/`opus`).
+  model alias).
 - After editing, run `vvaharness doctor --config <file>`. It sends one short
   request per model and route. For `via: sdk` S10/S11 roles it probes the model
   API only and does not start the external `claude` that S11 uses. Before you
@@ -534,14 +569,14 @@ Set these and any `EV_AUTH_*` credentials in the process environment or the
 trusted `.env`; there is no CLI flag. **Exploit verification is single-repo
 only** — it runs under `--repo` and
 nowhere else. Under `--repo-file` (batch mode) it is disabled, the only notice
-is a `WARN` on stderr, and no finding is live-verified even with
+is a `WARN` on stderr, and no finding is exploit-verified even with
 `EV_API_COLLECTION` set.
 See [features.md](features.md#exploit-verification-add-live-api-evidence).
 The harness-specific `VVAHARNESS_*` knobs are:
 
 | Variable | Default | Effect |
 |---|---|---|
-| `VVAHARNESS_STATE_DIR` | `~/.vvaharness/state` | Root for the SQLite state DB (`vvaharness.db`), checkpoints, and the batch staging area. Reports under `<repo>/security-scan/` are unaffected. |
+| `VVAHARNESS_STATE_DIR` | `~/.vvaharness/state` | Root for the SQLite state DB (`vvaharness.db`), checkpoints, the S10 records that `validate` trusts, and the batch staging area. Reports under `<repo>/security-scan/` are unaffected. Run `remediate` and `validate` under the same value. |
 | `VVAHARNESS_DEBUG` | unset | For otherwise-unhandled fatal scan errors, print the Python traceback to stderr. Authentication, proxy, and empty-scope failures use dedicated messages instead; exception records in `*_errors.jsonl` include a redacted traceback. Set to any value. |
 | `VVAHARNESS_JSON_LOGS` | unset | Emit structured JSON stage events (`stage_start`/`stage_ok`/`stage_fail`) instead of the `▶`/`✓`/`⚠`/`✗` lines. Accepts `1`/`true`/`yes`. |
 | `VVAHARNESS_SCAN_PROGRESS_ENABLED` | unset | Force-enable scan observability (`scan_progress.enabled=true`) even if the active profile disables it. Accepts `1`/`true`/`yes`. |
@@ -563,15 +598,16 @@ The harness-specific `VVAHARNESS_*` knobs are:
 | `VVAHARNESS_TRANSCRIPT_DIR` | unset (off) | Write each `via: deepagents` agentic detection session's turns and tool calls as a JSONL file in this directory, for debugging. The files hold the model's turns, tool calls and tool results, which include target source, so protect them like the repository. |
 | `VVAHARNESS_NO_BANNER` | unset | Suppress the startup wordmark on a terminal. Set to any value. |
 
-> The `validate`/`s11` subsystem reads only a small credential/host-local
-> environment surface: `VVAHARNESS_CLAUDE_BINARY` (see the table above) and
-> `VVAHARNESS_GHE_TOKEN` / `VVAHARNESS_GHE_ARCHIVED_TOKEN` (GitHub Enterprise
-> tokens passed through to the agent for `gh api`); a `via: deepagents`
-> validate role also honours `VVAHARNESS_TLS_CLIENT_CERT`/`_KEY`, like every
-> deepagents role. **Every tunable — model,
-> `via`, effort, turns, budget, findings cap, tool allowlist, persona models —
-> comes from the profile's `models.validate` / `step_validate` block and is
-> passed in-process, never through the environment.** Environment variables
+> The `validate`/`s11` subsystem reads a small credential/host-local
+> environment surface, including `VVAHARNESS_CLAUDE_BINARY` (see the table
+> above), `VVAHARNESS_GHE_TOKEN` and `VVAHARNESS_GHE_ARCHIVED_TOKEN` (set as
+> `GH_ENTERPRISE_TOKEN` and `GH_ARCHIVED_TOKEN` in the S11 session
+> environment); a `via: deepagents` validate role also honours
+> `VVAHARNESS_TLS_CLIENT_CERT`/`_KEY`, like every deepagents role. **Every
+> tunable — model, `via`, effort, turns, budget, findings cap, tool
+> allowlist, persona models — comes from the profile's `models.validate` /
+> `step_validate` block and is passed in-process, never through the
+> environment.** Environment variables
 > like `VVAHARNESS_MODEL`, `VVAHARNESS_EFFORT`, `VVAHARNESS_VIA`,
 > `VVAHARNESS_MAX_RETRIES`, or a per-persona `*_MODEL` are **not read by any
 > code**; setting them has no effect. Tune the profile, not the environment.
@@ -661,8 +697,8 @@ Common per-stage controls:
 | `step7_dedup` | `semantic`, `line_tolerance`, `per_sink_keep` | Tune semantic and deterministic duplicate handling without losing distinct sink locations. |
 | `step8` | `prompt_token_budget`, `severity_lift_gate`, `chain_quality_checks`, `chain_dedup`, `prompt_fact_blocks`, `deadline`, `hop_text` | Control chain-analysis context, rank promotion, and quality disclosures. |
 | `step9` | `duplicate_result_guard` | Suppress duplicate SARIF results without removing findings from Markdown or `findings.json`. |
-| `step_remediate` | `enabled`, `top_n_findings`, `max_budget_usd`, `max_turns`, `timeout`, `enforce_policy`, `policy_file`, `playbook_file` | Enable and bound S10. Fix mode can edit target source; the policy gate constrains changes. |
-| `step_validate` | `enabled`, `max_findings`, `max_turns`, `max_budget_usd`, `allowed_tools` | Enable and bound read-only S11 validation. |
+| `step_remediate` | `enabled`, `top_n_findings`, `max_budget_usd`, `max_turns`, `max_model_calls`, `timeout`, `enforce_policy`, `policy_file`, `playbook_file` | Enable and bound S10. Fix mode can edit target source; the policy gate constrains changes. |
+| `step_validate` | `enabled`, `effort`, `max_findings`, `max_turns`, `max_model_calls`, `orchestrator_max_model_calls`, `max_budget_usd`, `timeout`, `allowed_tools` | Enable and bound read-only S11 validation. On `cli` and `sdk`, `allowed_tools` narrows each persona's Read, Grep and Glob; the five fact tools (`DiffTouched`, `ChangedLines`, `DiffImpactMap`, `PatternScan`, `TestInventory`) always stay, and the list cannot add a tool. |
 | `inject` | `cve_file`, `controls_file`, `cmdb_file` | Add known-CVE, design-control, and application-context evidence. Missing files skip only their corresponding enrichment. |
 | `batch` / `pricing` | `git_token`, `git_base_url`, `skip_repo_patterns` / `file` | Set private-repository clone behavior and an optional operator pricing table. |
 | Prompt caching | `cache_markers`, `cache_route`, `cache_min_block_tokens` | Trade cache-marker compatibility against repeat-input cost; `doctor --cache-probe` spends tokens to test observed provider accounting. |
@@ -672,10 +708,26 @@ Common per-stage controls:
 S3 is deterministic and has no live configuration keys. `max_turns` is a hard
 turn ceiling on `cli`, `sdk`, and `openai`, but on `deepagents` it maps to a
 LangGraph recursion budget and is not a hard turn cap; use `max_model_calls`,
-`max_tokens`, and deadlines to bound DeepAgents work. The EV-specific matrix and
-backend/model compatibility tables remain in [features.md](features.md) and
-[models.md](models.md); error codes and recovery actions are in
-[errors.md](errors.md).
+`max_tokens`, and deadlines to bound DeepAgents work. For S11,
+`step_validate.max_turns` is a hard cap on `cli` and `sdk`. It is not a cap on
+`deepagents`, and a `via: openai` validate role also runs on `deepagents`.
+`step_validate.timeout` (3600 seconds by default) bounds each S11 session
+on every route, and `step_validate.effort` does not scale it. On expiry the
+case is reported `INCONCLUSIVE` with `VVAH-E008`, S11 goes on to the next
+case, and the run exits `1`. An inconclusive verdict from a completed session
+still exits `0`. `0` or an unset value uses the default, so S11
+always has a clock. On `deepagents`, `step_remediate.max_model_calls` (20 by
+default), `step_validate.max_model_calls` (60 by default, for each reviewer
+persona) and `step_validate.orchestrator_max_model_calls` (40 by default, for
+the orchestrator) are the call caps that `max_turns` is not. The S10 cap also
+applies to the `fixer` subagent, shared across its dispatches in one session.
+On the last permitted call every tool except the outcome report is withdrawn,
+so a session that is not converging reports instead of running out its
+timeout. A session that ends on its own, without reporting, gets one more call
+that asks for the report, so it can use one call more than its cap. `0` leaves
+the session unmetered. The EV-specific matrix and backend/model compatibility
+tables remain in [features.md](features.md) and [models.md](models.md);
+error codes and recovery actions are in [errors.md](errors.md).
 
 S1 itself is deterministic and makes no model call. The shipped `step1.auto_exclude`
 survey is a separate model call that proposes per-repository file exclusions;
@@ -721,6 +773,11 @@ in a disposable test environment.
   directory, not `.env` or the working directory, and network/UNC paths there
   are refused. CA paths from the environment (`SSL_CERT_FILE`,
   `NODE_EXTRA_CA_CERTS`) are used as given.
+- **CA bundle hint.** In their TLS advice, `setup` and `doctor` name a CA
+  bundle: the file that `NODE_EXTRA_CA_CERTS` names, else `~/cacerts.pem`,
+  whichever exists first. `setup --write-env` also writes that path to
+  `SSL_CERT_FILE` and `NODE_EXTRA_CA_CERTS` in the new `.env`. A scan never
+  reads `~/cacerts.pem`; it reads only the CA settings above.
 - **mTLS.** Client certificates work on the direct Anthropic SDK detection
   route and on every `via: deepagents` role, including the default S10/S11
   (`VVAHARNESS_TLS_CLIENT_CERT`). `via: cli` cannot present one, because Node
@@ -779,12 +836,13 @@ Per target, under `<target>/security-scan/`:
 The `validate` command writes per-DTO under
 `<repo>/security-remediation/<NN_slug>/`: the verdict goes into the latest
 attempt's `verdict` in `finding_case.json`, and the case `state` derives to
-`validated`, `failed`, `open`, `pending` or `declined`. When a source session log is
-available and redaction/persistence succeeds, a redacted
+`validated`, `failed`, `open`, `pending` or `declined`. When a source
+session log is available and redaction/persistence succeeds, a redacted
 `validation_session_<finding>.jsonl` transcript is also retained; this audit
-artifact is best-effort. The agent's
-`validation_report.json` and `synthesized_gates.json` are written into an
-ephemeral staging workspace, consumed for host-side scoring, and removed on
+artifact is best-effort. The agent's `validation_report.json` and
+`synthesized_gates.json` are written into the ephemeral staging workspace
+(`--workspace`, else a directory under the OS temp directory), consumed for
+host-side scoring, and removed on
 completion — they are **not** persisted under the DTO folder.
 
 Batch scans also write `<workspace>/batch_summary.md`. Every **scan** writes
@@ -988,7 +1046,7 @@ fully trust.
 | `ANTHROPIC_SDK_API_KEY not set` | put it in `.env` (auto-loaded) or export it; re-run `vvaharness doctor` |
 | `SnapshotLifecycleError` / `QueryTimeoutError` at S0 or S1 | a separate `context-graph-sdk` install is shadowing the bundled one. `vvaharness doctor` reports this as a blocking `dep: context-graph-sdk` fault and prints the offending path; fix with `pip uninstall context-graph-sdk` |
 | `claude` CLI not found / not logged in | install the Claude Code CLI, then run `claude` and use `/login` (or `claude setup-token`) |
-| Scan stops with an authentication or proxy error | fix the credential or proxy setting, run `vvaharness doctor`, then run the scan again **without** `--resume`. A resumed run keeps the deep-dive units and verification batches that the error stopped as they are, so that code stays unanalysed |
+| Scan stops with an authentication or proxy error | fix the credential or proxy setting, run `vvaharness doctor`, then run the scan again **without** `--resume`. A resumed run re-runs S4 when any deep-dive unit halted; when S4 is reused, it keeps the verification batches that the error stopped, so those findings stay unverified |
 | Scan too slow / costly on a huge repo | add exclusions in the config `step1` section, or a `--step1-config` overlay; AI auto-exclude (`--auto-step1`) already runs by default in all shipped profiles |
 | Re-run only later stages | `--resume` (reuses checkpoints in `$VVAHARNESS_STATE_DIR/vvaharness.db`) |
 

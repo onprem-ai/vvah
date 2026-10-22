@@ -12,8 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""WS3b: the deterministic ranking floor, model-optional enrichment, and the
-window guard rail (policy (b): severity fill + same-file pull-in)."""
+"""The deterministic ranking floor, model-optional enrichment, and the
+window guard rail (severity fill + same-file pull-in)."""
 from __future__ import annotations
 
 import json
@@ -84,7 +84,7 @@ def test_deterministic_report_is_complete_and_ordered_without_a_model():
                 _finding(2), _finding(3, rating="High")]
     rep = deterministic_report(_ctx(), findings, [], 4, None,
                                enrichment_failure="test")
-    # D2: finding idx 2 carries no CVSS rating, so the third leg is its own
+    # Finding idx 2 carries no CVSS rating, so the third leg is its own
     # detection-time severity (MEDIUM, `_finding()`'s default) rather than a
     # blanket INFO floor.
     assert [rf.severity for rf in rep.findings] == [
@@ -129,7 +129,7 @@ def test_any_reply_shape_preserves_count_and_band_ordering(monkeypatch):
 
 # ── windowing ────────────────────────────────────────────────────────────────
 
-def test_no_window_at_defaults_for_the_max_observed_shape():
+def test_no_window_at_defaults_for_a_large_report():
     COUNTERS.reset()
     findings = [_finding(i, rating="High") for i in range(144)]
     win = select_window(findings, _ctx(), _cfg())

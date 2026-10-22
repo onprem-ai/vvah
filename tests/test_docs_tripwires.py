@@ -12,15 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Wave-1 documentation tripwires.
+"""Documentation tripwires.
 
 Docs cannot derive from code the way the doctor message derives from
 ``DEEPAGENTS_ROLES`` (``environment.py`` builds its role list from the
 frozenset, so it can never drift; a Markdown file can). Each test here pins a
 claim that *did* go stale — nine doc sites plus the ``agentdoc.py`` generator
 shipped "``verify``/``deepdive`` reject ``via: deepagents``" long after both
-roles were admitted — or that was found outright false at open-source release
-review (the README coverage "guarantee", the "every marker on every route"
+roles were admitted — or that was found to be false (the README coverage
+"guarantee", the "every marker on every route"
 cache kill-switch claim). Greps are the substitute for derivation: crude, but
 they fail the moment the retracted wording returns.
 """
@@ -165,7 +165,7 @@ def test_docs_never_reclaim_the_coverage_guarantee():
 def test_docs_and_renderer_never_relabel_the_dead_fallback_counter():
     """`s3_fallback_chunks_dropped` only ever counted fallback chunks the
     step3 cap refused; the docs row and the renderer line said the opposite
-    ('already covered by a real threat'). Producer and cap are gone (F14)."""
+    ('already covered by a real threat'). Producer and cap are gone."""
     for path in [*_DOC_FILES, _DIAGNOSTICS_RENDERER]:
         assert "already covered by a real threat" not in _read(path), (
             f"{path.relative_to(_REPO)} relabels the dead fallback counter"
@@ -246,7 +246,7 @@ def test_docs_never_reclaim_the_universal_cache_kill_switch():
 
 
 def test_ev_safety_markers_present_in_front_door_docs():
-    """EV front-door safety content regressed once (a6b90ea deleted it in 72h) with
+    """EV front-door safety content regressed once with
     no test failing. Pin the markers — not exact prose — so the retracted content
     cannot silently vanish again. The README links to these docs instead of
     carrying its own EV section. Presence only — enforcement behaviour is covered
@@ -326,14 +326,14 @@ def test_structured_retry_and_reask_doc_rows_name_the_real_counters():
 
 
 def test_docs_never_list_the_removed_precision_property_as_pending():
-    """b8f274b9 deleted ScanMetrics.verification_precision_pct; no doc may still schedule it."""
+    """ScanMetrics.verification_precision_pct was removed; no doc may still schedule it."""
     from vvaharness.models.scan.metrics import ScanMetrics
 
     assert not hasattr(ScanMetrics(), "verification_precision_pct")
     for path in _DOC_FILES:
         for lineno, line in enumerate(_read(path).splitlines(), 1):
             if "verification_precision_pct" in line:
-                assert "b8f274b9" in line or "done" in line.lower(), (
+                assert "done" in line.lower(), (
                     f"{path.relative_to(_REPO)}:{lineno} still schedules the removed property: "
                     f"{line.strip()[:120]}"
                 )

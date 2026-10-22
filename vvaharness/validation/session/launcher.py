@@ -16,13 +16,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import dataclasses
 import json
 import os
 import shutil
-from collections.abc import AsyncIterator
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Final, cast
 
 from pydantic import BaseModel
 
@@ -32,15 +35,22 @@ from vvaharness.backends.harness import (
     HarnessError,
     HarnessMessage,
     HarnessResult,
+    HarnessToolUse,
     StreamingOptions,
     get_harness,
 )
 from vvaharness.backends.harness.capabilities import capabilities_for
 from vvaharness.backends.harness.claude.facts import SUBMIT_PROMPT_SUFFIX
+from vvaharness.backends.harness.deepagents.model_call_budget import ModelCallBudget
+from vvaharness.backends.harness.repeat_guard import guard_repeats
 from vvaharness.backends.llm.deepagents import raise_if_refused
-from vvaharness.backends.llm.models import ModelRefusal
+from vvaharness.backends.llm.models import (
+    TIMEOUT_STOP_GRACE_SECONDS,
+    ModelRefusal,
+    call_timeout_error,
+)
 from vvaharness.report.redact import redact_tree
-from vvaharness.util import logs
+from vvaharness.util import console, logs
 from vvaharness.validation.config import Config
 from vvaharness.validation.constants.artifacts import (
     ANTHROPIC_API_KEY,
@@ -95,6 +105,39 @@ _DEFAULT_VALIDATE_ENV_VARS: tuple[str, ...] = (
     "OPENAI_API_KEY",
     "OPENAI_BASE_URL",
 )
+
+#: Route-independent backstop ABOVE options.timeout: a hard stop for a harness that ignores
+#: it, or whose own graceful stop hangs. Module-level so tests can shrink it.
+_BACKSTOP_GRACE_S: Final = 2 * TIMEOUT_STOP_GRACE_SECONDS
+
+#: Heartbeat wake interval; module-level so tests can shrink it.
+_HEARTBEAT_SECS: Final = 60.0
+
+
+@dataclasses.dataclass
+class _HeartbeatState:
+    """Shared bookkeeping between the logged message stream and the heartbeat ticker task."""
+
+    last_activity: float = dataclasses.field(default_factory=time.monotonic)
+    #: Per-agent HarnessToolUse count; None (orchestrator-level calls) counts as "orchestrator".
+    tool_counts: dict[str, int] = dataclasses.field(default_factory=dict)
+
+
+async def _heartbeat_ticker(state: _HeartbeatState, case_label: str, started: float) -> None:
+    """Print a progress line every _HEARTBEAT_SECS of wall clock, active or not."""
+    while True:
+        await asyncio.sleep(_HEARTBEAT_SECS)
+        elapsed = int(time.monotonic() - started)
+        quiet_now = int(time.monotonic() - state.last_activity)
+        counts = " ".join(
+            f"{agent}={n}" for agent, n in sorted(state.tool_counts.items())
+        ) or "none"
+        # Quiet for a whole interval: the stream is waiting on a model reply, not calling tools
+        status = "waiting on model" if quiet_now >= _HEARTBEAT_SECS else "in progress"
+        console.write(
+            f"  [s11] heartbeat: {case_label} {status}; {elapsed}s elapsed, "
+            f"last activity {quiet_now}s ago; tool calls: {counts}"
+        )
 
 
 def _build_env(
@@ -227,6 +270,10 @@ def _write_host_synthesized_gates(
         log.warning("terminal harness state is not a dict; skipping host synthesis")
         return
     reports = extract_subagent_reports(terminal_state)
+    missing = sorted(set(FIX_VALIDATION.agent_names) - {r.persona for r in reports})
+    if missing:
+        console.write(f"  [s11] no report from {', '.join(missing)}; "
+                      f"gates that need their vote cannot reach consensus")
     if not reports:
         log.warning("no valid persona reports extracted; skipping host synthesis")
         return
@@ -234,6 +281,19 @@ def _write_host_synthesized_gates(
     synthesized = _synthesize_gates(reports, tracking_ids)
     if synthesized:
         _write_workspace_json(workspace, SYNTHESIZED_GATES_FILENAME, synthesized)
+
+
+def _orchestrator_call_budget(config: Config) -> ModelCallBudget | None:
+    """The orchestrator's model-call cap, or None when orchestrator_max_model_calls <= 0."""
+    limit = config.agent.orchestrator_max_model_calls
+    if limit <= 0:
+        return None
+    return ModelCallBudget(
+        limit=limit,
+        outcome_tools=frozenset({ValidationOutput.__name__}),
+        counter="s11_orchestrator_model_call_budget_final_turn",
+        stage="s11",
+    )
 
 
 def build_validation_options(
@@ -255,12 +315,15 @@ def build_validation_options(
         effort=config.agent.effort,
         max_turns=config.agent.max_turns,
         max_budget_usd=config.agent.max_budget_usd,
+        timeout=config.agent.timeout,
         system_prompt=system_prompt,
         setting_sources=("project",),
         cli_path=_resolve_binary(config.agent.binary) if injects_claude else None,
         tool_policy=VALIDATION_POLICY,
         permissions=validation_write_gate(workspace),
         response_model=ValidationOutput,
+        # Orchestrator and personas: force the outcome tool only to end a session, not every turn.
+        force_verdict_only=True,
         tool_builder=build_validation_tools,
         fact_tools=DEFAULT_FACT_TOOLS,
         # deepagents ignores these; Claude cli/sdk lacks langchain, needs them for any fact tools
@@ -274,7 +337,10 @@ def build_validation_options(
             # Claude reads rules from injected .claude/; the suffix carries mcp__facts__ tool names
             prompt_suffix=(SUBMIT_PROMPT_SUFFIX if injects_claude
                            else persona_rules_text()),
+            max_model_calls=config.agent.max_model_calls,
         ),
+        parent_middleware=tuple(
+            m for m in (_orchestrator_call_budget(config),) if m is not None),
         cache_markers=config.agent.cache_markers,
     )
 
@@ -362,22 +428,75 @@ def _failure_reason(terminal: HarnessResult | None, exit_code: int) -> str:
     return " -- ".join(parts)
 
 
-async def _stream_session(
+async def _bounded_stream(
+    do_stream: Callable[[], Awaitable[tuple[int, str]]],
+    timeout: float | None,
+    effort: str | None,
+) -> tuple[int, str]:
+    """Run *do_stream* under the route-independent backstop; raise CallTimeoutError on expiry.
+
+    A hard stop for a harness that ignores ``options.timeout`` or whose own graceful stop
+    hangs: the whole drain gets ``timeout + _BACKSTOP_GRACE_S``. ``timeout`` falsy (None or
+    <=0) means unbounded -- unchanged behavior for any caller that never sets it.
+    """
+    if timeout is None or timeout <= 0:
+        return await do_stream()
+    deadline = asyncio.timeout(timeout + _BACKSTOP_GRACE_S)
+    try:
+        async with deadline:
+            return await do_stream()
+    except TimeoutError as exc:
+        # .expired() tells OUR backstop apart from a TimeoutError raised inside the drain
+        # itself (e.g. a harness's own CallTimeoutError).
+        if not deadline.expired():
+            raise
+        raise call_timeout_error(
+            stage="s11", route="backstop", budget_s=timeout, effort=effort,
+            cause_text=f"validation session timed out after {timeout + _BACKSTOP_GRACE_S:g}s",
+        ) from exc
+
+
+# PLR0913 noqa: args are independent session inputs; keyword-only covers PLR0917, mirroring
+# _run_and_check below.
+async def _stream_session(  # noqa: PLR0913
     harness: Harness,
     prompt: str,
     options: StreamingOptions,
     session_id: str,
     log_dir: Path,
+    *,
+    case_label: str = "",
+    route: str = "",
 ) -> tuple[int, str | None, list[HarnessMessage]]:
-    """Stream and log one session, returning its exit code, observed sid and messages."""
+    """Stream and log one session, returning its exit code, observed sid and messages.
+
+    A heartbeat prints every _HEARTBEAT_SECS (see _heartbeat_ticker), guard_repeats aborts a
+    repeat loop (VVAH-E009), and the drain itself is bounded by _bounded_stream. ``getattr``
+    throughout: some callers (tests) pass a bare placeholder ``options``.
+    """
     # Collect every message alongside the flushed live log to recover the terminal HarnessResult.
     messages: list[HarnessMessage] = []
-    try:
-        exit_code, observed_sid = await stream_and_log(
-            _log_stream(harness.run_streaming(prompt, options), messages),
+    heartbeat = _HeartbeatState()
+    started = time.monotonic()
+    ticker = asyncio.create_task(
+        _heartbeat_ticker(heartbeat, case_label or session_id, started)
+    )
+
+    async def _do_stream() -> tuple[int, str]:
+        return await stream_and_log(
+            _log_stream(
+                guard_repeats(harness.run_streaming(prompt, options),
+                              stage="s11", route=route),
+                messages, heartbeat,
+            ),
             log_dir=log_dir / ORCHESTRATOR_LOG_DIRNAME,
             session_id=session_id,
             live=False,
+        )
+
+    try:
+        exit_code, observed_sid = await _bounded_stream(
+            _do_stream, getattr(options, "timeout", None), getattr(options, "effort", None)
         )
     except HarnessCLINotFoundError:
         raise
@@ -387,6 +506,10 @@ async def _stream_session(
             cause=e,
             exit_code=getattr(e, "exit_code", None),
         ) from e
+    finally:
+        ticker.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await ticker
     return exit_code, observed_sid, messages
 
 
@@ -412,10 +535,13 @@ async def _run_and_check(  # noqa: PLR0913
     workspace: Path,
     tracking_ids: list[str],
     host_gate_synthesis: bool = True,
+    route: str = "",
 ) -> int:
     """Stream the session, log it, and raise ValidationSessionError on failure."""
     exit_code, observed_sid, messages = await _stream_session(
         harness, prompt, options, session_id, log_dir,
+        case_label=", ".join(tracking_ids) if tracking_ids else session_id,
+        route=route,
     )
     terminal = next(
         (m for m in reversed(messages) if isinstance(m, HarnessResult)), None
@@ -454,10 +580,16 @@ async def _run_and_check(  # noqa: PLR0913
 async def _log_stream(
     source: AsyncIterator[HarnessMessage],
     collected: list[HarnessMessage],
+    heartbeat: _HeartbeatState | None = None,
 ) -> AsyncIterator[HarnessMessage]:
-    """Yield each streamed message, appending to *collected* so caller recovers the final result."""
+    """Yield each streamed message, appending to *collected*; updates heartbeat bookkeeping."""
     async for msg in source:
         collected.append(msg)
+        if heartbeat is not None:
+            heartbeat.last_activity = time.monotonic()
+            if isinstance(msg, HarnessToolUse):
+                agent = msg.agent or "orchestrator"
+                heartbeat.tool_counts[agent] = heartbeat.tool_counts.get(agent, 0) + 1
         yield msg
 
 
@@ -495,4 +627,5 @@ async def launch_session(
         workspace=workspace_dir,
         tracking_ids=tracking_ids,
         host_gate_synthesis=_synthesizes_gates_on_host(config),
+        route=config.agent.via,
     )

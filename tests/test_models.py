@@ -374,7 +374,7 @@ def test_scan_metrics_coverage_pct_zero_scope():
 
 
 def test_scan_metrics_has_no_precision_property():
-    """F7: the only TP/(TP+FP) site is _sections_metrics._render_verification, labelled a confirmation rate."""
+    """The only TP/(TP+FP) site is _sections_metrics._render_verification, labelled a confirmation rate."""
     assert not hasattr(ScanMetrics(), "verification_precision_pct")
 
 from vvaharness.models import (
@@ -780,7 +780,7 @@ def test_app_profile_and_threat_model_to_prompt_block_untouched():
 # ── Unreachable-files appendix: current semantics, no dead-knob advice ──
 
 def test_unreachable_files_defaults_to_null_not_empty_list():
-    """E6: unset must serialize as JSON null, not []. Both used to be the
+    """Unset must serialize as JSON null, not []. Both used to be the
     same `[]`, so findings.json could not tell "the appendix knob was off,
     this was never populated" apart from "the knob was on and s3 genuinely
     found zero unreachable files" — despite metrics.s3_unreachable_files
@@ -811,7 +811,7 @@ def test_unreachable_appendix_states_nothing_reviewed_these_files():
     """The appendix must describe today's producer (s3's "named by no
     investigation unit" coverage report) — the old copy cited a deleted
     step3.catchall_mode knob and claimed specialist passes still covered
-    source files (DOC-4)."""
+    source files."""
     f = _minimal_finding()
     rf = RankedFinding(finding=f, severity=Severity.HIGH, exploitability_notes="n")
     rep = FinalReport(
@@ -829,7 +829,7 @@ def test_unreachable_appendix_states_nothing_reviewed_these_files():
 
 def test_unreachable_appendix_render_is_gated_by_its_parameter():
     """to_markdown(unreachable_appendix=False) suppresses the appendix even
-    when a payload carries unreachable_files (DOC-6 render-side gate; the
+    when a payload carries unreachable_files (render-side gate; the
     scan.py call site threads cfg output.emit_unreachable_appendix)."""
     f = _minimal_finding()
     rf = RankedFinding(finding=f, severity=Severity.HIGH, exploitability_notes="n")
@@ -1211,7 +1211,7 @@ def test_pipeline_diagnostics_omits_fields_left_at_default():
 
 
 def test_pipeline_diagnostics_structured_retry_and_reask_lines():
-    """F11: the re-dispatch and re-ask counters render, with the cut-offs and drops as context."""
+    """The re-dispatch and re-ask counters render, with the cut-offs and drops as context."""
     m = ScanMetrics(
         s4_structured_retry_attempted=3, s4_structured_retry_recovered=2,
         s2_truncated_retry_attempted=1, s2_truncated_retry_recovered=1,

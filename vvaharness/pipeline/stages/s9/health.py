@@ -25,7 +25,7 @@ def scan_health(report: FinalReport) -> dict:
     empty_scope = bool(m is not None and not m.total_files_in_scope)
     coverage_degraded_reasons = report.coverage_degraded()
     return {
-        # WS3b: false only for empty scope; a pre-S9 death emits no SARIF, so stage failure is moot
+        # False only for empty scope; a pre-S9 death emits no SARIF, so stage failure is moot
         "executionSuccessful": not empty_scope,
         # Shared with the Markdown renderer; a second copy let SARIF and report disagree
         "hollow": report.is_hollow(),

@@ -81,7 +81,8 @@ async def execute_plan(
     try:
         await launch_session(config, manifest, workspace_dir, plan.output_dir)
     except ValidationSessionError as exc:
-        log.exception("Validation session failed for %s", plan.case_id)
+        # No exc_info: an expected failure whose cause reason_string() names below
+        log.warning("Validation session failed for %s: %s", plan.case_id, exc.reason_string())
         meta.errors.append(f"Validation session failed: {plan.case_id}")
         return _unverifiable(plan, exc.reason_string(), stamp)
     collected = collect_and_enrich(workspace_dir, provenance=stamp, policy=plan.policy)

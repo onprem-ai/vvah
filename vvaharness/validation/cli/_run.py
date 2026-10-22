@@ -24,7 +24,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import NamedTuple
 
+from pydantic import ValidationError
+
 from vvaharness.models import HARNESS_REGISTRY, Provenance, ScoringPolicy, Verdict
+from vvaharness.orchestrator.artifacts import UnsafeArtifactDir
 from vvaharness.orchestrator.checkpoints import VALIDATE_PREFIX, step_key_for
 from vvaharness.report.redact import redact
 from vvaharness.util import console
@@ -46,6 +49,7 @@ from vvaharness.validation.ingest.case_loader import (
     LoadedCase,
     all_case_ids,
     discover_cases,
+    load_case,
     select_cases,
 )
 from vvaharness.validation.ingest.errors import IngestError
@@ -307,19 +311,42 @@ def _cleanup_workspace(workspace_root: Path) -> None:
         )
 
 
-def _empty_selection_rc(repo: Path) -> int:
-    """Exit code when nothing was selected: 0 if all cases are closed already, 1 if none exist."""
-    if discover_cases(repo):
+def _any_owned(paths: list[Path], owned: set[tuple[str, Path]]) -> bool:
+    """True if at least one of *paths* (``finding_case.json`` locations) matches *owned*."""
+    for path in paths:
+        try:
+            case_id = load_case(path).case_id
+        except (OSError, ValueError, ValidationError):
+            continue
+        if (case_id, path.parent.resolve()) in owned:
+            return True
+    return False
+
+
+def _empty_selection_rc(repo: Path, *, owned: set[tuple[str, Path]] | None = None) -> int:
+    """Exit code when nothing was selected.
+
+    0 if all cases are closed already, 1 if none exist (or, with ``owned`` given, none
+    have an S10 record for this run in the state store).
+    """
+    discovered = discover_cases(repo)
+    if not discovered:
+        valid = " / ".join(sorted(state.value for state in VALIDATABLE_STATES))
         console.write(
-            f"validation: nothing to validate — all findings under {repo} are already "
-            "in a terminal state"
+            f"validation cannot run: no findings in a validatable state ({valid}) under {repo}"
         )
-        return 0
-    valid = " / ".join(sorted(state.value for state in VALIDATABLE_STATES))
+        return 1
+    if owned is not None and not _any_owned(discovered, owned):
+        console.write(
+            f"validation cannot run: no case under {repo} has an S10 record in this "
+            "machine's state store (not written by this machine's remediation)"
+        )
+        return 1
     console.write(
-        f"validation cannot run: no findings in a validatable state ({valid}) under {repo}"
+        f"validation: nothing to validate — all findings under {repo} are already "
+        "in a terminal state"
     )
-    return 1
+    return 0
 
 
 def _prune_orphans(repo: Path, run_id: str, *, model: str, backend: str) -> None:
@@ -355,19 +382,24 @@ def run_validation(
 ) -> ValidationRunResult:
     """Validate each validatable case in sequence; exit code is 0 when all succeeded."""
     meta = RunMetadata()
+    # SQLite resume layer (lazy import keeps the validation package standalone-runnable).
+    # Computed BEFORE select_cases so the owned-case provenance filter below can run: a
+    # case the repo carries is only trusted when THIS run_id's S10 wrote it (state store,
+    # outside the repo) — see vvaharness.remediation_agent.provenance.owned_cases.
+    from vvaharness.orchestrator.checkpoints import run_id_for
+    from vvaharness.orchestrator.store import register_run
+    from vvaharness.remediation_agent.provenance import owned_cases
+    run_id = run_id_for(repo)
+    register_run(run_id, repo_root=str(repo.resolve()))
+    owned = owned_cases(run_id)
     try:
-        cases = select_cases(repo, selection.case_ids, selection.max_findings)
-    except IngestError as exc:
+        cases = select_cases(repo, selection.case_ids, selection.max_findings, owned=owned)
+    except (IngestError, UnsafeArtifactDir) as exc:
         console.write(f"ingest error: {exc}")
         meta.errors.append(str(exc))
         return ValidationRunResult(1, (), meta)
     if not cases:
-        return ValidationRunResult(_empty_selection_rc(repo), (), meta)
-    # SQLite resume layer (lazy import keeps the validation package standalone-runnable).
-    from vvaharness.orchestrator.checkpoints import run_id_for
-    from vvaharness.orchestrator.store import register_run
-    run_id = run_id_for(repo)
-    register_run(run_id, repo_root=str(repo.resolve()))
+        return ValidationRunResult(_empty_selection_rc(repo, owned=owned), (), meta)
     model, backend = _engine_identity(config)
     _prune_orphans(repo, run_id, model=model, backend=backend)
     run = ValidationRun(

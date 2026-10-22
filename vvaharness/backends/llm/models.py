@@ -100,7 +100,7 @@ def is_gateway_wrapped_param_rejection(exc: BaseException) -> bool:
             and getattr(exc, "type", None) in PARAM_REJECTION_ERROR_TYPES)
 
 
-#: Transient prose inside an HTTP 200 (S6 lost a unit); NO bare \b429\b — a "req-429-" id promotes
+#: Transient prose inside an HTTP 200; NO bare \b429\b — a "req-429-" id promotes
 RATE_LIMIT_TRANSIENT_RX: Final[re.Pattern[str]] = re.compile(
     r"rate.?limit|too many requests|overloaded|temporarily unavailable",
     re.IGNORECASE,
@@ -493,7 +493,7 @@ class ModelRefusal(GuardrailBlocked):
 
 def guardrail_gate_hit(e: GuardrailBlocked, hits: int, gate: int) -> tuple[int, str]:
     """(gate hits after *e*, its GUARDRAIL-BLOCKED log label) for the S4/S6 abort gate."""
-    # Only org guardrails count: fast refusals of a few units would trip it before any success.
+    # Only guardrail blocks count: fast refusals of a few units would trip it before any success.
     if isinstance(e, ModelRefusal):
         return hits, "model refusal, not gated"
     return hits + 1, f"{hits + 1}/{gate}"
@@ -799,7 +799,7 @@ def effort_after_rejections(
     return tier
 
 
-#: The only "do not reason" spelling this gateway accepts (moved from model_building.py).
+#: The OpenAI-compatible value that turns reasoning off.
 REASONING_OFF: Final = "none"
 
 

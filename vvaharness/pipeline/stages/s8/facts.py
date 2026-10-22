@@ -25,7 +25,7 @@ from vvaharness.detect.matcher import split_lines
 from vvaharness.models import ContextPackage, Finding
 from vvaharness.util import net as _net
 
-# Producers already cap snippets (largest observed ≈2k chars).
+# Producers already cap snippets.
 MAX_SNIPPET_CHARS = 1200
 
 # A registration sits 1-3 lines above the def in every framework shape observed; past that, not one
@@ -92,7 +92,7 @@ def snippet_for(f: Finding, repo_root: str | Path, *,
     from vvaharness.pipeline.stages.s4_deepdive import _redact_source
     text = (f.code_snippet or "").strip()
     if text:
-        # Redact on BOTH paths: s5 backfills from raw text, and the gateway PII guard rejects it
+        # Redact on BOTH paths: s5 backfills from raw text, and some routes reject prompts carrying PII
         text = _redact_source(text, f.file, stage="s8")
     else:
         text = _read_range(repo_root, f.file, f.line_start, f.line_end)

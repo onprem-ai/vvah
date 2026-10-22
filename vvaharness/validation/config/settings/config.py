@@ -31,6 +31,9 @@ from vvaharness.validation.constants.artifacts import (
     DEFAULT_MAX_FINDINGS,
     DEFAULT_MAX_TURNS,
     DEFAULT_MODEL,
+    DEFAULT_ORCHESTRATOR_MAX_MODEL_CALLS,
+    DEFAULT_PERSONA_MAX_MODEL_CALLS,
+    DEFAULT_TIMEOUT_S,
     DEFAULT_VALIDATION_VIA,
 )
 
@@ -73,6 +76,10 @@ def load_config(
             max_turns=ov.get("max_turns", DEFAULT_MAX_TURNS),
             max_budget_usd=ov.get("max_budget_usd", DEFAULT_MAX_BUDGET_USD),
             effort=ov.get("effort", DEFAULT_EFFORT),
+            timeout=ov.get("timeout", DEFAULT_TIMEOUT_S) or DEFAULT_TIMEOUT_S,
+            max_model_calls=ov.get("max_model_calls", DEFAULT_PERSONA_MAX_MODEL_CALLS),
+            orchestrator_max_model_calls=ov.get(
+                "orchestrator_max_model_calls", DEFAULT_ORCHESTRATOR_MAX_MODEL_CALLS),
             via=ov.get("via", DEFAULT_VALIDATION_VIA),
             provider=ov.get("provider", None),
             use_responses_api=ov.get("use_responses_api", None),

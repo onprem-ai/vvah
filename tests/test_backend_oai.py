@@ -544,7 +544,7 @@ def test_prompt_truncated_below_budget_carries_produced_and_bumps_distinct_count
     monkeypatch,
 ):
     """VVAH-E005 with a fresh usage figure far below the requested budget --
-    the gateway-cap/reasoning-consumption case A2 exists to diagnose -- must
+    the gateway-cap/reasoning-consumption case the below-budget hint diagnoses -- must
     carry `produced` on the error and its message, and bump a counter
     distinct from the plain-truncation one."""
     calls = _install_trunc_client(monkeypatch, [
@@ -573,7 +573,7 @@ def test_prompt_truncated_below_budget_carries_produced_and_bumps_distinct_count
 
 
 def test_prompt_doubled_budget_rejected_with_a_parseable_cap_learns_and_succeeds(monkeypatch):
-    """A1 self-healing: the gateway's own 400 names the real cap (a smaller
+    """Self-healing: the gateway's own 400 names the real cap (a smaller
     number than what was sent) -- learn it, resend once more at that value,
     and succeed instead of raising. Wrapped in the REAL `openai` SDK's own
     "Error code: 400 - {body}" preamble (`openai._base_client`), not a bare
@@ -618,7 +618,7 @@ def test_prompt_doubled_budget_rejected_with_no_parseable_cap_raises_e005(monkey
 
 
 def test_prompt_param_rename_after_a_400_does_not_learn_the_status_code_as_a_cap(monkeypatch):
-    """Regression (Fable review): the real SDK wraps every BadRequestError as
+    """Regression: the real SDK wraps every BadRequestError as
     "Error code: 400 - {body}" -- the standalone "400" must never be
     misread as a learned output cap. Before the fix, this exact param-name-
     unsupported shape (no truncation at all, just a legacy-vs-new param
@@ -637,7 +637,7 @@ def test_prompt_param_rename_after_a_400_does_not_learn_the_status_code_as_a_cap
 
     assert out == full
     assert "gpt-newer" not in oai._LEARNED_OUTPUT_CAP
-    # Existing param-name-swap logic (untouched by A1) fires instead: the
+    # Existing param-name-swap logic (unchanged by cap learning) fires instead: the
     # ORIGINAL value, just under the legacy key name.
     assert calls[1]["max_tokens"] == 1000
 
@@ -723,7 +723,7 @@ def test_is_transient_oai_message_fallback():
     NS = types.SimpleNamespace
     assert oai._is_transient_oai(NS(
         status_code=200,
-        message="Rate limiting temporarily unavailable. Please try again.")) is True
+        message="Service temporarily unavailable. Please try again.")) is True
     for phrase in ("server_error", "overloaded", "service unavailable"):
         assert oai._is_transient_oai(NS(status_code=200, message=phrase)) is True
 
@@ -738,7 +738,7 @@ def test_is_transient_oai_message_fallback_excludes_permanent_errors():
 @pytest.mark.parametrize("key", list(GATEWAY_RESPONSE_VALIDATION_BODIES))
 def test_is_transient_oai_gateway_response_validation_400_is_transient(key, form):
     """A gateway's pydantic rejection of its UPSTREAM model's reply, relayed as HTTP 400, is a
-    transient the shared vocabulary must name (w4 02r threat-t8, qa18 C5-A threat-t2)."""
+    transient the shared vocabulary must name."""
     import types
     body = GATEWAY_RESPONSE_VALIDATION_BODIES[key]
     message = sdk_message(400, body) if form == "json" else body
@@ -769,7 +769,7 @@ def test_is_transient_oai_classifies_on_message_not_response_body():
     so searching the body adds no coverage. It would add false positives: see
     test_is_transient_oai_incidental_429_in_body_is_not_transient."""
     err = _status_err(status_code=200, message="Error code: 200",
-                      response=_FakeResp("Rate limiting temporarily "
+                      response=_FakeResp("Service temporarily "
                                          "unavailable. Please try again."))
     assert oai._is_transient_oai(err) is False
 
@@ -925,8 +925,8 @@ def test_prompt_does_not_retry_terminal_404(monkeypatch):
 # so the agentic loop recovers instead of dropping work.
 @pytest.mark.parametrize("msg", [
     "Input tokens exceed the configured limit of N tokens. Your messages resulted in M tokens.",
-    "The context length of model test-model is N your query has M tokens in the prompts.",
-    "Could not process the query for model test-model. Error: ... Input tokens exceed the configured limit of N tokens.",
+    "The context length of model test-model is N tokens; the prompt has M tokens.",
+    "Upstream request failed for model test-model. Error: ... Input tokens exceed the configured limit of N tokens.",
     "context_length_exceeded",
 ])
 def test_ctx_overflow_regex_matches_all_observed_shapes(msg):
@@ -1135,7 +1135,7 @@ def test_prompt_timeout_raises_call_timeout_error_without_the_sleep_ladder(monke
 
 
 def test_prompt_max_budget_usd_warns_unenforced(monkeypatch, capsys):
-    """E3(b): max_budget_usd is accepted (for dispatch parity) but this route
+    """max_budget_usd is accepted (for dispatch parity) but this route
     has no spend-cap mechanism -- a profile setting it looked applied and
     silently was not. Must warn once, by name."""
     monkeypatch.setattr(oai, "_WARNED_DROPS", set(), raising=False)
@@ -1254,7 +1254,7 @@ def test_prompt_mid_stream_drop_exhaustion_raises_not_silent(monkeypatch):
 
 
 def test_midstream_tls_prose_is_not_misclassified_as_terminal_proxy_error(monkeypatch):
-    """OAI-2's load-bearing consequence of deleting the dead clause.
+    """The load-bearing consequence of deleting the dead mid-stream transport clause.
 
     Proxy/TLS misconfiguration cannot produce response bytes, so once the body has started
     streaming a TLS/proxy signature in the cause is stale context, not the cause. Such a
@@ -1308,7 +1308,7 @@ def test_prompt_400_image_rejection_not_retried_and_diagnosable(monkeypatch):
         def create(self, **kw):
             calls["n"] += 1
             raise BadRequestError(
-                "image understanding feature is not available or enabled")
+                "image input is not supported for this model")
 
     monkeypatch.setattr(oai, "_get_client", lambda: _client_for(_Completions()))
     user = ("analyse this template:\n"
@@ -1352,7 +1352,7 @@ def test_payload_shape_reports_non_text_blocks_without_content():
             {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
         ]},
     ]
-    line = oai._payload_shape(messages, "image understanding not available")
+    line = oai._payload_shape(messages, "image input is not supported")
     assert "types=['image_url', 'text']" in line
     assert "data-URI markers in text=1" in line
     # Not text-only -> the gateway-sniffing hint must NOT be offered.
@@ -1405,7 +1405,7 @@ def test_prompt_400_with_rate_limit_prose_is_retried(monkeypatch):
         def create(self, **kw):
             calls["n"] += 1
             if calls["n"] == 1:
-                raise BadRequestError("Rate limiting temporarily unavailable. Please try again.")
+                raise BadRequestError("Rate limit exceeded. Please try again.")
             return iter([_Ev("ok", usage=None)])
 
     monkeypatch.setattr(oai, "_get_client", lambda: _client_for(_Completions()))
@@ -1547,7 +1547,7 @@ def test_agentic_dispatches_extra_tool_then_returns_final(monkeypatch):
 
 
 def test_agentic_withdraws_an_exhausted_tool_between_turns(monkeypatch):
-    """B4: once a metered tool's budget is spent, it must be dropped from the request's
+    """Once a metered tool's budget is spent, it must be dropped from the request's
     own `tools` list for the remaining turns — refusing the CALL was not enough; a
     tool-happy model could otherwise keep spending turns re-asking for it."""
     rec = _seq_oai_client(monkeypatch, [
@@ -1663,8 +1663,8 @@ def test_agentic_forced_final_retries_transient(monkeypatch):
 
 
 def test_agentic_gateway_response_validation_400_is_retried(monkeypatch):
-    """The qa18 C5-A arm: a per-turn 400 with the gateway's response-validation body was raised
-    as 'OpenAI agentic call failed' after one send. Real classifier, no _is_transient_oai stub."""
+    """A per-turn 400 with a gateway response-validation body is retried, not raised as
+    'OpenAI agentic call failed' after one send. Real classifier, no _is_transient_oai stub."""
     BadRequestError = _fake_oai_excs(monkeypatch)
     rec = _seq_oai_client(monkeypatch, [
         BadRequestError(sdk_message(400, GATEWAY_RESPONSE_VALIDATION_BODIES["completion_tokens"])),
@@ -1780,9 +1780,7 @@ def test_agentic_ladder_stops_at_its_session_clock(monkeypatch):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# QP-2 (openai had NO schema-validated output anywhere: S7 returned [] and S8
-# degraded on every scan) plus the OAI-1/6/7 conformance items and the QP-4/5/7
-# agentic-parity items.
+# Structured output, transport conformance and agentic parity on the openai route.
 # ─────────────────────────────────────────────────────────────────────────────
 
 @pytest.fixture(autouse=True)
@@ -1892,7 +1890,7 @@ def test_a_remembered_schema_rejection_is_not_re_sent(monkeypatch):
     assert rec[0]["response_format"] == {"type": "json_object"}
 
 
-# OAI-7: stream_options 400-drop, empty choices, content_filter.
+# stream_options 400-drop, empty choices, content_filter.
 
 def test_prompt_drops_stream_options_on_a_400(monkeypatch, capsys):
     BadRequestError = _fake_oai_excs(monkeypatch)
@@ -1938,7 +1936,7 @@ def test_prompt_raises_guardrail_blocked_on_content_filter(monkeypatch):
     assert "s6 verify" in str(ei.value)
 
 
-# OAI-6: the refusal field is surfaced, not lost.
+# The refusal field is surfaced, not lost.
 
 def test_prompt_surfaces_a_streamed_refusal(monkeypatch):
     class _RefusalEv:
@@ -1995,7 +1993,7 @@ def test_agentic_guards_an_empty_choices_reply(monkeypatch):
     assert "s4 u0" in msg
 
 
-# QP-4: the configured output ceiling reaches the agentic loop.
+# The configured output ceiling reaches the agentic loop.
 
 def test_agentic_defaults_to_the_shared_agentic_ceiling(monkeypatch):
     from vvaharness.backends.llm.models import AGENTIC_MAX_TOKENS
@@ -2262,7 +2260,7 @@ def test_agentic_ordinary_stop_still_returns_text(monkeypatch):
     assert rec
 
 
-# QP-7: a mid-scan expired credential is VVAH-E001, not a generic RuntimeError.
+# A mid-scan expired credential is VVAH-E001, not a generic RuntimeError.
 
 def test_agentic_raises_the_typed_auth_error(monkeypatch):
     from vvaharness.backends.harness.models import AuthenticationError
@@ -2285,7 +2283,7 @@ def test_agentic_transient_is_still_retried(monkeypatch):
     assert len(rec) == 2
 
 
-# OAI-1: the httpx client must be built INSIDE the no_proxy scope.
+# The httpx client must be built INSIDE the no_proxy scope.
 
 def test_httpx_client_is_constructed_inside_the_no_proxy_scope(monkeypatch):
     """httpx2.Client reads the proxy environment in its OWN __init__
@@ -2315,7 +2313,7 @@ def test_httpx_client_is_constructed_inside_the_no_proxy_scope(monkeypatch):
 
 
 def test_get_client_uses_the_sdk_default_max_retries(monkeypatch):
-    """OAI-3/SDK-4 decided once for both self-transport routes: the client keeps the
+    """Decided once for both self-transport routes: the client keeps the
     library default and the wrapper ladder (the only layer that can see a transient
     reported inside an HTTP 200 body) stays."""
     seen = {}
@@ -2331,7 +2329,7 @@ def test_get_client_uses_the_sdk_default_max_retries(monkeypatch):
 
 
 def test_the_urllib3_warning_filter_is_gone():
-    """SDK-6/OAI-8: the filter targeted urllib3 while both clients are httpx-backed, so it
+    """The filter targeted urllib3 while both clients are httpx-backed, so it
     muted nothing and implied the wrong HTTP stack."""
     import sys
 
@@ -2347,7 +2345,7 @@ def test_the_urllib3_warning_filter_is_gone():
 
 
 def test_tool_result_cap_is_the_shared_helper():
-    """QP-8: one definition now, so sdk.agentic, openai.agentic and the in-process tool
+    """One definition, so sdk.agentic, openai.agentic and the in-process tool
     adapter cannot drift on the per-result context budget."""
     from vvaharness.backends.llm import tools as localtools
 
@@ -2355,7 +2353,7 @@ def test_tool_result_cap_is_the_shared_helper():
     assert oai._TOOL_RESULT_CAP == localtools.TOOL_RESULT_CAP
 
 
-# QP-2 correction: `strict` is not a flag that can be applied to any schema.
+# Strict mode: `strict` is not a flag that can be applied to any schema.
 
 def test_strict_ready_accepts_a_qualifying_schema():
     assert oai._strict_ready(_SCHEMA) is True
@@ -2394,7 +2392,7 @@ def test_strict_ready_walks_nested_defs_and_items():
 
 def test_a_real_shipped_response_model_is_not_strict_ready():
     """The evidence behind the predicate: pydantic's default output does NOT qualify, so
-    sending strict: true unconditionally would 400 on exactly the stages QP-2 is for."""
+    sending strict: true unconditionally would 400 on exactly the structured-output stages."""
     from vvaharness.backends.llm.deepagents import _json_schema_of
     from vvaharness.pipeline.stages.s7.outcomes import DedupDecisions
 
@@ -2440,8 +2438,7 @@ def test_a_strict_ready_schema_is_sent_strict_and_silently(monkeypatch, capsys):
 # ── agentic structured output: the submit-tool seam ──────────────────────────
 # Regression cover for a route-only quality gap: `openai.agentic` had no schema
 # parameter at all, so the stages excluded it from `_STRUCTURED_VIAS` and asked
-# for none. Measured on a real repo, 25 of 27 S4 units on gpt-5.5 returned prose
-# that failed to parse, against 0 for the SAME model on via:deepagents.
+# for none, so S4 units on this route returned prose that failed to parse.
 
 class _Outcome(BaseModel):
     verdict: str
@@ -2466,9 +2463,8 @@ def test_agentic_advertises_the_response_model_tool(monkeypatch):
 
 
 def test_agentic_effort_is_translated_to_reasoning_effort(monkeypatch):
-    """A5: `agentic()` had NO `effort`/`reasoning_effort` parameter at all before this
-    fix -- a profile's `step*.effort: high` on `via: openai` looked applied and was
-    silently not."""
+    """`agentic()` takes `effort`, so a profile's `step*.effort: high` on `via: openai`
+    is applied, not silently dropped."""
     rec = _seq_oai_client(monkeypatch, [
         _ARsp(_AMsg(content="done")),
     ])
@@ -2520,7 +2516,7 @@ def test_agentic_submit_counts_a_clamped_confidence_once(monkeypatch):
 def test_agentic_submit_validation_failure_is_reasked_bounded_then_gives_up(
     monkeypatch,
 ):
-    """A3: a malformed submit (missing the required `verdict` field) is handed
+    """A malformed submit (missing the required `verdict` field) is handed
     back and re-asked, but the ladder is bounded by STRUCTURED_REASK_MAX
     independently of the turn budget -- it must not silently lose the unit to
     an unbounded ping-pong, but also must not spend the WHOLE turn budget
@@ -2590,7 +2586,7 @@ def test_agentic_session_clock_stops_before_the_next_turn(monkeypatch):
 
 
 def test_agentic_submit_guard_holds_a_valid_submit_then_relents(monkeypatch):
-    """B1: `submit_guard` (fed by the caller's EvidenceGate via
+    """`submit_guard` (fed by the caller's EvidenceGate via
     `tool_adapter.ToolStack.submit_guard`) can reject a STRUCTURALLY VALID submit when
     the session never consulted a required tool — handed back as a tool result and
     re-asked, exactly like the validation-error rejection above, independently of it."""
@@ -2708,7 +2704,7 @@ def test_sdk_and_openai_share_one_submit_tool_definition():
     assert response_model_tool(_Outcome)["name"] == RESPONSE_MODEL_TOOL_NAME
 
 
-# S23a: `prompt()` honours a per-call `effort` through the SAME A5 mapping as
+# `prompt()` honours a per-call `effort` through the SAME effort mapping as
 # `agentic()` (`reasoning_effort`), with the same remember-and-degrade 400 arm.
 
 def _recording_prompt_client(monkeypatch, *, fail_first=None):
@@ -2749,7 +2745,7 @@ def test_prompt_drops_a_rejected_reasoning_effort_and_remembers(monkeypatch):
     assert "gpt-x" in EFFORT_REJECTIONS.field
 
 
-# F1: a gateway rejects a request PARAMETER with HTTP 422 as well as 400. The SDK maps 422 to
+# A gateway rejects a request PARAMETER with HTTP 422 as well as 400. The SDK maps 422 to
 # UnprocessableEntityError, a sibling of BadRequestError, so a class-based `except` on the 400
 # class alone let every drop-and-remember branch fall through to the terminal APIStatusError arm.
 
@@ -2813,7 +2809,7 @@ def test_prompt_still_sends_reasoning_effort_after_an_agentic_tools_rejection(mo
 #: Two real gateway bodies that must step down the ladder, not drop the field at once.
 # A body with no value list steps the blunt ladder (max -> high); one WITH a list (here
 # none/low/medium/high/xhigh, rejecting 'max') steps to the HIGHEST listed value below the
-# sent tier instead (max -> xhigh, not the ladder's 'high') -- owner decision, step_down().
+# sent tier instead (max -> xhigh, not the ladder's 'high') -- see step_down().
 _OBSERVED_TIER_BODIES = [
     (GATEWAY_EFFORT_REJECTIONS["bare invalid reasoning effort phrase"][1], "high"),
     (GATEWAY_EFFORT_REJECTIONS["unsupported value with a value list"][1], "xhigh"),
@@ -2822,7 +2818,7 @@ _OBSERVED_TIER_BODIES = [
 
 @pytest.mark.parametrize("body, next_tier", _OBSERVED_TIER_BODIES)
 def test_prompt_steps_down_the_ladder_on_observed_tier_bodies(monkeypatch, body, next_tier):
-    """Before WP1: RuntimeError on the first send. After: one resend at the next ladder rung."""
+    """A tier rejection gets one resend at the next ladder rung, not a RuntimeError."""
     BadRequestError = _fake_oai_excs(monkeypatch)
     rec = _recording_prompt_client(monkeypatch, fail_first=BadRequestError(body))
     assert oai.prompt("hi", model="gpt-x", effort="max") == "answer"
@@ -2888,8 +2884,7 @@ def test_classify_effort_rejection_matches_the_fixture_class(monkeypatch, name):
 def test_agentic_moves_tool_turns_to_responses_on_a_tools_conflict(monkeypatch, effort):
     """A Chat tools-conflict moves this model's tool turns to Responses (allowed by default).
 
-    Native reasoning is KEPT: the Responses resend carries the SAME effort tier, never 'none'
-    (owner invariant). Re-pin of the old force-'none'-always test now that Responses exists.
+    Native reasoning is KEPT: the Responses resend carries the SAME effort tier, never 'none'.
     """
     BadRequestError = _fake_oai_excs(monkeypatch)
     err = BadRequestError(
@@ -3226,7 +3221,7 @@ def test_agentic_at_a_declared_cap_raises_without_its_own_errlog_record(monkeypa
     assert not [r for r in records if r.get("error_code") == "VVAH-E005"]
 
 
-# LF1: the SDK's `.message` is "Error code: N - {body}", and a pydantic body echoes the REQUEST in
+# The SDK's `.message` is "Error code: N - {body}", and a pydantic body echoes the REQUEST in
 # `detail[].input`, so a prompt's own words reached the transient/auth prose classifiers.
 
 @pytest.mark.parametrize("status", [400, 422])
@@ -3257,7 +3252,7 @@ def test_agentic_gateway_cyber_policy_block_is_a_model_refusal_and_not_resent(mo
 
     monkeypatch.setattr(oai.time, "sleep", lambda _s: None)
     block = real_openai_error(400, {"code": 400, "error": (
-        "Could not process the query for model gpt-x. Error: Error code: 400 - {'error': "
+        "Upstream request failed for model gpt-x. Error: Error code: 400 - {'error': "
         "{'message': 'This content was flagged for possible cybersecurity risk. If this seems "
         "wrong, try rephrasing your request.', 'type': 'invalid_request_error', 'param': None, "
         "'code': 'cyber_policy'}}")})
@@ -3269,8 +3264,8 @@ def test_agentic_gateway_cyber_policy_block_is_a_model_refusal_and_not_resent(mo
     assert COUNTERS.get("llm_model_refusals") == 1
 
 
-# LF2: the four 400/422 arms ended in RuntimeError without `_auth_failure_oai`, so a dead credential
-# a gateway reports under a parameter status lost VVAH-E001 (and the batch halt). Param drops keep
+# The four 400/422 arms check `_auth_failure_oai`: without it, a dead credential
+# a gateway reports under a parameter status loses VVAH-E001 (and the batch halt). Param drops keep
 # first refusal, as in sdk.prompt(): drops -> auth -> transient -> raise.
 
 _AUTH_PROSE = "invalid token: authentication failed"
@@ -3384,8 +3379,7 @@ def test_agentic_shape_404_on_responses_learns_chat_only_and_falls_back(monkeypa
 
 
 def test_agentic_unproven_model_falls_back_on_an_opaque_400(monkeypatch):
-    """An unexplained 400 from a model with no completed Responses turn learns chat_only
-    (owner decision #2)."""
+    """An unexplained 400 from a model with no completed Responses turn learns chat_only."""
     BadRequestError = _fake_oai_excs(monkeypatch)
     opaque = BadRequestError("Error code: 400 - something went wrong")
     _seq_oai_client(monkeypatch, [_ARsp(_AMsg(content="done"))], responses_api=[opaque])
@@ -3466,7 +3460,7 @@ def test_agentic_a_pin_never_cycles_back_to_responses_once_chat_only_is_learned(
 
 
 def test_agentic_include_rejection_drops_include_and_stays_on_responses(monkeypatch):
-    """Owner decision #1: an `include` rejection drops it and stays on Responses (native
+    """An `include` rejection drops it and stays on Responses (native
     reasoning kept); it does not fall back to Chat."""
     BadRequestError = _fake_oai_excs(monkeypatch)
     include_err = BadRequestError(
@@ -3493,7 +3487,7 @@ def test_agentic_field_rejection_on_responses_drops_the_field_and_stays(monkeypa
 
 
 def test_agentic_tier_rejected_on_responses_still_sent_on_chat(monkeypatch):
-    """Owner decision #3: effort rejections are remembered PER TRANSPORT."""
+    """Effort rejections are remembered PER TRANSPORT."""
     BadRequestError = _fake_oai_excs(monkeypatch)
     tier_err = BadRequestError(
         GATEWAY_EFFORT_REJECTIONS["unsupported value with a value list"][1])
@@ -3653,10 +3647,9 @@ def test_agentic_non_triggering_model_sends_byte_identical_chat_kwargs(monkeypat
                       cwd=".", effort="high")
     assert out == "final answer"
     assert len(rec) == 2
-    # Captured verbatim from running this identical scenario against 5edac8b8's unmodified
-    # agentic(): a non-triggering model's wire kwargs, byte-for-byte. The per-turn `timeout`
-    # (F17-1) is applied via a separate `with_options()` call and never appears in these
-    # kwargs in either version, so no exception is carved out here.
+    # A non-triggering model's Chat-only wire kwargs, byte-for-byte. The per-turn `timeout` is
+    # applied via a separate `with_options()` call and never appears in these kwargs, so no
+    # exception is carved out here.
     tool_schema = {
         "type": "function",
         "function": {
@@ -3708,7 +3701,7 @@ def test_agentic_non_triggering_model_sends_byte_identical_chat_kwargs(monkeypat
 
 
 def test_agentic_never_sends_none_as_reasoning_effort_on_responses(monkeypatch):
-    """Owner invariant: 'none' is never sent on the Responses leg, even for a model already
+    """'none' is never sent on the Responses leg, even for a model already
     in `tools_off` from an earlier Chat call that later becomes Responses-allowed."""
     EFFORT_REJECTIONS.tools_off.add("model-already-off")
     _fake_oai_excs(monkeypatch)
@@ -3718,8 +3711,8 @@ def test_agentic_never_sends_none_as_reasoning_effort_on_responses(monkeypatch):
     assert rec[0]["reasoning"]["effort"] == "high"
 
 
-def test_agentic_f17_1_turn_timeout_bounds_to_the_remaining_session_budget(monkeypatch):
-    """F17-1: client.with_options(timeout=) for a turn send is bounded by the session clock,
+def test_agentic_turn_timeout_bounds_to_the_remaining_session_budget(monkeypatch):
+    """client.with_options(timeout=) for a turn send is bounded by the session clock,
     not the full per-request timeout, once the session is close to its own deadline."""
     _fake_oai_excs(monkeypatch)
     clock = {"t": 0.0}
@@ -3742,8 +3735,8 @@ def test_agentic_f17_1_turn_timeout_bounds_to_the_remaining_session_budget(monke
     assert timeouts[-1] == 60.0
 
 
-def test_prompt_f17_2_closes_the_stream_past_the_wall_clock_deadline(monkeypatch):
-    """F17-2: a per-chunk wall-clock check closes a trickling stream and raises VVAH-E008,
+def test_prompt_closes_the_stream_past_the_wall_clock_deadline(monkeypatch):
+    """A per-chunk wall-clock check closes a trickling stream and raises VVAH-E008,
     even though each individual chunk arrives well inside the per-request SDK timeout."""
     from vvaharness.backends.harness.models import CallTimeoutError
 

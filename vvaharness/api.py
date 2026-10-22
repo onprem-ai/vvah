@@ -44,15 +44,34 @@ __all__ = [
 def remediate(finding: Finding, *, repo: Path, mode: str = "fix",
               config: Path | None = None, verbose: bool = False) -> Remediation:
     """Attempt a fix for *finding* in *repo* and return what the harness can prove was done."""
+    from vvaharness import __version__
+    from vvaharness.orchestrator.artifacts import artifact_dir
+    from vvaharness.orchestrator.checkpoints import REMEDIATE_PREFIX, save_ckpt, step_key_for
     from vvaharness.remediation_agent.discovery import prepare_layout
-    from vvaharness.remediation_agent.plugin_runner import apply_plugin
+    from vvaharness.remediation_agent.plugin_runner import (
+        ENGINE_ID,
+        apply_plugin,
+        checkpoint_record,
+        engine_model,
+    )
     from vvaharness.remediation_agent.target import RemediationTarget
 
     repo = Path(repo)
+    cfg = _config(config)
     layout = prepare_layout(repo)
     target = RemediationTarget(finding=finding, index=1)
-    return apply_plugin(target, layout.rem_dir / target.slug, cfg=_config(config),
-                        repo=repo, mode=mode, verbose=verbose)
+    out_dir = artifact_dir(layout.rem_dir, target.slug)
+    remediation = apply_plugin(target, out_dir, cfg=cfg, repo=repo, mode=mode, verbose=verbose)
+    # Save the same remediate_<digest> provenance row the CLI/in-scan paths save, so a case
+    # created through this programmatic API is also trusted by S11 discovery
+    # (vvaharness.remediation_agent.provenance.owned_cases) if the caller later runs
+    # `vvaharness validate`/`s11` against the same repo instead of pairing it in-memory.
+    model, backend = engine_model(cfg)
+    step = step_key_for(REMEDIATE_PREFIX, engine_id=ENGINE_ID, engine_version=__version__,
+                        case_id=target.case_id, model=model, backend=backend)
+    record = {**checkpoint_record(target, out_dir, remediation), "finding_id": target.case_id}
+    save_ckpt(layout.ckpt_dir, layout.run_id, step, record)
+    return remediation
 
 
 def validate(finding: Finding, remediation: Remediation, *, repo: Path,

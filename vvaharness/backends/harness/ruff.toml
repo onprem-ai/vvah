@@ -49,7 +49,7 @@ extend = "../ruff.toml"
               # shape as the sibling entries above — branch count IS the knob count, and it
               # is bounded by the transport surface, not by accreted logic. Splitting would
               # scatter one config-to-carrier mapping across single-caller helpers and hide
-              # which knobs are handled, which is the property reviewers check here.
+              # which knobs are handled.
 ]
 "**/deepagents/options/graph_builder.py" = [
   "C901",     # _create_agent: complexity IS the optional-kwarg count it forwards

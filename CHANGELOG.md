@@ -16,6 +16,123 @@ limitations under the License.
 
 # Changelog
 
+## [1.5.1] — 2026-10-22
+
+This release hardens S10 fix mode and S11 validation against a hostile
+target. It also adds a wall clock to S11 sessions, makes `--resume` rerun a
+failed S4, and fixes two `via: deepagents` failures.
+
+### Upgrade notes
+
+Read these before you upgrade. Items marked *(breaking)* can change a working
+setup. SARIF, `findings.json` (`schema_version` `"1.0"`) and the dependency
+pins do not change.
+
+- **S11 validates only cases that S10 recorded on this machine.**
+  *(breaking)* A case qualifies only when the state store
+  (`$VVAHARNESS_STATE_DIR`, default `~/.vvaharness/state`) holds its S10
+  record for the same checkout path. A committed case file no longer
+  qualifies on its own. S11 skips other cases, and exits `1` when none
+  qualifies or `--finding` names a skipped case. A scan without `--resume`
+  (or a resume after `HEAD` moved), `vvaharness gc` and a standalone
+  `remediate` can remove records, and cases that 1.5.0 `remediate -i` or the
+  Python `remediate()` made have none. Run `validate` before you rescan or
+  rerun `remediate`. For a case without a record, run `remediate` again on
+  this machine.
+- **`validate` and in-scan S11 stage outside the repository.** *(breaking)*
+  The default workspace is a temporary `vvah-validate-*` directory under the
+  OS temp directory (`TMPDIR`). On `cli` and `sdk` this keeps the session
+  from loading the target's own `CLAUDE.md`. S11 refuses a workspace inside
+  `--repo` and exits `1` before it calls a model. Keep `TMPDIR` outside the
+  repository, or pass a `--workspace` outside it.
+- **Symlinked case directories are refused.** *(breaking)* In 1.5.0 this
+  check covered `security-scan/` only. A symlinked `security-remediation/`
+  disables S10 in a scan and makes `remediate` and `validate` exit `1`. A
+  symlinked per-finding directory ends a scan or `remediate` with
+  `UnsafeArtifactDir` and exit `1` (`remediate -i` fails only that finding),
+  and S11 skips the case. Replace the links with real directories.
+- **S11 sessions stop after one hour.** The new `step_validate.timeout`
+  (default 3600 seconds) applies on every route. A session that runs out
+  raises `VVAH-E008`, its case is reported `INCONCLUSIVE`, and the run exits
+  `1`.
+- **`step_validate.allowed_tools` narrows persona tools instead of replacing
+  them.** On `cli` and `sdk`, every persona keeps its five fact tools, and a
+  listed tool that a persona does not declare is ignored. The shipped
+  profiles now list `Glob`.
+- **`--resume` reruns more work.** It reruns S4 to S8 when an S4 unit ended
+  `error`, `halted`, `failed` or `uninvestigated`. It does not reuse S10 or
+  S11 results from 1.5.0.
+
+### Security
+
+- With `step_remediate.enforce_policy: true` (the default), S10 reverts each
+  file where a patch adds an authentication bypass, disabled TLS
+  verification, dynamic code execution, network egress, a credential read or
+  a reverse shell to a Python, Java, Kotlin, Scala, Groovy, JavaScript,
+  TypeScript, C#, Go, Ruby, PHP, C, C++ or Rust file, or to a shell or
+  PowerShell script, and marks the finding `Not Fixed`. Other files in that
+  patch stay edited. The check covers the changes `git status` reports and
+  the files the fixer names, so commit your own changes, or stash them with
+  `git stash --include-untracked`, before S10 runs. The Python `remediate()`
+  does not run it.
+- S10 runs report-only when a symlink in the target resolves outside it,
+  dangles or loops.
+- S10 refuses writes into `.git` on every route, in any letter case. On
+  `cli` this needs a `claude` build that supports `--disallowedTools`; an
+  older build only warns.
+- The S10 post-gate no longer deletes or rewrites files in `.git`. After a
+  fix session crashes or times out, it no longer reverts CI and other
+  protected files that the session did not change.
+- The S10 fix session on `via: sdk` loads only user-level settings and
+  starts no MCP server from the target, as on `via: cli`.
+- The S11 staged copy leaves out agent instruction files at any depth
+  (`CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `GEMINI.md`, `.cursorrules`),
+  `.mcp.json`, and symlinks that dangle or leave the repository.
+
+### Added
+
+- An S11 backstop clock stops a session 40 seconds after
+  `step_validate.timeout` when its route did not. While a session runs,
+  an `[s11] heartbeat:` line reports elapsed time and tool-call counts
+  every 60 seconds.
+- `step_remediate.max_model_calls` (default 20),
+  `step_validate.max_model_calls` (default 60, per persona) and
+  `step_validate.orchestrator_max_model_calls` (default 40) cap the model
+  calls of a `via: deepagents` S10 or S11 session; the S10 cap also covers
+  the `fixer` subagent. The last permitted call must hand in the verdict or
+  report; `0` turns a cap off. They do not apply on `via: sdk` or
+  `via: cli`.
+- Run manifest fields `effective_scan_controls.step_validate.timeout` and
+  `counters.deepagents_tool_state_captured`.
+
+### Changed
+
+- On Chat Completions, `via: deepagents` sends back the extra fields an
+  endpoint adds to a tool call, so models that keep their per-call tool
+  state there no longer fail with `VVAH-E006`. Run
+  `vvaharness doctor --config <profile>` and try one S10 and one S11 case
+  before you rely on such a model.
+- S10 and S11 on `via: deepagents` with an OpenAI-compatible model, and an
+  S11 role on `via: openai`, no longer fail after the first finding or case
+  with `RuntimeError: Event loop is closed`.
+- The `VVAH-E006` message points to `vvaharness doctor --config <profile>`
+  and the errors guide.
+- S10 and S11 on `via: deepagents` with an Anthropic model no longer loop
+  until the LangGraph recursion limit. The model now picks its own tool
+  calls and is made to hand in its verdict or report only on the call that
+  ends the session, so the shipped `claude-opus-4-8` remediate and persona
+  sessions converge.
+- An S10 session on `via: deepagents`, or an S11 session on any route, that
+  repeats one identical tool call 20 times in a row stops with `VVAH-E009`
+  instead of running until the stage timeout.
+- A model that rejects a forced tool choice, such as `claude-opus-5-5`,
+  gets its submit instruction in the prompt instead of failing, including
+  when it is an S11 persona model.
+- S11 on `via: cli` and `via: sdk` waits for all three personas and uses
+  every report they hand in, so a correct fix gets a verdict instead of
+  `INCONCLUSIVE`. An `[s11] no report from` line names a persona that hands
+  in none.
+
 ## [1.5.0] — 2026-10-09
 
 This release rebuilds detection around a **code graph**. The graph replaces the

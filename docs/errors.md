@@ -35,11 +35,23 @@ non-zero; check the scan health and error artifact as well as the exit code.
 
 Scope: this table covers `scan`, `batch`, `remediate` and `validate`. Only
 validation produces `3`: `validate`, or a scan or batch that runs S11.
-`validate` exits `1` when `--repo` or `--workspace` is a network (UNC) path,
-or when `--workspace` is not empty; use a local path and a new or empty
-workspace. `doctor`, `setup`, `estimate` and `ev-replay` map their outcomes
-onto codes in their own terms; see [Exit codes](architecture.md#exit-codes),
-and read the terminal message, not only the code.
+`validate` exits `1` before it starts a validation session in these cases:
+
+| Condition | What to do |
+|---|---|
+| A network (UNC) `--repo`/`--workspace` | Use a local path |
+| A non-empty `--workspace` | Pass a new or empty path |
+| `--workspace` or the default temporary workspace resolves inside `--repo` | Pass a `--workspace` outside the repository, or point `TMPDIR` (or `TEMP`/`TMP`) outside it |
+| `security-remediation/` is a symbolic link, not a directory, or outside the repository | Replace it with a real directory inside the repository |
+| No case is under `security-remediation/`, or a `--finding` id is not found or not validatable | Run `remediate` first, or pass an id that `validate` lists as selected |
+| No case has an S10 record in this machine's state store | Run `remediate` for the case again on this machine |
+
+A workspace inside the repository is refused because on
+`cli` and `sdk` the S11 session reads `CLAUDE.md` from every parent directory,
+which would load the target's own file. `doctor`, `setup`, `estimate` and
+`ev-replay` map their outcomes onto codes in their own terms; see
+[Exit codes](architecture.md#exit-codes), and read the terminal message, not
+only the code.
 
 `1` means the harness broke: the command failed, or the scan report is
 degraded. `3` means the fixes did not pass validation. On `3`, also read Scan
@@ -139,7 +151,7 @@ For a setup and limitations overview, see
 
 A provider or model that refuses a request — an Anthropic `stop_reason:
 refusal`, an OpenAI `refusal` message or `content_filter` finish, or an
-OpenAI-compatible gateway's `cyber_policy` 400 — is raised as a typed refusal on
+OpenAI-compatible endpoint's `cyber_policy` 400 — is raised as a typed refusal on
 every route (`sdk`, `openai`, `deepagents`, `cli`, and the MCP-bridged `cli-mcp`
 leg) instead of surfacing as an empty or unparseable reply. It has no E-code of
 its own; the message reads
@@ -148,23 +160,25 @@ its own; the message reads
 
 where `category` is the provider's own label when it sends one (for example
 `cyber` or `reasoning_extraction`; `content_filter` for that OpenAI finish;
-`cyber` for the gateway block), else `unspecified`, and `<detail>` is the
+`cyber` for a `cyber_policy` rejection), else `unspecified`, and `<detail>` is the
 provider's text, redacted and capped at 200 characters. Each refused **call**
 bumps `llm_model_refusals` (see
 [architecture.md](architecture.md#pipeline-diagnostics-markdown)), and the record in
 `*_errors.jsonl` carries the message.
 
-A refused call is re-sent unchanged **once**, and only on an Anthropic route
-(`via: cli`, `via: sdk`, or `via: deepagents` resolving to Anthropic), under
+A refused call is re-sent unchanged **once**, and only on a route whose
+provider is `anthropic` (`via: cli`, `via: sdk`, or `via: deepagents` that
+resolves to that provider), under
 the top-level profile key `refusal_retries` (`1`, the default, or `0` to turn
-the resend off; any other value is refused when the profile loads). Some models answer an identical
-repeat; on one that refuses every repeat the resend costs one more billed send.
-It is the same model and the same prompt, never a fallback model. A second
-refusal is final. On an OpenAI-compatible route (`via: openai`, or `via: deepagents`
-resolving to it) a refusal is never re-sent: the gateway's cyber filter can
-revoke the organisation's access for repeated flagged content. A refused S6
-batch of several findings is not re-sent whole: on an Anthropic route with
-`refusal_retries: 1` it is split once into one-finding batches (`s6_batch_refusal_split`, under
+the resend off; any other value is refused when the profile loads). Some
+models answer an identical repeat; on one that refuses every repeat the
+resend costs one more billed send. It is the same model and the same
+prompt, never a fallback model. A second refusal is final. On an
+OpenAI-compatible route (`via: openai`, or `via: deepagents` resolving to
+it) a refusal is never re-sent, because a provider may restrict the account
+after repeated flagged requests. A refused S6 batch of several findings is
+not re-sent whole: on a route whose provider is `anthropic`, with `refusal_retries: 1`, it is
+split once into one-finding batches (`s6_batch_refusal_split`, under
 `step6_verify.split_retry`) so the members the classifier did not object to
 still get verdicts; a split singleton that is refused again is final, so each
 member costs at most one batch send plus one singleton send. There is still no
@@ -177,7 +191,7 @@ as on any failed call, with the message in the report (S8 ships the
 deterministic chain report, as it does when its one json-repair re-ask of an
 unparseable chain reply is refused; the remedy is to point `models.chain` at a
 model that passes, or to accept that report). Refusals do not count toward the S4/S6
-guardrail abort gate, which counts only the organisation's content guardrail on
+guardrail abort gate, which counts only provider content-guardrail blocks on
 the CLI/OAuth path.
 
 On the `cli` and `cli-mcp` routes every Claude Code session is started with
@@ -201,8 +215,9 @@ happens next depends on the stage that hit the failure:
 - In S1, S2, S7 or S8, the scan stops with exit `1`.
 
 Fix the credential and run `vvaharness doctor`. Then run the scan again
-**without** `--resume`: `--resume` reuses each saved stage result as it is,
-including the units and batches that this failure stopped.
+**without** `--resume`. A resume re-runs S4 when any unit halted, but when S4
+is reused it keeps the S6 batches that this failure recorded as
+`VERIFY_ERROR`, so those findings stay unverified.
 
 ### VVAH-E002: Proxy, TLS, or network configuration failure
 
@@ -323,38 +338,59 @@ split reply costs extra turns.
 
 ### VVAH-E006: Tool-call state not round-tripped
 
-`via: deepagents` only. Some models require the client to echo back opaque
-per-turn state on every replayed tool call — concretely, Gemini 3 requires
-every replayed `functionCall` part to carry the `thought_signature` the model
-returned it with, or the endpoint answers HTTP 400. The LangChain/OpenAI-
-compatible plumbing this route uses drops any tool-call field outside
-`{id, type, function}` at ingest and again on replay, so the model never gets
-its own state back.
+`via: deepagents` only. Some models return opaque per-call state on a tool call
+and require the client to send it back on every replay of that call, or the
+endpoint answers HTTP 400. On Chat Completions the route keeps every field an
+endpoint puts on a tool call outside the standard schema and sends it back on
+the same call. VVAH-E006 means the endpoint rejected a replayed tool call as
+missing its per-call state.
 
-This is **not a role-specific limitation.** It has nothing to do with which
-role hit it (a "planner", a verifier, or any other name) — ANY `via: deepagents`
+This is **not a role-specific limitation.** Any `via: deepagents`
 session that makes one tool call and then continues fails identically on its
 SECOND tool-using turn, including ordinary graph-tool usage. Only a role
 whose actual, resolved config advertises no tool at all (never any role by
-name — see [backend selection](features.md#models-choose-a-backend) for a routing overview)
+name; see [backend selection](features.md#models-choose-a-backend) for a routing overview)
 cannot hit it.
 
 The affected unit fails loudly (non-halt: the pipeline continues past it), but
-it is **deterministic** — the same role will fail identically on every
-subsequent call, so this is worth fixing before a scan, not retrying past.
-`vvaharness doctor` and the scan's start-up probe round-trip one real tool call
-for the `preprocess`, `threatmodel` and `verify` roles. A match stops the run
-with exit `1` before any scan spend. Other tool-using roles show this error
-only when the scan reaches them.
+it is **deterministic**: the same model and route fail the same way in every
+session, so fix it before a scan instead of retrying past it.
+`vvaharness doctor` and the scan's start-up probe each round-trip one real tool
+call. Both probes report VVAH-E006 for the `preprocess`, `threatmodel` and
+`verify` roles, and the start-up probe stops the run with exit `1` before any
+scan spend. Other tool-using roles show this error only when the scan reaches
+them.
 
-Fix: route the affected role `via: openai`. That route replays tool calls
-verbatim and keeps the same graph and tool set. This works for `preprocess`,
-`threatmodel`, `deepdive`, `verify` and the exploit-verification roles. It
-does not work for `remediate`, because S10 fix mode needs edit tools that
-`via: openai` does not have, or for `validate`, because S11 runs a
-`via: openai` role on its default backend. For those two roles, choose a model
-that does not need its tool-call state echoed back. See
-[backend selection](features.md#models-choose-a-backend) for route-specific limitations.
+What to do:
+
+1. Run `vvaharness doctor --config <profile>` and read the probe line for the
+   role.
+2. If that probe line reports VVAH-E006 and the doctor output shows no
+   "retrying on Chat Completions" warning for the model, pin
+   `use_responses_api: false` on the role's model and run the doctor probe
+   again. The route moves to Chat Completions on its own when a model's first
+   Responses API call in the process fails. It never moves for a role that
+   pins `use_responses_api: true`. A model that shows the warning already runs
+   on Chat Completions and needs no pin.
+3. If the probe still reports VVAH-E006 after you pin Chat Completions, route
+   the role `via: openai`. On Chat Completions that route replays every field
+   of a tool call and keeps the same graph and tool set. This works for
+   `preprocess`, `threatmodel`, `deepdive`, `verify` and the
+   exploit-verification roles. It does not work for `remediate`, because S10
+   fix mode needs edit tools that `via: openai` does not have, or for
+   `validate`, because S11 runs a `via: openai` role on its default backend.
+   For those two roles, choose a model that does not need its tool-call state
+   echoed back. See [backend selection](features.md#models-choose-a-backend)
+   for route-specific limitations.
+
+Limits of the Chat Completions echo:
+
+- The route sends the state back only when the endpoint returns it as a
+  top-level field of the tool call. A field in another place is not echoed, and
+  VVAH-E006 stays.
+- Neither probe covers the `remediate` or `validate` role. Before you rely on
+  S10 fix mode or S11 with such a model, run one remediation and one
+  validation on a test target and check that neither reports VVAH-E006.
 
 Turning off the role's tools also avoids the failure, but the role then loses
 all code-graph evidence, and a verdict rests on that evidence. Use it only as
@@ -388,12 +424,17 @@ tool instead of failing on its first call. See the
 
 A model call or agentic session exceeded its wall-clock budget: `step2.timeout`,
 `step6_verify.batch_wall_clock_ceiling`, `step8.timeout`, `step_remediate.timeout`,
-or, where no stage knob applies, the route's fallback clock. Every one of
-those budgets is the `high`-tier value: a **request** clock (one single-prompt
-call or one model request) is scaled ×1.1 at `xhigh` and ×1.2 at `max`; a
-**session** clock (an agentic session, or the S6 batch ceiling) is scaled ×1.1
-and ×1.5. Every shipped profile ships `effort: high`, so no shipped clock value
-changes; raising a stage's `effort` raises its clock(s) by the same factor.
+`step_validate.timeout`, or, where no stage knob applies, the route's fallback
+clock. Every one of those budgets is the `high`-tier value: a **request** clock
+(one single-prompt call or one model request) is scaled ×1.1 at `xhigh` and
+×1.2 at `max`; a **session** clock (an agentic session, or the S6 batch
+ceiling) is scaled ×1.1 and ×1.5. Two clocks differ. `step_validate.timeout`
+applies as configured: `step_validate.effort` does not scale it.
+`step_remediate.timeout` applies as configured on every route except
+`via: cli`, where the global `cli.effort` tier scales it, because S10 has no
+effort knob of its own. Every shipped profile ships `effort: high`, so no
+shipped clock value changes; raising a stage's `effort` raises its other
+clock(s) by the same factor.
 See [Timeouts and retries](architecture.md#timeouts-and-retries) for each
 route's fallback clock.
 
@@ -402,30 +443,33 @@ What happens next is route-specific:
 - `via: cli`: the subprocess is sent `SIGINT` on its own process group, given
   a 20s grace to exit (a session that flushes its session file on `SIGINT`
   stays resumable; `SIGKILL` never is), then killed outright if it ignored
-  that. When the call carries a stage session id (every stage call does;
-  the STAGE owns the resume), the route raises VVAH-E008 at once with no
+  that. When the call carries a stage session id (S2, S4, S6 and S8 calls
+  do; the stage owns the resume), the route raises VVAH-E008 at once with no
   in-route salvage and no second attempt — see the **stage deadline**
-  paragraph below for what follows. Without a stage session id (the
-  turn-watchdog and legacy probe paths), the harness asks the stopped
-  session to resume and give its final answer with tools disabled —
+  paragraph below for what follows. Without a stage session id (for example
+  S10, and the turn-watchdog and legacy probe paths), the harness asks the
+  stopped session to resume and give its final answer with tools disabled —
   re-passing the call's `--json-schema` when it had one and the binary
   advertises the flag, so a structured call is salvaged as structured
   output rather than free text; if that salvage succeeds, the call returns
   the salvaged text instead of failing, and `*_errors.jsonl` carries a
   `recovered: true` VVAH-E008 record (see below). If the salvage fails too,
   one fresh attempt is made before VVAH-E008 is finally raised.
-- `via: cli` (the MCP-bridged leg) and `via: sdk`'s Agent SDK delegation
-  (S10 fix mode): the deadline sits inside the live client session; on
-  expiry the harness calls the SDK's `interrupt()`, drains for a further
-  grace period in case a result message is already in flight, then lets the
-  client's own close sequence run uninterrupted so the underlying `claude`
-  child is never left running in the background.
+- Agent SDK sessions (the `via: cli` MCP-bridged leg, S10 fix mode on
+  `via: sdk`, and S11 on `via: cli` and `via: sdk`): the deadline sits inside
+  the live client session; on expiry the harness calls the SDK's
+  `interrupt()`, drains for a further grace period in case a result message is
+  already in flight, then lets the client's own close sequence run
+  uninterrupted so the underlying `claude` child is never left running in the
+  background.
 - `via: sdk` / `via: openai`: the vendor SDK has already retried the request
   twice at the transport layer; the harness raises VVAH-E008 immediately
   rather than treating the timeout as a generic connection error worth
   another resend (other transient errors are still retried).
 - `via: deepagents`: the session's future is cancelled, which propagates into
-  the LangGraph stream and aborts the in-flight HTTP request.
+  the LangGraph stream and aborts the in-flight HTTP request. S10 and S11
+  sessions have no subprocess to orphan, so this cancellation is immediate —
+  no interrupt/grace step.
 - The S6 batch sweep: a multi-finding batch past its ceiling is
   split-retried as singletons when `split_retry` is on; a singleton (or
   `split_retry: false`) resolves `VERIFY_ERROR` (excluded, undetermined)
@@ -443,23 +487,66 @@ What happens next is route-specific:
   transcript instead. See
   [Timeouts and retries](architecture.md#timeouts-and-retries).
 
+- The **S11 backstop**: a second clock wraps each whole S11 session at
+  `step_validate.timeout` plus 40 seconds on every route, and raises
+  VVAH-E008 with route `backstop`. It stops a session that its route clock
+  did not stop. An `[s11] heartbeat:` line prints every 60 seconds with the
+  case, the elapsed time, the quiet time and a tool-call count for each agent
+  that has made a call (`none` before the first call). It prints on a fixed
+  cadence, even while a session is busy, so it also shows a session stuck in
+  a tool loop (VVAH-E009 below).
+
 VVAH-E008 never halts the run: the affected unit or batch fails (or is
 salvaged) and the pipeline continues. A timeout in S4, S6 or S10 leaves the
-exit code unchanged. A timeout that fails S2, or that sends S8 to its
-deterministic fallback report, makes the report degraded, so the scan exits
-`1` after it writes the report.
+exit code unchanged. An S11 timeout reports that case `INCONCLUSIVE`, and S11
+goes on to the next case; `validate`, and a scan that runs S11, then exit
+`1`, because a session failure outranks every verdict. An inconclusive
+verdict from a completed session still exits `0`. A timeout that fails
+S2, or that sends S8 to its deterministic fallback report, makes the report
+degraded, so the scan exits `1` after it writes the report.
 
 A `recovered: true` VVAH-E008 record in `*_errors.jsonl` means that a
 `via: cli` call without a stage session was saved by resuming the stopped
 session.
 
-Raise the stage's `timeout` / `batch_wall_clock_ceiling` knob, lower that
-stage's `effort`, or reduce what the call packs (fewer findings per S6 batch,
-a smaller prompt). See the [configuration guide](USER_GUIDE.md#5-configuration).
+Raise the stage's `timeout` / `batch_wall_clock_ceiling` knob (for S11,
+`step_validate.timeout`), lower that stage's `effort` (S10 has no effort knob,
+and `step_validate.effort` does not change the S11 clock), or reduce what the
+call packs (fewer findings per S6 batch, a smaller prompt). See the
+[configuration guide](USER_GUIDE.md#5-configuration).
 
 A fixed CLI/SDK start-up and shut-down overhead — process spawn, the Agent
 SDK's own `close()` escalation, and similar fixed costs — sits outside every
 one of these budgets; it is not something raising a `timeout` buys back.
+
+### VVAH-E009: Repeated identical tool call
+
+An S10 remediation session or an S11 validation session called the same
+tool with the same input 20 times in a row, and was stopped as
+non-converging rather than left to run out its timeout. The message names
+the stage, route, agent, tool and repeat count. The guard counts calls per
+agent in the order they stream, so calls from parallel personas interleave
+and reset each other's count.
+
+The guard is a backstop. On `via: deepagents`, `max_turns` is a LangGraph
+recursion floor (`max_turns + 900`), not a cap; the model-call caps
+(`step_remediate.max_model_calls`, `step_validate.max_model_calls` and
+`step_validate.orchestrator_max_model_calls`) bound those sessions first.
+VVAH-E009 still fires when a cap is `0`, when one turn issues many parallel
+identical calls, or for a subagent with no cap of its own. In S10 it applies
+on `via: deepagents`; in S11 it applies on every route, since it costs
+nothing while a session behaves.
+
+VVAH-E009 never halts the run. In S10 the finding is recorded not fixed, any
+in-flight edit is reverted, and S10 goes on to the next finding. In S11 the
+case is recorded `INCONCLUSIVE`, the same as any other S11 session failure,
+and S11 goes on to the next case. The failure is logged once, without a
+traceback.
+
+The limit has no profile knob. If a session trips it, lower the stage's
+`max_model_calls` cap rather than leaving it at `0`, and report the session
+log (`security-remediation/<case>/validation_session_*.jsonl` for S11) as a
+bug if it repeats.
 
 ## Glob/Grep tool-call timeouts (`via: deepagents`)
 

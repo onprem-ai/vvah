@@ -14,13 +14,12 @@
 
 """Every runtime asset the package reads at scan time must be declared package-data.
 
-This class of bug is invisible from a source checkout -- the files are simply
-there -- and only appears in an installed build. It shipped once: `skills/` was
-missing from the `package-data` allowlist, so every `pip`/`pipx` install had an
-empty `skills/` directory, `skills.skill_names()` returned `()`, and skill
-injection was a silent no-op while the S4 prompt still advertised all 17 lenses
-to the model. These tests assert the declaration covers the tree, so the next
-asset added under a packaged directory cannot repeat it.
+A missing declaration is invisible from a source checkout -- the files are
+simply there -- and only appears in an installed build. An undeclared `skills/`
+asset leaves an installed `skills/` directory empty, so `skills.skill_names()`
+returns `()` and skill injection does nothing. These tests assert the
+declaration covers the tree, so no asset added under a packaged directory can
+be left out.
 """
 from __future__ import annotations
 
@@ -139,11 +138,11 @@ def _dep_map(dependencies: list[str]) -> dict[str, str]:
 def test_vendored_sdk_runtime_pins_are_bundled_not_pip_installed():
     """The vendored SDK ships inside this wheel; pip never installs it as a dependency.
 
-    `context-graph-sdk` resolved only through `[tool.uv.sources]`, which pip
-    ignores -- `pip install .` failed for every user without uv. The fix bundles
-    vendor/context_graph_sdk into this wheel and restates its runtime pins here
-    (pyproject.toml, next to the tree-sitter comment), so this test is the one
-    source of truth that keeps the two pin lists equal.
+    pip ignores `[tool.uv.sources]`, so a dependency that resolves only there
+    breaks `pip install .`. This wheel bundles vendor/context_graph_sdk instead
+    and restates its runtime pins here (pyproject.toml, next to the tree-sitter
+    comment), so this test is the one source of truth that keeps the two pin
+    lists equal.
     """
     harness = tomllib.loads((_REPO / "pyproject.toml").read_text())
     sdk = tomllib.loads(_SDK_PYPROJECT.read_text())

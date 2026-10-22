@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""N38: rules/ is a required config subtree — inject fails closed when its source is absent.
+"""rules/ is a required config subtree — inject fails closed when its source is absent.
 
 rules/ carries the scoring rubric and anti-manipulation guidance, so injecting a workspace
 without it would let the agent run unguarded. skills/ stays genuinely optional.

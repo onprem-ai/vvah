@@ -29,7 +29,10 @@ from pathlib import Path
 import pytest
 
 from vvaharness import config as config_mod
-from vvaharness.backends.harness import HarnessResult
+from vvaharness.backends.harness import HarnessResult, HarnessToolUse
+from vvaharness.backends.harness.deepagents.model_call_budget import ModelCallBudget
+from vvaharness.backends.harness.models import RepeatedToolCallError
+from vvaharness.backends.harness.repeat_guard import REPEAT_CALL_LIMIT
 from vvaharness.models import (
     CaseState,
     Disposition,
@@ -51,20 +54,20 @@ _SAMPLE_REPORT = """# Agentic SAST — app
 
 ## Findings (3)
 
-### 1. [CRITICAL] Stored JQL injection via unescaped DB-sourced space_key
+### 1. [CRITICAL] Stored query injection via unescaped DB-sourced tenant_key
 **Class:** CWE-943
-**File:** `routers/jira.py:174-174`
+**File:** `routers/search.py:174-174`
 
 #### Description
 blah blah
 
-### 2. [HIGH] JQL injection via unsanitized `spaces` and `label` query params
+### 2. [HIGH] Query injection via unsanitized `tenants` and `label` query params
 **Class:** CWE-943
-**File:** `routers/jira.py:324-127`
+**File:** `routers/search.py:324-127`
 
-### 3. [MEDIUM] 409 response discloses internal UUID and JIRA ID
+### 3. [MEDIUM] 409 response discloses internal UUID and record ID
 **Class:** CWE-209
-**File:** `routers/pr_status.py:64-71`
+**File:** `routers/status.py:64-71`
 """
 
 
@@ -73,8 +76,8 @@ def _canned_verdict_json(finding_index: int = 0) -> str:
         "finding_index": finding_index,
         "verdict": "Fixed",
         "gates": {"source": "pass", "sink": "pass", "missing_control": "pass"},
-        "root_cause": "interpolated user input into JQL at routers/jira.py:174",
-        "changes": [{"file": "routers/jira.py", "summary": "parameterized JQL"}],
+        "root_cause": "interpolated user input into a query at routers/search.py:174",
+        "changes": [{"file": "routers/search.py", "summary": "parameterized query"}],
         "remaining_risks": [],
         "recommendations": [],
         "summary": "Applied minimal parameterization fix.",
@@ -114,7 +117,7 @@ def _make_scan(tmp_path, *, with_report=True):
     if with_report:
         scan = repo / "security-scan"
         scan.mkdir()
-        (scan / "app_20260618T032453Z_report.md").write_text(
+        (scan / "app_20000101T000000Z_report.md").write_text(
             _SAMPLE_REPORT, encoding="utf-8")
     return repo
 
@@ -125,9 +128,9 @@ def test_parse_findings_yields_typed_findings():
     assert [t.index for t in targets] == [1, 2, 3]
     assert [t.severity for t in targets] == ["CRITICAL", "HIGH", "MEDIUM"]
     # The location suffix is split into typed fields, not carried as a string.
-    assert targets[0].finding.file == "routers/jira.py"
+    assert targets[0].finding.file == "routers/search.py"
     assert (targets[0].finding.line_start, targets[0].finding.line_end) == (174, 174)
-    assert targets[2].finding.file == "routers/pr_status.py"
+    assert targets[2].finding.file == "routers/status.py"
     assert (targets[2].finding.line_start, targets[2].finding.line_end) == (64, 71)
     # The narrative sections reach the contract rather than sitting in a prose blob.
     assert targets[0].finding.description == "blah blah"
@@ -151,12 +154,12 @@ def test_find_scan_dir_and_latest_report(tmp_path):
 def test_build_user_renders_the_finding_from_typed_fields():
     t = parse_findings(_SAMPLE_REPORT)[0]
     user = prompts.build_user(t, "/repo", mode="fix")
-    assert "routers/jira.py" in user
+    assert "routers/search.py" in user
     assert "MODE: fix" in user
     # The block is rendered, not passed through: the heading, the typed metadata and the
     # narrative all appear.
-    assert "### 1. [CRITICAL] Stored JQL injection" in user
-    assert "**File:** `routers/jira.py:174-174`" in user
+    assert "### 1. [CRITICAL] Stored query injection" in user
+    assert "**File:** `routers/search.py:174-174`" in user
     assert "#### Description" in user
     assert "blah blah" in user
 
@@ -182,17 +185,17 @@ def test_build_user_carries_taint_refs_and_duplicate_sites():
     assert "**Also at:** `app/reports.py:88-90`" in user
 
 
-_VERIFIED_REPORT = """### 1. [CRITICAL] Stored JQL injection
+_VERIFIED_REPORT = """### 1. [CRITICAL] Stored query injection
 **Class:** CWE-89
-**File:** `routers/jira.py:174-174`
+**File:** `routers/search.py:174-174`
 **CVSS 3.1:** **9.1** (Critical) — `CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N`
 **Confidence:** 0.90 (3 runs agreed)
 
 #### Description
-space_key flows from the DB into a JQL string.
+tenant_key flows from the DB into a query string.
 
 #### How to fix
-Parameterize the JQL.
+Parameterize the query.
 
 #### Adversarial verification
 **Verdict:** TRUE_POSITIVE (confidence: 9/10) — reachable from an unauth route
@@ -212,12 +215,12 @@ def test_rendered_block_keeps_structured_verdict_not_raw_reasoning():
     assert "no guard intervenes" not in target.finding.verdict_reason
 
     rendered = render_finding_md(target.finding, 1)
-    for fragment in ("### 1. [CRITICAL] Stored JQL injection",
-                     "**File:** `routers/jira.py:174-174`",
+    for fragment in ("### 1. [CRITICAL] Stored query injection",
+                     "**File:** `routers/search.py:174-174`",
                      "**CVSS 3.1:** **9.1** (Critical)",
-                     "space_key flows from the DB into a JQL string.",
+                     "tenant_key flows from the DB into a query string.",
                      "#### How to fix",
-                     "Parameterize the JQL.",
+                     "Parameterize the query.",
                      "**Verdict:** TRUE_POSITIVE (confidence: 9/10)",
                      "reachable from an unauth route"):
         assert fragment in rendered, fragment
@@ -359,8 +362,8 @@ def test_coerce_salvages_verdict_missing_summary():
         "finding_index": 33,
         "verdict": "Fixed",
         "gates": {"source": "pass", "sink": "pass", "missing_control": "pass"},
-        "root_cause": "TOCTOU between check and update at workflow_service.py:153",
-        "changes": [{"file": "services/workflow_service.py",
+        "root_cause": "TOCTOU between check and update at app/orders.py:10",
+        "changes": [{"file": "app/orders.py",
                      "summary": "wrapped in SELECT ... FOR UPDATE"}],
     }
     v = RemediationVerdict.coerce(data, finding_index=33)
@@ -368,7 +371,7 @@ def test_coerce_salvages_verdict_missing_summary():
     assert v.verdict == "Fixed"
     assert v.finding_index == 33
     assert v.gates.source == "pass"
-    assert v.changes[0].file == "services/workflow_service.py"
+    assert v.changes[0].file == "app/orders.py"
     assert v.summary == ""  # missing field defaults, doesn't nuke the verdict
 
 
@@ -458,7 +461,7 @@ def _make_scored_scan(tmp_path):
     repo.mkdir()
     scan = repo / "security-scan"
     scan.mkdir()
-    (scan / "app_20260618T032453Z_report.md").write_text(
+    (scan / "app_20000101T000000Z_report.md").write_text(
         _SCORED_REPORT, encoding="utf-8")
     return repo
 
@@ -557,10 +560,10 @@ def test_remediate_happy_path(tmp_path, cfg, capsys):
 
 def test_remediate_writes_artifacts(tmp_path, cfg):
     repo = _make_scan(tmp_path)
-    # The canned verdict claims routers/jira.py; the harness records a touched path only when
+    # The canned verdict claims routers/search.py; the harness records a touched path only when
     # it resolves to a real file, so the fixture must actually contain it.
     (repo / "routers").mkdir(parents=True, exist_ok=True)
-    (repo / "routers" / "jira.py").write_text("jql = 'x'\n", encoding="utf-8")
+    (repo / "routers" / "search.py").write_text("query = 'x'\n", encoding="utf-8")
     assert remediate(str(repo), cfg=cfg) == 0
     rem = repo / "security-remediation"
     for f in parse_findings(_SAMPLE_REPORT):
@@ -577,7 +580,7 @@ def test_remediate_writes_artifacts(tmp_path, cfg):
         attempt = case.attempts[-1]
         assert attempt.remediation.kind is RemediationKind.EDITS_APPLIED
         # Harness-verified, not the agent's word for it.
-        assert attempt.remediation.files_touched == ("routers/jira.py",)
+        assert attempt.remediation.files_touched == ("routers/search.py",)
         # An applied, unvalidated fix is REMEDIATED — derived, never written.
         assert case.state is CaseState.REMEDIATED
 
@@ -589,7 +592,7 @@ def test_finding_case_shape(tmp_path, cfg):
     f1 = parse_findings(_SAMPLE_REPORT)[0]
     path = rem / f1.slug / "finding_case.json"
     case = FindingCase.read(path)
-    assert case.case_id.endswith("routers/jira.py-174")
+    assert case.case_id.endswith("routers/search.py-174")
     assert case.finding.cwe == "CWE-943"
     assert case.finding.line_start == 174
     assert case.finding.vuln_class_label == "CWE-943"   # folds to OTHER, wording kept
@@ -617,18 +620,18 @@ def test_derive_diff_prefers_git(tmp_path):
     repo = tmp_path / "gitrepo"
     repo.mkdir()
     (repo / "routers").mkdir()
-    target = repo / "routers" / "jira.py"
-    target.write_text("jql = f'... {space} ...'\n", encoding="utf-8")
+    target = repo / "routers" / "search.py"
+    target.write_text("query = f'... {tenant} ...'\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
     subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True,
                    capture_output=True)
     subprocess.run(["git", "-C", str(repo), "-c", "user.email=t@t",
                     "-c", "user.name=t", "commit", "-qm", "init"],
                    check=True, capture_output=True)
-    target.write_text("jql = 'parameterized'\n", encoding="utf-8")
+    target.write_text("query = 'parameterized'\n", encoding="utf-8")
 
-    diff = derive_diff(repo, {}, ["routers/jira.py"])
-    assert "routers/jira.py" in diff and "parameterized" in diff
+    diff = derive_diff(repo, {}, ["routers/search.py"])
+    assert "routers/search.py" in diff and "parameterized" in diff
     assert "not a git repository" not in diff       # git path, not the fallback
 
 
@@ -657,19 +660,19 @@ def test_synth_diff_used_for_non_git_target(tmp_path):
 
     repo = tmp_path / "plainrepo"  # NOT a git repo
     (repo / "routers").mkdir(parents=True)
-    target = repo / "routers" / "jira.py"
-    target.write_text("jql = f'... {space} ...'\n", encoding="utf-8")
+    target = repo / "routers" / "search.py"
+    target.write_text("query = f'... {tenant} ...'\n", encoding="utf-8")
 
     # Runner snapshots BEFORE the agent edits ...
-    before = _artifacts.snapshot_files(repo, ["routers/jira.py:174-174"])
+    before = _artifacts.snapshot_files(repo, ["routers/search.py:174-174"])
     # ... then the "agent" edits the file in place.
-    target.write_text("jql = 'parameterized'\n", encoding="utf-8")
+    target.write_text("query = 'parameterized'\n", encoding="utf-8")
 
     v = RemediationVerdict(
         finding_index=1, verdict="Fixed", gates=Gates(),
-        changes=[{"file": "routers/jira.py", "summary": "parameterized"}],
+        changes=[{"file": "routers/search.py", "summary": "parameterized"}],
         summary="x")
-    diff = _artifacts.derive_diff(repo, before, ["routers/jira.py"])
+    diff = _artifacts.derive_diff(repo, before, ["routers/search.py"])
     remediation = _contract(v, diff=diff)
     out = tmp_path / "out"
     _artifacts.write_case(out, v, remediation, meta={"mode": "fix"})
@@ -679,9 +682,9 @@ def test_synth_diff_used_for_non_git_target(tmp_path):
     body = patch.read_text()
     assert body == diff                            # unchanged when no secrets are present
     assert "not a git repository" in body          # synthesized-diff marker
-    assert "routers/jira.py" in body
-    assert "-jql = f'... {space} ...'" in body
-    assert "+jql = 'parameterized'" in body
+    assert "routers/search.py" in body
+    assert "-query = f'... {tenant} ...'" in body
+    assert "+query = 'parameterized'" in body
     assert json.loads(
         (out / "evidence" / "triage.json").read_text())["diff_captured"] is True
 
@@ -722,7 +725,11 @@ def test_remediate_reuses_scan_checkpoint_dir(tmp_path, cfg):
     """Checkpoints land in the shared scan-pipeline checkpoint store (the same
     SQLite state store + run_id the scan pipeline uses), NOT a private
     security-remediation/checkpoints folder."""
-    from vvaharness.orchestrator.checkpoints import REMEDIATE_PREFIX, load_ckpt, run_id_for
+    from vvaharness.orchestrator.checkpoints import (
+        REMEDIATE_PREFIX,
+        load_ckpt,
+        run_id_for,
+    )
     from vvaharness.orchestrator.store import steps_with_prefix
     from vvaharness.remediation_agent.runner import step_key_of
     repo = _make_scan(tmp_path)
@@ -893,10 +900,10 @@ def test_apply_plugin_wires_backend_and_validates(tmp_path, cfg, monkeypatch):
     monkeypatch.setattr(plugin_runner, "agentic", fake_agentic)
 
     finding = parse_findings(_SAMPLE_REPORT)[0]
-    # The canned verdict claims routers/jira.py; the harness records a touched file only when it
+    # The canned verdict claims routers/search.py; the harness records a touched file only when it
     # resolves, so the fixture has to contain it.
     (tmp_path / "routers").mkdir(parents=True, exist_ok=True)
-    (tmp_path / "routers" / "jira.py").write_text("jql = 'x'\n", encoding="utf-8")
+    (tmp_path / "routers" / "search.py").write_text("query = 'x'\n", encoding="utf-8")
     out = tmp_path / "out"
     remediation = plugin_runner.apply_plugin(finding, out, cfg=cfg, repo=tmp_path,
                                              mode="fix")
@@ -948,8 +955,15 @@ def test_invoke_routes_deepagents_through_hoisted_harness(
     assert options.writable_paths == (str(tmp_path.resolve()),)
     assert "Bash" in options.tool_policy.disallowed_tools
     assert options.agents["fixer"].response_model is FixerResult
-    assert len(options.parent_middleware) == 1
+    # The fixer subagent shares the parent's cap, so a looping fixer is bounded too
+    assert options.agents["fixer"].max_model_calls == cfg.step_remediate.max_model_calls
+    assert options.force_verdict_only is True
+    assert len(options.parent_middleware) == 2
     assert isinstance(options.parent_middleware[0], FixerDispatchGuard)
+    budget = options.parent_middleware[1]
+    assert isinstance(budget, ModelCallBudget)
+    assert budget._limit == cfg.step_remediate.max_model_calls
+    assert budget._outcome == frozenset({RemediationVerdict.__name__})
 
 
 def test_a_refused_deepagents_remediation_raises_named_and_never_resends_for_extraction(
@@ -979,12 +993,12 @@ def test_a_refused_deepagents_remediation_raises_named_and_never_resends_for_ext
 def test_virtualize_deepagents_prompt_preserves_finding_content(tmp_path):
     original = (
         f"REPOSITORY ROOT: {tmp_path}\n"
-        "MODE: fix\nPRIMARY FILE: services/workflow_service.py\n"
+        "MODE: fix\nPRIMARY FILE: app/orders.py\n"
     )
     virtual = plugin_runner._virtualize_deepagents_prompt(original)
     assert str(tmp_path) not in virtual
     assert "MODE: fix" in virtual
-    assert "PRIMARY FILE: services/workflow_service.py" in virtual
+    assert "PRIMARY FILE: app/orders.py" in virtual
 
 
 def test_invoke_deepagents_report_only_is_read_only(tmp_path, cfg, monkeypatch):
@@ -1050,7 +1064,7 @@ def test_invoke_keeps_legacy_routes(tmp_path, cfg, monkeypatch, via):
 
 
 def test_invoke_sdk_forwards_timeout_to_agentic(tmp_path, cfg, monkeypatch):
-    """WS-E: the via:sdk/openai raw-loop leg now threads step_remediate.timeout through to
+    """The via:sdk/openai raw-loop leg now threads step_remediate.timeout through to
     agentic(), the same clock knob the deepagents/cli legs already honour (default 3600s
     when the profile leaves it unset, mirroring _invoke_cli's own fallback)."""
     calls = {}
@@ -1093,9 +1107,9 @@ def test_invoke_sdk_report_mode_strips_edit_write_even_if_configured(
 
 
 def test_invoke_deepagents_times_out_on_a_hanging_session(tmp_path, cfg, monkeypatch):
-    """WS-E: step_remediate.timeout now bounds the deepagents fix-session wall clock too --
-    before this fix, _invoke_deepagents ran through plugin_runner's own _run_sync with no
-    timeout at all, so a stalled session never raised."""
+    """step_remediate.timeout bounds the deepagents fix-session wall clock too: without it,
+    _invoke_deepagents ran through plugin_runner's own _run_sync with no timeout, so a
+    stalled session never raised."""
     from types import SimpleNamespace
 
     from vvaharness.backends.harness.models import CallTimeoutError
@@ -1212,9 +1226,9 @@ def test_stream_trace_renders_tool_calls_and_text(capsys):
     stream_trace(json.dumps({
         "type": "assistant",
         "message": {"content": [
-            {"type": "text", "text": "Looking at routers/jira.py"},
+            {"type": "text", "text": "Looking at routers/search.py"},
             {"type": "tool_use", "name": "Read",
-             "input": {"file_path": "routers/jira.py"}},
+             "input": {"file_path": "routers/search.py"}},
         ]},
     }), out=_sys.stderr)
     # tool_result coming back
@@ -1227,7 +1241,7 @@ def test_stream_trace_renders_tool_calls_and_text(capsys):
 
     err = capsys.readouterr().err
     assert "🔧 Read(" in err
-    assert "💬 Looking at routers/jira.py" in err
+    assert "💬 Looking at routers/search.py" in err
     assert "↩ tool result (50 chars)" in err
 
 
@@ -1989,7 +2003,7 @@ def test_provenance_leaves_spend_absent_when_unreported(tmp_path, cfg):
     assert rem.produced_by.turns is None
 
 
-# ── findings.json-first discovery (Phase 2 of the reporting simplification) ──
+# ── findings.json-first discovery ──
 
 def _typed_scan(tmp_path):
     """A checkout with BOTH artifacts: the typed findings.json (minted case
@@ -2016,7 +2030,7 @@ def _typed_scan(tmp_path):
                                 exploitability_notes="n") for f in findings])
     write_findings_json(report, repo)
     scan = repo / "security-scan"
-    (scan / "app_20260618T032453Z_report.md").write_text(
+    (scan / "app_20000101T000000Z_report.md").write_text(
         report.to_markdown(), encoding="utf-8")
     return repo, report
 
@@ -2096,6 +2110,7 @@ def test_rescan_that_redetects_a_finding_resets_done(tmp_path):
     recorded fix did not hold. A case OLDER than the scan artifact must read
     pending; the normal scan→remediate order (case newer) stays done."""
     import os
+
     from vvaharness.remediation_agent.discovery import load_findings, locate_report
     repo, typed = _typed_scan(tmp_path)
     case_path = _write_remediated_case(repo, typed.findings[0].finding)
@@ -2254,3 +2269,39 @@ def test_consume_deepagents_gateway_policy_block_mid_stream_raises_named_refusal
             asyncio.run(
                 pr._consume_deepagents("p", _stream_options(tmp_path), verbose=False))
     assert exc_info.value.__cause__ is None and exc_info.value.__context__ is None
+
+
+def test_consume_deepagents_aborts_on_repeated_identical_tool_call(tmp_path):
+    """A session repeating one tool call aborts well short of the recursion limit."""
+    calls = [
+        HarnessToolUse(
+            tool_id=str(i), name="read_file",
+            input={"file_path": "/app.py", "limit": 1, "offset": 185},
+        )
+        for i in range(REPEAT_CALL_LIMIT + 5)
+    ]
+    fake = _StreamHarness(calls)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(plugin_runner, "get_harness", lambda _via: fake)
+        with pytest.raises(RepeatedToolCallError) as exc_info:
+            asyncio.run(
+                plugin_runner._consume_deepagents("p", _stream_options(tmp_path), verbose=False))
+    assert exc_info.value.repeats == REPEAT_CALL_LIMIT
+    assert "VVAH-E009" in str(exc_info.value)
+
+
+def test_consume_deepagents_tolerates_varied_repeated_tool_calls(tmp_path):
+    """A session re-reading many DIFFERENT lines must not trip the repeated-call guard."""
+    calls = [
+        HarnessToolUse(
+            tool_id=str(i), name="read_file", input={"file_path": "/app.py", "offset": i},
+        )
+        for i in range(REPEAT_CALL_LIMIT + 5)
+    ]
+    terminal = HarnessResult(subtype="success", structured={"ok": True})
+    fake = _StreamHarness([*calls, terminal])
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(plugin_runner, "get_harness", lambda _via: fake)
+        result = asyncio.run(
+            plugin_runner._consume_deepagents("p", _stream_options(tmp_path), verbose=False))
+    assert result == {"ok": True}

@@ -12,9 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Packaging guard (F34): the internal rule-corpus leak must not recur.
+"""Packaging guard: only the generic rule corpus ships.
 
-The distribution must never ship org-specific / harvested ``*.kb.yaml`` corpora.
+The distribution must never ship an org-specific ``*.kb.yaml`` corpus.
 These tests assert on the packaging *allowlist* rather than the working tree so
 they are deterministic regardless of any untracked local corpora a developer may
 have sitting in ``vvaharness/rules/``.
@@ -42,11 +42,11 @@ def _package_data_rules() -> list[str]:
 
 
 def test_no_broad_rules_glob():
-    """A broad ``rules/*.yaml`` glob is what let ``custom.kb.yaml`` ship; forbid it."""
+    """A broad ``rules/*.yaml`` glob would package any dropped-in corpus; forbid it."""
     rules = _package_data_rules()
     assert "rules/*.yaml" not in rules, (
-        "Broad rules/*.yaml glob would package any dropped-in corpus, including "
-        "harvested internal *.kb.yaml files. Use an explicit allowlist."
+        "Broad rules/*.yaml glob would package any dropped-in *.kb.yaml corpus. "
+        "Use an explicit allowlist."
     )
     yaml_globs = [e for e in rules if e.endswith("*.yaml") or e.endswith("*.yml")]
     assert not yaml_globs, f"No wildcard yaml packaging allowed under rules/: {yaml_globs}"
@@ -60,11 +60,11 @@ def test_only_public_corpora_are_packaged():
     assert not extra, f"Unexpected rule corpora in packaging allowlist: {sorted(extra)}"
 
 
-def test_internal_catalogue_not_tracked():
-    """The harvested internal catalogue must not be re-added to the tree."""
+def test_custom_kb_corpus_is_not_in_the_rules_tree():
+    """No ``custom.kb.yaml`` corpus may sit in the rules tree; only the generic corpus ships."""
     assert not (_REPO_ROOT / "vvaharness" / "rules" / "custom.kb.yaml").exists(), (
-        "vvaharness/rules/custom.kb.yaml is a harvested internal review catalogue "
-        "and must not exist in the repository (F34)."
+        "vvaharness/rules/custom.kb.yaml must not exist in the repository; "
+        "only the generic corpus ships."
     )
 
 

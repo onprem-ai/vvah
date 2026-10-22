@@ -607,7 +607,7 @@ def prompt(
     # declared cap) keeps this route's existing behaviour: the retry is
     # unbounded and an oversized request is the provider's own 400 to raise.
     output_cap: int | None = None,
-    # Reasoning-effort tier, same A5 mapping as agentic(); None keeps the request as before.
+    # Reasoning-effort tier, same effort mapping as agentic(); None keeps the request as before.
     effort: str | None = None,
 ) -> str:
     _warn_max_budget_unenforced("prompt", max_budget_usd)
@@ -1609,8 +1609,8 @@ def agentic(
     # accepts no such parameter in either shape, so it stays on its own default and the dispatcher
     # warns once instead of silently dropping a configured ceiling.
     max_output_tokens: int | None = None,
-    # Structured output for the AGENTIC loop. Without it, 25 of 27 S4 units on gpt-5.5 failed to
-    # parse as an InvestigationOutcome, against 0 for the same model on via:deepagents.
+    # Structured output for the AGENTIC loop. Without it, many S4 units on this route fail to parse
+    # as an InvestigationOutcome.
     # Published as a TOOL, not a `response_format`, because the loop must keep its read tools
     # usable.
     response_model: type[BaseModel] | None = None,
@@ -1622,7 +1622,7 @@ def agentic(
     # before it is accepted as the final answer. Bounded by the gate's own `max_rejections`, NOT
     # by `STRUCTURED_REASK_MAX`, which bounds schema malformation — a different failure.
     submit_guard: Callable[[], str | None] | None = None,
-    # Out-of-loop tool WITHDRAWAL (B4): called at the top of every turn; a returned name
+    # Out-of-loop tool WITHDRAWAL: called at the top of every turn; a returned name
     # is dropped from `base_kw["tools"]` for the remaining turns instead of staying bound
     # so the model can keep spending turns on calls the adapter's budget only refuses.
     # Mirrors `ToolCallBudget.wrap_model_call`'s in-loop withdrawal on `via: deepagents`.
@@ -1705,7 +1705,7 @@ def agentic(
     # must not spend the WHOLE turn budget on retries that keep failing the
     # same way (shared with sdk.py's identical ladder).
     submit_rejects = 0
-    # B4: names already dropped from `base_kw["tools"]`, so the withdrawal below only
+    # Names already dropped from `base_kw["tools"]`, so the withdrawal below only
     # rebuilds the list (and prints) the turn a name is newly exhausted, not every turn.
     withdrawn: frozenset[str] = frozenset()
     for turn in range(1, turns_cap + 1):
@@ -1809,7 +1809,7 @@ def agentic(
                 if _auth_failure_oai(e):  # credential prose under 400/422, as the status arm
                     raise AuthenticationError(redact(str(e))[:400],
                                               status_code=e.status_code, backend="openai") from e
-                # 400/422 are non-retryable per the docs; this is the bounded gateway heuristic (F2)
+                # 400/422 are non-retryable per the docs; this is the bounded gateway heuristic
                 if _is_transient_oai(e) and transients < _AGENTIC_TRANSIENT_RETRIES:
                     transients += 1
                     wait = jittered_delay(min(60, 10 * transients))
@@ -2095,7 +2095,7 @@ def agentic(
             if _auth_failure_oai(e):  # credential prose under 400/422: same rule as the status arm
                 raise AuthenticationError(redact(str(e))[:400],
                                           status_code=e.status_code, backend="openai") from e
-            # 400/422 are non-retryable per the docs; this is the bounded gateway heuristic (F2)
+            # 400/422 are non-retryable per the docs; this is the bounded gateway heuristic
             if _is_transient_oai(e) and final_transients < _AGENTIC_TRANSIENT_RETRIES:
                 final_transients += 1
                 wait = jittered_delay(min(60, 10 * final_transients))

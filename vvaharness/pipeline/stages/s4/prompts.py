@@ -27,7 +27,7 @@ _CWE_CLAUSE = (
     'that id; where your analysis disagrees, use the id your evidence actually supports.'
 )
 
-#: One location often carries 2-3 distinct classes; a blanket finding is credited against only one
+#: One location often carries 2-3 distinct classes; a blanket finding is tracked and fixed as only one
 _BREADTH_CLAUSE = (
     'One location often holds MORE THAN ONE distinct weakness. Report a SEPARATE finding for '
     'each distinct weakness class you have evidence for at a location, each with its own cwe '
@@ -37,7 +37,7 @@ _BREADTH_CLAUSE = (
     'conceivably be wrong here.'
 )
 
-#: Inlined in the cached prefix: CweGuidance cost 27 round trips on a 27-unit repo; measured misses
+#: Inlined in the cached prefix, so the common pairs cost no CweGuidance round trip
 _CWE_PAIRS = (
     'WEAKNESSES THAT TRAVEL IN PAIRS. At one location these co-occur far more often than not. '
     'When you confirm the first, check for the second and put it in `also_cwes`:\n'
@@ -65,9 +65,8 @@ _CWE_TOOL_DUTY = (
 )
 
 #: Plugin graph tools are advertised by ``graph_tool_names()`` but no static clause can name them,
-#: so a plugin's tools were offered and never called: measured 0 calls across two live scans while
-#: the six built-ins took 64. Naming an unregistered tool is the opposite bug, so build this from
-#: the registry and emit nothing when no plugin is loaded.
+#: and a tool the prompt never names goes uncalled. Naming an unregistered tool is the opposite
+#: bug, so build this from the registry and emit nothing when no plugin is loaded.
 _PLUGIN_TOOL_DUTY_HEAD = (
     'A plugin has also registered these graph tools, and they are as callable as the six above: '
 )
@@ -468,7 +467,7 @@ def _cve_lines(unit: InvestigationUnit) -> str:
 
 def _community_lines(unit: InvestigationUnit, graph: bool) -> str:
     """Call-graph community names, labelled as the literal graph-tool argument when those tools exist."""
-    # Both tools are keyed by community NAME; dropping it measured 0 graph calls in ~94 sessions
+    # Both tools are keyed by community NAME; without it the model cannot form a valid argument
     lines = [f"  {c}" for c in unit.communities]
     label = ("CALL-GRAPH NEIGHBOURHOODS (pass one of these strings verbatim as the `community` "
              "argument to GraphSinksInCommunity or GraphCommunityOf)" if graph
@@ -478,7 +477,7 @@ def _community_lines(unit: InvestigationUnit, graph: bool) -> str:
 
 def _cwe_lines(unit: InvestigationUnit) -> str:
     """The deterministically detected CWEs for these files, flagged as a floor, not the answer."""
-    # A floor on purpose: the detector finds ~one class (CWE-89), so "the CWEs" anchors on injection
+    # A floor on purpose: the detector matches only a few classes, so "the CWEs" would anchor the model on them
     return (f"\nCWEs THE DETERMINISTIC SCANNER ALREADY MATCHED HERE: {', '.join(unit.cwes)}\n"
             "  These are confirmed pattern hits, not the classification of THIS threat. The "
             "claim above may be a different class entirely, and the scanner cannot see a weakness "

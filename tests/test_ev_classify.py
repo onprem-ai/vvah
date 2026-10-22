@@ -292,7 +292,7 @@ _GOLDEN = [
     ("other", "CWE-1021", "Missing X-Frame-Options allows clickjacking of a served page", "PASSIVE", "headers"),
     # -- UNCLASSIFIED: outbound TLS / transport — usually off-wire, but context-
     # dependent, so the LLM gates observability (it must NOT auto-route to a
-    # PASSIVE/headers wire tell, which once mis-"confirmed" a Dockerfile CA finding).
+    # PASSIVE/headers wire tell, which would mis-confirm an off-wire TLS finding).
     ("other", "CWE-319", "Hardcoded HTTP (plaintext) service URLs committed to the repo", "UNCLASSIFIED", None),
     ("logic-flaw", "CWE-295", "Single-cert PEM bundle silently disables CA verification", "UNCLASSIFIED", None),
     # -- UNCLASSIFIED: secrets / crypto / disclosure — observability is context-

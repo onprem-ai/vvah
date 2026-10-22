@@ -66,7 +66,10 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Workspace root for staged copies. Treated as ephemeral and removed on "
-            "completion — pass a new or empty path (a non-empty directory is refused)"
+            "completion — pass a new or empty path (a non-empty directory is refused). "
+            "Defaults to a fresh OS temp directory outside --repo; any path under --repo "
+            "is refused, since Claude Code's ancestor-directory walk would load the "
+            "target's own CLAUDE.md from there"
         ),
     )
     parser.add_argument(
@@ -85,7 +88,10 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 # step_validate scalar knobs forwarded as typed overrides into the validation config layer.
-_TUNABLE_ATTRS: tuple[str, ...] = ("effort", "max_turns", "max_budget_usd", "max_findings")
+_TUNABLE_ATTRS: tuple[str, ...] = (
+    "effort", "max_turns", "max_budget_usd", "max_findings", "timeout", "max_model_calls",
+    "orchestrator_max_model_calls",
+)
 
 
 def _tunable_overrides(cfg: HarnessConfig) -> ValidateOverrides:

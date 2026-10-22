@@ -27,18 +27,10 @@ import pytest
 import yaml
 
 _PROFILE_DIR = Path(__file__).resolve().parent.parent / "vvaharness" / "config" / "profiles"
-# Derive the guarded set from the shipped profiles on disk so a rename/add can
-# never silently drop a profile from the guard (the exact regression that broke
-# this test when cli.yaml was renamed to sdk.yaml). The assert keeps an empty
-# glob from collapsing to zero parametrized cases (a vacuous pass).
+
 _PROFILES = sorted(p.stem for p in _PROFILE_DIR.glob("*.yaml"))
 assert _PROFILES, f"no shipped profiles discovered under {_PROFILE_DIR}"
 
-
-# The ENTIRE value must be a single ${VAR} or ${VAR:-<fallback>} placeholder — nothing else.
-# The optional ``:-`` fallback may ONLY be empty or another ${VAR} reference; a literal
-# fallback is rejected because that is the exact channel a real secret leaked through before
-# (commit 5285132: ${VAR:-eyJ...}).
 _PLACEHOLDER_RE = re.compile(
     r"^\$\{[A-Z_][A-Z0-9_]*(?::-(?:\$\{[A-Z_][A-Z0-9_]*\})?)?\}$"
 )

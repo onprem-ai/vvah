@@ -502,7 +502,7 @@ def test_the_prompt_asks_for_mechanism_and_property_separately():
 
 
 def test_the_prompt_requires_endpoint_to_reach_the_sink():
-    # F2: a wrong mapping must not confirm — the judge is shown sink + attacked_endpoint and
+    # A wrong mapping must not confirm — the judge is shown sink + attacked_endpoint and
     # told to answer insufficient_evidence when the endpoint cannot reach the described sink.
     low = J._SYSTEM.lower()
     assert "sink" in low and "attacked_endpoint" in J._SYSTEM
@@ -510,7 +510,7 @@ def test_the_prompt_requires_endpoint_to_reach_the_sink():
 
 
 def test_the_prompt_ties_reflection_to_the_rendering_context():
-    # F1: a reflected marker is the property only in a context a browser renders as markup;
+    # A reflected marker is the property only in a context a browser renders as markup;
     # a JSON/text echo is mechanism-only. General guidance, not a hardcoded content-type list.
     low = J._SYSTEM.lower()
     assert "content-type" in low and "application/json" in low and "renders" in low

@@ -43,9 +43,14 @@ def _forced_choice(tool_choice: Any) -> dict[str, Any] | None:
 class ForcingChatAnthropic(ChatAnthropic):
     """ChatAnthropic that keeps a forced tool_choice under ADAPTIVE thinking, which the API allows."""
 
+    #: False binds every tool_choice as auto, for ForceVerdictOnly's working calls.
+    force_tool_choice: bool = True
+
     def bind_tools(self, tools: Any, *, tool_choice: Any = None,
                    **kwargs: Any) -> Runnable[Any, Any]:
         """Bind *tools*, then put back the forcing langchain_anthropic dropped for adaptive thinking."""
+        if not self.force_tool_choice:
+            return super().bind_tools(tools, tool_choice=None, **kwargs)
         # langchain_anthropic drops tool_choice for thinking type `enabled` AND `adaptive`, but
         # only manual `enabled` is restricted to auto/none -- adaptive accepts tool/any
         # (thinking.md, "Thinking with tool use"), which is what via:sdk's _forcing_blocked

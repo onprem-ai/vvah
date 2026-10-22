@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# START GENAI
 """Tests for ``orchestrator.case_ids`` — the stable per-finding identity.
 
 The id names the case directory, so the properties under test are not cosmetic:

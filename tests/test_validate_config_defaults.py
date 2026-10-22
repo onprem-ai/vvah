@@ -25,12 +25,14 @@ import pytest
 import yaml
 
 from vvaharness.config import _STEP_DEFAULTS
+from vvaharness.validation.cli._parser import _tunable_overrides
 from vvaharness.validation.config import load_config
 from vvaharness.validation.constants.artifacts import (
     DEFAULT_EFFORT,
     DEFAULT_MAX_BUDGET_USD,
     DEFAULT_MAX_FINDINGS,
     DEFAULT_MAX_TURNS,
+    DEFAULT_TIMEOUT_S,
     ENV_EFFORT,
     ENV_MAX_BUDGET_USD,
     ENV_MAX_FINDINGS,
@@ -50,13 +52,15 @@ assert _PROFILES, f"no shipped profiles discovered under {_PROFILE_DIR}"
 _OVR_TURNS = 7
 _OVR_BUDGET = 1.5
 _OVR_FINDINGS = 3
+_OVR_TIMEOUT = 120
 _ENV_TURNS = 11
-# (validation DEFAULT_* constant, step_validate key) for the four tuning scalars.
+# (validation DEFAULT_* constant, step_validate key) for the five tuning scalars.
 _TUNABLES: tuple[tuple[object, str], ...] = (
     (DEFAULT_EFFORT, "effort"),
     (DEFAULT_MAX_TURNS, "max_turns"),
     (DEFAULT_MAX_BUDGET_USD, "max_budget_usd"),
     (DEFAULT_MAX_FINDINGS, "max_findings"),
+    (DEFAULT_TIMEOUT_S, "timeout"),
 )
 
 
@@ -80,12 +84,14 @@ def test_overrides_apply_without_mutating_environ(tmp_path: Path, monkeypatch) -
     cfg = load_config(
         tmp_path,
         overrides={"max_turns": _OVR_TURNS, "effort": EffortLevel.LOW,
-                   "max_budget_usd": _OVR_BUDGET, "max_findings": _OVR_FINDINGS},
+                   "max_budget_usd": _OVR_BUDGET, "max_findings": _OVR_FINDINGS,
+                   "timeout": _OVR_TIMEOUT},
     )
     assert cfg.agent.max_turns == _OVR_TURNS
     assert cfg.agent.effort == EffortLevel.LOW
     assert cfg.agent.max_budget_usd == _OVR_BUDGET
     assert cfg.max_findings == _OVR_FINDINGS
+    assert cfg.agent.timeout == _OVR_TIMEOUT
     # The laundering is gone: nothing was written to the process environment.
     for env_key in (ENV_EFFORT, ENV_MAX_TURNS, ENV_MAX_BUDGET_USD, ENV_MAX_FINDINGS):
         assert env_key not in os.environ
@@ -102,3 +108,23 @@ def test_env_var_no_longer_influences_tunables(tmp_path: Path, monkeypatch) -> N
     # Tunables are override-or-default only now; a VVAHARNESS_* env value must be ignored.
     monkeypatch.setenv(ENV_MAX_TURNS, str(_ENV_TURNS))
     assert load_config(tmp_path).agent.max_turns == DEFAULT_MAX_TURNS
+
+
+def test_timeout_defaults_when_unset(tmp_path: Path) -> None:
+    assert load_config(tmp_path).agent.timeout == DEFAULT_TIMEOUT_S
+
+
+def test_timeout_falls_back_to_default_when_falsy(tmp_path: Path) -> None:
+    # A falsy override (0/None) must fall back to the default, as S10's _timeout_of does --
+    # S11 cannot be configured to run unbounded.
+    assert load_config(tmp_path, overrides={"timeout": 0}).agent.timeout == DEFAULT_TIMEOUT_S
+
+
+def test_tunable_overrides_forwards_timeout() -> None:
+    from types import SimpleNamespace
+
+    cfg = SimpleNamespace(step_validate=SimpleNamespace(
+        effort="high", max_turns=50, max_budget_usd=15.0, max_findings=20, timeout=120,
+    ))
+    overrides = _tunable_overrides(cfg)
+    assert overrides["timeout"] == 120

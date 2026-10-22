@@ -288,7 +288,7 @@ def test_get_client_no_http_client_when_verify_true(monkeypatch):
     # kwargs — S10's `via: sdk` route must see an unchanged client here.
     assert set(kw) == {"api_key", "max_retries"}
     assert kw["api_key"] == "sk-ant-EXAMPLE"
-    # 2, not 4: SDK-4/OAI-3 decided ONCE for both self-transport routes — the client
+    # 2, not 4: one rule for both self-transport routes — the client
     # keeps the library default and the wrapper ladder (the only layer that can see a
     # transient reported inside an HTTP 200 body) stays. See _get_client's comment.
     assert kw["max_retries"] == 2
@@ -590,12 +590,12 @@ def test_prompt_ladder_stops_at_its_timeout(monkeypatch, _fake_anthropic_exc):
     assert with_options_calls[-1]["max_retries"] == 0
 
 
-def test_prompt_f17_2_closes_the_stream_past_the_wall_clock_deadline(monkeypatch):
-    """F17-2: a per-chunk wall-clock check closes a trickling stream and raises the existing
+def test_prompt_closes_the_stream_past_the_wall_clock_deadline(monkeypatch):
+    """A per-chunk wall-clock check closes a trickling stream and raises the existing
     VVAH-E008, even though each individual chunk arrives well inside the per-request SDK
     timeout. Uses a genuinely iterable fake (unlike `_FakeStream`, which every other test in
-    this file relies on NOT being iterable -- see the report for why that duck-typing is safe
-    against the installed SDK's own stream type, which IS iterable)."""
+    this file relies on NOT being iterable; the real SDK's MessageStream is iterable and also
+    exposes get_final_message(), so _drain_within_deadline duck-types on iterability)."""
     from vvaharness.backends.harness.models import CallTimeoutError
 
     closed = {"yes": False}
@@ -640,7 +640,7 @@ def test_prompt_f17_2_closes_the_stream_past_the_wall_clock_deadline(monkeypatch
 
 def test_prompt_max_budget_usd_warns_unenforced(monkeypatch, capsys,
                                                 _fake_anthropic_exc):
-    """E3(b): max_budget_usd is accepted (for dispatch parity) but the raw
+    """max_budget_usd is accepted (for dispatch parity) but the raw
     Anthropic loop has no spend-cap mechanism -- a profile setting it looked
     applied and silently was not. Must warn once, by name."""
     monkeypatch.setattr(sdk, "_WARNED_DROPS", set(), raising=False)
@@ -720,7 +720,7 @@ def test_prompt_thinking_budget_yields_adaptive_and_drops_temperature(
                          ids=["at-or-below-budget", "above-budget"])
 def test_prompt_thinking_budget_bumps_max_tokens_for_headroom(
         monkeypatch, _fake_anthropic_exc, max_tokens, expected):
-    """R5: the budget-era bump is kept as legacy headroom: `thinking_budget` only turns adaptive
+    """The budget-era bump is kept as legacy headroom: `thinking_budget` only turns adaptive
     thinking on (no budget_tokens on the wire), and the cache probe sends a max_tokens below its
     budget while thinking is billed inside max_tokens."""
     from vvaharness.orchestrator import preflight
@@ -912,7 +912,7 @@ def test_prompt_recovers_after_temperature_rejection(monkeypatch,
 
 def test_prompt_recovers_after_temperature_rejection_on_a_422(monkeypatch,
                                                               _fake_anthropic_exc):
-    """F1: a gateway that rejects a parameter with 422 (anthropic.UnprocessableEntityError,
+    """A gateway that rejects a parameter with 422 (anthropic.UnprocessableEntityError,
     an APIStatusError) takes the same drop-and-remember path a 400 does."""
     exc = _fake_anthropic_exc
     calls = {"n": 0}
@@ -991,7 +991,7 @@ def test_is_transient_sdk_retries_gateway_rate_limit_prose_under_200():
     lost the verification unit."""
     assert sdk._is_transient_sdk(types.SimpleNamespace(
         status_code=200,
-        message="Rate limiting temporarily unavailable. Please try again.")) is True
+        message="Rate limit exceeded. Please try again.")) is True
 
 
 def test_is_transient_sdk_keeps_pre_promotion_coverage():
@@ -1022,7 +1022,7 @@ def test_is_transient_sdk_explicit_auth_status_beats_transient_prose(status):
     NS = types.SimpleNamespace
     assert sdk._is_transient_sdk(NS(
         status_code=status,
-        message="Rate limiting temporarily unavailable. Please try again.")) is False
+        message="Service temporarily unavailable. Please try again.")) is False
     assert sdk._is_transient_sdk(NS(status_code=status,
                                     message="overloaded")) is False
 
@@ -1041,7 +1041,7 @@ def test_is_transient_sdk_auth_guard_does_not_narrow_status_behaviour():
 @pytest.mark.parametrize("key", list(GATEWAY_RESPONSE_VALIDATION_BODIES))
 def test_is_transient_sdk_gateway_response_validation_400_is_transient(key, form):
     """Same shared vocabulary as openai/deepagents: a gateway's pydantic rejection of its
-    UPSTREAM model's reply, relayed as HTTP 400, is a transient (w4 02r, qa18 C5-A)."""
+    UPSTREAM model's reply, relayed as HTTP 400, is a transient."""
     NS = types.SimpleNamespace
     body = GATEWAY_RESPONSE_VALIDATION_BODIES[key]
     message = sdk_message(400, body) if form == "json" else body
@@ -1163,7 +1163,7 @@ def test_prompt_in_band_auth_and_transient_prose_reaches_auth_path(
     monkeypatch.setattr(sdk, "_AUTH_MAX_RETRIES_SDK", 0)  # no backoff sleeps
     calls = {"n": 0}
     err = _fake_anthropic_exc.APIStatusError(
-        "unauthorized: token expired. Rate limiting temporarily unavailable. "
+        "unauthorized: token expired. Service temporarily unavailable. "
         "Please try again.", status_code=200)
 
     class _Msgs:
@@ -1498,7 +1498,7 @@ def test_agentic_dispatches_extra_tool_then_returns_final(monkeypatch):
 
 
 def test_agentic_withdraws_an_exhausted_tool_between_turns(monkeypatch):
-    """B4: once a metered tool's budget is spent, it must be dropped from the request's
+    """Once a metered tool's budget is spent, it must be dropped from the request's
     own `tools` list for the remaining turns — refusing the CALL was not enough; a
     tool-happy model could otherwise keep spending turns re-asking for it."""
     rec = _seq_client(monkeypatch, [
@@ -1552,9 +1552,9 @@ def test_agentic_forces_final_at_turn_budget(monkeypatch):
 
 
 def test_agentic_forced_final_forces_tool_choice_with_adaptive_thinking(monkeypatch):
-    """R4: `final_kw` inherits adaptive `thinking` from `base_kw` and keeps the forced
-    `tool_choice` (adaptive thinking supports forced tool use, thinking.md "Thinking with
-    tool use"); the turn-budget-exhausted path requires the submit tool like the loop does."""
+    """`final_kw` inherits adaptive `thinking` from `base_kw` and keeps the forced
+    `tool_choice` (adaptive thinking supports forced tool use); the turn-budget-exhausted
+    path requires the submit tool like the loop does."""
     def tool_turn():
         return _FakeMessage([_ToolUseBlock("t", "probe", {})], stop_reason="tool_use")
 
@@ -1735,7 +1735,7 @@ def test_prompt_response_model_raises_if_tool_never_called(
     _install_client(monkeypatch, content=[_FakeBlock("text", "no tool call")])
     with pytest.raises(StructuredOutputRejected, match=sdk._RESPONSE_MODEL_TOOL_NAME) as ei:
         sdk.prompt("go", model="opus-4-6", response_model=_Verdict)
-    # F11: the marker carries the final's stop_reason, so the retry seam's finish= label
+    # The marker carries the final's stop_reason, so the retry seam's finish= label
     # reads the same on via:sdk as on deepagents (which has the final as ai_message)
     assert ei.value.finish == "end_turn"
     assert "(stop_reason=end_turn)" in str(ei.value)
@@ -1844,8 +1844,8 @@ def test_agentic_response_model_returns_on_first_turn(monkeypatch):
 
 
 def test_agentic_effort_is_translated_to_thinking_kwargs(monkeypatch):
-    """A5: `agentic()` had NO `effort` parameter at all before this fix -- a profile's
-    `step*.effort: high` on `via: sdk` looked applied and was silently not."""
+    """`agentic()` translates `effort` into thinking kwargs, so a profile's
+    `step*.effort: high` on `via: sdk` is applied, not silently dropped."""
     rec = _seq_client(monkeypatch, [
         _FakeMessage([_FakeBlock("text", "done")], stop_reason="end_turn"),
     ])
@@ -1856,7 +1856,7 @@ def test_agentic_effort_is_translated_to_thinking_kwargs(monkeypatch):
 
 def test_agentic_effort_plus_response_model_forces_tool_choice_under_adaptive_thinking(
         monkeypatch, capsys):
-    """R4: adaptive thinking supports forced tool use (thinking.md "Thinking with tool use"),
+    """Adaptive thinking supports forced tool use,
     so the forced tool_choice rides with the thinking kwargs: no drop, no WARN, no counter,
     and the system block stays byte-identical (no submit line)."""
     from vvaharness.util.counters import COUNTERS
@@ -1880,7 +1880,7 @@ def test_agentic_effort_plus_response_model_forces_tool_choice_under_adaptive_th
 
 def test_agentic_memoised_model_under_adaptive_thinking_falls_back_to_the_ask(
         monkeypatch, capsys):
-    """R4: only a model memoised as rejecting forcing goes unforced; thinking stays on, the
+    """Only a model memoised as rejecting forcing goes unforced; thinking stays on, the
     system prompt names the tool, the prose re-ask is the fallback, and nothing is WARNed."""
     from vvaharness.util.counters import COUNTERS
 
@@ -1904,8 +1904,8 @@ def test_agentic_memoised_model_under_adaptive_thinking_falls_back_to_the_ask(
 
 def test_agentic_forcing_rejected_under_adaptive_thinking_memoises_and_asks_by_name(
         monkeypatch, _fake_anthropic_exc, capsys):
-    """R4: a model that rejects tool_choice tool/any does so on every request with a body
-    naming tool_choice (errors.md "Forced tool use not supported"); the turn loop memoises it
+    """A model that rejects tool_choice tool/any does so on every request with a body
+    naming tool_choice; the turn loop memoises it
     and resends unforced with thinking kept and the ask in the system block."""
     err = _fake_anthropic_exc.APIStatusError(
         'tool_choice: type "tool" and "any" are not supported for this model.',
@@ -1927,7 +1927,7 @@ def test_agentic_forcing_rejected_under_adaptive_thinking_memoises_and_asks_by_n
 
 
 def test_agentic_forced_final_is_unforced_for_a_memoised_model(monkeypatch):
-    """R4: the forced-final call sends no tool_choice only for a model memoised as rejecting
+    """The forced-final call sends no tool_choice only for a model memoised as rejecting
     forcing; thinking stays on."""
     sdk._NO_TOOL_CHOICE_MODELS.add("m")
     monkeypatch.setattr(sdk._localtools, "execute", lambda name, args, *, cwd: "contents")
@@ -1967,7 +1967,7 @@ def test_agentic_forced_final_unforces_a_rejected_tool_choice_and_retries(
 
 def test_rejected_manual_thinking_reforces_with_the_plain_system_block(
         monkeypatch, _fake_anthropic_exc):
-    """R11: when a thinking rejection re-forces the tool, the submit line leaves the system
+    """When a thinking rejection re-forces the tool, the submit line leaves the system
     block too, so the forced request is byte-identical to one never unforced (cache-safe)."""
     monkeypatch.setattr(sdk, "_effort_thinking_kwargs",
                         lambda model, effort: {"thinking": {"type": "enabled",
@@ -1989,7 +1989,7 @@ def test_rejected_manual_thinking_reforces_with_the_plain_system_block(
 
 
 def test_manual_enabled_thinking_withholds_the_forced_tool_choice(monkeypatch, capsys):
-    """Manual `thinking.type: enabled` allows only tool_choice auto/none (thinking.md), so that
+    """Manual `thinking.type: enabled` allows only tool_choice auto/none, so that
     request shape -- never built by the harness's effort mapping -- still goes unforced, named."""
     from vvaharness.util.counters import COUNTERS
 
@@ -2013,7 +2013,7 @@ def test_agentic_drops_rejected_thinking_and_keeps_the_forced_tool_choice(
         monkeypatch, _fake_anthropic_exc):
     """Mirrors prompt()'s existing `thinking` param-drop arm, extended to agentic():
     a model that rejects extended thinking must not lose the unit; the forced tool_choice
-    (never displaced by adaptive thinking, R4) rides on both sends."""
+    (never displaced by adaptive thinking) rides on both sends."""
     err = _fake_anthropic_exc.APIStatusError(
         "thinking is not supported for this model", status_code=400)
     rec = _seq_client(monkeypatch, [
@@ -2032,7 +2032,7 @@ def test_agentic_drops_rejected_thinking_and_keeps_the_forced_tool_choice(
 
 
 def test_agentic_drops_rejected_thinking_on_a_422(monkeypatch, _fake_anthropic_exc):
-    """F1: the agentic thinking drop must fire on a 422 exactly as on a 400."""
+    """The agentic thinking drop must fire on a 422 exactly as on a 400."""
     err = _fake_anthropic_exc.APIStatusError(
         "thinking is not supported for this model", status_code=422)
     rec = _seq_client(monkeypatch, [
@@ -2050,7 +2050,7 @@ def test_agentic_drops_rejected_thinking_on_a_422(monkeypatch, _fake_anthropic_e
 
 
 def test_agentic_without_effort_still_forces_tool_choice(monkeypatch):
-    """Pins that the A5 change is additive: no effort means the existing forced
+    """Pins that effort is additive: no effort means the existing forced
     tool_choice behaviour (test_agentic_response_model_returns_on_first_turn) is
     completely unaffected."""
     rec = _seq_client(monkeypatch, [
@@ -2089,7 +2089,7 @@ def test_agentic_submit_counts_a_clamped_confidence_once(monkeypatch):
 def test_agentic_submit_validation_failure_is_reasked_bounded_then_gives_up(
     monkeypatch,
 ):
-    """A3: a malformed submit (missing the required `verdict` field) is handed
+    """A malformed submit (missing the required `verdict` field) is handed
     back as a tool_result and re-asked, but the ladder is bounded by
     STRUCTURED_REASK_MAX independently of the turn budget — the pydantic
     error used to escape agentic() entirely (no try around model_validate),
@@ -2161,7 +2161,7 @@ def test_agentic_session_clock_stops_before_the_next_turn(monkeypatch):
 
 
 def test_agentic_submit_guard_holds_a_valid_submit_then_relents(monkeypatch):
-    """B1: `submit_guard` (fed by the caller's EvidenceGate via
+    """`submit_guard` (fed by the caller's EvidenceGate via
     `tool_adapter.ToolStack.submit_guard`) can reject a STRUCTURALLY VALID submit when
     the session never consulted a required tool — handed back as a tool_result and
     re-asked, exactly like the schema-validation rejection above, independently of it."""
@@ -2224,13 +2224,13 @@ def test_agentic_response_model_forces_response_tool_at_turn_budget(monkeypatch)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# SDK-1 / SDK-2 / SDK-3 (conformance audit G2) and the QP-4..QP-8 agentic-parity
-# items. Each covers a divergence a scan cannot observe for itself: a 401 that
+# Beta-header merge, ambient-credential refusal, tool_choice drop and agentic parity.
+# Each covers a divergence a scan cannot observe for itself: a 401 that
 # reads as a generic failure, a clipped reply that ships as success, a lost
 # OAuth carrier.
 # ─────────────────────────────────────────────────────────────────────────────
 
-# SDK-1: per-request `betas` must MERGE with the OAuth default header, not replace it.
+# Per-request `betas` must MERGE with the OAuth default header, not replace it.
 
 def test_beta_headers_merges_the_oauth_carrier(monkeypatch):
     """A per-request extra_header REPLACES a default of the same name (verified in
@@ -2281,7 +2281,7 @@ def test_get_client_records_no_default_beta_for_an_api_key(monkeypatch):
     assert sdk._client_default_betas == ""
 
 
-# SDK-2: no ambient-credential client.
+# No ambient-credential client.
 
 def test_get_client_refuses_to_build_a_zero_auth_client(monkeypatch):
     """The SDK resolves ANTHROPIC_API_KEY itself when given no auth kwarg, which is exactly
@@ -2314,7 +2314,7 @@ def test_get_client_still_takes_the_sanctioned_fallback(monkeypatch):
     assert captured["anthropic_kw"]["api_key"] == "sk-ant-SHARED"
 
 
-# SDK-3: tool_choice param-drop, and _NO_THINK_MODELS scoped to real unsupport.
+# tool_choice param-drop, and _NO_THINK_MODELS scoped to real unsupport.
 
 def _status_seq_client(monkeypatch, errors, msg=None):
     """A client whose stream() raises each error in turn, then yields `msg`."""
@@ -2358,7 +2358,7 @@ def test_prompt_drops_a_rejected_forced_tool_choice_and_keeps_the_tool(
     assert any(t["name"] == sdk._RESPONSE_MODEL_TOOL_NAME for t in rec[1]["tools"])
     assert "m" in sdk._NO_TOOL_CHOICE_MODELS
     assert "rejected a forced `tool_choice`" in capsys.readouterr().err
-    # F11: the request that lost its forcing carries the ask; the forced one did not
+    # The request that lost its forcing carries the ask; the forced one did not
     assert "system" not in rec[0]
     assert sdk._RESPONSE_MODEL_TOOL_NAME in _system_text(rec[1]["system"])
 
@@ -2431,7 +2431,7 @@ def test_a_remembered_tool_choice_rejection_is_not_re_sent(monkeypatch,
 
 def test_a_combination_400_does_not_blacklist_thinking_process_wide(
         monkeypatch, _fake_anthropic_exc, capsys):
-    """The 400 that motivated SDK-3: it NAMES thinking but is about the COMBINATION, and
+    """A combination 400: it NAMES thinking but is about the COMBINATION, and
     the old arm's `or status == 400` made it a permanent process-wide downgrade."""
     err = _fake_anthropic_exc.APIStatusError(
         "thinking cannot be combined with tool_choice type tool", status_code=400)
@@ -2445,7 +2445,7 @@ def test_a_combination_400_does_not_blacklist_thinking_process_wide(
 
 def test_a_transient_that_mentions_thinking_is_retried_not_dropped(monkeypatch,
                                                                    _fake_anthropic_exc):
-    """LF3: a 529/5xx whose body names thinking is an outage, not a parameter rejection."""
+    """A 529/5xx whose body names thinking is an outage, not a parameter rejection."""
     monkeypatch.setattr(sdk.time, "sleep", lambda s: None)
     err = _fake_anthropic_exc.APIStatusError(
         "Overloaded: unexpected upstream error while streaming thinking blocks", status_code=529)
@@ -2464,7 +2464,7 @@ def test_a_genuine_unsupported_400_still_blacklists_thinking(monkeypatch,
     assert "m" in sdk._NO_THINK_MODELS
 
 
-# QP-4: the configured output ceiling reaches the agentic loop.
+# The configured output ceiling reaches the agentic loop.
 
 def test_agentic_defaults_to_the_shared_agentic_ceiling(monkeypatch):
     from vvaharness.backends.llm.models import AGENTIC_MAX_TOKENS
@@ -2694,7 +2694,7 @@ def test_agentic_hitting_max_turns_bumps_the_turn_cap_counter(monkeypatch):
     assert COUNTERS.snapshot().get("llm_turn_cap_exhausted", 0) == 1
 
 
-# QP-7: a mid-scan expired credential is VVAH-E001, not a generic RuntimeError.
+# A mid-scan expired credential is VVAH-E001, not a generic RuntimeError.
 
 def test_agentic_raises_the_typed_auth_error(monkeypatch, _fake_anthropic_exc):
     from vvaharness.backends.harness.models import AuthenticationError
@@ -2722,7 +2722,7 @@ def test_agentic_auth_error_is_not_retried_as_a_transient(monkeypatch,
     assert len(rec) == 1
 
 
-# QP-8: tool-result cap + context-overflow eviction, ported from the openai loop.
+# Tool-result cap + context-overflow eviction, ported from the openai loop.
 
 def test_agentic_caps_an_oversized_localtool_result(monkeypatch):
     from vvaharness.backends.llm import tools as localtools
@@ -2800,7 +2800,7 @@ def test_agentic_recovers_from_a_context_overflow_400(monkeypatch, capsys,
     assert sdk._EVICTED_MARK in recorder[2]["messages"][-1]["content"][0]["content"]
 
 
-# S23a: `prompt()` honours a per-call `effort` through the SAME A5 mapping as
+# `prompt()` honours a per-call `effort` through the SAME effort mapping as
 # `agentic()` (adaptive thinking + output_config), so a single-shot stage's knob
 # reaches the request instead of being unrepresentable on this route.
 
@@ -2815,7 +2815,7 @@ def test_prompt_effort_is_translated_to_thinking_kwargs(monkeypatch,
 
 def test_prompt_effort_plus_response_model_forces_tool_choice_under_adaptive_thinking(
         monkeypatch, _fake_anthropic_exc, capsys):
-    """R4: adaptive thinking supports forced tool use, so the one-shot keeps its forced
+    """Adaptive thinking supports forced tool use, so the one-shot keeps its forced
     tool_choice, warns nothing, and sends the system block unchanged."""
     rec = _install_client(monkeypatch, content=[
         _ToolUseBlock("t1", sdk._RESPONSE_MODEL_TOOL_NAME, {"verdict": "yes"})])
@@ -2831,7 +2831,7 @@ def test_prompt_effort_plus_response_model_forces_tool_choice_under_adaptive_thi
 
 def test_prompt_memoised_model_under_adaptive_thinking_falls_back_to_the_ask(
         monkeypatch, _fake_anthropic_exc, capsys):
-    """R4: a model memoised as rejecting forcing is the fallback case: unforced, thinking kept,
+    """A model memoised as rejecting forcing is the fallback case: unforced, thinking kept,
     the tool asked for by name, and no thinking-drop WARN."""
     sdk._NO_TOOL_CHOICE_MODELS.add("opus-4-6")
     rec = _install_client(monkeypatch, content=[
@@ -2846,7 +2846,7 @@ def test_prompt_memoised_model_under_adaptive_thinking_falls_back_to_the_ask(
 
 def test_prompt_forcing_rejected_under_adaptive_thinking_memoises_and_keeps_thinking(
         monkeypatch, _fake_anthropic_exc, capsys):
-    """R4: the 400 a forcing-rejecting model returns names tool_choice; the drop arm memoises it
+    """The 400 a forcing-rejecting model returns names tool_choice; the drop arm memoises it
     and resends unforced with the thinking kwargs intact and the ask in the system block."""
     err = _fake_anthropic_exc.APIStatusError(
         'tool_choice: type "tool" and "any" are not supported for this model.',
@@ -2872,7 +2872,7 @@ def test_prompt_rejected_effort_thinking_keeps_the_forced_tool_choice(
     sdk.prompt("go", model="m", response_model=_Verdict, effort="high")
     assert "thinking" in rec[0] and "output_config" in rec[0]
     assert "thinking" not in rec[1] and "output_config" not in rec[1]
-    # R4: forced on both sends; adaptive thinking never displaced the tool_choice
+    # Forced on both sends; adaptive thinking never displaced the tool_choice
     assert rec[0]["tool_choice"] == rec[1]["tool_choice"] == {
         "type": "tool", "name": sdk._RESPONSE_MODEL_TOOL_NAME}
 
@@ -2935,8 +2935,8 @@ def test_prompt_truncation_retry_banks_the_first_attempt_and_names_produced(
 
 
 def test_prompt_context_window_cutoff_is_a_truncation(monkeypatch, _fake_anthropic_exc, capsys):
-    """R8: `model_context_window_exceeded` (SP/anthropic/types/stop_reason.py) is an output
-    cutoff on 4.5+ models, not a 400; prompt() treats it like max_tokens (one doubled retry)."""
+    """`model_context_window_exceeded` (anthropic.types.StopReason) is an output
+    cutoff, not a 400; prompt() treats it like max_tokens (one doubled retry)."""
     cut = _FakeMessage([_FakeBlock("text", "p1")], stop_reason="model_context_window_exceeded")
     ok = _FakeMessage([_FakeBlock("text", "z" * 400)])
     rec = _install_seq_client(monkeypatch, [cut, ok])
@@ -2946,7 +2946,7 @@ def test_prompt_context_window_cutoff_is_a_truncation(monkeypatch, _fake_anthrop
 
 
 def test_agentic_context_window_cutoff_is_a_truncation(monkeypatch):
-    """R8: the agentic loop and its doubled retry read the same cutoff set as prompt()."""
+    """The agentic loop and its doubled retry read the same cutoff set as prompt()."""
     from vvaharness.backends.harness.models import TruncatedResponseError
 
     rec = _seq_client(monkeypatch, [
@@ -2959,7 +2959,7 @@ def test_agentic_context_window_cutoff_is_a_truncation(monkeypatch):
     assert "doubled retry" in str(ei.value)
 
 
-# agentic() — F11: a prose ending under thinking is re-asked once in-session, by name
+# agentic(): a prose ending under thinking is re-asked once in-session, by name
 
 def _submit(verdict: str) -> _FakeMessage:
     return _FakeMessage([_ToolUseBlock("t1", sdk._RESPONSE_MODEL_TOOL_NAME,
@@ -3074,7 +3074,7 @@ def test_assistant_blocks_drop_empty_text_blocks():
                    {"type": "tool_use", "id": "t1", "name": "read_file", "input": {"path": "x"}}]
 
 
-# LF1: anthropic's `.message` is "Error code: N - {body}"; a pydantic body echoes the REQUEST in
+# anthropic's `.message` is "Error code: N - {body}"; a pydantic body echoes the REQUEST in
 # `detail[].input`, so a prompt's own words reached the transient/auth prose classifiers.
 
 @pytest.mark.parametrize("status", [400, 422])
@@ -3099,7 +3099,7 @@ def test_sdk_prompt_permanent_422_echoing_api_key_prose_is_not_vvah_e001(monkeyp
     assert sleeps == [] and len(rec) == 1
 
 
-# LF2: sdk's auth regex is the openai one; a `max_tokens` cap rejection must not read as auth.
+# sdk's auth regex is the openai one; a `max_tokens` cap rejection must not read as auth.
 
 @pytest.mark.parametrize("body", [
     "max_tokens: 200000 > 64000, which is the maximum allowed number of output tokens",

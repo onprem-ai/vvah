@@ -52,7 +52,7 @@ def test_run_passes_repo_config_without_all(tmp_path: Path) -> None:
 
     assert rc == 0
     assert seen[0][:2] == ["--repo", str(tmp_path)]
-    # The scan's profile is forwarded so s11 reads the same config (F21).
+    # The scan's profile is forwarded so s11 reads the same config.
     assert "--config" in seen[0]
     assert seen[0][seen[0].index("--config") + 1] == "prof.yaml"
     assert "--all" not in seen[0]
@@ -82,7 +82,7 @@ def test_profile_max_findings_reaches_selection(tmp_path: Path) -> None:
 
 
 def test_run_empty_config_path_falls_back_to_default(tmp_path: Path) -> None:
-    """An empty config_path omits --config so the validator uses its packaged default (F21)."""
+    """An empty config_path omits --config so the validator uses its packaged default."""
     seen: list[list[str]] = []
 
     with patch("vvaharness.validation.cli.main", side_effect=lambda a: seen.append(a) or 0):
@@ -220,7 +220,7 @@ def test_scan_run_validation_calls_s11(tmp_path: Path) -> None:
 
     assert rc == 0  # a clean s11 contributes nothing to the scan's exit code
     assert called["repo"] == tmp_path
-    # _run_validation forwards the scan's --config so s11 reads the same profile (F21).
+    # _run_validation forwards the scan's --config so s11 reads the same profile.
     assert called["config_path"] == "prof.yaml"
     assert called["report_md"] == tmp_path / "r.md"  # canonical report threaded through
 

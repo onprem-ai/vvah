@@ -57,7 +57,7 @@ def _stage_table(monkeypatch, table: dict[str, dict[str, str]]) -> None:
 
 
 def test_stage_table_ships_empty_so_every_stage_resolves_to_the_floor():
-    """Four graded arms lost F3 to stage-specific prose; the seam ships with no content."""
+    """The seam ships with no stage-specific content, so every stage resolves to the floor."""
     assert prof._STAGE_SUFFIX == {}
     assert prof.STAGE_PROFILE_KEYS == ()
 

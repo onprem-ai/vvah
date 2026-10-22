@@ -64,7 +64,7 @@ NATIVE_WRITE_TOOLS: Final[frozenset[str]] = frozenset(
 #: Native tools whose results carry file content; ``glob``/``ls`` return only paths.
 NATIVE_CONTENT_TOOLS: Final[frozenset[str]] = frozenset({"read_file", "grep"})
 
-#: Not grantable via LOGICAL_TO_NATIVE -- S2 burned 4 turns on refused ls; granted with reads only
+#: Not grantable via LOGICAL_TO_NATIVE -- a refused ls wastes turns; granted with reads only
 NATIVE_IMPLIED_READS: Final[frozenset[str]] = frozenset({"ls"})
 
 #: Shell native, deliberately NOT in LOGICAL_TO_NATIVE (would become a write tool); allow_shell only
@@ -142,6 +142,8 @@ class SubagentDefinition:
     model: str | None = None
     skills: tuple[str, ...] | None = None
     response_model: type | None = None
+    #: deepagents only: model-call cap, the last call keeping only the outcome; None/<=0 = none.
+    max_model_calls: int | None = None
 
 
 @dataclass(frozen=True)
@@ -215,6 +217,8 @@ class SessionOptions:
     cache_markers: bool = True
     #: Caller-specific middleware applied to the graph.
     parent_middleware: tuple[AgentMiddleware, ...] = ()
+    #: Force the outcome tool only on the call that ends the session; False forces every call.
+    force_verdict_only: bool = False
 
 
 @dataclass
@@ -233,6 +237,9 @@ class StreamingOptions(SessionOptions):
 
     max_turns: int | None = None
     max_budget_usd: float | None = None
+    #: Whole-session wall clock, seconds. None (the default) is unbounded, so any
+    #: caller that never sets this keeps its current, unbounded behavior.
+    timeout: float | None = None
     #: Grant the shell native and select an executing backend. Off by default.
     allow_shell: bool = False
     setting_sources: tuple[str, ...] | None = None
@@ -404,8 +411,8 @@ _AUTH_REMEDIATION = """\
 
 _PROXY_REMEDIATION = """\
   Check the following environment variables:
-    ANTHROPIC_BASE_URL   — gateway / proxy base URL  (e.g. https://proxy.corp.example.com/)
-    HTTPS_PROXY          — corporate HTTPS proxy      (e.g. http://proxy:3128)
+    ANTHROPIC_BASE_URL   — gateway / proxy base URL  (e.g. https://proxy.example.com/)
+    HTTPS_PROXY          — HTTPS proxy               (e.g. http://proxy:3128)
     NODE_EXTRA_CA_CERTS  — path to CA bundle for the CLI backend
     SSL_CERT_FILE        — path to CA bundle for the SDK / Python backend
     CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1  — if the gateway rejects beta headers
@@ -570,18 +577,17 @@ class TruncatedResponseError(HarnessError):
 
 
 _TOOL_STATE_REMEDIATION = """\
-  This model cannot replay a tool call on via: deepagents yet — it requires
-  opaque per-turn state (e.g. a reasoning/thought signature) echoed back on
-  every replayed tool-call part, and this route's transport does not carry
-  it across turns. This is not limited to any particular role (a "planner",
-  a verifier, or any other name) — ANY via: deepagents session that makes one
-  tool call and then continues can hit it, on the session's second tool-using
-  turn.
+  The endpoint rejected a replayed tool call as missing its per-call state. On Chat
+  Completions, via: deepagents sends back every top-level field of a tool call outside
+  the standard schema on the same call. The state can be missing because the endpoint
+  did not return it, returned it somewhere other than a top-level field of the tool
+  call, or the call went over the Responses API. Any via: deepagents session that makes
+  one tool call and then continues can hit it, on the session's second tool-using turn,
+  whatever the role is named.
 
-  Route this model's tool-using role(s) via: openai instead — that route
-  carries the same graph/tool set through a different, in-process adapter
-  that replays tool calls verbatim and does not hit this requirement. See
-    docs/features.md for the backend routing caveats.
+  Run `vvaharness doctor --config <profile>` and follow
+  docs/errors.md#vvah-e006-tool-call-state-not-round-tripped. That section lists each
+  fix and the roles it covers.
 
   Last resort only, and it is a degradation, not a fix: a tool-less session
   on via: deepagents avoids this failure, but it also loses ALL graph-tool
@@ -594,7 +600,7 @@ _TOOL_STATE_REMEDIATION = """\
 
 class ToolStateNotRoundTrippedError(HarnessError):
     """A provider rejected a replayed tool call for missing opaque state (VVAH-E006)."""
-    # Non-halt, deterministic: Gemini 3 needs thought_signature on replay (400), so turn 2 fails
+    # Non-halt, deterministic: the endpoint rejects a replay as missing its per-call state
 
     error_code: str = "VVAH-E006"
 
@@ -678,7 +684,39 @@ class CallTimeoutError(HarnessError, TimeoutError):
         self.effort = effort
 
 
-# Next code VVAH-E009 (imbalance gets none); E009+ also extends docs/errors.md
+class RepeatedToolCallError(HarnessError):
+    """A session repeated one identical tool call past the repeat guard (VVAH-E009); non-halt."""
+
+    error_code: str = "VVAH-E009"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        stage: str = "",
+        route: str = "",
+        tool_name: str = "",
+        repeats: int = 0,
+    ) -> None:
+        """Build the operator-facing message naming the stage/route/tool/repeat count."""
+        detail = (
+            (f" | stage={stage}" if stage else "")
+            + (f" | route={route}" if route else "")
+            + (f" | tool={tool_name}" if tool_name else "")
+            + (f" | repeats={repeats}" if repeats else "")
+        )
+        full = (
+            f"[{self.error_code}] Repeated identical tool call{detail}: {message}"
+            " — the session is not converging; aborting rather than exhausting the timeout"
+        )
+        super().__init__(full)
+        self.stage = stage
+        self.route = route
+        self.tool_name = tool_name
+        self.repeats = repeats
+
+
+# Next code VVAH-E010 (imbalance gets none); E010+ also extends docs/errors.md
 
 
 def is_halt_error(exc: BaseException) -> bool:

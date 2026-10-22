@@ -14,7 +14,7 @@
 
 """Anthropic prompt caching via block-level markers only."""
 
-# The gateway DROPS the stock middleware's top-level cache_control, so mark the tail per block
+# Some proxies DROP the stock middleware's top-level cache_control, so mark the tail per block
 
 from __future__ import annotations
 
@@ -113,7 +113,7 @@ class BlockMarkerPromptCaching(AnthropicPromptCachingMiddleware):
     def _apply_caching(self, request: ModelRequest) -> ModelRequest:
         """Mark system, tools and (on agentic sessions) the conversation tail."""
         cache_control = self._cache_control
-        # No model_settings["cache_control"]: the gateway drops the top-level param.
+        # No model_settings["cache_control"]: some proxies drop the top-level param.
         system_message = _tag_system_message(request.system_message, cache_control)
         tools = _tag_tools(request.tools, cache_control)
         tail = _tag_tail(request.messages, cache_control) if self._mark_tail else None

@@ -17,11 +17,13 @@
 Fully offline: ``VVAHARNESS_STATE_DIR`` points at a tmp dir so the real SQLite
 store is exercised, and ``_validate_one`` is monkeypatched so no agent/LLM runs.
 """
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from vvaharness.backends.harness import HarnessSessionInit, HarnessToolUse
 from vvaharness.models import (
     Decision,
     Finding,
@@ -43,8 +45,10 @@ from vvaharness.validation.cli._run import (
     ValidationRun,
     run_validation,
 )
+from vvaharness.validation.config import load_config
 from vvaharness.validation.ingest.case_loader import LoadedCase
 from vvaharness.validation.models import ValidationResult
+from vvaharness.validation.session import launcher as launcher_mod
 
 _VERDICT = Verdict(decision=Decision.FIXED, rationale="fix verified", score=1.0)
 
@@ -90,6 +94,19 @@ def _write_case(repo: Path, fid: str, *, dirname: str | None = None, cvss: float
     d = repo / "security-remediation" / (dirname or fid)
     d.mkdir(parents=True)
     _case(fid, cvss).write(d / "finding_case.json")
+    _own(repo, fid, d)
+
+
+def _own(repo: Path, fid: str, out_dir: Path) -> None:
+    """Record the S10 provenance row ``run_validation``'s owned-case filter now requires:
+    a case with no matching ``remediate_<digest>`` row in the state store is not
+    this run's own, however validatable it looks on disk. The exact step suffix doesn't
+    matter — only that it starts with ``remediate_`` and carries ``finding_id``/``artifact_dir``,
+    see ``vvaharness.remediation_agent.provenance.owned_cases``."""
+    import uuid
+
+    save_ckpt(repo / "checkpoints", run_id_for(repo), f"remediate_{uuid.uuid4().hex}",
+              {"finding_id": fid, "artifact_dir": str(out_dir.resolve())})
 
 
 def _config() -> SimpleNamespace:
@@ -283,6 +300,7 @@ def test_resumed_case_reuses_the_persisted_verdict(
     _case("F-1").with_verdict(
         Verdict(decision=Decision.PARTIALLY_FIXED, rationale="partial", score=0.6)
     ).write(d / "finding_case.json")
+    _own(repo, "F-1", d)
     save_ckpt(repo / "ws", run_id_for(repo), _step("F-1"), _result("F-1"))
 
     seen: list[str] = []
@@ -469,3 +487,129 @@ def test_measured_stamp_is_per_case() -> None:
     assert a.started != b.started
     assert a.engine == b.engine and a.model == b.model
     assert a.ended is not None and a.ended >= a.started
+
+
+# A session that hangs past step_validate.timeout must not sink the whole run.
+
+
+def test_run_continues_past_a_hung_session_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Case 1 hangs forever (a harness that ignores options.timeout); case 2 returns a
+    valid result. The backstop in launcher._stream_session must time out case 1 as an
+    INCONCLUSIVE/session_failed row, let the run continue, and still produce a verdict
+    for case 2 -- with the whole run exiting 1 because of the failure.
+
+    Exercises the real execute_plan -> launch_session -> _stream_session chain (not a
+    monkeypatched _validate_one), with only get_harness() faked -- so the real backstop
+    timeout and ValidationSessionError wrapping run for real. _BACKSTOP_GRACE_S is
+    shrunk so the test does not wait out the real 2x TIMEOUT_STOP_GRACE_SECONDS grace.
+    """
+    import asyncio
+
+    from vvaharness.backends.harness import HarnessResult, HarnessSessionInit
+    from vvaharness.validation.config import load_config
+    from vvaharness.validation.session import launcher as launcher_mod
+
+    monkeypatch.setattr(launcher_mod, "_BACKSTOP_GRACE_S", 0.02)
+
+    repo = tmp_path / "repo"
+    (repo / "app").mkdir(parents=True)
+    (repo / "app" / "x.py").write_text("safe = True\n", encoding="utf-8")
+    _write_case(repo, "F-1")
+    _write_case(repo, "F-2")
+
+    calls = {"n": 0}
+
+    class _FakeHarness:
+        def __init__(self, hang: bool) -> None:
+            self._hang = hang
+
+        async def run_streaming(self, prompt: str, options: object):  # noqa: ANN001
+            yield HarnessSessionInit(session_id="s")
+            if self._hang:
+                await asyncio.sleep(10)
+                return
+            yield HarnessResult(
+                subtype="success",
+                session_id="s",
+                result_text="done",
+                structured={
+                    "target_jira_status": "In Progress",
+                    "findings": [
+                        {
+                            "tracking_id": "F-2",
+                            "finding_title": "XSS",
+                            "finding_description": "desc",
+                            "affected_files": "app/x.py",
+                            "fix_status": "Fixed",
+                            "raw_score": 0.9,
+                            "justification": "ok",
+                        },
+                    ],
+                    "synthesized_gates": [],
+                },
+            )
+
+    def _fake_get_harness(via: str | None = None) -> _FakeHarness:  # noqa: ARG001
+        calls["n"] += 1
+        return _FakeHarness(hang=(calls["n"] == 1))
+
+    monkeypatch.setattr(launcher_mod, "get_harness", _fake_get_harness)
+
+    config = load_config(repo, overrides={"timeout": 1})
+    result = run_validation(
+        repo=repo,
+        selection=Selection(case_ids=["F-1", "F-2"]),
+        # Sibling of repo, NOT nested inside it: stage_workspace copies the whole repo
+        # into workspace_root/<case_id>, and a workspace nested under repo would copy
+        # the tree into itself (unlike _run_args in this file, these cases run the
+        # real staging code -- get_harness is the only thing faked).
+        workspace_root=tmp_path / "ws",
+        config=config,
+    )
+
+    assert result.exit_code == 1
+    assert result.metadata.findings_processed == 2
+    assert result.metadata.findings_failed == 1
+
+
+def test_run_aborts_a_non_converging_session_without_a_traceback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A repeating session fails before the stage timeout and logs one line, no traceback."""
+    repo = tmp_path / "repo"
+    (repo / "app").mkdir(parents=True)
+    (repo / "app" / "x.py").write_text("safe = True\n", encoding="utf-8")
+    _write_case(repo, "F-1")
+
+    class _LoopingHarness:
+        async def run_streaming(self, prompt: str, options: object):
+            yield HarnessSessionInit(session_id="s")
+            while True:
+                yield HarnessToolUse(
+                    tool_id="t", name="read_file",
+                    input={"file_path": "app/x.py", "limit": 1, "offset": 0},
+                )
+
+    monkeypatch.setattr(launcher_mod, "get_harness", lambda via=None: _LoopingHarness())
+
+    config = load_config(repo, overrides={"timeout": 1})
+    with caplog.at_level(logging.WARNING):
+        result = run_validation(
+            repo=repo,
+            selection=Selection(case_ids=["F-1"]),
+            workspace_root=tmp_path / "ws",
+            config=config,
+        )
+
+    assert result.exit_code == 1
+    assert result.metadata.findings_failed == 1
+    console_err = capsys.readouterr().err
+    assert "RepeatedToolCallError" in console_err
+    assert "VVAH-E009" in console_err
+    # Logged as one line, without the chained cause's two tracebacks
+    assert "Validation session failed" in caplog.text
+    assert "Traceback" not in caplog.text
+    assert "Traceback" not in console_err

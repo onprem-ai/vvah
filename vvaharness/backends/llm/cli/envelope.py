@@ -54,7 +54,7 @@ def _check_guardrail(env: dict) -> None:
             and not env.get("is_error")):
         out_tok = ((env.get("usage") or {}).get("output_tokens"))
         raise GuardrailBlocked(
-            "org content-guardrail blocked this prompt "
+            "content-guardrail blocked this prompt "
             f"(result={text!r}, num_turns={env.get('num_turns')}, "
             f"out_tok={out_tok}). The classifier on api.anthropic.com is "
             "rejecting the prompt content — this is NOT a pipeline bug. ")

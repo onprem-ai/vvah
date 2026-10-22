@@ -621,13 +621,7 @@ def test_log_stderr_excerpt_redacts_the_whole_body_before_slicing(tmp_path):
     correct redact-first order collapses the body under 2000 chars before
     any slicing happens, so the placeholder survives whole with room left
     over (no boundary anywhere near it). A single space separates the token
-    from the filler run (a separate, real finding: the GITHUB-TOKEN pattern
-    is bounded (`{36,255}`) and requires a `\\b` right after its own match --
-    glue the token directly onto 1970 more word characters with no
-    separator and the pattern's `\\b` can never land inside the bounded
-    range, so it fails to match at all, redact-ordering aside; that is a
-    redaction-pattern gap for a different work package, not this test's
-    concern, so it is avoided here rather than worked around).
+    from the filler run so the GITHUB-TOKEN pattern's trailing `\\b` can match.
     """
     from vvaharness.backends.harness.models import HarnessProcessError
     target = tmp_path / "errors.jsonl"

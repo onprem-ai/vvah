@@ -52,7 +52,7 @@ def title_overlap(a: Finding, b: Finding) -> float:
     return len(ta & tb) / len(ta | tb)
 
 
-# 19 of 23 semantic collapses in the first graded e2e run merged different CWEs (CSRF onto debug)
+# A semantic collapse across CWEs merges distinct defects (e.g. a CSRF gap onto a debug leak)
 def cwe_conflict(a: Finding, b: Finding) -> bool:
     """True when both findings carry a CWE and the two ids do not name one weakness."""
     if not (a.cwe and b.cwe):
@@ -167,7 +167,7 @@ def collapse_trivial(findings: list[Finding], line_tol: int,
             return group_lines[i]
         return findings[i].line_start
 
-    # group_lines holds pre-re-anchor anchors: re-anchoring collapsed sinks 11 lines apart
+    # group_lines holds pre-re-anchor anchors, so re-anchoring cannot collapse distinct nearby sinks
     glines = [group_line(i) for i in range(n)]
     # Shift each span onto its group line so overlap and proximity share one basis.
     spans = [(glines[i],
@@ -200,15 +200,15 @@ def collapse_trivial(findings: list[Finding], line_tol: int,
                     continue
             elif a.vuln_class in STRICT_CWE_CLASS:
                 continue
-            # An equal CWE is not proof of one weakness, because the CWE is sometimes wrong (#181).
-            # Measured over 209 runs / 186 repos / 699 trivial collapses: 15% join titles sharing
-            # almost no vocabulary, and those are real distinct weaknesses lost to a mislabel --
-            # "Session token generated with non-cryptographic PRNG" carried CWE-1004 and so matched
-            # "Session cookie missing Secure, HttpOnly", and a generic "HTML built
-            # by string concatenation" absorbs every specific XSS across many repos. A declined pair
-            # is KEPT, both halves: run()'s semantic pass is gated on step7_dedup.semantic, which
-            # every shipped profile sets false, so nothing arbitrates afterwards. That is the trade
-            # -- measured raw FP 26 -> 37 on a small web application, which the reviewer then absorbed to 6 either way.
+            # An equal CWE is not proof of one weakness, because the CWE is sometimes wrong.
+            # A trivial collapse of titles sharing almost no vocabulary loses real distinct
+            # weaknesses to a mislabel -- "Session token generated with non-cryptographic PRNG"
+            # carried CWE-1004 and so matched "Session cookie missing Secure, HttpOnly", and a
+            # generic "HTML built by string concatenation" absorbs every specific XSS. A declined
+            # pair is KEPT, both halves: run()'s semantic pass is gated on step7_dedup.semantic,
+            # which every shipped profile sets false, so nothing arbitrates afterwards. That is the
+            # trade -- more surviving candidates: on the s5 prefilter path s6 still judges each one;
+            # after s6 both stay as separate findings.
             if title_overlap(a, b) < min_title_overlap:
                 COUNTERS.bump("s7_trivial_collapse_deferred_unlike_titles")
                 continue

@@ -646,9 +646,9 @@ def test_setup_anthropic_endpoint_fix_never_suggests_node_ca_var(
     """Pinning test: NODE_EXTRA_CA_CERTS is read only by the Node-based paths
     (via:cli roles, the Agent-SDK S11 launcher) — via:sdk and the deepagents
     Anthropic branch ignore it, so `setup` must never suggest exporting it as
-    the fix for the Anthropic (via:sdk) endpoint. Regression guard for the
-    live failure where setup's advice passed the TLS probe but the scan still
-    died with CERTIFICATE_VERIFY_FAILED."""
+    the fix for the Anthropic (via:sdk) endpoint. Regression guard: that advice
+    would pass the TLS probe while the scan still failed with
+    CERTIFICATE_VERIFY_FAILED."""
     _stub_setup_environment(monkeypatch)
     monkeypatch.chdir(tmp_path)
 

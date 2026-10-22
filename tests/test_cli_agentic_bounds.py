@@ -14,18 +14,17 @@
 
 """Bounds and confinement for a `via: cli` agentic loop.
 
-Three things were unbounded or unconfined on this route, and each is verified against
-the installed claude 2.1.270 before being fixed:
+Three things were unbounded or unconfined on this route before being fixed:
 
 * **Wall clock** — `agentic()` hardcoded 3600s and took no `timeout`, so every
   configured stage timeout (`step2.timeout`, `step_remediate.timeout`, the probes')
   applied to `prompt()` only. `default.yaml`'s "via:cli hard-kills at this" comment was
   true of half the route.
-* **Turn cap** — 2.1.270 does not advertise `--max-turns` (checked: the option list
+* **Turn cap** — some CLI builds do not advertise `--max-turns` (the option list
   jumps from `--json-schema` to `--max-budget-usd` to `--mcp-config`), so every
   configured `max_turns` was silently dropped and the wall clock was the only bound.
   The watchdog counts assistant events and finalizes by resuming the session.
-* **Read jail** — measured live: WITHOUT `--restricted` a detection session read
+* **Read jail** — WITHOUT `--restricted` a detection session can read
   `/etc/hosts` with no denial at all; WITH it the read is refused and recorded in
   `permission_denials`. That is the cwd jail the sdk/openai localtools always had.
 
@@ -90,7 +89,7 @@ def _capture(monkeypatch, stdout=None):
     return seen
 
 
-# ── (A) wall clock ───────────────────────────────────────────────────────────
+# ── wall clock ───────────────────────────────────────────────────────────────
 
 def test_agentic_honours_a_caller_timeout(monkeypatch):
     seen = _capture(monkeypatch)
@@ -139,7 +138,7 @@ def test_registry_forwards_the_timeout_to_every_route(monkeypatch):
     assert calls[1]["timeout"] == 900
 
 
-# ── (D) output ceiling ───────────────────────────────────────────────────────
+# ── output ceiling ───────────────────────────────────────────────────────────
 
 def test_agentic_forwards_max_tokens_via_env(monkeypatch):
     """agentic() took no max_tokens at all; a configured ceiling must now
@@ -159,7 +158,7 @@ def test_agentic_without_max_tokens_sends_only_the_session_pins(monkeypatch):
     assert seen["env"] == {"CLAUDE_CODE_EFFORT_LEVEL": "high", **claude_cli._NO_REFUSAL_RESEND_ENV}
 
 
-# ── (B) turn watchdog ────────────────────────────────────────────────────────
+# ── turn watchdog ────────────────────────────────────────────────────────────
 
 def _assistant(text="thinking"):
     return json.dumps({"type": "assistant",
@@ -215,6 +214,7 @@ def test_native_flag_wins_when_the_binary_advertises_it(monkeypatch):
     assert cmd[:-2] == [
         *claude_cli._CLAUDE_CMD, "-p", "--model", "m", "--effort", "high",
         "--disallowedTools", *(f"Read(./{d}/**)" for d in claude_cli._READ_DENY_DIRS),
+        *claude_cli._GIT_WRITE_DENY_RULES,
         "--restricted", "--setting-sources", "user", "--strict-mcp-config",
         "--disable-slash-commands",
         "--max-turns", "12", "--permission-mode", "auto",
@@ -245,6 +245,7 @@ def test_a_cap_less_caller_is_completely_unchanged(monkeypatch):
     assert cmd[:-2] == [
         *claude_cli._CLAUDE_CMD, "-p", "--model", "m", "--effort", "high",
         "--disallowedTools", *(f"Read(./{d}/**)" for d in claude_cli._READ_DENY_DIRS),
+        *claude_cli._GIT_WRITE_DENY_RULES,
         "--restricted", "--setting-sources", "user", "--strict-mcp-config",
         "--disable-slash-commands",
         "--permission-mode", "auto", "--output-format", "stream-json", "--verbose",
@@ -529,7 +530,7 @@ def test_resume_agentic_includes_a_redacted_failure_detail(monkeypatch):
         claude_cli.session._PINNED_CLI.pop("stage-4", None)
 
 
-# ── (C) read jail ────────────────────────────────────────────────────────────
+# ── read jail ────────────────────────────────────────────────────────────────
 
 def test_restricted_is_passed_by_default(monkeypatch):
     seen = _capture(monkeypatch)
@@ -600,7 +601,30 @@ def test_a_caller_deny_rule_is_kept_alongside_the_defaults(monkeypatch):
     assert "Read(./.git/**)" in rules
 
 
-# ── CLI-5: the permission-mode fallback ladder ───────────────────────────────
+def test_git_metadata_writes_are_denied_in_every_spelling(monkeypatch):
+    """A .git/config write is RCE, and the CLI's rule matcher does not fold case."""
+    seen = _capture(monkeypatch)
+    _caps(monkeypatch)
+    claude_cli.agentic("go", model="m", cwd=".", allowed_tools=["Read", "Edit", "Write"])
+    cmd = seen["cmd"]
+    rules = [a for a in cmd[cmd.index("--disallowedTools") + 1:]
+             if not a.startswith("--")]
+    for rule in ("Edit(./.git/**)", "Write(./.git/**)", "Edit(./.GIT/**)",
+                 "Write(**/.Git/**)",
+                 # a linked worktree's or submodule's .git is a FILE (gitdir pointer)
+                 "Write(./.git)", "Edit(**/.git)", "Write(**/.GIT)"):
+        assert rule in rules, rule
+
+
+def test_an_old_binary_names_the_git_write_gap(monkeypatch, capsys):
+    seen = _capture(monkeypatch)
+    _caps(monkeypatch, disallowed_tools=False)
+    claude_cli.agentic("go", model="m", cwd=".", allowed_tools=["Read", "Edit", "Write"])
+    assert "--disallowedTools" not in seen["cmd"]
+    assert "Write(./.git/**)" in capsys.readouterr().err
+
+
+# ── the permission-mode fallback ladder ──────────────────────────────────────
 
 def test_fallback_is_most_restrictive_first(monkeypatch):
     """Escalating permissiveness when we are LEAST sure what we are getting is backwards."""

@@ -113,59 +113,39 @@ every backend (see the table below). Keep scan credentials and config outside
 the repositories you scan, restrict tool access in CI/CD, and scope batch jobs
 to repositories your team is authorized to scan.
 
-### Exploit verification (S6) — a second egress path
+## Exploit verification (S6) — a second egress path
 
-**What this means for you:** the optional exploit-verification feature (Beta — API only, off by
-default) is the only part of `vvaharness` that sends requests to the application you scan. (Model
-calls, batch clones, and the optional report upload also send network traffic, to other
-destinations.) If you are
-deciding whether to allow it in your environment, these five properties are the ones to weigh.
-Overview: [exploit verification](docs/features.md#exploit-verification-add-live-api-evidence).
+**What this means for you:** the optional exploit-verification feature (Beta — API only, off by default) is the only part of `vvaharness` that sends requests to the application you scan. (Model calls, batch clones, and the optional report upload also send network traffic, to other destinations.) If you are deciding whether to allow it in your environment, these six properties are the ones to weigh. Overview: exploit verification.
 
-#### Where it can send: loopback only, enforced in code
+### Where it can send: loopback only, enforced in code
 
-The destination is pinned in code to a loopback host — enforced in code rather than left to
-convention, so a misconfigured profile cannot point it at a remote host. That control establishes
-*where* EV sends, not *what* is listening there: enable it only against a disposable local instance
-you are authorized to attack.
+The destination is pinned in code to a loopback host — enforced in code rather than left to convention, so a misconfigured profile cannot point it at a remote host. That control establishes *where* EV sends, not *what* is listening there: enable it only against a disposable local instance you are authorized to attack.
 
-#### Arming it is already live traffic
+### Arming it is already live traffic
 
-There is no dry-run mode. As soon as EV is armed, a reachability pass calls every distinct path in
-your collection with its example body, before any finding is selected — so traffic reaches the
-target even if nothing in the repository maps to an endpoint. A method the run has not opted into is
-downgraded to `OPTIONS` for this pass, so on the shipped profiles (`safe_mode: true`) a `DELETE`
-route is never exercised here.
+There is no dry-run mode. As soon as EV is armed, a reachability pass calls every distinct path in your collection with its example body, before any finding is selected — so traffic reaches the target even if nothing in the repository maps to an endpoint. A method the run has not opted into is downgraded to `OPTIONS` for this pass, so on the shipped profiles (`safe_mode: true`) a `DELETE` route is never exercised here.
 
-#### A stale `EV_API_COLLECTION` re-arms it silently
+### A stale `EV_API_COLLECTION` re-arms it silently
 
-This is the failure mode to guard against operationally. EV arms whenever `EV_API_COLLECTION` is
-set — including a value left behind in `.env` from an earlier session, which re-arms live attack
-traffic on every later scan, and a `--resume` run re-arms from the checkpointed collection even with
-the variable unset. An armed run announces itself on stderr (a collection-gate line, then per-path
-probe lines), but there is no confirmation prompt and no CLI flag either way, so nothing stops it
-before the first live request. Unset the variable when you are done, and see the exploit-verification
-bullet under [Deployment recommendations](#deployment-recommendations) for the one profile switch
-that turns a stale value into a startup error instead.
+This is the failure mode to guard against operationally. EV arms whenever `EV_API_COLLECTION` is set — including a value left behind in `.env` from an earlier session, which re-arms live attack traffic on every later scan, and a `--resume` run re-arms from the checkpointed collection even with the variable unset. An armed run announces itself on stderr (a collection-gate line, then per-path probe lines), but there is no confirmation prompt and no CLI flag either way, so nothing stops it before the first live request. Unset the variable when you are done, and see the exploit-verification bullet under Deployment Recommendations for the one profile switch that turns a stale value into a startup error instead.
 
-#### The target's responses come back into the run, filtered
+### The target's responses come back into the run, filtered
 
-EV is not a one-way channel: what the target returns reaches the model endpoint too, so the target's
-data is egressed along with the repository's. It is filtered on the way. The transcript the judge
-adjudicates is redacted, and the adaptive attacker loop reads responses back as tool results that
-are likewise masked **before** they are size-capped — masking first so that a credential cannot
-straddle the cut and survive as a fragment no layer would then recognise. Filtered, not absent: this
-is the TL;DR's "not a universal pre-egress guarantee" caveat in practice. See
-[`docs/security.md` → Data sent to the LLM provider](docs/security.md#data-sent-to-the-llm-provider).
+EV is not a one-way channel: what the target returns reaches the model endpoint too, so the target's data is egressed along with the repository's. It is filtered on the way. The transcript the judge adjudicates is redacted, and the adaptive attacker loop reads responses back as tool results that are likewise masked **before** they are size-capped — masking first so that a credential cannot straddle the cut and survive as a fragment no layer would then recognise. Filtered, not absent: this is the TL;DR's "not a universal pre-egress guarantee" caveat in practice. See `docs/security.md` → Data sent to the LLM provider.
 
-#### Which credentials can reach the target
+### Which credentials can reach the target
 
-More than one channel carries a secret to the target, so inventory all four before you arm it: the
-`EV_AUTH_*` environment variables (clear text in `.env`), the client-key passphrase
-`EV_TARGET_CLIENT_KEY_PASSPHRASE`, any token saved inside the collection you supply, and any
-hardcoded credential the attacker agent finds in the scanned repository and replays. EV's own auth
-credentials are never read from a profile or a CLI flag — see
-[Credential handling](#credential-handling) below.
+More than one channel carries a secret to the target, so inventory all four before you arm it: the `EV_AUTH_*` environment variables (clear text in `.env`), the client-key passphrase `EV_TARGET_CLIENT_KEY_PASSPHRASE`, any token saved inside the collection you supply, and any hardcoded credential the attacker agent finds in the scanned repository and replays. EV's own auth credentials are never read from a profile or a CLI flag.
+
+### User Accountability, Authorization, and Execution Controls
+
+Exploit verification and other agentic capabilities rely on LLM-generated analysis, attack paths, and execution decisions. Although `vvaharness` implements safeguards, validation checks, and operational controls, LLM output is inherently probabilistic and may produce unexpected, incomplete, or unintended results. No technical safeguard should be considered a guarantee that generated actions will remain within the operational, organizational, or testing boundaries intended by the user.
+
+Users are solely responsible for ensuring that all testing activities remain within approved legal, organizational, and engagement boundaries. `vvaharness` should be operated only in controlled environments and against systems for which explicit authorization to perform security testing has been obtained.
+
+Before enabling exploit verification or other active testing features, users should implement appropriate environmental controls, including restricting network access to approved targets, validating supplied credentials and collections, monitoring execution, and reviewing generated requests, findings, exploit attempts, and recommendations before acting upon them.
+
+`vvaharness` is an assistive security-testing platform and should not be treated as an autonomous authority. Final responsibility for configuration, execution, interpretation of results, and any resulting actions remains with the user. Human oversight, environmental controls, and adherence to applicable policies and approved scope remain mandatory at all times.
 
 ### How the tool handles your data
 
@@ -186,7 +166,7 @@ reaches the model depends on the route:
 | Route | Pre-egress (tool results → model) | Report boundary |
 |---|---|---|
 | `cli` | **No** on plain subprocess sessions — the `claude` CLI's native tools return raw content; MCP-bridged detection sessions are masked (best effort) | Yes |
-| `sdk` | Yes for detection and S10 fix mode — file-content tool results scrubbed before returning to the model (best effort); **No** for S11 validation, whose Claude Agent SDK tools return raw content | Yes |
+| `sdk` | Yes for detection and S10 fix mode — file-content tool results scrubbed before returning to the model (best effort); **No** for S11 validation, whose Agent SDK tools return raw content | Yes |
 | `openai` | Yes — file-content tool results scrubbed before returning to the model (best effort) | Yes |
 | `deepagents` — single-prompt detection | n/a — the model gets no tools; the prompt is the only egress | Yes |
 | `deepagents` — agentic detection (S2, S4, and the static S6 verifier) and S11 validation | Yes — filesystem reads masked by read-only session middleware (best effort) | Yes |
@@ -229,7 +209,7 @@ that point outside it are rejected — and, once s1 registers it, further
 restricted to the scan's exclusion-filtered file inventory, with VCS metadata
 and the scanner's own output directories refused unconditionally. DeepAgents
 detection sessions apply that same inventory restriction to their built-in
-filesystem tools. The frozen post-scan remediation and validation stages
+filesystem tools. The post-scan remediation and validation stages
 deliberately keep wider read access, which applying and validating fixes
 requires; [`docs/security.md`](docs/security.md#execution-boundary) gives the
 read scope per route. On `via: cli`, the plain subprocess route uses
@@ -337,8 +317,16 @@ As with any analysis tool, `vvaharness` processes repository content as part
 of its normal operation. Findings and artifacts are produced for human review.
 The packaged default skips S10 remediation and S11 validation. Remediation
 enabled by `--remediate` or the effective config (as in `sdk`/`full`) can edit
-target source when S10 has findings, credentials, and a successful fix-mode
-session. Use `--stop-after s9` to explicitly skip S10/S11 with any profile.
+target source when all of these hold:
+
+- S10 has findings and credentials.
+- The fix-mode session succeeds.
+- The target has no symlink that points outside it, dangles or loops.
+
+S10 refuses writes into `.git`. On `via: cli`, that refusal needs a `claude`
+build that supports `--disallowedTools`. Use `--stop-after s9` to explicitly
+skip S10/S11 with any profile. For every S10 control, see
+[`docs/security.md` → Remediation (S10 fix mode) trust model](docs/security.md#remediation-s10-fix-mode-trust-model).
 Apply the same judgement to SARIF and generated patches that you would to any
 automated tool result.
 

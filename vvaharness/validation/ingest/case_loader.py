@@ -22,8 +22,13 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from vvaharness.models import CaseState, Disposition, FindingCase
+from vvaharness.orchestrator.artifacts import artifact_dir
 from vvaharness.util import console
-from vvaharness.validation.constants.artifacts import FINDING_CASE_GLOB, VALIDATABLE_STATES
+from vvaharness.validation.constants.artifacts import (
+    FINDING_CASE_FILENAME,
+    REMEDIATION_DIRNAME,
+    VALIDATABLE_STATES,
+)
 from vvaharness.validation.ingest.errors import IngestError
 
 __all__ = ["LoadedCase", "all_case_ids", "discover_cases", "load_case",
@@ -49,8 +54,21 @@ class LoadedCase:
 
 
 def discover_cases(repo: Path) -> list[Path]:
-    """Return sorted case-file paths under the repo's remediation dir."""
-    return sorted(repo.glob(FINDING_CASE_GLOB))
+    """Return sorted case-file paths under the repo's remediation dir.
+
+    Refuses (via ``artifact_dir``) a ``security-remediation`` that is a symlink or not a
+    real directory, rather than following it outside the repo. A symlinked
+    ``finding_case.json``, or one whose ``<slug>`` parent directory is itself a symlink, is
+    silently excluded here rather than selected — the same escape ``artifact_dir`` already
+    refuses on the write side.
+    """
+    rem_dir = artifact_dir(repo, REMEDIATION_DIRNAME)
+    if not rem_dir.is_dir():
+        return []
+    return sorted(
+        path for path in rem_dir.glob(f"*/{FINDING_CASE_FILENAME}")
+        if not path.is_symlink() and not path.parent.is_symlink()
+    )
 
 
 def load_case(path: Path) -> LoadedCase:
@@ -128,13 +146,45 @@ def _capped(cases: list[LoadedCase], max_findings: int | None) -> list[LoadedCas
     return _top_by_cvss(cases, max_findings)
 
 
+def _filter_owned(
+    cases: list[LoadedCase], owned: set[tuple[str, Path]]
+) -> list[LoadedCase]:
+    """Keep only cases this run's S10 (per the state store) actually produced.
+
+    ``owned`` is ``(finding_id, artifact_dir.resolve())`` pairs — see
+    ``vvaharness.remediation_agent.provenance.owned_cases``. Matching on both stops a
+    planted case that reuses a real id under a different slug directory. Applied BEFORE
+    the top-N CVSS cap, so a planted high-CVSS case cannot take a real case's slot.
+    """
+    kept = []
+    for loaded in cases:
+        key = (loaded.case_id, loaded.path.parent.resolve())
+        if key in owned:
+            kept.append(loaded)
+        else:
+            console.write(
+                f"skipping {loaded.path.parent}: no S10 record for this case in the "
+                "state store (not written by this machine's remediation)"
+            )
+    return kept
+
+
 def select_cases(
     repo: Path,
     case_ids: list[str] | None,
     max_findings: int | None = None,
+    *,
+    owned: set[tuple[str, Path]] | None = None,
 ) -> list[LoadedCase]:
-    """Load validatable cases: case_ids selects exactly those, else top max_findings by CVSS."""
+    """Load validatable cases: case_ids selects exactly those, else top max_findings by CVSS.
+
+    ``owned`` (when given) is the provenance set from
+    ``vvaharness.remediation_agent.provenance.owned_cases`` — a case missing from it is
+    skipped before anything else, including an explicit ``case_ids`` selection.
+    """
     all_cases = _all_cases(repo)
+    if owned is not None:
+        all_cases = _filter_owned(all_cases, owned)
     if case_ids is not None:
         selected = _select_by_id(all_cases, case_ids)
     else:

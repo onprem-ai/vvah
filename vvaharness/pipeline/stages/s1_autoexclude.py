@@ -113,7 +113,7 @@ _DEDUP_KEYS = {"enabled": bool, "exts": list, "min_cluster_size": int,
                "keep_per_top_dir": bool, "promote_on_secret_hit": bool,
                "promote_on_insecure_value": bool, "max_file_kb": int}
 
-# 40/10 not global 150/30: real overlays are ~11-46 tok (3 false trips drop it), degenerates <=9 tok
+# 40/10 not global 150/30: a valid overlay can be a few dozen tokens and 3 false trips drop it; a degenerate reply is under 10
 _MIN_RESPONSE_CHARS = 40
 _MIN_RESPONSE_TOKENS = 10
 _TAG = "s1 autoexclude"

@@ -14,9 +14,9 @@
 
 """The chaining prompt's deterministic fact blocks and its added constraints.
 
-A source-verified review of a full chain corpus found the pass asserting routes
-that are never registered, GET-only handlers as POST targets, and container
-users it never read. None of those is refutable in deterministic Python (the
+Without fact blocks, the chaining pass can assert routes that are never
+registered, GET-only handlers as POST targets, and container users it never
+read. None of those is refutable in deterministic Python (the
 pipeline computes no route registry), so the answer is to feed the facts it
 *does* compute and to say plainly which claims must come from them. These pin
 the blocks, the knob that gates them, and the constraint wording.
@@ -175,8 +175,8 @@ def test_feeds_and_summary_are_bound_to_chains(tmp_path):
 
 
 def test_feature_and_flow_claims_must_come_from_the_facts(tmp_path):
-    """The four-fact rule (bdfce511) left follow-on features unconstrained; combos 05/09
-    shipped 'enables password reset' against a repo with no reset flow. The scope clause
+    """The four-fact rule left follow-on features unconstrained, so a chain could claim
+    'enables password reset' against a repo with no reset flow. The scope clause
     must name every prose field so it cannot be read as sparing `title` or `entry_reachability`."""
     for cfg in (_cfg(True), _cfg(False)):
         prompt = build_prompt([_finding()], _repo(tmp_path), cfg=cfg)

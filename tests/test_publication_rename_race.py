@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Patch 04 — publication rename must survive a transient Windows file lock,
+"""Publication rename must survive a transient Windows file lock,
 but must never retry a real, non-transient error."""
 from __future__ import annotations
 

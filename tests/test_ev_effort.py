@@ -12,13 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""S23d: ``step6_exploit_verification.<role>.effort`` reaches every EV model call.
+"""``step6_exploit_verification.<role>.effort`` reaches every EV model call.
 
 One knob per EV role (``classify`` / ``mapper`` / ``judge`` / ``attacker``, the
 ``EV_MODULES`` vocabulary), read by ONE helper (``settings.ev_effort``) at each
 role's dispatch site and forwarded on every route the role can run on. The
-backends are stubbed at the seam S23a's own tests stub, so these are hermetic;
-the per-route tier mapping itself is covered by S23a's backend tests.
+backends are stubbed at the seam the backend effort tests stub, so these are hermetic;
+the per-route tier mapping itself is covered by the per-backend effort tests.
 
 ``null`` (the shipped default) must be today's request exactly: no ``effort``
 kwarg on a legacy call, ``effort=None`` on the DeepAgents options.

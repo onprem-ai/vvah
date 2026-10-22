@@ -18,7 +18,7 @@ Captures tool version, active model roles, config hash, target git SHA, and
 timing for each run, written to ./run_manifest_YYYYMMDDTHHMMSSZ.json, plus the per-stage
 duration/token/dollar table composed from the pipeline's process-global
 recorders (util.stage_telemetry.STAGES, util.tokens.TOKENS, and — for a
---resume'd stage whose checkpoint carries a provenance envelope (E4) —
+--resume'd stage whose checkpoint carries a provenance envelope —
 util.stage_telemetry.CACHED_PROVENANCE, so a cached stage's row names the
 model/via/config it was ACTUALLY produced under instead of blending into
 this run's role_models/TOKENS). The manifest is the only output that sees
@@ -246,7 +246,7 @@ def _models(cfg_path: Path) -> dict:
                 provider = getattr(r, "provider", None)
                 # `or "cli"` mirrors registry.resolve() coercing a falsy via (absent or null) to cli
                 via = getattr(r, "via", None) or "cli"
-                # Pre-normalize capture: E6's declared_via is what the profile said, not the route
+                # Pre-normalize capture: declared_via is what the profile said, not the route
                 declared_via = via
                 if is_validate:
                     # Runtime's normalizer: models.validate cannot disagree with validation_panel
@@ -342,7 +342,7 @@ def _panel_entry(spec: object, via: str, provider: str | None,
         "via": via,
         "provider": provider,
         "resolved_route": _resolved_route(via, model_id, provider),
-        # E6: pre-normalization via, so `via: openai` silently rerouted to deepagents stays visible
+        # Pre-normalization via, so `via: openai` silently rerouted to deepagents stays visible
         "declared_via": declared_via,
     }
 
@@ -364,7 +364,7 @@ def _validation_panel(validate: object) -> dict:
     )
     # `or "cli"`: mirror registry.resolve()'s coercion of a falsy via (_models).
     via = getattr(orch, "via", None) or "cli"
-    # Pre-normalize capture (E6 declared_via, same convention as _models())
+    # Pre-normalize capture (declared_via, same convention as _models())
     declared_via = via
     via, provider = normalize_validate_backend(via, getattr(orch, "provider", None))
     return {name: _panel_entry(spec, via, provider, declared_via)
@@ -461,7 +461,8 @@ def _effective_scan_controls(cfg_path: Path) -> dict:
                                       "max_budget_usd", "max_turns", "allowed_tools"),
             "remediation_model": _model_spec(getattr(cfg.models, "remediate", None)),
             "step_validate": _pick(cfg.step_validate, "enabled", "effort", "max_turns",
-                                     "max_budget_usd", "max_findings", "allowed_tools"),
+                                     "max_budget_usd", "max_findings", "timeout",
+                                     "allowed_tools"),
             "validation_panel": panel,
             "input_hashes": {
                 "cve_file": _input_fingerprint(getattr(inject, "cve_file", None), config_dir),
@@ -502,7 +503,7 @@ def _telemetry_fields(cfg_path: Path, models: dict) -> dict:
         section = stage_telemetry.compose_stage_section(
             stage_telemetry.STAGES.snapshot(), TOKENS.snapshot(),
             role_models, load_pricing_cached(_pricing_file(cfg_path)),
-            # E4: a --resume'd stage reports the model/tokens it was ACTUALLY produced under
+            # A --resume'd stage reports the model/tokens it was ACTUALLY produced under
             stage_telemetry.CACHED_PROVENANCE.snapshot())
         return dict(section)
     except Exception as e:

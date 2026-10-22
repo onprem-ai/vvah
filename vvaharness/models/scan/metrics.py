@@ -88,7 +88,7 @@ class ScanMetrics(BaseModel):
     s2_prompt_entry_points_truncated: int = 0
     s2_inventory_files_truncated: int = 0
     s2_baseline_undisposed: list[str] = []
-    # D7 downgrade: every undisposed id had a same-OWASP threat elsewhere, so recovered=True
+    # Advisory downgrade: every undisposed id had a same-OWASP threat elsewhere, so recovered=True
     s2_baseline_undisposed_recovered: int = 0
     s2_repo_kinds: list[str] = []
     # surface_files entries s2 resolved to no in-scope file (fresh S2 runs only; 0 on --resume)
@@ -189,10 +189,10 @@ class ScanMetrics(BaseModel):
     llm_structured_prose_reask: int = 0
     # s1_autoexclude.vet_overlay dropped an entry that would erase a whole language from scope
     s1_autoexclude_language_veto: int = 0
-    # A5: via:sdk drops the FORCING only for a model memoised as rejecting it, or under manual
+    # via:sdk drops the FORCING only for a model memoised as rejecting it, or under manual
     # thinking (adaptive thinking otherwise keeps forcing; tool stays advertised, asked by name, validated)
     sdk_tool_choice_dropped_for_thinking: int = 0
-    # A5: via:deepagents drops the FORCING under thinking on every effort-bearing Anthropic call
+    # via:deepagents drops the FORCING under thinking on every effort-bearing Messages API call
     # (the ToolStrategy seam, options/response_format.py); a submit instruction compensates for it
     deepagents_tool_choice_dropped: int = 0
     # dispatch_or_retry_unforced on the other stages it wraps (s6's pairs are above): one whole

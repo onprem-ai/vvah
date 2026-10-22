@@ -409,7 +409,7 @@ def test_run_inconclusive_is_inconclusive_not_false_positive(monkeypatch):
 
 def test_run_unparseable_reply_is_verify_error_not_false_positive(monkeypatch):
     def fake_agentic(user, **kw):
-        # Carries a verdict token (FIX-4: a verdict-free primary is not
+        # Carries a verdict token (a verdict-free primary is not
         # repairable at all) but never parses as VerificationOutcomes.
         return "TRUE_POSITIVE, I believe — but I cannot shape this as JSON.\n"
     monkeypatch.setattr(registry, "agentic", fake_agentic)
@@ -545,7 +545,7 @@ def test_a_false_positive_naming_no_module_stays_false_positive(tmp_path, reason
     assert COUNTERS.get("s6_fp_premise_contradicted") == 0
 
 
-# E2c — a batched session's `reason` can cite a SIBLING finding by its
+# A batched session's `reason` can cite a SIBLING finding by its
 # batch-local id ("same root cause as f1"); shipped verbatim as
 # Finding.verdict_reason, that id means nothing to a report reader who never
 # saw the batch. It must resolve to that sibling's file:line instead.
@@ -565,7 +565,7 @@ def test_verdict_reason_batch_local_id_remapped_to_file_line(monkeypatch):
     assert dropped == []
     by_line = {f.line_start: f for f in verified}
     assert by_line[10].verdict_reason == "same root cause as src/app.py:20"
-    # (FIX-5) and must not be disturbed by a report-rendering concern.
+    # A reason that cites no sibling must not be disturbed by a report-rendering concern.
     assert by_line[20].verdict_reason == "reachable"
 
 
@@ -731,7 +731,7 @@ def test_truncated_singleton_is_verify_error_not_split_again(monkeypatch):
 
 
 def test_structured_output_failure_retries_as_singletons(monkeypatch):
-    """A3: a structured-output validation failure ("extra data after a valid
+    """A structured-output validation failure ("extra data after a valid
     JSON object", the same defect s2 already recovers with one bounded
     re-invocation) is a batch-shape failure the truncation split ALSO cures
     -- it must not fall straight through to VERIFY_ERROR for every member."""
@@ -767,8 +767,8 @@ def test_structured_output_failure_retries_as_singletons(monkeypatch):
 def test_structured_output_singleton_gets_one_bounded_reask_then_verify_error(
     monkeypatch
 ):
-    # A3: a one-finding batch has nothing left to SPLIT, but the fixlist
-    # still asks for one bounded re-dispatch of the singleton itself
+    # A one-finding batch has nothing left to SPLIT, but it still gets one
+    # bounded re-dispatch of the singleton itself
     # (mirroring a multi-finding batch's per-child retry) before giving up
     # — it must not loop past that one re-ask.
     from vvaharness.util.counters import COUNTERS
@@ -835,7 +835,7 @@ def test_split_retry_disabled_drops_the_whole_truncated_batch(monkeypatch):
     assert all(d.reason == "VERIFY_ERROR" for d in dropped)
 
 
-# run() — S24: a TIMED-OUT multi-finding batch (the call raising a timeout, or
+# run() — a TIMED-OUT multi-finding batch (the call raising a timeout, or
 # the wall-clock ceiling expiring) gets the same one-per-finding split-retry
 # as a truncated one, instead of failing every member as VERIFY_ERROR.
 
@@ -1292,7 +1292,7 @@ def test_allowlist_guard_fires_through_run_before_any_model_call(monkeypatch):
     assert dropped == []
 
 
-# FIX-1 — confirmed repeat lines are checked-and-reserved across the WHOLE
+# Confirmed repeat lines are checked-and-reserved across the WHOLE
 # stage: two same-file sessions each confirming the SAME new line yield
 # exactly one clone; the second claim reads as already filed.
 
@@ -1320,7 +1320,7 @@ def test_same_repeat_line_from_two_batches_files_one_clone(monkeypatch):
     assert COUNTERS.get("s6_finding_repeat_already_filed") == 1
 
 
-# FIX-1 — a corrected primary claims its NEW line, so a sibling session's
+# A corrected primary claims its NEW line, so a sibling session's
 # "confirmed repeat" at that line is stale, not a second clone.
 
 def test_corrected_primary_line_is_reserved_for_repeat_checks():
@@ -1362,7 +1362,7 @@ def test_repeat_clone_keeps_the_parents_origin_never_stamped_discovered():
     assert clone.is_repeat_clone is True
 
 
-# D4 — a confirmed repeat line gets the SAME EOF bound `_corrections` already
+# A confirmed repeat line gets the SAME EOF bound `_corrections` already
 # applies to a `corrected_line_start`: a verifier can name a repeat site that
 # does not exist in the file just as easily as it can mis-place the primary.
 
@@ -1379,7 +1379,7 @@ def test_confirmed_repeat_line_beyond_eof_is_not_cloned():
     assert COUNTERS.get("s6_finding_repeat_confirmed") == 1
 
 
-# D4 — a repeat-site clone's identity fields (sink_ref/source_ref/
+# A repeat-site clone's identity fields (sink_ref/source_ref/
 # code_snippet/backfilled_refs) all name or show the PRIMARY's own line;
 # none of them was re-verified at the clone's site, so none may carry over
 # unverified onto it. Mirrors s4's own repeat-line fan-out
@@ -1403,7 +1403,7 @@ def test_repeat_clone_does_not_inherit_primarys_identity_fields():
     assert clone.backfilled_refs == []
 
 
-# D4 — `line_end` is bounded by the SAME max_line even when the verifier
+# `line_end` is bounded by the SAME max_line even when the verifier
 # proposed no `corrected_line_start` at all: a span s4 reported wide (or
 # simply wrong) reaches `_corrections` untouched otherwise, since the old
 # code only ever wrote `line_end` alongside a line_start correction.
@@ -1455,7 +1455,7 @@ def test_line_counter_is_backed_by_file_cache_size_cap(tmp_path):
     assert count("big.py") is None
 
 
-# D4 — a repeat-site clone used to be appended into `verified` with no
+# A repeat-site clone used to be appended into `verified` with no
 # verdict line of its own (the print() in `_judged` names only `f`'s
 # coordinates, once); one line per clone, naming the primary it was
 # confirmed alongside.
@@ -1508,7 +1508,7 @@ def test_out_of_range_confidence_is_clamped_not_batch_fatal():
 
 
 def test_nonfinite_confidence_is_clamped_not_batch_fatal():
-    """N3: `int(float('inf'))` raises OverflowError — neither TypeError nor
+    """`int(float('inf'))` raises OverflowError — neither TypeError nor
     ValueError — so one poisoned `confidence: 1e999` used to escape the clamp,
     every ValueError-shaped parse handler, and drop the whole batch."""
     raw = ('{"outcomes": ['
@@ -1701,7 +1701,7 @@ def test_graded_or_sparse_confidence_is_not_flagged(monkeypatch, capsys, n, scor
     assert "S6_UNIFORM_CONFIDENCE" not in capsys.readouterr().err
 
 # ── the s5 coordinate gate, re-applied to s6's reply-parsed coordinates ───────
-# (N6) s4-born findings pass s5's repo-inventory/EOF gate BEFORE s6; a
+# s4-born findings pass s5's repo-inventory/EOF gate BEFORE s6; a
 # verifier reply's discoveries and line corrections are minted after it, so
 # the same predicate must hold at admission.
 
@@ -2020,7 +2020,7 @@ def test_line_correction_within_eof_still_applies(monkeypatch, tmp_path):
     assert COUNTERS.get("s6_finding_line_corrected") == 1
 
 
-# D1 — s5's deterministic sink re-anchor moves a header-anchored finding onto
+# s5's deterministic sink re-anchor moves a header-anchored finding onto
 # its sink line and stamps the ORIGINAL (header) line into `pre_anchor_line`.
 # A verifier that reads "the vulnerable handler starts at its decorator" can
 # propose correcting `line_start` right back to that exact header line, with
@@ -2053,7 +2053,7 @@ def test_line_correction_to_a_different_line_still_applies_when_pre_anchored():
     assert COUNTERS.get("s6_finding_line_corrected") == 1
 
 
-# A2 — once s6 moves or mints a line, the s4 anchor s5 stamped no longer
+# Once s6 moves or mints a line, the s4 anchor s5 stamped no longer
 # describes that row. Left in place, s7's trivial collapse would judge the
 # clone/corrected row on the primary's stale pre-move coordinate.
 
@@ -2074,7 +2074,7 @@ def test_line_correction_resets_pre_anchor_line():
 
 
 # ── batch wall-clock ceiling ──────────────────────────────────────────────────
-# A stalled verifier batch once sat ~30 minutes with no output and no bound (the
+# A stalled verifier batch could sit with no output and no bound (the
 # drain used a bare as_completed), so the stage's own duration was the only tell.
 # The ceiling resolves such a batch to the EXISTING excluded-undetermined path:
 # a finding is never silently dropped because its verification hung.
@@ -2182,7 +2182,7 @@ def test_trait_stamps_off_leaves_the_fail_safe_defaults(monkeypatch):
 
 
 def test_bare_null_trait_stamps_overlay_asks_and_applies(monkeypatch):
-    """COR-10: an overlay's bare `trait_stamps:` (explicit null) must read as
+    """An overlay's bare `trait_stamps:` (explicit null) must read as
     the registered default (True) at BOTH readers — the prompt builder in
     session.py already used knob(), while the sink used getattr (None→False):
     the model was asked for stamps that were then silently discarded."""
@@ -2254,7 +2254,7 @@ def test_sweep_ceiling_secs_scales_by_session_factor_plus_grace(
 
 @pytest.mark.usefixtures("no_sweep_grace")
 def test_an_abandoned_batch_never_issues_a_repair_call(monkeypatch):
-    """COR-2: a ceiling-abandoned batch's captive worker used to dispatch a
+    """A ceiling-abandoned batch's captive worker used to dispatch a
     fresh billed repair call (and bump its counters) after the stage had
     already resolved the batch — possibly after the stage returned."""
     import threading
@@ -2268,7 +2268,7 @@ def test_an_abandoned_batch_never_issues_a_repair_call(monkeypatch):
     def stalling_agentic(user, **kw):
         release.wait(timeout=10)
         # Unparseable but verdict-bearing: exactly the reply shape that
-        # clears FIX-4's gate and would reach the repair dispatch.
+        # clears the verdict-token repair gate and would reach the repair dispatch.
         return "I judge this TRUE_POSITIVE but cannot shape it as JSON."
     monkeypatch.setattr(registry, "agentic", stalling_agentic)
 
@@ -2296,7 +2296,7 @@ def test_an_abandoned_batch_never_issues_a_repair_call(monkeypatch):
 
 @pytest.mark.usefixtures("no_sweep_grace")
 def test_never_started_batches_are_written_off_with_a_counter(monkeypatch):
-    """DEL-10: the captive write-off sweep resolves queued batches that never
+    """The captive write-off sweep resolves queued batches that never
     got a worker; that loss must be countable, not silent."""
     import threading
 
@@ -2353,7 +2353,7 @@ def test_a_queued_batch_still_runs_after_an_expiry_frees_a_worker(monkeypatch):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# QP-3: the S6 graph gate is route-aware.
+# The S6 graph gate is route-aware.
 #
 # The builder was dropped on every route but deepagents/cli-with-bridge while
 # `build_system_prompt(graph=True)` still described six tools the session had no way to
@@ -2417,7 +2417,7 @@ def test_s6_tool_setup_withholds_the_builder_on_a_closed_route():
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# fix/s4-s6-graph-tool-duty-gate: `_graph_enabled` only checks config/route, not
+# `_graph_enabled` only checks config/route, not
 # whether ctx actually carries a usable graph -- it can be True with zero graph
 # tools registered (session.py's `_tool_setup` self-gates separately on
 # `ctx.graph_handle`/`graph_is_degenerate`). The prompt fed to the model must
@@ -2457,7 +2457,7 @@ def test_s6_prompt_carries_graph_duty_when_a_real_graph_is_present(monkeypatch):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# L10: graph_tool_budget and evidence_gate_refusals are configured as a
+# graph_tool_budget and evidence_gate_refusals are configured as a
 # PER-FINDING-IN-THE-BATCH allowance, scaled up by `members` (the batch's
 # actual finding count -- s6_verify.py's plan_batches, threaded through as
 # `_tool_setup`'s `members` argument) instead of applied as one flat cap
@@ -2512,11 +2512,11 @@ def test_s6_evidence_gate_refusals_scales_with_batch_size():
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# consolidated-fixlist B2: the verifier (s6) has no evidence gate on any route.
+# The verifier (s6) has no evidence gate on any route by default.
 #
 # `step6_verify.require_graph` (OFF by default -- see its _STEP_DEFAULTS
 # comment) adds an EvidenceGate demanding GRAPH_TOOL_NAMES before a verdict,
-# nested inside `_graph_enabled` the same way s2/s4 nest theirs (B3's own
+# nested inside `_graph_enabled` the same way s2/s4 nest theirs (the shared
 # `graph_is_degenerate` predicate, reused verbatim): a degenerate or absent
 # graph stands the tool requirement down instead of demanding tools that
 # cannot exist.
@@ -2572,11 +2572,11 @@ def test_s6_evidence_gate_stands_down_on_a_degenerate_graph(capsys):
 def test_s6_asks_for_a_response_model_on_every_route():
     """All four routes honour a schema, so the gate admits all four.
 
-    `cli` lowers it to `--json-schema` (QP-10); `openai` joined once
+    `cli` lowers it to `--json-schema`; `openai` joined once
     `openai.agentic` grew the same forced submit-tool seam `sdk` uses. While it
     was excluded this stage asked for NO schema on that route, and its reply
-    parser was the only gate -- 25 of 27 S4 units on gpt-5.5 came back as
-    unparseable prose against 0 for the same model on via:deepagents.
+    parser was the only gate, so free-form replies failed to parse where the
+    schema-bound via:deepagents route did not.
     """
     from vvaharness.pipeline.stages.s6 import session as s6s
 

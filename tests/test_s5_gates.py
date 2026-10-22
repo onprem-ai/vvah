@@ -26,9 +26,9 @@ def _finding(**kw) -> Finding:
     return Finding(**base)
 
 
-# D4 — `line_end` is never otherwise checked (only `line_start` gates
-# admission), so a wide or simply wrong span (s4's own report, or a later s6
-# correction that widens it) survives past `reject()` unbounded today. This
+# `line_end` is never otherwise checked (only `line_start` gates
+# admission), so without this clamp a wide or simply wrong span (s4's own report,
+# or a later s6 correction that widens it) would survive past reject() unbounded. This
 # is the ONE place both an s4-born row and a detector row pass through
 # (s5/__init__.py:run() calls reject() from both loops), so the clamp lives
 # here rather than at either call site.

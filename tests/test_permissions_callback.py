@@ -63,8 +63,7 @@ def test_context_argument_is_ignored(tmp_path: Path) -> None:
 def test_validation_policy_still_statically_denies_write_and_friends() -> None:
     """`_permissions_callback` is wired as `can_use_tool`, which the SDK shadows
     for any tool a BARE `allowed_tools`/`disallowed_tools` entry already
-    covers (PermissionsPolicy's own docstring, alongside the agent_sdk/cli_mcp
-    write-gate audit this session). This callback's Write/Edit/NotebookEdit/
+    covers (see the TRAP comment on PermissionsPolicy). This callback's Write/Edit/NotebookEdit/
     Bash decisions are today safely DEAD CODE because VALIDATION_POLICY denies
     every one of them statically too. If this ever stops being true -- one of
     these names moves into VALIDATION_POLICY.allowed_tools without this

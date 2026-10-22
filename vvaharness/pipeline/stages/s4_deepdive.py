@@ -81,13 +81,13 @@ def run(units: list[InvestigationUnit], ctx: ContextPackage, cfg
             tracker.scanned(unit, outcome="skipped", n_findings=0)
     units = non_empty_units
 
-    # Only the org content-guardrail counts toward this gate, never a ModelRefusal: refusals return
+    # Only a content-guardrail block counts toward this gate, never a ModelRefusal: refusals return
     # fast, so they would dominate the first completions and abort units that would succeed.
     def _guardrail_fail_fast(e: GuardrailBlocked) -> None:
         raise RuntimeError(
-            f"s4-deepdive: {guardrail_hits} org content-guardrail blocks on the CLI/OAuth "
-            "path with zero successful units — aborting run. The organisation's classifier "
-            "intercepts this path; switch models.deepdive.via to 'sdk' or "
+            f"s4-deepdive: {guardrail_hits} content-guardrail blocks on the CLI/OAuth "
+            "path with zero successful units — aborting run. A content classifier on this "
+            "path rejects the prompts; switch models.deepdive.via to 'sdk' or "
             "'deepagents'.") from e
 
     if parallel <= 1:
@@ -477,7 +477,7 @@ _WARNED_REDACTED_SOURCE: set[str] = set()
 
 def _redact_source(text: str, rel: str, *, stage: str = "s4") -> str:
     """Return source with PANs and other sensitive tokens masked, for s4/s6/s8 prompt packing."""
-    # Masking makes the call succeed, not just privacy: a gateway rejected an s4 data:image URI
+    # Masking makes the call succeed, not just privacy: an endpoint can reject an embedded data: URI
     text = sanitize_packed_text(text, rel)
     # Count only runs actually masked: _mask_pan leaves non-card runs, so subn would over-report
     n_pan = 0

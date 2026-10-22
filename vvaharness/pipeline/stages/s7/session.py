@@ -28,7 +28,7 @@ from vvaharness.util import errlog as _errlog
 from vvaharness.util.config import knob
 from vvaharness.util.response_quality import dispatch_or_retry_unforced, stage_floors
 
-# VVAH-E003 floors under the shortest real reply (~130 chars/~30 tok); a None token count can't trip
+# VVAH-E003 floors sit under the shortest valid reply; a None token count can't trip
 MIN_RESPONSE_CHARS = 90
 MIN_RESPONSE_TOKENS = 15
 

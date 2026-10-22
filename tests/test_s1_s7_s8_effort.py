@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""S23c: the per-stage `effort` knob reaches S1 auto-exclude, S7 dedup and S8 chain.
+"""The per-stage `effort` knob reaches S1 auto-exclude, S7 dedup and S8 chain.
 
 Each stage forwards its knob to its dispatch seam — ``dispatch_prompt`` for S1
 and S7, ``dispatch_agentic`` for S8 (both route on cli/sdk/openai/deepagents).

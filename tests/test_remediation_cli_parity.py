@@ -159,9 +159,9 @@ def test_an_old_binary_omits_the_schema_and_names_what_is_lost(monkeypatch, caps
 def test_fix_mode_restricts_tool_availability_to_readers_plus_two_writers(monkeypatch):
     """`--tools` is the restriction; `--allowedTools` alone leaves 28 tools live.
 
-    Measured on claude 2.1.270: `--allowedTools Read Glob Grep` kept Bash, Edit,
-    Write, NotebookEdit and WebFetch AVAILABLE, so the permission classifier could
-    approve them. Adding `--tools` cut the session to exactly the named set.
+    `--allowedTools Read Glob Grep` alone keeps Bash, Edit, Write, NotebookEdit and
+    WebFetch AVAILABLE, so the permission classifier could approve them. Adding
+    `--tools` cuts the session to exactly the named set.
     """
     cmd, _ = _run(monkeypatch, mode="fix")
     available = _flag_values(cmd, "--tools")[0].split(",")
@@ -213,7 +213,7 @@ def test_report_mode_gets_no_writer_and_no_accept_edits(monkeypatch):
 def test_the_target_repos_own_config_cannot_reach_the_fix_session(monkeypatch):
     """A scanned repo re-granting Bash to the agent editing it is a real hole today.
 
-    Probed live: without --strict-mcp-config a target repo's `.mcp.json` server is
+    Without --strict-mcp-config a target repo's `.mcp.json` server is
     spawned on the scan host, and its `.claude/commands` become slash commands.
     """
     cmd, _ = _run(monkeypatch, mode="fix")
