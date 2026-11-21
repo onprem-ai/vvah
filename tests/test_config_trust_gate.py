@@ -16,8 +16,9 @@
 scan target is attacker-influenced input and must be refused).
 
 Covers vvaharness.orchestrator.config_paths.trusted_config() directly, plus every
-call site that must share its behaviour: scan (single --repo; --repo-file has no
-boundary), the manifest capture pre-check, remediate, ev-replay, and validate/s11.
+call site that must share its behaviour: scan (--repo, or the local --repo-file
+entries and the directories staged under --workspace), the manifest capture
+pre-check, remediate, ev-replay, validate/s11, and the Python remediate() API.
 An explicitly-supplied --config inside the target is a hard ConfigPolicyError
 (exit 2); an auto-detected ./config.yaml warns and falls back to the packaged
 default, unchanged from the original gate."""
@@ -29,6 +30,7 @@ from vvaharness import cli
 from vvaharness.config import ConfigPolicyError
 from vvaharness.orchestrator import entry, trusted_config
 from vvaharness.orchestrator.config_paths import _packaged_default
+from vvaharness.util.events import Event
 
 
 @pytest.fixture(autouse=True)
@@ -45,11 +47,26 @@ def test_trusted_config_passthrough_when_no_boundary():
 
 
 def test_trusted_config_passthrough_when_outside_boundary(tmp_path):
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    cfg = tmp_path / "config.yaml"  # sibling, not inside repo
+    # A TRUE sibling: cfg's directory neither sits inside the repo nor contains it, so it is
+    # neither the "inside the target" nor the "above the target" case — it passes through.
+    repo = tmp_path / "work" / "repo"
+    repo.mkdir(parents=True)
+    cfg = tmp_path / "profiles" / "config.yaml"
+    cfg.parent.mkdir()
     assert trusted_config(str(cfg), repo, explicit=True) == str(cfg)
     assert trusted_config(str(cfg), repo, explicit=False) == str(cfg)
+
+
+def test_trusted_config_above_the_target_is_refused_unless_explicit(tmp_path, capsys):
+    # A config whose directory CONTAINS the repo (a hostile clone holds both the config and the
+    # code): auto-discovered -> refused (fallback to default); explicit -> kept with a warning.
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    cfg = tmp_path / "config.yaml"
+    assert trusted_config(str(cfg), repo, explicit=False) == str(_packaged_default())
+    assert "holds the scan target" in capsys.readouterr().err
+    assert trusted_config(str(cfg), repo, explicit=True) == str(cfg)
+    assert "sits above the scan target" in capsys.readouterr().err
 
 
 def test_trusted_config_explicit_inside_boundary_raises(tmp_path):
@@ -113,7 +130,7 @@ def test_trusted_config_allow_cwd_config_bypasses_auto_warn(
 
 
 # --------------------------------------------------------------------------- #
-# scan (entry.main) — single --repo boundary; --repo-file has none
+# scan (entry.main) — boundaries: --repo, or the local --repo-file entries plus the staged directories
 # --------------------------------------------------------------------------- #
 def test_scan_explicit_config_inside_repo_is_hard_error(tmp_path, capsys):
     repo = tmp_path / "target"
@@ -155,14 +172,25 @@ def test_scan_auto_default_inside_repo_warns_and_continues(
 @pytest.mark.parametrize("explicit", [False, True])
 def test_scan_repo_file_batch_mode_leaves_cwd_config_alone(
         monkeypatch, tmp_path, capsys, explicit):
-    """--repo-file has no single target (clones live under the state
-    workspace), so there is no boundary: the operator's own ./config.yaml in
-    cwd — auto-detected or passed explicitly — is used as-is, with no WARN."""
+    """Batch targets are the local manifest entries and the workspace directories
+    the manifest rows stage into. The operator's cwd is neither unless the
+    manifest lists it, even when --workspace is its parent, so its own
+    ./config.yaml and .env — auto-detected or passed explicitly — are used
+    as-is, with no WARN. The 300-character manifest row pins that a staging name
+    too long to stat adds no target and raises no OSError in scan_boundaries."""
     from vvaharness import config as config_mod
+    from vvaharness.orchestrator.batch import scan_boundaries
     workdir = tmp_path / "work"
     workdir.mkdir()
+    sibling = tmp_path / "sibling"
+    sibling.mkdir()
     cfg = workdir / "config.yaml"
     cfg.write_text("models: {}\n", encoding="utf-8")
+    env = workdir / ".env"
+    env.write_text("X=1\n", encoding="utf-8")
+    manifest = tmp_path / "repos.txt"
+    manifest.write_text(f"1,sibling,{sibling}\n2,{'n' * 300},https://example.invalid/r.git\n",
+                        encoding="utf-8")
     monkeypatch.chdir(workdir)
     loaded = []
 
@@ -171,7 +199,7 @@ def test_scan_repo_file_batch_mode_leaves_cwd_config_alone(
         raise ConfigPolicyError("stop after the gate")
     monkeypatch.setattr(config_mod, "load", _load)
 
-    argv = ["--repo-file", str(workdir / "repos.txt")]
+    argv = ["--repo-file", str(manifest), "--workspace", str(tmp_path)]
     if explicit:
         argv += ["--config", str(cfg)]
     rc = entry.main(argv)
@@ -181,6 +209,32 @@ def test_scan_repo_file_batch_mode_leaves_cwd_config_alone(
     err = capsys.readouterr().err
     assert "WARN" not in err
     assert "resolves inside the scan target" not in err
+    assert cli._dotenv_selection(scan_boundaries(None, str(manifest), str(tmp_path)))[0] == env.resolve()
+
+
+def test_scan_repo_file_refuses_cwd_config_inside_a_listed_target(monkeypatch, tmp_path, capsys):
+    from vvaharness import config as config_mod
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "config.yaml").write_text("models: {}\n", encoding="utf-8")
+    manifest = tmp_path / "repos.txt"
+    manifest.write_text(f"1,target,{target}\n", encoding="utf-8")
+    monkeypatch.chdir(target)
+    loaded = []
+
+    def _load(path, *a, **kw):
+        loaded.append(str(path))
+        raise ConfigPolicyError("stop after the gate")
+    monkeypatch.setattr(config_mod, "load", _load)
+
+    assert entry.main(["--repo-file", str(manifest)]) == 2
+    assert loaded == [str(_packaged_default())]
+    assert Event.CONFIG_INSIDE_TARGET.value in capsys.readouterr().err
+
+
+def test_scan_repo_file_with_an_overlong_name_exits_2(tmp_path, capsys):
+    assert entry.main(["--repo-file", str(tmp_path / ("a" * 300))]) == 2
+    assert Event.REPO_FILE_NOT_A_FILE.value in capsys.readouterr().err
 
 
 # --------------------------------------------------------------------------- #
@@ -311,3 +365,34 @@ def test_validate_local_repo_outside_target_passes_gate(tmp_path, capsys):
     apply_env.assert_called_once()
     assert rc == 0
     assert "resolves inside the scan target" not in capsys.readouterr().err
+
+
+# --------------------------------------------------------------------------- #
+# Python API: vvaharness.api.remediate, re-exported as vvaharness.sdk.remediate
+# --------------------------------------------------------------------------- #
+def test_api_remediate_auto_config_inside_repo_falls_back(monkeypatch, tmp_path, capsys):
+    from vvaharness import api
+    from vvaharness import config as config_mod
+    from vvaharness.models import Finding
+
+    class _Loaded(Exception):
+        pass
+
+    loaded = []
+
+    def _load(path):
+        loaded.append(path)
+        raise _Loaded
+
+    repo = tmp_path / "target"
+    repo.mkdir()
+    (repo / "config.yaml").write_text("models: {}\n", encoding="utf-8")
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(config_mod, "load", _load)
+
+    with pytest.raises(_Loaded):  # stops before remediate() touches the repo
+        api.remediate(Finding(title="t", file="a.py", line_start=1, vuln_class="injection"),
+                      repo=repo)
+
+    assert loaded == [str(_packaged_default())]
+    assert "ignoring config inside the scan target" in capsys.readouterr().err

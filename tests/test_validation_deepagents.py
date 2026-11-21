@@ -50,6 +50,7 @@ from vvaharness.backends.harness.deepagents.model_call_budget import ModelCallBu
 from vvaharness.backends.harness.deepagents.options import build_model, get_subagent_specs
 from vvaharness.backends.harness.deepagents.options import subagents as da_subagents
 from vvaharness.backends.harness.deepagents.options.filesystem import (
+    _dir_excluded,
     _filesystem_permissions,
     _session_backend,
     _skill_sources,
@@ -267,9 +268,9 @@ def test_read_tool_confined_to_cwd(tmp_path: Path) -> None:
 # site that sets StreamingOptions.permitted_tool_calls (backends/llm/deepagents.py
 # agentic()) — gets a backend additionally confined to the file inventory
 # s1_preprocess registers (backends.llm.tools.set_scope). The frozen S10/S11
-# option builders never set the field, so their constructions keep the stock
-# FilesystemBackend and their full read/write reach — asserted below, because
-# those post-scan stages legitimately read and write across the whole target.
+# option builders never set the field, so their constructions keep full
+# read/write reach over target source; version-control metadata and harness
+# output stay refused, because neither stage reads them.
 
 _DETECTION_NATIVES = frozenset({"read_file", "grep", "glob"})
 
@@ -344,6 +345,13 @@ def test_detection_glob_and_ls_confined_to_inventory(scoped_repo: Path) -> None:
     assert listed == {"/a.txt", "/sub/"}
 
 
+def test_detection_ls_excludes_a_folded_git_spelling() -> None:
+    """``_dir_excluded`` folds the name instead of lowering it, so an
+    HFS+-ignored code point cannot smuggle a ``.git``-spelled directory past
+    ``ls``."""
+    assert _dir_excluded(".g\u200cit", None)
+
+
 def test_detection_vcs_and_scan_output_refused_without_scope(tmp_path: Path) -> None:
     """No registered inventory (a stage before s1): version-control metadata and
     the scanner's own output directory are still refused unconditionally."""
@@ -364,11 +372,11 @@ def test_frozen_construction_retains_full_reach(scoped_repo: Path) -> None:
     """The constraint this whole seam protects: the frozen S10/S11 option
     builders never set permitted_tool_calls, so — even with a scope registered
     for the very same root, as happens in-process after s1 — their backend
-    reads the operator-excluded directory, VCS metadata and scanner output
-    exactly as before. The frozen invariant is this READ/WRITE REACH, not the
-    exact Python type: a _PathJail-mixed subclass that narrows nothing (see
-    _StockReadBackend) still satisfies it, so isinstance is the right check,
-    not `type(...) is FilesystemBackend`."""
+    still reads the operator-excluded directory exactly as before. The frozen
+    invariant is this READ/WRITE REACH over target source, not the exact
+    Python type: a _PathJail-mixed subclass that narrows no inventory scope
+    (see _StockReadBackend) still satisfies it, so isinstance is the right
+    check, not `type(...) is FilesystemBackend`."""
     from deepagents.backends import FilesystemBackend
 
     for kwargs in (
@@ -380,10 +388,6 @@ def test_frozen_construction_retains_full_reach(scoped_repo: Path) -> None:
         res = backend.read("/excluded/notes.md")
         assert res.error is None
         assert "excluded-only" in res.file_data["content"]
-        assert backend.read("/.git/config").error is None
-        assert "/security-scan/report.md" in {
-            m["path"] for m in backend.grep("prior findings").matches
-        }
 
 
 # Subagent tool filtering

@@ -267,6 +267,25 @@ def test_iter_in_scope_files_skips_target_dir_next_to_pom_xml(tmp_path) -> None:
     assert {"pom.xml", "src/App.java"} <= rels
 
 
+def test_iter_in_scope_files_skips_a_casefolded_security_scan_spelling(tmp_path) -> None:
+    """A `security-scan/` dir committed under a long-s spelling (casefolds to
+    the plain-ASCII name a case-insensitive volume would see) is excluded the
+    same as the plain spelling, not just the literal-ASCII one."""
+    from vvaharness.validation.tools._scope import iter_in_scope_files
+
+    (tmp_path / "ſecurity-scan").mkdir()
+    (tmp_path / "ſecurity-scan" / "report.md").write_text(
+        "old scan\n", encoding="utf-8")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+
+    rels = {p.relative_to(tmp_path).as_posix()
+            for p in iter_in_scope_files(tmp_path, include_tests=False)}
+
+    assert "ſecurity-scan/report.md" not in rels
+    assert rels == {"src/app.py"}
+
+
 def test_pattern_scan_bounds_files_and_results_with_explicit_signal(
     tmp_path, monkeypatch
 ) -> None:

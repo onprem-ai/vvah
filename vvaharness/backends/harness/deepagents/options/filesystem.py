@@ -47,7 +47,7 @@ from vvaharness.backends.harness.deepagents.models import (
 from vvaharness.backends.harness.models import OneShotOptions, StreamingOptions
 from vvaharness.backends.llm import tools as _scan_scope
 from vvaharness.util.counters import COUNTERS
-from vvaharness.util.git_paths import is_git_metadata
+from vvaharness.util.git_paths import first_folded_part, is_git_metadata
 
 #: Refusal for a path that escapes the backend's root; only the model's own path is echoed.
 _JAIL_ERROR = "ERROR: path '{path}' is outside the scan root; use a repo-relative path"
@@ -115,46 +115,66 @@ class _NoWriteBackend(FilesystemBackend):
 class _PathJail:
     """Shared crash-proof ``_resolve_path`` jail (OSError subtype, not a raised exception); carries no read-reach narrowing of its own."""
 
-    def _resolve_path(self, key: str) -> Path:
+    def _locate(self, key: str) -> Path | None:
+        """Resolve *key* inside the jail, or None when the jail refuses it; never counts."""
         if not self.virtual_mode:
             return super()._resolve_path(key)
         vpath = key if key.startswith("/") else f"/{key}"
         # Tilde checked on the ORIGINAL key: vpath is always "/"-prefixed by now, so
         # vpath.startswith("~") can never fire.
-        if ".." in PurePosixPath(vpath).parts or key.startswith("~"):
-            COUNTERS.bump("deepagents_path_jail_refused")
-            raise PermissionError(_JAIL_ERROR.format(path=key))
-        full = (self.cwd / vpath.lstrip("/")).resolve()
-        try:
-            full.relative_to(self.cwd)
-        except ValueError:
-            COUNTERS.bump("deepagents_path_jail_refused")
-            raise PermissionError(_JAIL_ERROR.format(path=key)) from None
+        refused = ".." in PurePosixPath(vpath).parts or key.startswith("~")
+        full = None if refused else (self.cwd / vpath.lstrip("/")).resolve()
+        if full is None or not full.is_relative_to(self.cwd):
+            return None
         _raise_if_symlink_loop(full)
         return full
 
+    def _resolve_path(self, key: str) -> Path:
+        full = self._locate(key)
+        if full is None:
+            COUNTERS.bump("deepagents_path_jail_refused")
+            raise PermissionError(_JAIL_ERROR.format(path=key))
+        return full
 
-class _ScopedReadBackend(_PathJail, _NoWriteBackend):
-    """A ``FilesystemBackend`` whose READ surface is confined to the scan scope."""
-    # Root jail NOT enough (.git/config, security-scan/); choke point scopes all reads, pre-s1 too
+
+class _ReadSurfaceFilter(_PathJail, FilesystemBackend):
+    """Read-surface narrowing for ``read``/``grep``/``glob``/``ls``.
+
+    Subclasses set the deny set (``_excluded_dirs``) and the inventory (``_scope``), and may
+    count a refusal (``_note_refused``) or a filtered result (``_note_filtered``).
+    """
+
+    _excluded_dirs: frozenset[str] = _scan_scope._ALWAYS_EXCLUDED_DIRS
 
     def _scope(self) -> frozenset[str] | None:
-        """The registered inventory for this root, or None when s1 has not run."""
-        return _scan_scope._scope_for(self.cwd)
+        return None
+
+    def _note_refused(self, n: int) -> None:  # noqa: ARG002 - base no-op, overridden below
+        return None
+
+    def _note_filtered(self, n: int) -> None:  # noqa: ARG002 - base no-op, overridden below
+        return None
+
+    def _excluded_error(self, path: str, rel: str) -> str:  # noqa: ARG002 - overridden below
+        return _scan_scope._SCOPE_ERROR.format(path=path)
 
     def _rel_of(self, file_path: str) -> str | None:
         """Repo-relative posix path for *file_path*, or None when it cannot resolve."""
-        # Resolution failures return None: the scope check must never REPLACE the jail's refusals
+        # Resolution failures return None: the scope check must never REPLACE the jail's refusals.
+        # Uncounted: the real call that follows repeats the refusal and counts it once.
         try:
-            return self._resolve_path(file_path).relative_to(self.cwd).as_posix()
+            full = self._locate(file_path)
+            return None if full is None else full.relative_to(self.cwd).as_posix()
         except (ValueError, OSError, RuntimeError):
             return None
 
     def read(self, file_path: str, offset: int = 0, limit: int = 2000) -> ReadResult:
         rel = self._rel_of(file_path)
         # Scope check BEFORE super()'s existence check, so it is never an existence oracle
-        if rel is not None and rel != "." and _scan_scope._excluded_rel(rel, self._scope()):
-            return ReadResult(error=_scan_scope._SCOPE_ERROR.format(path=file_path))
+        if (rel is not None and rel != "."
+                and _scan_scope._excluded_rel(rel, self._scope(), dirs=self._excluded_dirs)):
+            self._note_refused(1)
+            return ReadResult(error=self._excluded_error(file_path, rel))
         return super().read(file_path, offset, limit)
 
     def grep(
@@ -174,53 +194,70 @@ class _ScopedReadBackend(_PathJail, _NoWriteBackend):
                 rel is not None
                 and rel != "."
                 and (self.cwd / rel).is_file()
-                and _scan_scope._excluded_rel(rel, scope)
+                and _scan_scope._excluded_rel(rel, scope, dirs=self._excluded_dirs)
             ):
-                return GrepResult(
-                    error=_scan_scope._SCOPE_ERROR.format(path=path), matches=[]
-                )
+                self._note_refused(1)
+                return GrepResult(error=self._excluded_error(path, rel), matches=[])
         result = super().grep(
             pattern, path, glob, max_count=max_count, context_lines=context_lines
         )
         if result.matches:
             # Match paths are virtual ("/rel/posix") on this always-virtual backend.
-            result.matches = [
+            kept = [
                 m
                 for m in result.matches
-                if not _scan_scope._excluded_rel(m["path"].lstrip("/"), scope)
+                if not _scan_scope._excluded_rel(
+                    m["path"].lstrip("/"), scope, dirs=self._excluded_dirs)
             ]
+            self._note_filtered(len(result.matches) - len(kept))
+            result.matches = kept
         return result
 
     def glob(self, pattern: str, path: str | None = None) -> GlobResult:
         result = super().glob(pattern, path)
         if result.matches:
             scope = self._scope()
-            result.matches = [
+            kept = [
                 m
                 for m in result.matches
-                if not _scan_scope._excluded_rel(m["path"].lstrip("/"), scope)
+                if not _scan_scope._excluded_rel(
+                    m["path"].lstrip("/"), scope, dirs=self._excluded_dirs)
             ]
+            self._note_filtered(len(result.matches) - len(kept))
+            result.matches = kept
         return result
 
     def _entry_excluded(self, entry: FileInfo, scope: frozenset[str] | None) -> bool:
         rel = entry["path"].strip("/")
         if not entry.get("is_dir"):
-            return bool(rel) and _scan_scope._excluded_rel(rel, scope)
-        return _dir_excluded(rel, scope)
+            return bool(rel) and _scan_scope._excluded_rel(rel, scope, dirs=self._excluded_dirs)
+        return _dir_excluded(rel, scope, dirs=self._excluded_dirs)
 
     def ls(self, path: str) -> LsResult:
         result = super().ls(path)
         if result.entries:
             scope = self._scope()
-            result.entries = [
-                e for e in result.entries if not self._entry_excluded(e, scope)
-            ]
+            kept = [e for e in result.entries if not self._entry_excluded(e, scope)]
+            self._note_filtered(len(result.entries) - len(kept))
+            result.entries = kept
         return result
 
 
-def _dir_excluded(rel: str, scope: frozenset[str] | None) -> bool:
+class _ScopedReadBackend(_ReadSurfaceFilter, _NoWriteBackend):
+    """A ``FilesystemBackend`` whose READ surface is confined to the scan scope."""
+    # Root jail NOT enough (.git/config, security-scan/); choke point scopes all reads, pre-s1 too
+
+    def _scope(self) -> frozenset[str] | None:
+        """The registered inventory for this root, or None when s1 has not run."""
+        return _scan_scope._scope_for(self.cwd)
+
+
+def _dir_excluded(
+    rel: str, scope: frozenset[str] | None, *,
+    dirs: frozenset[str] = _scan_scope._ALWAYS_EXCLUDED_DIRS,
+) -> bool:
     """Whether ``ls`` should hide directory *rel* under the registered inventory *scope*."""
-    if any(part.lower() in _scan_scope._ALWAYS_EXCLUDED_DIRS for part in rel.split("/")):
+    if _scan_scope._under_excluded_dir(rel.split("/"), dirs=dirs):
         return True
     # .vvaharness/skills post-dates s1's walk; without this exemption every scan loads zero skills
     if _scan_scope._always_allowed(rel + "/"):
@@ -249,15 +286,87 @@ def _scoped_backend(options: StreamingOptions) -> BackendProtocol:
 #: Refusal for a write into repository metadata, whatever the permission globs allowed.
 _GIT_WRITE_REFUSED = "writes into version-control metadata (.git) are refused: {path}"
 
+#: Matches the sdk route's own text (agent_sdk._refused_key_value), not the inventory-scope
+#: wording: S10/S11 have no file inventory, so "not in the scanned file inventory" is false here.
+_POST_SCAN_READ_REFUSED = ("path {path!r} falls under the internal {hit!r} directory, which "
+                          "is never readable in a remediation/validation session.")
 
-class _StockReadBackend(_PathJail, FilesystemBackend):
-    """The S10/S11 "frozen" backend: full stock ``FilesystemBackend`` reach, but a path-traversal/symlink-loop attempt returns ``error=...`` instead of killing the session."""
+
+class _StockReadBackend(_ReadSurfaceFilter, FilesystemBackend):
+    """The S10/S11 backend: full source reach and write access, minus post-scan deny-set reads.
+
+    Refuses version-control metadata and harness output, because neither stage's intent reads
+    those paths. A traversal or symlink loop returns ``error=...`` instead of killing the session:
+    a deliberate, scoped exception to staying frozen on S10/S11.
+    """
+
+    _excluded_dirs = _scan_scope._POST_SCAN_EXCLUDED_DIRS
+
+    def _note_refused(self, n: int) -> None:
+        _scan_scope.note_post_scan_refusal("deepagents_post_scan_read_refused", "post-scan", n)
+
+    def _note_filtered(self, n: int) -> None:
+        _scan_scope.note_post_scan_filter(
+            "deepagents_post_scan_entries_filtered", "post-scan", n)
+
+    def _excluded_error(self, path: str, rel: str) -> str:
+        hit = first_folded_part(rel.split("/"), self._excluded_dirs)
+        return _POST_SCAN_READ_REFUSED.format(path=path, hit=hit)
+
+    def _write_refusal(self, file_path: str) -> str | None:
+        """Why a write to *file_path* is refused: the name as given, or where it resolves."""
+        if is_git_metadata(file_path):
+            return _GIT_WRITE_REFUSED.format(path=file_path)
+        rel = self._rel_of(file_path)
+        if rel is None or not _scan_scope._excluded_target(rel, None, dirs=self._excluded_dirs):
+            return None
+        self._note_refused(1)
+        return self._excluded_error(file_path, rel)
+
+    def _crlf_if_uniform(self, file_path: str) -> bool:
+        """Whether *file_path* is uniformly CRLF already, with no bare LF."""
+        try:
+            full = self._locate(file_path)
+            if full is None or not full.is_file():
+                return False
+            raw = full.read_bytes()
+        except OSError:
+            return False
+        return b"\r\n" in raw and b"\n" not in raw.replace(b"\r\n", b"")
+
+    def _restore_crlf(self, file_path: str) -> None:
+        """Turn every bare LF *file_path* was just written with back into CRLF.
+
+        `FilesystemBackend.write`/`.edit` read with universal newlines (CRLF -> LF
+        in memory) and write back with ``newline=""`` (no translation), so a CRLF
+        file comes back all-LF even when the fixer changed one line — the whole
+        file then reads as changed. Called only when the pre-write file was
+        uniformly CRLF; a no-op once the content already has CRLF pairs (the
+        fixer wrote its own, or there was nothing to restore).
+        """
+        full = self._locate(file_path)
+        if full is None:
+            return
+        try:
+            data = full.read_bytes()
+            if b"\r\n" in data:
+                return
+            fixed = data.replace(b"\n", b"\r\n")
+            if fixed != data:
+                full.write_bytes(fixed)
+                COUNTERS.bump("deepagents_crlf_restored")
+        except OSError:
+            return
 
     # The async variants delegate to these via asyncio.to_thread, so this covers both.
     def write(self, file_path: str, content: str) -> WriteResult:
-        if is_git_metadata(file_path):
-            return WriteResult(error=_GIT_WRITE_REFUSED.format(path=file_path))
-        return super().write(file_path, content)
+        if (refusal := self._write_refusal(file_path)) is not None:
+            return WriteResult(error=refusal)
+        was_crlf = self._crlf_if_uniform(file_path)
+        result = super().write(file_path, content)
+        if was_crlf and result.error is None:
+            self._restore_crlf(file_path)
+        return result
 
     def edit(
         self,
@@ -266,24 +375,28 @@ class _StockReadBackend(_PathJail, FilesystemBackend):
         new_string: str,
         replace_all: bool = False,
     ) -> EditResult:
-        if is_git_metadata(file_path):
-            return EditResult(error=_GIT_WRITE_REFUSED.format(path=file_path))
-        return super().edit(file_path, old_string, new_string, replace_all)
+        if (refusal := self._write_refusal(file_path)) is not None:
+            return EditResult(error=refusal)
+        was_crlf = self._crlf_if_uniform(file_path)
+        result = super().edit(file_path, old_string, new_string, replace_all)
+        if was_crlf and result.error is None:
+            self._restore_crlf(file_path)
+        return result
 
     def delete(self, file_path: str) -> DeleteResult:
-        if is_git_metadata(file_path):
-            return DeleteResult(error=_GIT_WRITE_REFUSED.format(path=file_path))
+        if (refusal := self._write_refusal(file_path)) is not None:
+            return DeleteResult(error=refusal)
         return super().delete(file_path)
 
     def upload_files(
         self, files: list[tuple[str, bytes]]
     ) -> list[FileUploadResponse]:
-        allowed = [(p, c) for p, c in files if not is_git_metadata(p)]
+        refusals = [self._write_refusal(p) for p, _c in files]
+        allowed = [file for file, refusal in zip(files, refusals, strict=True) if refusal is None]
         results = iter(super().upload_files(allowed) if allowed else [])
         return [
-            FileUploadResponse(path=p, error=_GIT_WRITE_REFUSED.format(path=p))
-            if is_git_metadata(p) else next(results)
-            for p, _c in files
+            next(results) if refusal is None else FileUploadResponse(path=p, error=refusal)
+            for (p, _c), refusal in zip(files, refusals, strict=True)
         ]
 
 
@@ -299,7 +412,8 @@ def _session_backend(
     # One-shot = detection parser: fail closed, since a tool-less turn cannot recover an eviction
     if isinstance(options, OneShotOptions):
         return _NoWriteBackend(root_dir=options.cwd, virtual_mode=True)
-    # Frozen S10/S11 streaming: same read reach and write access as stock FilesystemBackend.
+    # S10/S11 streaming: full source reach and writes; the post-scan deny set is refused
+    # (see _StockReadBackend).
     return _StockReadBackend(root_dir=options.cwd, virtual_mode=True)
 
 

@@ -20,8 +20,8 @@ import time
 from pathlib import Path
 
 import pytest
-from context_graph_sdk.identity import ProjectId, SnapshotId
-from context_graph_sdk.models import (
+from vvaharness.context_graph_sdk.identity import ProjectId, SnapshotId
+from vvaharness.context_graph_sdk.models import (
     AnalysisVersion,
     FrozenMap,
     GraphMutation,
@@ -30,9 +30,9 @@ from context_graph_sdk.models import (
     ProjectMetadata,
     freeze_properties,
 )
-from context_graph_sdk.pipeline import PluginContext
-from context_graph_sdk.plugins import GraphEnricher, PluginPhase
-from context_graph_sdk.plugins.context import BufferedPluginReporter, CancellationToken
+from vvaharness.context_graph_sdk.pipeline import PluginContext
+from vvaharness.context_graph_sdk.plugins import GraphEnricher, PluginPhase
+from vvaharness.context_graph_sdk.plugins.context import BufferedPluginReporter, CancellationToken
 
 from vvaharness.plugins.semgrep import tools as semgrep_tools
 from vvaharness.plugins.semgrep.enricher import (
@@ -292,6 +292,56 @@ def test_a_degraded_scan_warns_and_counts_separately_from_a_healthy_one(tmp_path
     warned = [r for r in caplog.records if Event.SEMGREP_SCAN_DEGRADED.value in r.getMessage()]
     assert warned, "a degraded Semgrep scan must reach the operator, not just the graph"
     assert "semgrep" in warned[0].msg.get("remedy", "")
+
+
+def _fake_semgrep(tmp_path: Path, exit_code: int, document: dict) -> str:
+    """A stand-in `semgrep` that writes *document* to its --output path, then exits *exit_code*."""
+    import json
+
+    report = tmp_path / "canned-report.json"
+    report.write_text(json.dumps(document), encoding="utf-8")
+    script = tmp_path / "fake-semgrep"
+    script.write_text(
+        "#!/bin/sh\n"
+        'while [ $# -gt 0 ]; do [ "$1" = --output ] && cp "' + str(report) + '" "$2"; shift; done\n'
+        f"exit {exit_code}\n", encoding="utf-8")
+    script.chmod(0o755)
+    return str(script)
+
+
+def test_a_report_from_a_scan_that_did_not_finish_warns(tmp_path, caplog) -> None:
+    """A rule Semgrep cannot load stops the whole scan, yet it still writes a report listing the
+    error, so a file on disk is not a successful scan: the exit code says which it was."""
+    from vvaharness.util.counters import COUNTERS
+    from vvaharness.util.events import Event
+
+    failed = {"results": [], "errors": [{"type": "InvalidRuleSchemaError", "level": "error"},
+                                        {"type": ["PartialParsing", []], "level": "warn"}]}
+    before = COUNTERS.snapshot()
+    enricher = SemgrepEnricher(configs=(Path(__file__),),
+                               executable=_fake_semgrep(tmp_path, 7, failed))
+    with caplog.at_level("WARNING"):
+        scan = _only_scan(enricher.enrich(_context(_graph(), source_path=str(tmp_path))))
+    assert scan["note"] == "semgrep exited 7: InvalidRuleSchemaError, PartialParsing"
+    assert scan["complete"] is False
+    after = COUNTERS.snapshot()
+    assert after.get("semgrep_scan_incomplete", 0) == before.get("semgrep_scan_incomplete", 0) + 1
+    assert after.get("semgrep_scan_degraded", 0) == before.get("semgrep_scan_degraded", 0)
+    assert any(Event.SEMGREP_SCAN_INCOMPLETE.value in r.getMessage() for r in caplog.records)
+
+
+def test_a_finished_scan_with_per_file_errors_does_not_warn(tmp_path, caplog) -> None:
+    """A file Semgrep could not parse keeps the exit code at 0: that is coverage, not failure."""
+    from vvaharness.util.events import Event
+
+    parsed = {"results": [], "errors": [{"type": "Syntax error", "level": "warn"}]}
+    enricher = SemgrepEnricher(configs=(Path(__file__),),
+                               executable=_fake_semgrep(tmp_path, 0, parsed))
+    with caplog.at_level("WARNING"):
+        scan = _only_scan(enricher.enrich(_context(_graph(), source_path=str(tmp_path))))
+    assert scan["note"] == "ok" and scan["errorCount"] == 1 and scan["complete"] is False
+    assert not any(Event.SEMGREP_SCAN_INCOMPLETE.value in r.getMessage()
+                   for r in caplog.records)
 
 
 def test_a_refusal_also_warns_rather_than_only_landing_in_the_graph(caplog) -> None:

@@ -64,7 +64,6 @@ AGENT_INSTRUCTION_FILENAMES: Final[tuple[str, ...]] = (
 MCP_CONFIG_FILENAME: Final = ".mcp.json"
 LOGGING_DIRNAME: Final = "logging"
 ORCHESTRATOR_LOG_DIRNAME: Final = "orchestrator"
-SUBAGENTS_LOG_DIRNAME: Final = "subagents"
 
 # Only ENV_CLAUDE_BINARY/ENV_GHE_* are read (config.settings._EnvScalars); the rest are inert names
 ENV_MODEL: Final = "VVAHARNESS_MODEL"
@@ -126,7 +125,7 @@ STDERR_TAIL_LINES: Final = 3
 
 # Default agent runtime values (mirror AgentConfig defaults in config.settings).
 DEFAULT_CLAUDE_BINARY: Final = "claude"
-DEFAULT_MODEL: Final = "claude-opus-4-8[1m]"
+DEFAULT_MODEL: Final = "claude-opus-5-5"
 DEFAULT_MAX_TURNS: Final = 50
 DEFAULT_VALIDATION_VIA: Final = "deepagents"
 DEFAULT_MAX_BUDGET_USD: Final = 15.0

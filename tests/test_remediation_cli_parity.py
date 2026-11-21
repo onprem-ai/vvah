@@ -180,6 +180,16 @@ def test_fix_mode_denies_bash_explicitly_too(monkeypatch):
     assert "Bash" in _flag_values(cmd, "--disallowedTools")
 
 
+def test_s10_cli_denies_earlier_remediation_cases(monkeypatch):
+    """S10 `via: cli` denies earlier cases and the non-ASCII folds of every deny name; this route has no hook."""
+    cmd, _ = _run(monkeypatch, mode="report")
+    deny = _flag_values(cmd, "--disallowedTools")
+    assert "Read(./security-remediation/**)" in deny
+    assert "Read(./.ſvn/**)" in deny
+    assert "Read(./ſecurity-scan/**)" in deny
+    assert "Read(./chec\u212apoints/**)" in deny
+
+
 def test_a_configured_bash_grant_is_stripped_in_fix_mode(monkeypatch):
     """RELEASE NOTE: an operator with Bash in step_remediate.allowed_tools loses it.
 

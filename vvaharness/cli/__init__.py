@@ -43,9 +43,9 @@ from vvaharness.cli._paths import (
     _check_python,
     _config_path_from,
     _config_path_from_explicit,
-    _config_trust_boundary,
     _load_and_configure,
     _repo_from,
+    _trust_boundaries,
 )
 from vvaharness.cli._setup import (
     _install_agents,
@@ -67,7 +67,6 @@ __all__ = [
     "_check_python",
     "_config_path_from",
     "_config_path_from_explicit",
-    "_config_trust_boundary",
     "_configure_logging",
     "_doctor",
     "_dotenv_path",
@@ -85,6 +84,7 @@ __all__ = [
     "_remediate",
     "_repo_from",
     "_setup",
+    "_trust_boundaries",
     "_validate",
     "_version",
     "main",
@@ -116,7 +116,7 @@ _NOTES: tuple[str, ...] = (
     "[heading]Config[/heading]",
     "  ./config.yaml when present, otherwise the packaged default.",
     "  Customise: cp vvaharness/config/profiles/sdk.yaml config.yaml   (see also full.yaml)",
-    "  sdk/full profiles enable S10/S11; default/taint disable them. A local overlay can"
+    "  sdk/full profiles enable S10/S11; default/taint/sandbox disable them. A local overlay can"
     " override these flags.",
     "  Standalone remediate and validate remain available when the scan flags are false.",
     "",
@@ -152,10 +152,8 @@ def _print_help() -> None:
     for line in _NOTES:
         out.print(line)
 
-def _configure_logging(args: list[str]) -> list[str]:
-    """Honour --log-level / --log-file (stripped, since subcommand parsers don't declare them), returning *args* without them."""
-    from vvaharness.util.logs import configure
-
+def _strip_log_flags(args: list[str]) -> tuple[str | None, str | None, list[str]]:
+    """Split --log-level / --log-file (split or =-joined) out of *args*, returning ``(level, path, rest)`` without reading the environment."""
     level, path, rest = None, None, []
     it = iter(range(len(args)))
     skip = -1
@@ -177,12 +175,48 @@ def _configure_logging(args: list[str]) -> list[str]:
             level = value
         else:
             path = value
+    return level, path, rest
+
+def _configure_logging(args: list[str]) -> list[str]:
+    """Honour --log-level / --log-file (stripped, since subcommand parsers don't declare them), returning *args* without them."""
+    from vvaharness.util.logs import configure
+
+    level, path, rest = _strip_log_flags(args)
     configure(level, path)
     return rest
 
 def _with_command(args: list[str]) -> list[str]:
     """Prefix an implicit ``scan`` when the first token names no command, keeping `vvaharness --repo X`."""
     return args if args[0] in _app.COMMANDS else ["scan", *args]
+
+
+# Containment-gate seam. The gate refers to these names on ``cli`` directly; the CLI keeps
+# the same behaviour under different names (``_app.COMMANDS``, ``_with_command``,
+# ``_config_path_from_explicit``, ``_sandbox.maybe_contain``). Re-export the old names so the
+# preflight block (which imports ``cli._KNOWN_COMMANDS`` / ``cli._config_selection``) and the
+# sandbox tests bind to the real implementations rather than a second copy.
+_KNOWN_COMMANDS = _app.COMMANDS
+_config_selection = _config_path_from_explicit
+
+#: Help tokens pass through the containment canonicaliser unchanged (never prefixed with `scan`).
+_HELP_TOKENS = frozenset({"-h", "--help", "help"})
+
+
+def _canonical_command(args: list[str]) -> list[str]:
+    """Make the implicit-scan form explicit so the gate and dispatch agree on one command token.
+
+    Unlike :func:`_with_command`, this is safe on an empty argv and leaves help tokens alone — the
+    forms the containment gate must classify before the inner parser runs.
+    """
+    if not args or args[0] in _app.COMMANDS or args[0] in _HELP_TOKENS:
+        return args
+    return ["scan", *args]
+
+
+def _maybe_contain(args, log_flags=()):
+    """The containment gate; see :func:`vvaharness.cli._sandbox.maybe_contain`."""
+    from vvaharness.cli._sandbox import maybe_contain
+    return maybe_contain(args, log_flags)
 
 
 def _version() -> int:
@@ -214,17 +248,19 @@ def _dispatch(args: list[str]) -> int:
 
     from vvaharness import config as config_mod
     from vvaharness import manifest, orchestrator
+    from vvaharness.orchestrator.batch import scan_boundaries
     from vvaharness.orchestrator.entry import build_parser
 
     try:
-        build_parser().parse_args(args)
+        ns = build_parser().parse_args(args)
     except SystemExit as result:
         return int(result.code or 0)
-    cfg_path, explicit = _config_path_from_explicit(args)
+    cfg_path, explicit = _config_path_from_explicit(args, quiet=True)
     try:
         # quiet=True: this resolution only feeds the manifest record, but a hard refusal stops here
         cfg_path = orchestrator.trusted_config(
-            cfg_path, _config_trust_boundary(args), explicit=explicit, quiet=True)
+            cfg_path, scan_boundaries(ns.repo, ns.repo_file, ns.workspace),
+            explicit=explicit, quiet=True)
         config_mod.read_primary(cfg_path)
     except config_mod.ConfigPolicyError as e:
         log.error(Event.CONFIG_POLICY_REFUSED, detail=str(e))
@@ -260,16 +296,28 @@ def main(argv: list[str] | None = None) -> int:
         args = list(sys.argv[1:] if argv is None else argv)
         if args == ["--version"]:
             return _version()
-        _load_dotenv(_repo_from(args))
+        rest = _strip_log_flags(args)[2]
+        # Must not silently default to `scan`, which would write a junk run_manifest.json.
+        if not rest or rest[0] in ("-h", "--help", "help"):
+            _print_help()
+            return 0
+        _load_dotenv(_trust_boundaries(rest))
+        # Captured before _configure_logging strips them, so a contained re-exec logs the same way.
+        from vvaharness.cli._sandbox import log_flag_args
+        log_flags = log_flag_args(args)
         # Consumed here (before any command) rather than per-subcommand parser, since three are hand-rolled.
         args = _configure_logging(args)
-        # Must not silently default to `scan`, which would write a junk run_manifest.json.
-        if not args:
-            _print_help()
-            return 0
-        if args[0] in ("-h", "--help", "help"):
-            _print_help()
-            return 0
+        # Make the implicit-scan form explicit (`vvaharness --repo X` -> `scan --repo X`) BEFORE
+        # the gate: otherwise argv[0] == "--repo" reads as "not a sandboxed subcommand" and the
+        # run escapes containment. Help/known-command forms pass through unchanged.
+        args = _canonical_command(args)
+        # Containment gate: re-exec inside a sandbox when the resolved profile asks. Consumes
+        # --no-sandbox / the contained nonce. Imported lazily so --version/--help never load the
+        # sandbox package. Returns an exit code when it ran (or refused) the contained run.
+        from vvaharness.cli._sandbox import maybe_contain
+        args, contained_rc = maybe_contain(args, log_flags)
+        if contained_rc is not None:
+            return contained_rc
         # Lazy (~1.4s): must stay below the --version/help returns above.
         from vvaharness.orchestrator import store
 

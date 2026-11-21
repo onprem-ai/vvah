@@ -507,6 +507,23 @@ def test_walk_repo_excludes_target_dir_next_to_pom_xml(tmp_path):
     assert "target" in excluded["dirs"]
 
 
+def test_walk_repo_excludes_a_casefolded_security_scan_spelling(tmp_path):
+    """A `security-scan/` dir committed under a long-s spelling (casefolds to
+    the plain-ASCII name a case-insensitive volume would see) is excluded the
+    same as the plain spelling, not just the literal-ASCII one."""
+    repo = tmp_path / "repo"
+    (repo / "ſecurity-scan").mkdir(parents=True)
+    (repo / "ſecurity-scan" / "report.md").write_text("old scan\n", encoding="utf-8")
+    (repo / "src").mkdir()
+    (repo / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+
+    out, excluded = s1._walk_repo(str(repo), _cfg(_step1(max_file_kb=1024)))
+
+    assert "ſecurity-scan/report.md" not in out
+    assert "src/app.py" in out
+    assert "ſecurity-scan" in excluded["dirs"]
+
+
 if __name__ == "__main__":  # pragma: no cover
     raise SystemExit(pytest.main([__file__, "-q"]))
 

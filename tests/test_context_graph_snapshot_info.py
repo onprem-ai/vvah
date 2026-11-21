@@ -19,10 +19,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from context_graph_sdk import SnapshotInfo, Workspace
-from context_graph_sdk.code_graph import CodeGraph
-from context_graph_sdk.errors import SnapshotLifecycleError
-from context_graph_sdk.identity import ProjectId
+from vvaharness.context_graph_sdk import SnapshotInfo, Workspace
+from vvaharness.context_graph_sdk.code_graph import CodeGraph
+from vvaharness.context_graph_sdk.errors import SnapshotLifecycleError
+from vvaharness.context_graph_sdk.identity import ProjectId
 
 
 class _Lease:

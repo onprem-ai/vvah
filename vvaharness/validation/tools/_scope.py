@@ -26,16 +26,17 @@ from vvaharness.scope import (
     _DEFAULT_EXCLUDE_DIRS,
     _DEFAULT_EXCLUDE_EXTS,
     _DEFAULT_EXCLUDE_GLOBS,
-    _has_target_build_marker,
+    _is_source_dir,
     glob_hit,
 )
+from vvaharness.util.git_paths import fold_name
 
 # The production exclude set mixes infra/vendor dirs with test dirs; partition since tests differ.
 _TEST_DIRS: frozenset[str] = frozenset({
     "test", "tests", "__tests__", "__test__", "e2e", "testdata",
-    "fixtures", "__fixtures__", "mocks", "__mocks__", "stubs",
+    "fixtures", "__fixtures__", "mocks", "__mocks__", "stubs", "__snapshots__",
 })
-_PRODUCTION_EXCLUDE_DIRS: frozenset[str] = frozenset(d.lower() for d in _DEFAULT_EXCLUDE_DIRS)
+_PRODUCTION_EXCLUDE_DIRS: frozenset[str] = frozenset(fold_name(d) for d in _DEFAULT_EXCLUDE_DIRS)
 _INFRA_DIRS: frozenset[str] = _PRODUCTION_EXCLUDE_DIRS - _TEST_DIRS
 _EXCLUDE_EXTS: frozenset[str] = frozenset(e.lower() for e in _DEFAULT_EXCLUDE_EXTS)
 
@@ -73,16 +74,15 @@ def _escapes_workspace(path: Path, root: Path) -> bool:
 
 def iter_in_scope_files(workspace: Path, *, include_tests: bool) -> Iterator[Path]:
     """Yield workspace files within the production scan scope."""
-    # Mirrors s1_preprocess: ``target`` is skipped only when a build marker sits alongside it
+    # Mirrors the scope walk: ``target`` and ``build`` are skipped only beside a build file
     root = workspace.resolve()
     excluded_dirs = _INFRA_DIRS if include_tests else (_INFRA_DIRS | _TEST_DIRS)
     for current, dir_names, file_names in os.walk(workspace, followlinks=False):
         current_path = Path(current)
         dir_names[:] = sorted(
             name for name in dir_names
-            if name.lower() not in excluded_dirs
-            or (name.lower() == "target"
-                and not _has_target_build_marker(current_path, []))
+            if fold_name(name) not in excluded_dirs
+            or _is_source_dir(current_path, name)
         )
         for name in sorted(file_names):
             path = current_path / name

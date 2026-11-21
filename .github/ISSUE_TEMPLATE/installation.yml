@@ -31,7 +31,7 @@ body:
     id: profile
     attributes:
       label: Profile in use
-      options: ["default.yaml", "sdk.yaml", "taint.yaml", "full.yaml", "custom", "not sure"]
+      options: ["default.yaml", "sdk.yaml", "taint.yaml", "full.yaml", "semgrep.yaml", "sandbox.yaml", "custom", "not sure"]
   - type: dropdown
     id: backend
     attributes:

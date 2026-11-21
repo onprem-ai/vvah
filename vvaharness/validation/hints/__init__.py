@@ -13,6 +13,6 @@
 # limitations under the License.
 
 """Per-CWE adversarial bypass hints for the validation agent."""
-from vvaharness.validation.hints.loader import CweHints, hints_for
+from vvaharness.validation.hints.loader import CweHints, hints_for, use_hints_dir
 
-__all__ = ["CweHints", "hints_for"]
+__all__ = ["CweHints", "hints_for", "use_hints_dir"]

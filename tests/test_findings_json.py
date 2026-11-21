@@ -21,8 +21,6 @@ the redaction the artefact shares with every other one.
 """
 from __future__ import annotations
 
-import json
-
 import pytest
 
 from vvaharness.models import (
@@ -77,6 +75,63 @@ def test_roundtrip_keeps_what_the_markdown_parse_lost(tmp_path):
     assert [(d.file, d.line_start, d.line_end) for d in finding.duplicates] == [
         ("app/admin.py", 77, 79)]
     assert finding.severity is Severity.CRITICAL
+
+
+def test_a_symlinked_findings_json_is_refused_not_followed(tmp_path):
+    """The state artifacts dir is writable by a contained scan and the name is fixed, so a plain
+    read would follow a link swapped in at it and hand an arbitrary host file to remediation."""
+    import os
+
+    from vvaharness.orchestrator.store import StateIntegrityError
+
+    out_dir = tmp_path / "artifacts"
+    out_dir.mkdir()
+    secret = tmp_path / "secret.json"
+    secret.write_text("{}\n", encoding="utf-8")
+    (out_dir / "findings.json").symlink_to(secret)
+    with pytest.raises(StateIntegrityError, match="symlink|not a regular file"):
+        read_findings_json(tmp_path, out_dir=out_dir)
+    assert os.path.islink(out_dir / "findings.json")  # left for the operator to inspect
+
+
+def test_an_absent_findings_json_reads_as_none(tmp_path):
+    """No findings.json is an older build, not an error."""
+    (tmp_path / "artifacts").mkdir()
+    assert read_findings_json(tmp_path, out_dir=tmp_path / "artifacts") is None
+
+
+@pytest.mark.skipif(not hasattr(__import__("os"), "mkfifo"), reason="needs POSIX mkfifo")
+def test_a_fifo_findings_json_does_not_hang_and_is_refused(tmp_path):
+    """A FIFO at the name blocked the reader forever (no O_NONBLOCK). It must not hang, and the
+    regular-file check then refuses it."""
+    import os
+
+    from vvaharness.orchestrator.store import StateIntegrityError
+    out_dir = tmp_path / "artifacts"
+    out_dir.mkdir()
+    os.mkfifo(out_dir / "findings.json")
+    with pytest.raises(StateIntegrityError, match="not a regular file"):
+        read_findings_json(tmp_path, out_dir=out_dir)
+
+
+def test_findings_json_open_flag_is_portable_to_windows():
+    """`os.O_NONBLOCK` is absent on Windows (a supported platform); the read must use a getattr
+    fallback so `remediate` does not crash on open there. Off-Windows we can only assert the
+    fallback matches the real flag."""
+    import os
+
+    from vvaharness.orchestrator.findings_json import _O_NONBLOCK
+    assert _O_NONBLOCK == getattr(os, "O_NONBLOCK", 0)
+
+
+def test_invalid_utf8_findings_json_is_an_invalid_result_not_a_decode_crash(tmp_path):
+    """Bad bytes reached the caller as a bare UnicodeDecodeError its handler does not catch;
+    now they validate to InvalidFindingsJSON like any other unreadable result."""
+    out_dir = tmp_path / "artifacts"
+    out_dir.mkdir()
+    (out_dir / "findings.json").write_bytes(b"\xff\xfe not valid utf-8")
+    with pytest.raises(InvalidFindingsJSON):
+        read_findings_json(tmp_path, out_dir=out_dir)
 
 
 def test_secrets_in_a_snippet_are_masked(tmp_path):

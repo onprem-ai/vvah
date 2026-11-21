@@ -116,6 +116,9 @@ def _install_agents() -> int:
             agentdoc.CLAUDE_SKILL, anchor=home)
     if shutil.which("gemini"):
         put(cwd / "GEMINI.md", agentdoc.gemini_doc(), anchor=cwd)
+    if shutil.which("bob"):
+        put(home / ".bob" / "skills" / "vvaharness" / "SKILL.md",
+            agentdoc.BOB_SKILL, anchor=home)
     return 0
 
 def _setup(rest: list[str]) -> int:
@@ -200,7 +203,7 @@ def _setup(rest: list[str]) -> int:
     else:
         print("\n  AI agent driving this? Run `vvaharness setup --install-agents` "
               "to drop the right instructions for your agent (Claude/Copilot/"
-              "Gemini) so it runs the tool instead of editing it.")
+              "Gemini/Bob) so it runs the tool instead of editing it.")
         print("  (Operating manual: AGENTS.md · capabilities: docs/SKILLS.md)")
     if n_blocking:
         print(f"\n  Not ready: fix the {n_blocking} blocking item(s) above, "

@@ -45,6 +45,7 @@ import vvaharness.backends.llm.openai as llm_openai
 import vvaharness.backends.llm.registry as llm_registry
 import vvaharness.backends.llm.sdk as sdk
 import vvaharness.backends.llm.tool_adapter as tool_adapter
+import vvaharness.backends.llm.tools as llm_tools
 import vvaharness.pipeline.stages.s2 as s2
 import vvaharness.pipeline.stages.s4.session as s4_session
 import vvaharness.pipeline.stages.s4_deepdive as s4_deepdive
@@ -96,6 +97,7 @@ _SCOPES = (
     (tool_budget._WARNED_EXHAUSTED, "WARNONCE-TEST tool-budget-exhausted"),
     (evidence_gate._WARNED_RELENTED, "WARNONCE-TEST evidence-gate-relented"),
     (response_format._WARNED_DROPS, "WARNONCE-TEST response-format-drops"),
+    (llm_tools._WARNED_POST_SCAN_READ, "WARNONCE-TEST post-scan read"),
 )
 
 

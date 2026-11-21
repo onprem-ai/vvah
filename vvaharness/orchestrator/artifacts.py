@@ -13,9 +13,11 @@
 # limitations under the License.
 
 """Directory names a scan leaves in a target checkout, so stage writes and ``_purge_clone`` cannot drift."""
+# A contained (sandboxed) scan writes to the state tree instead: see scan_output_dir
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Final
 
@@ -26,7 +28,17 @@ __all__ = [
     "SCAN_DIR_NAME",
     "UnsafeArtifactDir",
     "artifact_dir",
+    "contained",
+    "scan_output_dir",
 ]
+
+#: Present (as a nonce) only in a contained re-exec; set by backends.sandbox.entry.record_provenance
+_IN_SANDBOX_ENV: Final = "VVAHARNESS_IN_SANDBOX"
+
+#: Baked root-owned into the sandbox image (docker/sandbox/Dockerfile), as exploit verification's
+#: safety envelope also requires. The env marker alone may be ambient host state: the CLI clears
+#: it, but a library caller that skips the CLI inherits whatever the shell exported.
+_CONTAINED_MARKER: Final = Path("/etc/vvaharness/contained")
 
 #: Detection output: the Markdown report, the SARIF, the error log, and findings.json.
 SCAN_DIR_NAME: Final = "security-scan"
@@ -80,3 +92,18 @@ def artifact_dir(repo: Path | str, name: str) -> Path:
             f"resolves to '{out.resolve()}', which is not inside "
             f"'{root.resolve()}'.")
     return out
+
+
+def contained() -> bool:
+    """True inside a sandboxed (contained) re-exec of vvaharness: the gate's marker, in the image."""
+    return (bool((os.environ.get(_IN_SANDBOX_ENV) or "").strip())
+            and os.name == "posix" and _CONTAINED_MARKER.is_file())
+
+
+def scan_output_dir(repo: Path | str, run_id: str, instance_id: str) -> Path:
+    """Where a scan's report and artifacts go: the state tree when contained, else ``<repo>/security-scan``."""
+    # Contained: the repo mount may be read-only; uncontained keeps the in-checkout location (no mkdir)
+    if contained():
+        from vvaharness.orchestrator import store  # lazy: keeps this module dependency-free
+        return store.state_artifacts_dir(run_id, instance_id)
+    return artifact_dir(repo, SCAN_DIR_NAME)

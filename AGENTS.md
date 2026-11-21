@@ -76,13 +76,17 @@ writes a short packaged version of these rules and never overwrites a file:
 - `CLAUDE.md` in the current directory and `~/.claude/skills/vvaharness/SKILL.md`
   in your home directory, when `claude` is on `PATH`.
 - `GEMINI.md` in the current directory, when `gemini` is on `PATH`.
+- `~/.bob/skills/vvaharness/SKILL.md` in your home directory, when `bob` is on
+  `PATH`.
 
 ## Choose a profile
 
 Pass a profile as `--config vvaharness/config/profiles/<name>.yaml`. The path is
 relative to the checkout root; from another directory, pass the absolute path.
-With no `--config`, a `config.yaml` in the current directory wins; otherwise the
-packaged `default` runs. The effective path prints as `config: …`.
+With no `--config`, a `config.yaml` in the current directory wins, unless the
+enclosing git repository tracks it or `config.local.yaml`, or its index is
+missing or cannot be read; otherwise the packaged `default` runs. The
+effective path prints as `config: …`.
 
 | Profile | Detection route | S10 remediation / S11 validation | Credentials | Extra needs |
 |---|---|---|---|---|
@@ -91,6 +95,21 @@ packaged `default` runs. The effective path prints as `config: …`.
 | `full` | DeepAgents, Anthropic | On / on | One Anthropic credential | `OPENAI_API_KEY` only when exploit verification is armed (its `judge` uses OpenAI) |
 | `taint` | DeepAgents, Anthropic | Off / off | One Anthropic credential | None; alternate tuning, not a separate taint engine |
 | `semgrep` | DeepAgents, Anthropic | Off / off | One Anthropic credential | A `semgrep` binary on `PATH`; the shipped registry rulesets need network access |
+| `sandbox` (Beta) | DeepAgents, Anthropic | Off / off | One Anthropic credential: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_SDK_API_KEY`; S11, when on, needs one of the first two | Docker, the `[sandbox]` extra and two locally built images, the sandbox and its egress proxy ([docs/SBX.md](docs/SBX.md)) |
+
+The credentials are the shipped profiles' needs and follow the provider each
+role uses: an overlay that routes roles to another provider changes them.
+`doctor` lists what your configuration needs.
+
+The `sandbox` profile (Beta) runs `scan`, `remediate`, `validate` and `ev-replay`
+inside a Docker container. Use it when the user wants the scan contained and
+Docker is available. Build both images first, from the checkout root:
+`docker build -f docker/sandbox/Dockerfile -t vvaharness-sandbox:local --build-arg VVAHARNESS_IMAGE_VERSION="$(uv run python -c 'import vvaharness; print(vvaharness.__version__)')" --build-arg VVAHARNESS_IMAGE_GIT_SHA="$(git rev-parse --short HEAD)" .`
+and `docker build -t vvaharness-egress:local - < docker/sandbox/egress.Dockerfile`;
+neither is pulled. The two build arguments label the image, so `doctor` can
+check that it matches the installed harness. Then run
+`vvaharness doctor --config vvaharness/config/profiles/sandbox.yaml` and fix
+every ✗.
 
 ## Use an Anthropic-compatible gateway (common cause of 401)
 
@@ -176,8 +195,9 @@ vvaharness scan --repo /path/to/target --stop-after s9 [--config <profile>]
 > stay static-analysis only.
 >
 > - It turns on when `EV_API_COLLECTION` is set. A stale value in the loaded
->   `.env` counts: `./.env`, else `~/.env`. The `[env] loaded …` line names the
->   file.
+>   `.env` counts: `./.env` unless the enclosing git repository tracks it or
+>   its index is missing or cannot be read, else `~/.env`. The `[env] loaded
+>   …` line names the file.
 > - `--resume` turns it back on for a run that had it, even with the variable
 >   unset.
 > - **To send no traffic, unset `EV_API_COLLECTION` and start a fresh run
@@ -188,6 +208,12 @@ vvaharness scan --repo /path/to/target --stop-after s9 [--config <profile>]
   before S0: no code graph, no model spend.
 - `vvaharness ev-replay --repo <path>` re-checks exploit-verified findings
   against a redeployed target; it needs a prior armed scan and `EV_TARGET_URL`.
+- The shipped `sandbox` profile uses `sandbox.egress: mediated`, which refuses
+  an armed EV run. A contained EV run needs a profile the user provides with
+  `sandbox.egress: scoped` and `egress_grants: [ev]`; ask for one rather than
+  editing the shipped profile. Never switch to `egress: open` for it; `open`
+  gives the run unrestricted network access. EV still targets only this machine;
+  see [docs/SBX.md](docs/SBX.md#exploit-verification-under-containment).
 
 ## Outputs
 
@@ -197,6 +223,7 @@ vvaharness scan --repo /path/to/target --stop-after s9 [--config <profile>]
 | Typed findings for tools and `remediate` | `<target>/security-scan/findings.json` |
 | Non-fatal stage errors | `<target>/security-scan/*_errors.jsonl` (only when a stage logged one) |
 | Run manifest (models, config, timing) | `run_manifest_*.json` in the current directory |
+| The files above, for a run under the `sandbox` profile | `$VVAHARNESS_STATE_DIR/contained/<run_id>/artifacts/<run_id>/<instance_id>/` (default `~/.vvaharness/state/…`); the scan prints it as `[out] artifacts dir …` |
 
 Full list: [USER_GUIDE.md, Output](docs/USER_GUIDE.md#6-output).
 
@@ -213,14 +240,17 @@ Findings are **triage candidates, not confirmed vulnerabilities**; say so in sum
 ## Trust and safety
 
 - **Invoke from outside the target with an explicit `--config`.** *Why:* the
-  tool refuses a `--config` inside the scan target and ignores an auto-detected
-  `config.yaml` there, so a hostile repo cannot configure its own scan.
+  tool refuses a `--config` inside a scan target, ignores an auto-detected
+  `config.yaml` there, and does not load a `.env` there, so a hostile repo cannot
+  configure its own scan. In a batch, each local manifest entry and each
+  directory staged under `--workspace` is a target.
 - **Keep shipped profiles as they are; never add `Bash` to a role's
   `allowed_tools`.** *Why:* no shipped profile grants a shell, and a shell lets
   prompt injection in the target run commands on your machine.
 - **Own the overlay.** The tool refuses a `config.local.yaml` you (or root) do
   not own, or one that is group- or world-writable. Set
-  `VVAHARNESS_NO_LOCAL_CONFIG=1` to ignore it for a reproducible run.
+  `VVAHARNESS_NO_LOCAL_CONFIG=1` in the process environment to ignore it for a
+  reproducible run.
 - **Use `--resume` only to continue an interrupted run on unchanged code.**
   *Why:* resume reuses cached stage results.
 - **Treat output as sensitive as the repository.** *Why:* redaction masks
@@ -237,6 +267,7 @@ Findings are **triage candidates, not confirmed vulnerabilities**; say so in sum
 | Put credentials and gateway settings in env vars or `.env` | Paste keys into config or source |
 | Run from outside the target with explicit `--config` | `cd` into the scanned repo and run there |
 | Keep `--stop-after s9` unless the user asks for fixes | Arm exploit verification or fix mode unasked |
+| Fix what `doctor` reports when containment cannot start | Add `--no-sandbox` to get past a containment error |
 
 ## Further reading
 
@@ -244,6 +275,7 @@ Commands and flags: [docs/USER_GUIDE.md](docs/USER_GUIDE.md). Profiles and
 capabilities: [docs/features.md](docs/features.md),
 [docs/SKILLS.md](docs/SKILLS.md). Models: [docs/models.md](docs/models.md).
 Trust model, redaction and data egress: [docs/security.md](docs/security.md).
+Docker containment (Beta): [docs/SBX.md](docs/SBX.md).
 Design: [docs/architecture.md](docs/architecture.md). Overview:
 [README.md](README.md). Report a vulnerability in vvaharness:
 [SECURITY.md](SECURITY.md). Contribute: [CONTRIBUTING.md](CONTRIBUTING.md).

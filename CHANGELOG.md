@@ -16,6 +16,354 @@ limitations under the License.
 
 # Changelog
 
+## [1.6.0] — 2026-11-20
+
+1.6.0 adds an opt-in Docker sandbox (Beta) that runs a whole invocation inside
+a container, so the operating system, and not only vvaharness's own checks,
+bounds what a scan can read, write and reach ([docs/SBX.md](docs/SBX.md)).
+
+Further S10 hardening on top of 1.5.1. Standalone `remediate` now binds fix
+mode to a scan this host actually ran, and the shipped policy's permissive
+default is reported explicitly. The post-gate's content scan accepts the
+real CWE-78, CWE-95 and CWE-321 fixes without admitting a shell, egress or
+secret read. `via: deepagents` no longer corrupts CRLF line endings. S11
+no longer drops declined findings, and the remediation report now shows
+S10 and S11 token usage.
+
+### Upgrade notes
+
+- **The sandbox needs two locally built images, rebuilt on every upgrade.**
+  This applies only to a profile with a `sandbox:` block, such as the new
+  `sandbox.yaml`. Build `vvaharness-sandbox:local` from
+  `docker/sandbox/Dockerfile` and the egress proxy `vvaharness-egress:local`
+  from `docker/sandbox/egress.Dockerfile`; neither is pulled for you. A stale
+  image scans with the code it was built from, and `doctor` warns when the
+  image's version does not match the installed harness. See
+  [Build the images](docs/SBX.md#build-the-images).
+- **`sandbox.yaml` reaches its model endpoints and nothing else.** It ships
+  `egress: mediated` with no `egress_grants`, so a contained run refuses
+  exploit verification and skips a configured report upload with a `WARN`.
+  To allow either, copy the profile and set `egress: scoped` with the `ev`
+  or `ingest` grant. Like `default.yaml`, it stops after S9, with S10 and
+  S11 off. `--remediate` turns on S10 fix mode, which edits the mounted
+  repository.
+
+- **Standalone `remediate` fix mode requires a scan this host actually
+  ran.** *(breaking)* `vvaharness remediate --repo <path>` (and `-i`) in fix
+  mode now refuses unless `findings.json`'s `git_sha` matches the checkout's
+  current HEAD *and* the state store holds a matching `repo_identity` record
+  for this resolved path — proof this host's own `scan` produced it, not
+  merely that a committed file claims to agree with HEAD. A committed
+  `findings.json` no longer drives an edit on its own. A symlinked
+  `security-scan/` is refused on read. `--mode report-only` and the in-scan
+  path are unaffected. Run `vvaharness scan --repo <path>` here first, or
+  pass `--mode report-only`.
+- **Batch clones accept only `http`, `https` and `ssh` refs.** *(breaking)*
+  An `ext::` ref, a `file://…` ref and a local bare `*.git` repository are
+  refused. Point `Path` at a working-tree checkout instead. See Security.
+- **The code-graph package is now `vvaharness.context_graph_sdk`.**
+  *(breaking)* The top-level `context_graph_sdk` package is gone. Code that
+  imports `context_graph_sdk` must import `vvaharness.context_graph_sdk`
+  instead; a graph enricher can import `GraphEnricher` from `vvaharness.sdk`,
+  which 1.5.1 already exported. See Changed.
+- **A tracked `.env` or `config.yaml` in the working directory is no longer
+  loaded.** If you keep either one committed in the repository you run
+  vvaharness from, it is now ignored with a warning: the packaged default
+  profile replaces the `config.yaml`, and the `.env` values are not set. Pass
+  `--config` to use that config file on purpose, or move the `.env` to
+  `~/.env`. See Security.
+
+### Security
+
+**Hardening against hostile scan targets.** A repository under scan can no
+longer run its own code as you, have S10 run programs named in its git config,
+or turn batch cleanup against files outside the workspace.
+
+- **Code-graph workers no longer search the working directory for
+  `vvaharness`.** A worker is a fresh interpreter, so the parent's `sys.path`
+  scrub did not reach it. When the caller's working directory was a scan
+  target, a top-level `vvaharness/__init__.py` in that target ran as the
+  operator before the genuine package could scrub anything.
+  Workers now start with `-P`, and working-directory, empty and relative
+  `PYTHONPATH` entries are dropped from their environment. Invoking from
+  outside the target, as before, and the `sandbox` profile were not affected.
+- **Batch cleanup no longer follows symlinks out of the workspace.** The purge that
+  empties a clone after a batch scan treated a link as what it points at. With `--group-by-app`, a symlink planted at `<workspace>/<AppId>` made the
+  purge delete the files of whatever directory it pointed at. In the non-grouped route, a
+  top-level symlink committed to a scanned repository had its target set to mode `0200`.
+  The purge now refuses a root that is a link or not a directory, unlinks links inside
+  the clone without touching their targets, and on POSIX works through a directory
+  descriptor opened without following links, so a link swapped in after the check cannot
+  redirect it. `--group-by-app` fails a group whose application directory is a link, and
+  a link planted where a repository is staged is replaced instead of reused. Where it
+  has to make a read-only entry removable, it adds permission bits instead of setting
+  `0200`. A workspace that other users can write to is still not safe to share.
+- **S10 no longer runs programs named by the target's own git config.** The
+  host-side git that S10 runs on the target (the pre-fix `git status`, the diff
+  capture, and rollback of a rejected edit) used to run whatever the target's
+  `.git/config`, `.git/hooks` and `.gitattributes` named: `core.fsmonitor`, a
+  clean, smudge or process filter, a textconv, a `post-checkout` hook. Only a working tree whose `.git` came from elsewhere carries
+  that config; a fresh clone does not. These calls now disable each of them,
+  drop ambient `GIT_*` variables (keeping the sandbox image's `GIT_CONFIG_*`
+  pins), pass `--no-textconv`, and skip a submodule's worktree. Rollback of a
+  tracked file now writes the index's stored bytes instead of running
+  `git checkout`, so it applies no smudge or end-of-line conversion; staged
+  content is kept, a symlink or submodule entry is left alone. If git cannot
+  read the config, S10 does not run git there. The `sandbox` profile was not
+  affected.
+- **Batch clones accept only `http`, `https` and `ssh` refs.** *(breaking)*
+  A manifest ref ending in `.git` no longer counts as a clone URL by itself,
+  so `ext::<cmd> x.git` is rejected at parse time. `git clone` also
+  runs with `GIT_ALLOW_PROTOCOL=http:https:ssh`, which overrides any host
+  `protocol.*` config. A `file://…` ref or a local bare `*.git` repository is
+  no longer cloned; point `Path` at a working-tree checkout instead. See
+  [Batch input — repos.csv](docs/architecture.md#batch-input--reposcsv).
+- **A config file that the enclosing git repository tracks is no longer
+  loaded.** A `.env` in the working directory (not `~/.env`) that the
+  repository tracks is ignored, and so is a `config.yaml` when the
+  repository tracks it or its `config.local.yaml`; the packaged default
+  profile applies instead. A warning names the file. If git's index cannot
+  be read, the file is ignored too. Pass `--config` to use a config file on
+  purpose, or set `VVAHARNESS_ALLOW_CWD_CONFIG=1` in the process environment
+  to load both as before.
+- The shipped `remediation_policy.yaml` ships `default_action: allow` with
+  empty `deny` and `deny_paths` — every CWE and path is patch-eligible
+  except `forbid_patch_paths` (CI/VCS/build files). With
+  `step_remediate.enforce_policy: true` (the default), every S10 run — a
+  scan and standalone `remediate`/`-i` alike — now prints an explicit
+  `⚠ effective policy is PERMISSIVE` line alongside "policy gate ENABLED"
+  so this is never mistaken for a CWE- or path-restrictive policy. Add
+  entries to `deny`/`deny_paths`, or point `step_remediate.policy_file` at
+  your own, to restrict it.
+- **The S10 post-gate accepts the CWE-78 argv fix, and only that fix.**
+  The post-gate's content scan is the only check on what a prompt-injected
+  S10 fixer writes. 1.5.1 rejected every `subprocess` call, including the
+  correct fix for a command-injection finding,
+  `subprocess.run(["cmd", "--", arg], shell=False)`. An argv
+  call is now exempt from the `code_execution` rule only if every
+  `subprocess` call on the line meets all of these:
+  - `argv[0]` is a plain string literal that names no shell, interpreter,
+    exec wrapper, argument-driven executor, package runner or network
+    client: `sh`, `bash`, `python*`, `sed`, `env`, `sudo`, `nice`,
+    `setsid`, `stdbuf`, `timeout`, `chroot`, `find`, `tar`, `zip`,
+    `sqlite3`, `make`, `pip*`, `uv`/`uvx`, `npm`/`npx`, `cargo`, `go`,
+    `docker`, `openssl`, `curl`, `wget`, `nc`, `ssh`, .... DNS lookup tools
+    (`dig`, `nslookup`, `host`) are deliberately exempt from this, including
+    with a dynamic, caller-supplied hostname: the canonical fix for a
+    vulnerable DNS lookup is itself a DNS lookup of a caller-supplied name
+    (the shipped playbook's `["nslookup", "--", address]`), so banning that
+    data path would also ban its own replacement. Exfiltration via a DNS
+    query name is an accepted residual risk of that trade-off, pinned by
+    `test_dns_lookup_tools_are_accepted_by_design`.
+  - No later literal element names one of those programs either, even
+    inside `exec=sh` or `core.sshCommand=sh -c id`, and none is an exec
+    option such as `-exec`, `--checkpoint-action`, `--to-command`,
+    `--upload-pack` or `core.*command`. This catches a wrapper missing
+    from the list by the program it runs, such as `ionice bash -c`.
+  - `git` names a literal subcommand that does not reach the network,
+    change config or run a command: no `push`, `fetch`, `clone`, `config`,
+    `rebase`, `bisect`, `submodule`, .... It takes no `-c`, `-C`,
+    `--exec-path`, `--git-dir` or `--work-tree`, and no `--output`,
+    `--ext-diff` or `--textconv`.
+  - `shell` is absent or the literal `False`.
+  - Only known-benign keywords are passed: no `executable=`, no
+    `preexec_fn=`, no `env=`, no extra positionals, no `**`.
+  - No argument names a secret path.
+  - The call closes within the same block of added lines. A call written
+    one argument per line is judged on its whole span, comments ignored, so
+    a `shell=True` on any of its lines still rejects it.
+
+  The same conditions apply to the `subprocess` functions reached through
+  an alias (`sp.run`) or a `from subprocess import`. An added `import
+  subprocess as ...`, a `from subprocess import` of anything but its
+  exceptions and constants, a `from os import` of an exec or spawn
+  function, and any use of `ctypes` are rejected. An added `shell=True`
+  line is rejected on its own, even inside an existing call. The scan now
+  also rejects `subprocess.getoutput`/
+  `getstatusoutput`, `asyncio.create_subprocess_shell`/`_exec`,
+  `os.exec*`/`os.spawn*`/`posix_spawn`, and secret paths reached through
+  `expanduser`/`Path.home()`. Its reverse-shell rule now matches a quoted
+  `"/bin/sh"`. Its environment-secret rule now catches `_os.environ`,
+  `environ.get` and `getenv` as well as `os.environ`.
+
+### Added
+
+- **Opt-in Docker sandbox (Beta).** A profile with a `sandbox:` block runs `scan`,
+  `remediate`, `validate` (and its `s11` alias) and `ev-replay` inside a Docker
+  container that sees only the directories the run needs, with a read-only
+  root filesystem, no Linux capabilities, and your uid and gid. `doctor`,
+  `setup`, `estimate` and `gc` stay on the host. A profile that asks for
+  containment never falls back to an uncontained run: when the container
+  cannot start, the command prints one `ERROR:` line and exits `2`. It runs
+  on Linux and macOS, and on Windows inside WSL2. See
+  [docs/SBX.md](docs/SBX.md).
+  - New `vvaharness/config/profiles/sandbox.yaml` profile, the
+    `docker/sandbox/Dockerfile` and `docker/sandbox/egress.Dockerfile` images,
+    and a `[sandbox]` extra for the Docker client library
+    (`uv sync --extra sandbox` or `pip install '.[sandbox]'`).
+  - `--no-sandbox` runs one `scan`, `remediate`, `validate` or `ev-replay` on
+    the host.
+  - `sandbox.fs` (`read-only` or `workspace-write`) decides whether the
+    repository mount is writable.
+  - `sandbox.egress` decides the network: `mediated` (loopback only, with
+    model calls through a proxy sidecar allowlisted to the profile's model
+    endpoints), `scoped` (`mediated` plus the destinations named in
+    `sandbox.egress_grants`: `ingest`, `ev`, `semgrep`), `open` (Docker's
+    default bridge, unrestricted, with a `WARN` on every run) or `none`.
+  - Exploit verification runs contained under `scoped` with the `ev` grant,
+    and still sends only to this machine's loopback.
+  - The Semgrep plugin runs contained in an image built with
+    `--build-arg INSTALL_SEMGREP=1`; registry rulesets need the `semgrep`
+    grant.
+  - A contained run writes its reports under
+    `$VVAHARNESS_STATE_DIR/contained/<run_id>/artifacts/<run_id>/<instance_id>/`
+    instead of `<repo>/security-scan/`. Run `--resume`, `remediate`,
+    `validate` and `ev-replay` with the same profile.
+  - `doctor` reports sandbox readiness for a profile with a `sandbox:` block.
+  - Not on native Windows; use WSL2. `--repo-file` batch mode is refused;
+    run one contained `--repo` scan per repository.
+- **`scan --semgrep-report <file>`** verifies, dedupes and reports the findings
+  in an existing Semgrep report (mode B) from the command line, with no S2–S4
+  discovery spend. It is a fresh scan, so it refuses `--resume`. It also works
+  in a contained run, where the report is mounted read-only and the image needs
+  no `semgrep`. `ScanOptions(semgrep_report=...)` passes the same flag from
+  Python. See
+  [Verify findings you already have](docs/integrations.md#verify-findings-you-already-have-mode-b).
+- **`setup --install-agents` installs a skill for IBM Bob.** When the `bob` CLI
+  is on `PATH`, it writes `~/.bob/skills/vvaharness/SKILL.md`, the packaged
+  operating rules, so Bob picks up vvaharness without extra setup. An existing
+  file is left as-is.
+
+### Changed
+
+- The shipped profiles now default to `claude-opus-5-5` and
+  `claude-sonnet-5-5` (were `claude-opus-4-7`, `claude-opus-4-8` and
+  `claude-sonnet-4-6`). The S11 orchestrator stays on `claude-opus-5`, and
+  `full`'s exploit-verification judge on `gpt-5.6-sol`. S2
+  `max_model_calls` went from 4 to 12 in every shipped profile, so S2 can
+  make up to three times as many model calls. `vvaharness estimate` measures
+  scope size only and reflects neither change.
+- The scan scope now follows git: in a git repository it holds only files git
+  tracks or would add, so nested `.gitignore` files, `.git/info/exclude` and
+  global excludes apply, and a git-ignored file (a local `.env`, generated
+  output) is no longer scanned. A folder holding several
+  repositories gets each repository's own rules. Where git is missing or
+  cannot list a repository, that repository is walked from disk as before,
+  with a notice.
+- The code graph indexes exactly the scan's scope: the files S0's walk keeps,
+  with every `step1` exclusion and git ignore rule, instead of its own walk. Graph
+  tools no longer return files the scan excludes, and generated code and test
+  files no longer enter the graph.
+- A `build/` folder is excluded only when a build file sits beside it
+  (`build.gradle`, `CMakeLists.txt`, `setup.py`, `pyproject.toml`,
+  `package.json`, `pubspec.yaml`), as `target/` already was. Committed build
+  and deployment tooling in a folder named `build` is now scanned.
+- The built-in scope exclusions now cover every supported language alike:
+  co-located test files for Kotlin, Scala, Ruby, PHP, Swift, Dart, C/C++ and
+  Solidity (as for Python, Go, JS/TS, Java and C# before), generated code
+  (protobuf stubs, `*.Designer.cs`, `*.g.cs`, `*.generated.*`), Storybook
+  stories, test snapshots, translations, tool caches (`.gradle`,
+  `.dart_tool`, `.build`, `.tox`, ...), `third_party/` copies and more binary
+  formats (`.nupkg`, `.pdb`, `.wasm`, `.whl`, mobile packages). `bin/`,
+  `obj/`, `out/`, `Pods/`, `artifacts/` and `cache/` are excluded only beside
+  their ecosystem's build file.
+- On `via: deepagents`, S10's `Edit`/`Write` tools on a CRLF source file no
+  longer rewrite the whole file as LF. `FilesystemBackend` reads with
+  universal newlines and writes back untranslated, so a one-line fix used to
+  flip every line ending, burying the real change in diff noise and mixing
+  CRLF and LF in the repository. A file that was uniformly CRLF before the
+  write has its line endings restored after; an LF-only or already-mixed
+  file is unaffected.
+- *(breaking)* The code-graph engine now lives in the `vvaharness` package as
+  `vvaharness.context_graph_sdk`, not as a separate top-level `context_graph_sdk`
+  package. Graph enrichers that import `context_graph_sdk.plugins.GraphEnricher`
+  must import it from `vvaharness.sdk` (or `vvaharness.context_graph_sdk.plugins`).
+  `vvaharness doctor` no longer reports `dep: context-graph-sdk`: a separate
+  install can no longer shadow the engine. Graph nodes now record the
+  vvaharness version as `analysisVersion` instead of `0`.
+
+### Fixed
+
+- A fix that rewrites the reported sink in place now passes the S10
+  post-gate. Examples: an `eval` constrained to an AST-checked expression,
+  or a hard-coded secret moved to
+  `os.environ["FLASK_SECRET_KEY"]` (CWE-321/798). The gate now receives the
+  finding's file and lines. Inside the hunk that overlaps them, an added
+  match is netted one for one against a removed line that hits the same
+  rule. An environment-secret read also nets against a removed assignment
+  to the same name. Nothing is netted outside the finding's hunk, and
+  `subprocess` calls and `shell=True` are never netted, so rewriting a sink
+  into a shell is still rejected.
+- The S10 post-gate accepts the CWE-78 argv fix written one argument per
+  line (`completed = subprocess.run(` / `["nslookup", "--", address],` /
+  `shell=False,` / `)`), the shape the fixer usually writes, under the same
+  conditions as the single-line form (see Security).
+- S10's CWE-78 Python strategy now tells the fixer to write the argv list
+  inline at the sink, with a literal program name. It also says to replace
+  a call to a wrapper such as `run(cmd)` at the sink, instead of rewriting
+  the wrapper to `subprocess.run(args)`. The post-gate cannot see what a
+  variable argv runs, so it reverted that shape, and the shape is common
+  when the vulnerable code already has such a helper. A new test checks that
+  every playbook fix pattern passes the post-gate.
+- On `via: deepagents`, a model whose outcome tool cannot be forced — it
+  rejects a forced `tool_choice` with a 400 on some gateways — is now
+  re-asked up to twice, not once, when it ends its outcome-only turn on
+  prose. The final re-ask says it is the last chance. This covers S10
+  remediation and S11 validation verdicts as well as the detection stages.
+  Every regular tool is withdrawn on each re-ask, so a model that keeps
+  declining still ends the session instead of looping. A session that uses
+  up every re-ask bumps the new `deepagents_verdict_declined_after_reasks`
+  counter in the run manifest.
+- S10 remediation attempts and S11 validation verdicts now report
+  `prompt_tokens`/`completion_tokens`/`total_tokens` in their `Provenance`
+  record, matching the fields S0–S8's `ScanMetrics` already had. `None`
+  when the backend reported no usage; a real `0` only when that is known
+  (e.g. a policy-denied S10 attempt). The remediation report's
+  `## Remediation Summary` shows them too: one S10 and one S11
+  prompt / completion / total line, summed over each finding's latest
+  attempt. A line reads `unavailable` when no attempt reported usage, and
+  `not run` when the stage never ran. A partial sum says how many findings
+  reported no usage. S11 refreshes the summary after writing its verdicts,
+  so a standalone `validate` updates it. SARIF and `findings.json` carry no
+  S10/S11 tokens, as they carry none for S0–S8.
+- S11 no longer silently drops a declined (`no_action`/`NOT_APPLICABLE`)
+  finding. Selection previously admitted it for review while execution's
+  evidence gate unconditionally required a touched file — which a
+  no-change claim never has — so the case vanished from the attempted-work
+  count with no verdict ever written. It now gets an explicit, persisted
+  `INCONCLUSIVE` verdict instead, with no model call. `already_resolved`
+  findings are excluded from S11 entirely: S10 already counts them as
+  done, and no S11 verdict maps back to that state, so reviewing one would
+  have silently un-completed it and cost tokens re-remediating it on the
+  next scan.
+- The remediation report records why S11 skips an `already_resolved`
+  finding. Its `### Remediation` block and SARIF `remediationReason` now
+  state that S10 closed it with no patch and that S11 does not review it.
+  They used to claim a fix was "written as a unified diff; awaiting
+  validation", and the reason reached only stderr.
+- A scan of a very large repository no longer fails while it builds or reads
+  its code graph. A monorepo with millions of graph edges now reaches S1
+  instead of running out of JVM heap at publication.
+  - The graph is published in bulk, in bounded memory.
+  - The 500,000-edge resolution limit is gone.
+  - Derivation no longer counts against the 300-second plugin deadline, which
+    a post-derivation enricher such as Semgrep's used to exceed on a large
+    graph.
+  - S1's graph queries run under a 5 GiB memory ceiling instead of 1 GiB, and
+    S1's module map reads every community/file pair instead of stopping at
+    1,000 rows.
+- A code-graph query no longer times out because the query worker was slow to
+  start. The worker starts its JVM under a separate startup budget (60 s), so
+  a query's deadline covers the request, not startup; a startup that fails or
+  runs over is reported as a worker startup error. The engine's default query
+  timeout is 5 s again; a scan keeps its own 30 s limit.
+- Exploit verification now refreshes a login token that expires mid-run. A
+  request rejected for an expired credential is retried without using a
+  request-budget slot, and counted as two requests.
+- `max_reauth: 0` and `auth_expiry_skew_s: 0` are now honoured. A zero or
+  negative value for an exploit-verification limit that needs a positive
+  number is refused at startup.
+
 ## [1.5.1] — 2026-10-22
 
 This release hardens S10 fix mode and S11 validation against a hostile
@@ -415,7 +763,7 @@ The entries below give the per-change record behind the summary.
   rows whose coordinates do not exist, collapses trivial duplicates within
   `line_tolerance`, and appends `step5_detectors` rows. The `[s5-enrich]` line
   shows `+N detector`.
-- **Added:** the `detector-form-get-password` detector (CWE-598) ships
+- **Added:** the `detector-form-get-password` detector ships
   disabled.
 - **Changed:** S6 verifies up to `step6_verify.batch_size` findings in one
   session, sorted by file. The registered default is `12`; the shipped
@@ -1018,7 +1366,7 @@ and a redaction fix; everything new is layered on top of it.
   help text.
 
 ### Security
-- **Eliminated a code-execution risk (CWE-502).** Scan state is now stored as JSON
+- **Eliminated a code-execution risk.** Scan state is now stored as JSON
   in a SQLite database, never as Python pickle — validated on load and never
   deserialised from the scanned repo.
 - **No agentic stage gets host-shell access.** No shipped profile grants Bash, the

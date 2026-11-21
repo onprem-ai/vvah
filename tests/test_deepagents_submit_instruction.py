@@ -28,6 +28,7 @@ from langchain.agents.structured_output import ToolStrategy
 from pydantic import BaseModel
 
 from vvaharness.backends.harness.deepagents.options import graph_builder as gb
+from vvaharness.backends.harness.deepagents.options.forcing import ForcingChatAnthropic
 from vvaharness.util.counters import COUNTERS
 
 
@@ -170,3 +171,69 @@ def test_the_harness_model_keeps_forced_tool_choice_under_adaptive_thinking():
     assert isinstance(chat, ForcingChatAnthropic)
     assert chat.thinking == {"type": "adaptive"}
     assert chat.bind_tools(_TOOL, tool_choice="any").kwargs["tool_choice"] == {"type": "any"}
+
+
+def _spy_create_with(monkeypatch, sink: dict, model: object) -> None:
+    def spy(**kwargs):
+        sink["kwargs"] = kwargs
+        return object()
+
+    monkeypatch.setattr(gb, "create_deep_agent", spy)
+    monkeypatch.setattr(gb, "build_model_cached", lambda *a, **k: model)
+
+
+def _harness_model(model_id: str, thinking_type: str) -> ForcingChatAnthropic:
+    return ForcingChatAnthropic(model_name=model_id, api_key="sk-ant-test-key",  # type: ignore[arg-type]
+                                timeout=None, stop=None, thinking={"type": thinking_type})
+
+
+def test_restored_adaptive_forcing_keeps_the_prompt_but_is_not_reported_as_dropped(
+        monkeypatch, capsys):
+    """ForcingChatAnthropic re-forces under adaptive thinking: no drop to warn about or count."""
+    from vvaharness.backends.harness.deepagents.options import response_format as rf
+    rf._WARNED_DROPS.clear()
+    sink: dict = {}
+    _spy_create_with(monkeypatch, sink, _harness_model("claude-test", "adaptive"))
+    before = COUNTERS.get("deepagents_tool_choice_dropped", 0)
+
+    _build(_Verdict, ToolStrategy(schema=_Verdict))
+
+    assert "`_Verdict`" in sink["kwargs"]["system_prompt"]
+    assert COUNTERS.get("deepagents_tool_choice_dropped", 0) == before
+    assert "WARN [deepagents]" not in capsys.readouterr().err
+
+
+def test_a_real_drop_warns_with_its_thinking_type_and_promises_no_gate(monkeypatch, capsys):
+    from vvaharness.backends.harness.deepagents.options import response_format as rf
+    rf._WARNED_DROPS.clear()
+    sink: dict = {}
+    _spy_create_with(monkeypatch, sink, _harness_model("claude-test", "enabled"))
+    before = COUNTERS.get("deepagents_tool_choice_dropped", 0)
+
+    _build(_Verdict, ToolStrategy(schema=_Verdict))
+
+    err = capsys.readouterr().err
+    assert "`enabled` thinking" in err
+    assert "evidence or plan gate" not in err
+    assert "nothing forces it" in err
+    assert COUNTERS.get("deepagents_tool_choice_dropped", 0) == before + 1
+
+
+def test_a_forcing_rejecter_with_adaptive_thinking_gets_the_rejecter_warning(
+        monkeypatch, capsys):
+    """Its outcome is unforced because it rejects forcing, not because of its thinking."""
+    from vvaharness.backends.harness.deepagents import tool_choice_rejection
+    from vvaharness.backends.harness.deepagents.options import response_format as rf
+    fresh = set(tool_choice_rejection.KNOWN_UNSUPPORTED)
+    monkeypatch.setattr(rf, "_FORCED_TOOL_CHOICE_UNSUPPORTED_MODELS", fresh)
+    rf._WARNED_DROPS.clear()
+    rf._WARNED_UNSUPPORTED.clear()
+    sink: dict = {}
+    _spy_create_with(monkeypatch, sink, _harness_model("claude-opus-5-5", "adaptive"))
+
+    _build(_Verdict, ToolStrategy(schema=_Verdict))
+
+    err = capsys.readouterr().err
+    assert "rejects a forced tool_choice" in err
+    assert "thinking, so langchain drops" not in err
+    assert "`_Verdict`" in sink["kwargs"]["system_prompt"]

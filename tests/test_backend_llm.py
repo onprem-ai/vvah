@@ -770,6 +770,42 @@ def test_is_param_rejection_renders_each_link_once(monkeypatch):
     assert len(calls) == 1
 
 
+def test_is_model_refusal_rejection_reads_the_legacy_ai_message_shape():
+    """The pre-1.7.5 shape (refused message on `.ai_message`) is detected."""
+    from vvaharness.backends.llm.models import is_model_refusal_rejection, model_refusal_from
+
+    refused = types.SimpleNamespace(
+        response_metadata={"stop_reason": "refusal", "stop_details": {"category": "cyber"}})
+
+    class LegacyRefusal(Exception):
+        def __init__(self, msg):
+            super().__init__("refused")
+            self.ai_message = msg
+
+    exc = LegacyRefusal(refused)
+    assert is_model_refusal_rejection(exc) is True
+    refusal = model_refusal_from(exc, route="deepagents", stage="s8")
+    assert refusal is not None
+    assert refusal.category == "cyber"
+
+
+def test_is_model_refusal_rejection_reads_langchain_cores_raw_message_shape():
+    """langchain-core's ModelRefusalError (>=1.7.5) carries the refused message on `.raw_message`."""
+    langchain_exceptions = pytest.importorskip("langchain_core.exceptions")
+    ModelRefusalError = langchain_exceptions.ModelRefusalError
+    from vvaharness.backends.llm.models import is_model_refusal_rejection, model_refusal_from
+
+    refused = types.SimpleNamespace(
+        response_metadata={"stop_reason": "refusal",
+                           "stop_details": {"category": "reasoning_extraction"}})
+    exc = ModelRefusalError("model refused", raw_message=refused)
+
+    assert is_model_refusal_rejection(exc) is True
+    refusal = model_refusal_from(exc, route="deepagents", stage="s2")
+    assert refusal is not None
+    assert refusal.category == "reasoning_extraction"
+
+
 # reply_finish / finish_truncated: the one cross-route reading of a reply's end marker
 
 @pytest.mark.parametrize("meta, finish", [

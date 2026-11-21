@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The state DB's SQL: the full schema, and the two migrations onto it."""
+"""The state DB's SQL: the full schema, and the three migrations onto it."""
 from __future__ import annotations
 
 # auto_vacuum MUST precede the first CREATE TABLE or it is silently ignored; journal_mode=WAL persists once set.
@@ -29,12 +29,13 @@ CREATE TABLE IF NOT EXISTS runs (
 );
 
 CREATE TABLE IF NOT EXISTS checkpoints (
-  run_id     TEXT    NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
-  step       TEXT    NOT NULL,
-  payload    BLOB    NOT NULL,
-  size       INTEGER NOT NULL CHECK (size <= 104857600),
-  created_at TEXT    NOT NULL DEFAULT (datetime('now')),
-  PRIMARY KEY (run_id, step)
+  run_id      TEXT    NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+  instance_id TEXT    NOT NULL DEFAULT 'legacy',
+  step        TEXT    NOT NULL,
+  payload     BLOB    NOT NULL,
+  size        INTEGER NOT NULL CHECK (size <= 104857600),
+  created_at  TEXT    NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (run_id, instance_id, step)
 );
 
 -- Exploit-verification replay bundles: the confirming exchange for each exploit-verified
@@ -44,11 +45,12 @@ CREATE TABLE IF NOT EXISTS checkpoints (
 -- remediate+rescan cycle. They are still reaped by delete_run()/prune (FK cascade).
 CREATE TABLE IF NOT EXISTS ev_replays (
   run_id      TEXT    NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+  instance_id TEXT    NOT NULL DEFAULT 'legacy',
   finding_key TEXT    NOT NULL,
   payload     BLOB    NOT NULL,
   size        INTEGER NOT NULL CHECK (size <= 1048576),
   created_at  TEXT    NOT NULL DEFAULT (datetime('now')),
-  PRIMARY KEY (run_id, finding_key)
+  PRIMARY KEY (run_id, instance_id, finding_key)
 );
 
 -- Exploit-verification probe log: EVERY payload EV sent this run (confirmed or not),
@@ -61,6 +63,7 @@ CREATE TABLE IF NOT EXISTS ev_replays (
 CREATE TABLE IF NOT EXISTS ev_probes (
   id              INTEGER PRIMARY KEY,
   run_id          TEXT    NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+  instance_id     TEXT    NOT NULL DEFAULT 'legacy',
   finding_key     TEXT    NOT NULL,
   finding_title   TEXT,
   file            TEXT,
@@ -87,7 +90,19 @@ CREATE TABLE IF NOT EXISTS ev_probes (
   created_at      TEXT    NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS ix_ev_probes_run ON ev_probes(run_id);
-CREATE INDEX IF NOT EXISTS ix_ev_probes_finding ON ev_probes(run_id, finding_key);
+CREATE INDEX IF NOT EXISTS ix_ev_probes_finding ON ev_probes(run_id, instance_id, finding_key);
+
+-- One row per scan invocation. `runs` stays per-TARGET metadata; this is what --resume
+-- queries for the instance to continue. Legacy rows have no row here by design.
+CREATE TABLE IF NOT EXISTS run_instances (
+  run_id      TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+  instance_id TEXT NOT NULL,
+  started_at  TEXT NOT NULL DEFAULT (datetime('now')),
+  finished_at TEXT,
+  status      TEXT NOT NULL DEFAULT 'running',
+  PRIMARY KEY (run_id, instance_id)
+);
+CREATE INDEX IF NOT EXISTS ix_run_instances_started ON run_instances(run_id, started_at);
 
 CREATE TABLE IF NOT EXISTS callgraph_snapshots (
     run_id            TEXT    NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
@@ -250,4 +265,63 @@ CREATE TABLE IF NOT EXISTS ev_probes (
 );
 CREATE INDEX IF NOT EXISTS ix_ev_probes_run ON ev_probes(run_id);
 CREATE INDEX IF NOT EXISTS ix_ev_probes_finding ON ev_probes(run_id, finding_key);
+"""
+
+# v3->v4: instance-key checkpoints/ev_replays (REBUILD: SQLite cannot ALTER a PRIMARY KEY), rows tagged 'legacy'
+_DDL_V4_RUN_INSTANCES = """
+CREATE TABLE IF NOT EXISTS run_instances (
+  run_id      TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+  instance_id TEXT NOT NULL,
+  started_at  TEXT NOT NULL DEFAULT (datetime('now')),
+  finished_at TEXT,
+  status      TEXT NOT NULL DEFAULT 'running',
+  PRIMARY KEY (run_id, instance_id)
+);
+CREATE INDEX IF NOT EXISTS ix_run_instances_started ON run_instances(run_id, started_at);
+"""
+
+_DDL_V4_CHECKPOINTS = """
+DROP TABLE IF EXISTS checkpoints_v4;
+CREATE TABLE checkpoints_v4 (
+  run_id      TEXT    NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+  instance_id TEXT    NOT NULL DEFAULT 'legacy',
+  step        TEXT    NOT NULL,
+  payload     BLOB    NOT NULL,
+  size        INTEGER NOT NULL CHECK (size <= 104857600),
+  created_at  TEXT    NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (run_id, instance_id, step)
+);
+INSERT INTO checkpoints_v4(run_id, instance_id, step, payload, size, created_at)
+  SELECT run_id, 'legacy', step, payload, size, created_at FROM checkpoints;
+DROP TABLE checkpoints;
+ALTER TABLE checkpoints_v4 RENAME TO checkpoints;
+"""
+
+_DDL_V4_EV_REPLAYS = """
+DROP TABLE IF EXISTS ev_replays_v4;
+CREATE TABLE ev_replays_v4 (
+  run_id      TEXT    NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+  instance_id TEXT    NOT NULL DEFAULT 'legacy',
+  finding_key TEXT    NOT NULL,
+  payload     BLOB    NOT NULL,
+  size        INTEGER NOT NULL CHECK (size <= 1048576),
+  created_at  TEXT    NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (run_id, instance_id, finding_key)
+);
+INSERT INTO ev_replays_v4(run_id, instance_id, finding_key, payload, size, created_at)
+  SELECT run_id, 'legacy', finding_key, payload, size, created_at FROM ev_replays;
+DROP TABLE ev_replays;
+ALTER TABLE ev_replays_v4 RENAME TO ev_replays;
+"""
+
+# ev_probes is a log keyed by rowid: a column, not a rebuild
+_DDL_V4_EV_PROBES = """
+ALTER TABLE ev_probes ADD COLUMN instance_id TEXT NOT NULL DEFAULT 'legacy';
+"""
+
+# Separate from the ALTER and run unconditionally: an interrupted swap must not leave the v3 index
+_DDL_V4_EV_PROBES_INDEX = """
+DROP INDEX IF EXISTS ix_ev_probes_finding;
+CREATE INDEX IF NOT EXISTS ix_ev_probes_finding
+    ON ev_probes(run_id, instance_id, finding_key);
 """

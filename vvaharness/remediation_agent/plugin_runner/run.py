@@ -332,11 +332,17 @@ def _provenance(request: EngineRequest, *, denied: bool = False,
 
     # Denied = refused before any token was spent, so naming a model would assert a call that never happened.
     model, backend = ("", "") if denied else engine_model(request.cfg)
-    usd, turns = (0.0, 0) if denied else reported_between(spend_before, TOKENS.spend())
+    if denied:
+        usd, turns, prompt_tokens, completion_tokens, total_tokens = 0.0, 0, 0, 0, 0
+    else:
+        usd, turns, prompt_tokens, completion_tokens, total_tokens = reported_between(
+            spend_before, TOKENS.spend())
     return Provenance(engine=ENGINE_ID, engine_version=__version__,
                       model=model, backend=backend, started=started,
                       ended=datetime.now(UTC) if started else None,
-                      usd=usd, turns=turns)
+                      usd=usd, turns=turns,
+                      prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
+                      total_tokens=total_tokens)
 
 
 def engine_model(cfg) -> tuple[str, str]:

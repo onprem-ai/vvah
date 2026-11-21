@@ -216,8 +216,11 @@ def test_util_logs_is_the_only_place_the_package_configures_logging():
 
     # And only util/logs.py may attach a handler or set a level: a second site
     # is how a package starts double-logging or fighting itself over levels.
+    # The graph engine's ArcadeDB backend sets JVM (java.util.logging) levels through
+    # JPype, which never touches Python logging, so it is not a second site.
+    jvm_logging = pkg_root / "context_graph_sdk" / "backends" / "arcadedb.py"
     for call in ("addHandler", "removeHandler", "setLevel"):
-        hits = sorted(str(p) for p, src in sources.items() if call in src)
+        hits = sorted(str(p) for p, src in sources.items() if call in src and p != jvm_logging)
         assert hits == [str(Path(logs.__file__))], (call, hits)
 
 

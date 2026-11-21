@@ -30,6 +30,7 @@ Reference docs:
 | [Architecture](architecture.md) | Pipeline stages, data flow, guardrails, outputs (Markdown, SARIF, manifest, exit codes) & `repos.csv` batch input |
 | [Integrations](integrations.md) | Plugin & SDK model, data schemas, Semgrep modes A/B |
 | [Operational Security](security.md) | Isolation, redaction, data egress |
+| [Sandbox (SBX, Beta)](SBX.md) | Opt-in Docker containment: why it exists and what it protects against, how it works, setup and use, CI/CD, best practices, risks and trust boundaries, and a reference for `sandbox:` settings, egress modes and exploit verification in a container |
 | [Skills](SKILLS.md) | Security-analysis lenses built into the pipeline |
 | [Limitations](limitations.md) | Design limits to know before you rely on a result |
 | [Reporting issues](contributor-issue-guide.md) | How to file bug, documentation, and setup reports via GitHub issue forms |

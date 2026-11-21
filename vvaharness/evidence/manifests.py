@@ -21,10 +21,13 @@ from pathlib import Path
 
 from vvaharness.evidence._grouping import _round_robin_select
 from vvaharness.evidence.read import _cap_text, _contained, _read_capped
-from vvaharness.scope import _DEFAULT_EXCLUDE_DIRS, _has_target_build_marker
+from vvaharness.scope import _DEFAULT_EXCLUDE_DIRS, _is_source_dir
 from vvaharness.util import logs
+from vvaharness.util.git_paths import fold_name
 
 log = logs.get_logger(__name__)
+
+_EXCLUDED_DIRS = frozenset(fold_name(d) for d in _DEFAULT_EXCLUDE_DIRS)
 
 _MANIFEST_CANDIDATES = (
     "package.json", "pom.xml", "build.gradle", "build.gradle.kts",
@@ -127,11 +130,7 @@ def _dir_manifest_hits(root: Path, d: Path) -> dict[str, list[Path]]:
 def _walkable_children(d: Path) -> list[Path]:
     """Subdirectories eligible for the manifest walk: not excluded, not a symlink.
 
-    Mirrors s1_preprocess's ``target/`` carve-out (see
-    ``vvaharness.scope.walk._has_target_build_marker``): a directory literally
-    named ``target`` is only excluded when a Maven/Gradle/Cargo/sbt/Leiningen
-    build marker sits in `d`, so this walk never disagrees with the production
-    one about what counts as build output vs. app code.
+    Uses the scope walk's build-output check (``_is_source_dir``) so the two walks agree.
     """
     try:
         children = sorted(c for c in d.iterdir() if c.is_dir())
@@ -141,8 +140,8 @@ def _walkable_children(d: Path) -> list[Path]:
         c for c in children
         if not c.is_symlink()
         and (
-            c.name not in _DEFAULT_EXCLUDE_DIRS
-            or (c.name == "target" and not _has_target_build_marker(d, []))
+            fold_name(c.name) not in _EXCLUDED_DIRS
+            or _is_source_dir(d, c.name)
         )
     ]
 

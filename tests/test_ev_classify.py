@@ -587,7 +587,7 @@ def test_classifier_reason_is_carried_onto_the_verdict():
     """The model's one-clause reason rides on the Classification, so a finding that
     never gets live-tested can say WHY in the report (router._stamp_untested) instead
     of a generic "classified static"."""
-    f = _llmf(cwe="CWE-319", vuln_class="other", title="Cleartext transport to Artifactory")
+    f = _llmf(cwe="CWE-319", vuln_class="other", title="Cleartext transport to the package registry")
     fid = finding_id(f, 0)
     out = refine([f], _table([f]), model="m",
                  call=_reply({"id": fid, "action": "skip",

@@ -739,8 +739,8 @@ def _require_overlay_trust(local: Path, log_overlay: bool) -> None:
             f"config overlay {local} is not trusted: it must be owned "
             f"by the invoking user (or root) and not group/world-"
             f"writable. Fix with `chmod go-w {local}` (and `chown` it "
-            f"to yourself if needed), or set {NO_LOCAL_CONFIG_ENV} to "
-            f"skip the overlay.")
+            f"to yourself if needed), or set {NO_LOCAL_CONFIG_ENV} in the "
+            f"process environment to skip the overlay.")
 
 
 def _local_overlay(local: Path) -> tuple[dict | None, bool]:

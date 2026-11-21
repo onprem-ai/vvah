@@ -212,8 +212,8 @@ def test_native_flag_wins_when_the_binary_advertises_it(monkeypatch):
     assert cmd[-2] == "--session-id"
     uuid.UUID(cmd[-1])
     assert cmd[:-2] == [
-        *claude_cli._CLAUDE_CMD, "-p", "--model", "m", "--effort", "high",
-        "--disallowedTools", *(f"Read(./{d}/**)" for d in claude_cli._READ_DENY_DIRS),
+        *claude_cli.claude_cmd(), "-p", "--model", "m", "--effort", "high",
+        "--disallowedTools", *claude_cli._READ_DENY_RULES,
         *claude_cli._GIT_WRITE_DENY_RULES,
         "--restricted", "--setting-sources", "user", "--strict-mcp-config",
         "--disable-slash-commands",
@@ -243,8 +243,8 @@ def test_a_cap_less_caller_is_completely_unchanged(monkeypatch):
     assert cmd[-2] == "--session-id"
     uuid.UUID(cmd[-1])
     assert cmd[:-2] == [
-        *claude_cli._CLAUDE_CMD, "-p", "--model", "m", "--effort", "high",
-        "--disallowedTools", *(f"Read(./{d}/**)" for d in claude_cli._READ_DENY_DIRS),
+        *claude_cli.claude_cmd(), "-p", "--model", "m", "--effort", "high",
+        "--disallowedTools", *claude_cli._READ_DENY_RULES,
         *claude_cli._GIT_WRITE_DENY_RULES,
         "--restricted", "--setting-sources", "user", "--strict-mcp-config",
         "--disable-slash-commands",
@@ -587,6 +587,28 @@ def test_the_deny_dirs_match_the_sdk_openai_read_jail():
     from vvaharness.backends.llm.tools import _ALWAYS_EXCLUDED_DIRS
 
     assert set(claude_cli._READ_DENY_DIRS) == set(_ALWAYS_EXCLUDED_DIRS)
+
+
+def test_the_post_scan_extra_deny_dirs_match_the_post_scan_read_jail():
+    """Same names llm.tools adds for S10/S11; duplicated, so pin them equal."""
+    from vvaharness.backends.llm.tools import _POST_SCAN_EXCLUDED_DIRS
+    from vvaharness.orchestrator.artifacts import CASE_DIR_NAME
+
+    extra_dirs = {r[len("Read(./"):-len("/**)")] for r in claude_cli._POST_SCAN_EXTRA_READ_DENY_RULES}
+    assert extra_dirs | set(claude_cli._READ_DENY_DIRS) == set(_POST_SCAN_EXCLUDED_DIRS)
+    assert CASE_DIR_NAME in _POST_SCAN_EXCLUDED_DIRS
+
+
+def test_vcs_read_denials_cover_every_letter_case_spelling(monkeypatch):
+    """Current CLIs ignore ASCII case; older ones may not, so every spelling stays listed; a target repo picks the spelling, not this gate."""
+    seen = _capture(monkeypatch)
+    _caps(monkeypatch)
+    claude_cli.agentic("go", model="m", cwd=".", allowed_tools=["Read"])
+    cmd = seen["cmd"]
+    i = cmd.index("--disallowedTools")
+    rules = [a for a in cmd[i + 1:] if not a.startswith("--")]
+    for rule in ("Read(./.GIT/**)", "Read(./.Hg/**)", "Read(./.SVN/**)"):
+        assert rule in rules, rule
 
 
 def test_a_caller_deny_rule_is_kept_alongside_the_defaults(monkeypatch):

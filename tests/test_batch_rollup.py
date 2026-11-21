@@ -28,9 +28,17 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 from vvaharness.orchestrator import batch
 from vvaharness.orchestrator.case_rollup import EXIT_NOT_REMEDIATED
 from vvaharness.orchestrator.scan import ScanOutcome
+
+
+@pytest.fixture(autouse=True)
+def _isolated_state(tmp_path, monkeypatch):
+    """Keep this file's scans out of the developer's real ~/.vvaharness/state."""
+    monkeypatch.setenv("VVAHARNESS_STATE_DIR", str(tmp_path / "state"))
 
 
 def _mk_repos(tmp_path, n=2):

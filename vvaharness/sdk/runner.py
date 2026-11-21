@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Running a scan from Python, through the same entry point and trust gate as the CLI."""
+"""Running a scan from Python, through the same containment gate, trust gate and entry point as the CLI."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -47,6 +47,8 @@ class ScanOptions:
     resume: bool = False
     application_id: str | None = None
     repo_name: str | None = None
+    #: An existing ``semgrep --json`` report whose findings stand in for S2-S4 discovery.
+    semgrep_report: Path | str | None = None
     extra_argv: tuple[str, ...] = field(default_factory=tuple)
 
     def argv(self) -> list[str]:
@@ -54,6 +56,8 @@ class ScanOptions:
         argv = ["--repo", str(self.repo)]
         if self.profile is not None:
             argv += ["--config", str(profile_path(self.profile))]
+        if self.semgrep_report is not None:
+            argv += ["--semgrep-report", str(self.semgrep_report)]
         for flag, value in (("--stop-after", self.stop_after),
                             ("--application-id", self.application_id),
                             ("--repo-name", self.repo_name)):
@@ -77,11 +81,21 @@ class ScanResult:
 
 
 def scan(options: ScanOptions) -> ScanResult:
-    """Runs one scan through ``vvaharness scan``'s own entry point, returning its outcome."""
+    """Runs one scan through ``vvaharness scan``'s own entry point, returning its outcome.
+
+    A profile with a ``sandbox:`` block runs the scan in its container, as the CLI would; any
+    other scan runs in this process.
+    """
+    from vvaharness.cli._sandbox import maybe_contain
     from vvaharness.orchestrator import entry
     argv = options.argv()
     _reject_unknown_flags(argv)
-    return ScanResult(exit_code=entry.main(argv), argv=tuple(argv))
+    # The CLI's gate rather than `cli.main`, which would also load .env, install signal handlers
+    # and write a manifest into cwd -- none of which a library call should do to its caller.
+    gated, code = maybe_contain(["scan", *argv])
+    if code is None:
+        code = entry.main(gated[1:])
+    return ScanResult(exit_code=code, argv=tuple(argv))
 
 
 def _reject_unknown_flags(argv: list[str]) -> None:

@@ -62,6 +62,12 @@ from vvaharness.util.counters import COUNTERS
 # in tests/conftest.py (reset before and after every test).
 
 
+@pytest.fixture(autouse=True)
+def _isolated_state(tmp_path, monkeypatch):
+    """Keep this file's scans out of the developer's real ~/.vvaharness/state."""
+    monkeypatch.setenv("VVAHARNESS_STATE_DIR", str(tmp_path / "state"))
+
+
 def _threat(tid: str, *, surface: str, threat: str = "threat",
            actor: str = "remote_unauth", asset: str = "primary-asset",
            impact: str = "medium", likelihood: str = "possible",
@@ -416,6 +422,15 @@ def test_nested_manifest_is_found_and_node_modules_manifest_is_not(repo_nested_m
     rels = {(kind, str(p.relative_to(repo_nested_manifests))) for kind, p in hits}
     assert ("pom.xml", "services/api/pom.xml") in rels
     assert not any(kind == "package.json" for kind, _ in hits)
+
+
+def test_manifest_under_a_case_variant_excluded_dir_is_not_selected(tmp_path):
+    root = tmp_path / "repo"
+    (root / "Node_Modules" / "dep").mkdir(parents=True)
+    (root / "Node_Modules" / "dep" / "package.json").write_text("{}", encoding="utf-8")
+    hits = _find_manifests(root, max_depth=3, max_total=12, max_per_kind=2)
+    rels = {str(p.relative_to(root)) for _, p in hits}
+    assert "Node_Modules/dep/package.json" not in rels
 
 
 def test_csproj_under_excluded_dir_is_not_selected(tmp_path):

@@ -31,8 +31,10 @@ _HTTP_BAD_REQUEST = 400
 #: Marker for the API rejecting a forced tool_choice outright, unlike forcing.py's client-side drop.
 _MARKERS = ("tool_choice", "not supported for this model")
 
-#: Known rejecters, seeded so neither S10 nor S11 pays for the first failed call.
-KNOWN_UNSUPPORTED: frozenset[str] = frozenset({"claude-opus-5-5"})
+#: Known rejecters, seeded so no stage pays for the first failed call.
+KNOWN_UNSUPPORTED: frozenset[str] = frozenset({
+    "claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1", "claude-mythos-5-1",
+})
 
 #: Learned at runtime (process-wide), seeded with KNOWN_UNSUPPORTED.
 UNSUPPORTED_MODELS: set[str] = set(KNOWN_UNSUPPORTED)

@@ -32,7 +32,7 @@ from vvaharness.orchestrator import _default_config
 from vvaharness.remediation_agent import plugin_runner
 from vvaharness.remediation_agent.report_parser import parse_findings
 
-from tests.test_remediation_policy import _git_init
+from test_remediation_policy import _git_init
 
 _REPORT_DB = """# Agentic SAST — app
 

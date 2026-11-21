@@ -1536,6 +1536,21 @@ def test_agentic_extra_dispatch_defers_to_localtools(monkeypatch):
     assert _tool_results(rec[1])[0]["content"] == "FILE"
 
 
+def test_agentic_post_scan_read_refuses_an_earlier_remediation_case(monkeypatch, tmp_path):
+    case = tmp_path / "security-remediation" / "01_x"
+    case.mkdir(parents=True)
+    (case / "triage.json").write_text("prior verdict\n", encoding="utf-8")
+    call = {"path": "security-remediation/01_x/triage.json"}
+    rec = _seq_client(monkeypatch, [
+        _FakeMessage([_ToolUseBlock("t1", "Read", call)], stop_reason="tool_use"),
+        _FakeMessage([_FakeBlock("text", "ok")], stop_reason="end_turn"),
+    ])
+
+    sdk.agentic("go", model="m", allowed_tools=["Read"], cwd=str(tmp_path), post_scan=True)
+
+    assert "prior verdict" not in _tool_results(rec[1])[0]["content"]
+
+
 def test_agentic_forces_final_at_turn_budget(monkeypatch):
     # The model never converges (always a tool_use); after max_turns the loop forces a
     # final answer with tools disabled and returns its text.

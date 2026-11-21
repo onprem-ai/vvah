@@ -402,10 +402,12 @@ Raised only by S4 on `via: deepagents`; other routes do not meter
 `max_model_calls`, and `step4.max_turns` stops their sessions.
 `step4.max_model_calls` caps a unit's model calls and reserves the last one
 for the verdict: once spent, every tool but the outcome report is withdrawn
-and the model is told this is its final turn. This code is raised when that
-forced final turn still did not end the session on the outcome tool — the
-unit's budget was too small for it to converge, not a parse or provider
-failure. Non-halt: the affected unit fails, the pipeline continues past it,
+and the model is told this is its final turn. When the stage's evidence
+gate still needs a graph-tool call at that point, the budget first gives the
+model one call with only the graph tools and the outcome report, then the
+final turn. This code is raised when that forced final turn still did not
+end the session on the outcome tool — the unit's budget was too small for
+it to converge, not a parse or provider failure. Non-halt: the affected unit fails, the pipeline continues past it,
 and the scan's overall exit code does not change.
 
 Raise `step4.max_model_calls`, or reduce what the unit's prompt packs so it

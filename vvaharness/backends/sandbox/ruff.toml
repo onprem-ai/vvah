@@ -1,0 +1,26 @@
+# Copyright 2026 Visa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# The sandbox family's justified exceptions to the standard.
+extend = "../ruff.toml"
+
+[lint.per-file-ignores]
+"**/__init__.py" = ["D104", "F401"]  # re-export modules
+# maybe_contain's four returns are independent early-exit guards ("not a sandboxed command",
+# "already inside one", "not requested"), not accreted branching -- combining them into fewer
+# returns would only make each guard's reason harder to read, not simpler.
+"**/entry.py" = ["PLR0911"]
+# _NoSandbox.run() matches the Sandbox protocol's exact param names for structural typing;
+# it's an error stub, so every one of them is legitimately unused.
+"**/registry.py" = ["ARG002"]

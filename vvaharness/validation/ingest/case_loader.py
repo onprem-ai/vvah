@@ -21,7 +21,12 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from vvaharness.models import CaseState, Disposition, FindingCase
+from vvaharness.models import (
+    CaseState,
+    FindingCase,
+    is_already_closed_claim,
+    is_no_change_claim,
+)
 from vvaharness.orchestrator.artifacts import artifact_dir
 from vvaharness.util import console
 from vvaharness.validation.constants.artifacts import (
@@ -102,18 +107,35 @@ def _all_cases(repo: Path) -> list[LoadedCase]:
 
 
 def _is_validatable(loaded: LoadedCase) -> bool:
-    """True: validator can act; DECLINED/NOT_APPLICABLE too, not FALSE_POSITIVE/POLICY_DENIED."""
+    """True: validator can act; DECLINED/NOT_APPLICABLE too, not FALSE_POSITIVE/POLICY_DENIED.
+
+    ALREADY_RESOLVED is excluded even though its derived state is REMEDIATED: S10 already
+    closed it with no diff to validate, and any S11 verdict would move it out of the
+    completed/"done" set ``discovery.completed_case_ids`` relies on to skip re-remediating
+    it. See ``is_already_closed_claim``.
+    """
     case = loaded.case
+    latest = case.attempts[-1] if case.attempts else None
+    if latest is not None and is_already_closed_claim(latest.remediation):
+        console.write(
+            f"validate: skipping {loaded.case_id} — already_resolved: S10 already closed "
+            "this case; S11 has no diff to check and would downgrade it out of the "
+            "completed set, so it is left as-is"
+        )
+        return False
     if case.state in VALIDATABLE_STATES:
         return True
     return case.state is CaseState.DECLINED and _declined_for_review(case)
 
 
 def _declined_for_review(case: FindingCase) -> bool:
-    """True when the latest attempt declined for a reason a re-check could overturn."""
+    """True when the latest attempt declined for a reason a re-check could overturn.
+
+    Shares ``is_no_change_claim`` with execution's gate (``_run._validate_one``), so
+    selection's promise of a review and execution's ability to deliver one never disagree.
+    """
     latest = case.attempts[-1] if case.attempts else None
-    return (latest is not None
-            and latest.remediation.disposition is Disposition.NOT_APPLICABLE)
+    return latest is not None and is_no_change_claim(latest.remediation)
 
 
 def _cvss_score(loaded: LoadedCase) -> float:

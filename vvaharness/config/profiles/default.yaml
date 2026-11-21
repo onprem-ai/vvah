@@ -26,35 +26,35 @@
 # S11 (step_validate.max_turns) has the same backend-dependent split as S10.
 # step_validate.timeout is the one wall-clock bound every route honours.
 models:
-  autoexclude: {id: claude-opus-4-7,   via: deepagents, provider: anthropic}
-  preprocess:  {id: claude-sonnet-4-6, via: deepagents, provider: anthropic}
-  threatmodel: {id: claude-opus-4-7,   via: deepagents, provider: anthropic}
-  decompose:   {id: claude-opus-4-7,   via: deepagents, provider: anthropic}
+  autoexclude: {id: claude-opus-5-5,   via: deepagents, provider: anthropic}
+  preprocess:  {id: claude-sonnet-5-5, via: deepagents, provider: anthropic}
+  threatmodel: {id: claude-opus-5-5,   via: deepagents, provider: anthropic}
+  decompose:   {id: claude-opus-5-5,   via: deepagents, provider: anthropic}
   # S4 and S6 are agentic. Their tools (CweGuidance, the graph tools) reach the
   # model on all four routes. Preflight refuses a deepdive route whose tool seam
   # is off or unavailable (`cli.mcp_tools: false`, missing Claude Agent SDK); a
   # verify role on such a route runs without graph tools (WARN).
-  #   {id: claude-opus-4-7, via: cli}     # CLI's own auth
-  #   {id: claude-sonnet-4-6, via: sdk}   # + ANTHROPIC_SDK_API_KEY
-  deepdive:    {id: claude-opus-4-7,   via: deepagents, provider: anthropic}
-  # verify:      {id: claude-opus-4-7, via: cli}
+  #   {id: claude-opus-5-5, via: cli}     # CLI's own auth
+  #   {id: claude-sonnet-5-5, via: sdk}   # + ANTHROPIC_SDK_API_KEY
+  deepdive:    {id: claude-opus-5-5,   via: deepagents, provider: anthropic}
+  # verify:      {id: claude-opus-5-5, via: cli}
   # verify:      {id: gpt-5.5, via: openai}   # + OPENAI_API_KEY/OPENAI_BASE_URL
-  verify:      {id: claude-opus-4-7,   via: deepagents, provider: anthropic}
-  # dedup:       {id: claude-opus-4-7, via: sdk}   # + ANTHROPIC_SDK_API_KEY
-  dedup:       {id: claude-opus-4-7,   via: deepagents, provider: anthropic}
+  verify:      {id: claude-opus-5-5,   via: deepagents, provider: anthropic}
+  # dedup:       {id: claude-opus-5-5, via: sdk}   # + ANTHROPIC_SDK_API_KEY
+  dedup:       {id: claude-opus-5-5,   via: deepagents, provider: anthropic}
   # chain:       {id: kimi-k2.7-code, via: deepagents, provider: openai}   # + OPENAI_API_KEY/OPENAI_BASE_URL
-  chain:       {id: claude-opus-4-7,   via: deepagents, provider: anthropic}
+  chain:       {id: claude-opus-5-5,   via: deepagents, provider: anthropic}
 
   # S10. WARNING: fix mode EDITS FILES IN THE TARGET REPO (up to
   # step_remediate.top_n_findings) and writes <repo>/security-remediation/.
   # Reached by `--remediate`, step_remediate.enabled, or `vvaharness remediate`.
-  remediate:   {id: claude-opus-4-8, via: deepagents, provider: anthropic}
+  remediate:   {id: claude-opus-5-5, via: deepagents, provider: anthropic}
 
   validate:
     orchestrator:       {id: claude-opus-5, via: deepagents, provider: anthropic}
-    security_architect: {id: claude-opus-4-8}
-    penetration_tester: {id: claude-opus-4-8}
-    cross_repo_analyzer: {id: claude-opus-4-8}
+    security_architect: {id: claude-opus-5-5}
+    penetration_tester: {id: claude-opus-5-5}
+    cross_repo_analyzer: {id: claude-opus-5-5}
 
   # Exploit verification (behaviour knobs and the live-traffic warning:
   # step6_exploit_verification). Give `judge` a different, ideally stronger
@@ -63,10 +63,10 @@ models:
   # deepagents, never cli; drop the line to run the deterministic payload set
   # with judge only. `mapper` falls back to `classify` when omitted.
   exploit_verification:
-    attacker: {id: claude-opus-4-7,   via: deepagents, provider: anthropic}
-    judge:    {id: claude-opus-4-8,   via: deepagents, provider: anthropic}
-    classify: {id: claude-sonnet-4-6, via: deepagents, provider: anthropic}
-    mapper:   {id: claude-sonnet-4-6, via: deepagents, provider: anthropic}
+    attacker: {id: claude-opus-5-5,   via: deepagents, provider: anthropic}
+    judge:    {id: claude-opus-5-5,   via: deepagents, provider: anthropic}
+    classify: {id: claude-sonnet-5-5, via: deepagents, provider: anthropic}
+    mapper:   {id: claude-sonnet-5-5, via: deepagents, provider: anthropic}
 
 # Transport blocks. Keep every credential in .env, never inline here.
 # A via:deepagents role resolved to Anthropic reads api_key/base_url/verify_ssl/
@@ -171,7 +171,7 @@ step2:
   max_tokens: 64000
   effort: high
   max_turns: 20
-  max_model_calls: 4                # the last call keeps only ThreatModel (0 = unmetered)
+  max_model_calls: 12               # the last call keeps only ThreatModel (0 = unmetered)
   deadline: 400
   replay_timeout: 300
   replay_max_tokens: 16000

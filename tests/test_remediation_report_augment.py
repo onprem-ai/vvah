@@ -86,7 +86,8 @@ def _scan_repo(tmp_path: Path) -> Path:
 def _write_case(repo: Path, *, kind=RemediationKind.EDITS_APPLIED, disposition=None,
                 decision=None, summary="parameterized JQL",
                 files=("app/svc.py",), triage=None, slug="01_missing-authz",
-                title="Missing authz on mutations", file="app/svc.py", line_start=134):
+                title="Missing authz on mutations", file="app/svc.py", line_start=134,
+                remediated_by=None, verdict_by=None):
     """Write a per-finding finding_case.json (+ optional evidence/triage.json).
 
     *decision* attaches a validator verdict to the attempt, which is how a case reaches
@@ -100,10 +101,11 @@ def _write_case(repo: Path, *, kind=RemediationKind.EDITS_APPLIED, disposition=N
     ).with_attempt(Remediation(
         kind=kind, summary=summary, disposition=disposition,
         files_touched=tuple(files),
-        produced_by=Provenance(engine="test"),
+        produced_by=remediated_by or Provenance(engine="test"),
     ))
     if decision is not None:
-        case = case.with_verdict(Verdict(decision=decision, rationale="because"))
+        case = case.with_verdict(Verdict(decision=decision, rationale="because",
+                                         produced_by=verdict_by or Provenance()))
     case.write(d / "finding_case.json")
     if triage is not None:
         ev = d / "evidence"
@@ -263,6 +265,59 @@ def test_inconclusive_validation_does_not_claim_no_fix_was_applied(tmp_path: Pat
     assert "not applied" not in block["remediationReason"]
 
 
+def test_no_change_claim_inconclusive_validation_does_not_claim_a_fix_was_applied(
+    tmp_path: Path,
+) -> None:
+    """A declined (no_action/NOT_APPLICABLE) case that S11 recorded INCONCLUSIVE never
+    had code change in the first place -- unlike the genuine-patch INCONCLUSIVE case
+    above, saying "fix applied" here would be false."""
+    repo = _scan_repo(tmp_path)
+    _write_case(repo, kind=RemediationKind.NO_ACTION, disposition=Disposition.NOT_APPLICABLE,
+               summary="", files=(), decision=Decision.INCONCLUSIVE)
+    augment_reports(repo)
+    doc = json.loads((repo / "security-remediation" / "demo_report.sarif").read_text())
+    block = _props(doc["runs"][0]["results"][0])["remediation"]
+    assert block["remediationStatus"] == "skipped"
+    assert block["remediationReason"] == (
+        "engine reported no fix was needed; S11 could not independently confirm it")
+    assert "fix applied" not in block["remediationReason"]
+
+
+def test_no_change_claim_never_reviewed_does_not_imply_s11_tried(tmp_path: Path) -> None:
+    """A declined case with no verdict at all (S11 off -- the packaged default) must not
+    say "S11 could not confirm it": S11 never ran, so it never tried and failed."""
+    repo = _scan_repo(tmp_path)
+    _write_case(repo, kind=RemediationKind.NO_ACTION, disposition=Disposition.NOT_APPLICABLE,
+               summary="", files=())  # no `decision=` -- no verdict attached
+    augment_reports(repo)
+    doc = json.loads((repo / "security-remediation" / "demo_report.sarif").read_text())
+    block = _props(doc["runs"][0]["results"][0])["remediation"]
+    assert block["remediationStatus"] == "skipped"
+    assert block["remediationReason"] == (
+        "engine reported no fix was needed; not independently reviewed")
+    assert "S11 could not" not in block["remediationReason"]
+
+
+def test_already_resolved_says_no_patch_and_that_s11_does_not_review_it(
+    tmp_path: Path,
+) -> None:
+    """S11 skips already_resolved and persists nothing, so the report is its only record;
+    it must not claim a diff was written and is "awaiting validation"."""
+    repo = _scan_repo(tmp_path)
+    _write_case(repo, kind=RemediationKind.ALREADY_RESOLVED, summary="", files=())
+    augment_reports(repo)
+    doc = json.loads((repo / "security-remediation" / "demo_report.sarif").read_text())
+    block = _props(doc["runs"][0]["results"][0])["remediation"]
+    assert block["remediationStatus"] == "remediated"
+    assert block["remediationReason"] == (
+        "vulnerability already absent; no patch needed (already_resolved: S10 closed "
+        "this case with no patch; S11 does not review it)")
+    md = (repo / "security-remediation" / "demo_report.md").read_text()
+    assert "S11 does not review it" in md
+    assert "awaiting validation" not in md
+    assert "written as a unified diff" not in md
+
+
 def test_unprocessed_finding_gets_skipped_block_and_section(tmp_path: Path) -> None:
     # Two findings in the report, but only finding #1 has a DTO. Finding #2 was
     # never processed → it must still get an explicit skipped block + section.
@@ -332,6 +387,67 @@ def test_summary_in_scope_is_case_count(tmp_path: Path) -> None:
     # The label says "/true positive", so the rate must divide by true
     # positives (2), not in-scope (3): 1 / 2 = 50%, not 1 / 3 = 33%.
     assert "- Success Rate(remediated/true positive): 50%" in md
+
+
+def _spent(prompt: int, completion: int) -> Provenance:
+    return Provenance(engine="test", prompt_tokens=prompt, completion_tokens=completion,
+                      total_tokens=prompt + completion)
+
+
+def test_summary_sums_s10_tokens_and_says_s11_did_not_run(tmp_path: Path) -> None:
+    repo = _scan_repo(tmp_path)
+    _write_case(repo, slug="01_a", remediated_by=_spent(17827, 4267))
+    _write_case(repo, slug="02_b", title="Other", file="app/o.py", line_start=1,
+                remediated_by=_spent(173, 33))
+    augment_reports(repo)
+    md = (repo / "security-remediation" / "demo_report.md").read_text()
+    assert "- S10 tokens (prompt / completion / total): 18000 / 4300 / 22300\n" in md
+    assert "- S11 tokens (prompt / completion / total): not run\n" in md
+
+
+def test_summary_reports_unavailable_not_zero_when_no_usage_was_reported(
+    tmp_path: Path,
+) -> None:
+    repo = _scan_repo(tmp_path)
+    _write_case(repo, decision=Decision.FIXED)  # both Provenances carry no tokens
+    augment_reports(repo)
+    md = (repo / "security-remediation" / "demo_report.md").read_text()
+    assert "- S10 tokens (prompt / completion / total): unavailable\n" in md
+    assert "- S11 tokens (prompt / completion / total): unavailable\n" in md
+
+
+def test_summary_counts_cases_that_reported_no_usage(tmp_path: Path) -> None:
+    repo = _scan_repo(tmp_path)
+    _write_case(repo, slug="01_a", decision=Decision.FIXED,
+                verdict_by=_spent(67001, 26367))
+    _write_case(repo, slug="02_b", title="Other", file="app/o.py", line_start=1,
+                decision=Decision.INCONCLUSIVE)
+    augment_reports(repo)
+    md = (repo / "security-remediation" / "demo_report.md").read_text()
+    assert ("- S11 tokens (prompt / completion / total): 67001 / 26367 / 93368 "
+            "(1 of 2 reported no usage)\n") in md
+
+
+def test_s11_augment_refreshes_the_summary_with_its_tokens(tmp_path: Path) -> None:
+    """S11 writes its verdicts after S10 rendered the summary; its augment must re-render it."""
+    from vvaharness.validation.report import augment_reports as validation_augment
+
+    repo = _scan_repo(tmp_path)
+    case_dir = _write_case(repo, remediated_by=_spent(10, 5))
+    augment_reports(repo)
+    md_path = repo / "security-remediation" / "demo_report.md"
+    assert "- S11 tokens (prompt / completion / total): not run\n" in md_path.read_text()
+
+    case_path = case_dir / "finding_case.json"
+    FindingCase.read(case_path).with_verdict(Verdict(
+        decision=Decision.FIXED, rationale="ok", produced_by=_spent(100, 20),
+    )).write(case_path)
+    validation_augment(repo, [])
+
+    md = md_path.read_text()
+    assert md.count("## Remediation Summary") == 1
+    assert "- S10 tokens (prompt / completion / total): 10 / 5 / 15\n" in md
+    assert "- S11 tokens (prompt / completion / total): 100 / 20 / 120\n" in md
 
 
 def test_summary_idempotent(tmp_path: Path) -> None:

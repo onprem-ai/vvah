@@ -83,6 +83,7 @@ from vvaharness.backends.llm.models import (
 from vvaharness.backends.llm.tls import (
     anthropic_auth_kwargs,
     coerce_verify,
+    http_client_kwargs,
     load_client_chain,
     resolve_client_chain,
     scoped_no_proxy_env,
@@ -262,8 +263,9 @@ def _get_client():
             # httpx drops `cert=` whenever `verify=` is a str CA path or False, so a
             # configured client cert is loaded onto an explicit context — see _mtls_verify.
             verify = _mtls_verify(verify)
-            if verify is not True:
-                kw["http_client"] = anthropic.DefaultHttpxClient(verify=verify)
+            http_kwargs = http_client_kwargs(verify, "ANTHROPIC_PROXY")
+            if http_kwargs is not None:
+                kw["http_client"] = anthropic.DefaultHttpxClient(**http_kwargs)
             with scoped_no_proxy_env(_cfg.get("no_proxy")):
                 _client = anthropic.Anthropic(**kw)
     return _client
@@ -1239,6 +1241,9 @@ def agentic(
     # `via: deepagents` uses (`_anthropic_thinking_kwargs`) into adaptive-thinking
     # kwargs. `None` (the default) keeps every existing caller byte-identical.
     effort: str | None = None,
+    # S10 only: the read tools also refuse earlier remediation cases (the Agent SDK
+    # delegation below always does).
+    post_scan: bool = False,
 ) -> str:
     turns_cap = int(max_turns) if max_turns else _AGENTIC_MAX_TURNS
     out_cap = int(max_output_tokens) if max_output_tokens else _AGENTIC_MAX_TOK
@@ -1551,8 +1556,8 @@ def agentic(
                 # Capped like the openai loop's localtool results: one whole-file Read
                 # otherwise consumed the window here, and the 400 it caused had no
                 # recovery arm on this route at all.
-                out = _localtools.cap_tool_result(
-                    _localtools.execute(b.name, args, cwd=cwd))
+                run = _localtools.execute_post_scan if post_scan else _localtools.execute
+                out = _localtools.cap_tool_result(run(b.name, args, cwd=cwd))
                 if not is_stage_only():
                     console.write(
                         f"      [sdk] tool {b.name}({_localtools.summarize_args(b.input)}) -> "

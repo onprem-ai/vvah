@@ -20,7 +20,7 @@ limitations under the License.
 
 ![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)
 ![Python](https://img.shields.io/badge/python-%E2%89%A5%203.11-blue.svg)
-![Version](https://img.shields.io/badge/version-1.5.1-informational.svg)
+![Version](https://img.shields.io/badge/version-1.6.0-informational.svg)
 ![Output](https://img.shields.io/badge/output-Markdown%20%2B%20SARIF%202.1.0-green.svg)
 
 VVAH is Visa's open-source agentic pipeline for vulnerability discovery,
@@ -33,7 +33,7 @@ analysis stages. Each model-driven role can run on Anthropic models or on any
 OpenAI-compatible endpoint, including open-weight models, so no single provider
 is required.
 
-<img src="docs/images/pipeline.gif" alt="VVAH pipeline" width="900">
+<img src="docs/images/pipeline.png" alt="VVAH pipeline" width="900">
 
 ## Overview
 
@@ -72,6 +72,12 @@ vvaharness scan --repo /path/to/your/repo --stop-after s9   # detection only, no
 Using uv? Replace `pip install .` with `uv sync`, then prefix each `vvaharness`
 command with `uv run`. uv creates the virtual environment for you.
 
+Want a contained scan (Beta, needs Docker)? Install the `sandbox` extra,
+build the two local sandbox images, then run with
+`--config vvaharness/config/profiles/sandbox.yaml` (Linux, macOS, or Windows
+inside WSL2). See
+[Sandbox quick start](docs/SBX.md#quick-start).
+
 Or run a scan from Python. `scan()` does not read `.env`, so export the
 credential first:
 
@@ -85,36 +91,47 @@ print(result.exit_code)
 Need more detail? See [Install and readiness](docs/USER_GUIDE.md#install-and-readiness)
 in the User Guide. Check [supported models](docs/models.md) before you begin.
 
-## What's new in 1.5
+## What's new in 1.6.0
 
-Findings that are faster to review, model spend where it counts, and a pipeline
-you can build on.
+- **Docker sandbox for scans (Beta).** VVAH can now run an entire scan inside
+  a Docker container. This is optional. With the shipped `sandbox` profile,
+  the container sees only the directories the scan needs and can reach only
+  the configured model endpoints. The operating system enforces these
+  limits, not just VVAH's own checks. Supported on Linux, macOS, and Windows
+  inside WSL2. Rebuild its two images after every upgrade. See
+  [docs/SBX.md](docs/SBX.md).
+- **Verify findings you already have.** An existing Semgrep report can go
+  straight to verification, dedup and reporting without running discovery
+  again, so there is no discovery spend. Use `scan --semgrep-report <file>`.
+  It also works in the Docker sandbox.
+  [Details](docs/integrations.md#verify-findings-you-already-have-mode-b)
+- **Only scan what matters.** Scan scope now follows `.gitignore` and git's
+  other ignore rules. Ignored files, such as local configs and generated
+  output, are no longer scanned.
+- **Works on large repositories.** Monorepos with a large number of
+  code-graph edges now scan without failing while the graph is built. This
+  removes a barrier for teams scanning enterprise-scale codebases.
+- **Fixes run only against verified scan results.** Standalone `remediate` in
+  fix mode now requires a scan that this host produced for the current
+  commit. A findings file copied from elsewhere or committed to the repo no
+  longer drives code edits on its own. Report-only mode is not affected.
+- **Safer scans.** Starting a scan from inside a hostile repo no longer runs
+  its code, S10 no longer runs programs named in its git config, and batch
+  cleanup no longer follows symlinks out of its workspace.
+  [Details](CHANGELOG.md#160--2026-11-20)
+- **AI coding agent ready.** When AI coding agents run into errors, they sometimes try to fix the scanner instead of the code being scanned. That breaks results. vvaharness setup --install-agents sets guardrails so the agent uses vvaharness as intended. IBM Bob, Claude Code and Gemini CLI are detected automatically. Any other agent that reads AGENTS.md follows the same rules. [Details](AGENTS.md)
 
-- **Verdicts you can check.** A verdict cites real callers and callees, not one
-  snippet. S2, S4 and S6 query a per-scan
-  [code graph](docs/architecture.md#code-graph) through read-only tools.
-- **Model spend where judgment is needed.** S0, S1, S3 and S5 make no model
-  call, and S8 ranks deterministically, so a failed chain analysis still ships a
-  ranked report. One auto-exclusion survey before S1 calls a model;
-  `--no-auto-step1` turns it off.
-- **An expert's evidence bar.** 17 skills give the deep dive, and the threat
-  model on `via: deepagents`, a playbook per weakness family, so a session checks
-  the evidence an expert would demand before it reports a candidate. See
-  [Skills and hard gates](docs/architecture.md#skills-and-hard-gates).
-- **One answer for every tool.** CI gates, dashboards and reviewers read the same
-  findings: Markdown, SARIF and a versioned `findings.json` render from one
-  [typed report](docs/architecture.md#typed-data-contracts).
-- **Your scanners, verified.** Send findings from the scanners you already run
-  through VVAH verification with `inject_findings`, and run scans from Python.
-  Semgrep is the reference plugin, with its own profile. See the
-  [plugin SDK guide](vvaharness/sdk/README.md).
-- **Safer scans of your code.** Tool confinement (S10 writes on `via: sdk`,
-  reads on the `via: cli` bridge) runs on every tool call, symlinks cannot widen
-  the scan scope, and redaction covers every log field and console line.
+> **Check these before you upgrade:**
+> - Standalone `remediate` fix mode needs a scan run on this machine.
+>   *(breaking)*
+> - Batch clones accept only `http`, `https` and `ssh`. *(breaking)*
+> - Code that imports `context_graph_sdk` must import
+>   `vvaharness.context_graph_sdk`; plugins import `GraphEnricher` from
+>   `vvaharness.sdk`. *(breaking)*
+> - A git-tracked `.env` or `config.yaml` is no longer loaded.
+> - Rebuild the sandbox images on every upgrade.
 
-> **Upgrading from 1.4?** Use a fresh environment: 1.5.0 adds an embedded graph
-> runtime, installs only on the Quick Start platforms, and does not reuse 1.4.x
-> checkpoints. Full details: [CHANGELOG.md](CHANGELOG.md#150--2026-10-09).
+Full details: [CHANGELOG.md](CHANGELOG.md#160--2026-11-20).
 
 ## Pipeline
 
@@ -157,6 +174,7 @@ the code and runs no tests. The `sdk` and `full` profiles turn it on.
 | 📚 **17 security playbooks** | Specialist skills per weakness family. Most lenses set a hard gate that the model applies before it reports a finding. For injection: a reachable source, an exploitable sink and no effective defense. |
 | 🔌 **SDK and extensions** | Run scans from Python, send other scanners' findings through verification with `inject_findings`, and add Semgrep evidence with the built-in plugin. |
 | 🎯 **Exploit verification** *(beta)* | Optional live HTTP evidence that a finding is exploitable on a local API; `ev-replay` re-runs the confirming requests after you ship a fix. [Details](docs/features.md#exploit-verification-add-live-api-evidence) |
+| 📦 **Docker sandbox** *(beta)* | Opt-in containment: a scan runs inside a Docker container that sees only the directories it needs and, with the shipped profile, reaches only your model endpoints. Linux, macOS, and Windows inside WSL2. [Details](docs/SBX.md) |
 | 🔀 **Multi-model** | Each role picks its own model and route: Anthropic, or any OpenAI-compatible endpoint, including open-weight models. No single provider dependency. [Models](docs/models.md) |
 | 🛡️ **Operational resilience** | Handles model refusals, unsupported reasoning settings, malformed tool calls, timeouts, resumes and retries, and redacts sensitive values. |
 
@@ -179,14 +197,15 @@ VVAH keeps that time short, because a new class needs only a new playbook.
 
 | Topic | Link |
 |---|---|
-| Install and setup | [User Guide → Install and readiness](docs/USER_GUIDE.md#install-and-readiness) |
-| User Guide | [docs/USER_GUIDE.md](docs/USER_GUIDE.md) |
 | Architecture and outputs | [docs/architecture.md](docs/architecture.md) · [outputs](docs/architecture.md#out) |
+| Integrations | [docs/integrations.md](docs/integrations.md) |
+| User Guide | [docs/USER_GUIDE.md](docs/USER_GUIDE.md) · [Install and readiness](docs/USER_GUIDE.md#install-and-readiness) · [AI agents: AGENTS.md](AGENTS.md) |
+| Features | [docs/features.md](docs/features.md) · [errors and exit codes](docs/errors.md) |
 | Models and backends | [docs/models.md](docs/models.md) |
-| Features | [docs/features.md](docs/features.md) |
-| Skills and integrations | [docs/SKILLS.md](docs/SKILLS.md) · [docs/integrations.md](docs/integrations.md) |
-| Security and limitations | [docs/security.md](docs/security.md) · [docs/limitations.md](docs/limitations.md) |
-| Errors and exit codes | [docs/errors.md](docs/errors.md) |
+| Limitations | [docs/limitations.md](docs/limitations.md) |
+| Skills | [docs/SKILLS.md](docs/SKILLS.md) |
+| Security | [docs/security.md](docs/security.md) · [Docker sandbox (Beta)](docs/SBX.md) · [SECURITY.md](SECURITY.md) |
+| License, changelog and contributing | [LICENSE](LICENSE) · [CHANGELOG.md](CHANGELOG.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) · [GOVERNANCE.md](GOVERNANCE.md) · [SUPPORT.md](SUPPORT.md) |
 
 Full index: [docs/](docs/README.md) ·
 [Visa Perspectives announcement](https://corporate.visa.com/en/sites/visa-perspectives/newsroom/visa-vulnerability-agentic-harness-expanded.html) ·

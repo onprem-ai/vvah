@@ -28,6 +28,7 @@ import pytest
 from vvaharness.models import (
     CaseState,
     Decision,
+    Disposition,
     Finding,
     FindingCase,
     Provenance,
@@ -46,7 +47,7 @@ from fixtures.validation_ws import (
     write_report as _write_report,
 )
 
-_PROV = Provenance(engine="vvaharness.validation", engine_version="1.5.1")
+_PROV = Provenance(engine="vvaharness.validation", engine_version="1.6.0")
 
 
 def _output_finding(**overrides: object) -> dict:
@@ -295,3 +296,36 @@ def test_failed_case_selected_for_revalidation(tmp_path: Path) -> None:
     ids = {c.case_id for c in select_cases(tmp_path, None, None)}
 
     assert ids == {"VF-1"}  # failed re-drives; validated does not
+
+
+# Selection's promise for the two no-change claims (execution must honor this too,
+# see tests/test_validate_resume.py for the selection-through-execution coverage).
+
+
+def test_declined_not_applicable_is_validatable(tmp_path: Path) -> None:
+    """no_action + NOT_APPLICABLE is a re-checkable DECLINE, not a terminal close."""
+    case = FindingCase(case_id="F-1", finding=_finding("F-1")).with_attempt(
+        Remediation(
+            kind=RemediationKind.NO_ACTION, summary="model judged no fix was needed",
+            disposition=Disposition.NOT_APPLICABLE,
+        )
+    )
+    path = _write_case(tmp_path, "01_finding", case)
+    loaded = load_case(path)
+    assert loaded.case.state is CaseState.DECLINED
+    assert _is_validatable(loaded) is True
+
+
+def test_already_resolved_is_excluded_not_downgraded(tmp_path: Path) -> None:
+    """already_resolved is REMEDIATED (a "done" state), but S11 must never touch it:
+
+    every verdict_state outcome resolves OUT of REMEDIATED, so attaching one would
+    silently un-complete a case S10 already closed. Unlike NOT_APPLICABLE (a decline,
+    never "done" to begin with), it is excluded from selection rather than reviewed."""
+    case = FindingCase(case_id="F-2", finding=_finding("F-2")).with_attempt(
+        Remediation(kind=RemediationKind.ALREADY_RESOLVED, summary="already safe"),
+    )
+    path = _write_case(tmp_path, "02_finding", case)
+    loaded = load_case(path)
+    assert loaded.case.state is CaseState.REMEDIATED
+    assert _is_validatable(loaded) is False

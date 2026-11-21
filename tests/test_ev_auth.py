@@ -287,6 +287,55 @@ def test_login_extracts_token_via_dotted_path(monkeypatch):
     assert calls[0]["json"] == {"username": "u", "password": "p"}   # JSON body by default
 
 
+@pytest.mark.parametrize("strategy", [AuthStrategy.BEARER, AuthStrategy.SESSION_COOKIE])
+def test_login_minted_token_stays_refreshable_on_the_same_provider(monkeypatch, strategy):
+    # The S6 path: one provider mints at the start, then must re-mint when that token dies.
+    calls = _fake_send(monkeypatch, lambda c: _resp(200, json.dumps({"access_token": "LT"})))
+    a = AuthConfig(strategy=strategy, login_url="http://127.0.0.1:5000/login",
+                   username="u", password="p")
+    p = CredentialProvider(a, _p_opts())
+    p.acquire()
+    assert a.token == "LT" and a.login_minted
+    assert p.can_mint() and a.uses_login_flow()     # minting a token must not end the flow
+    assert p.reauth(p.version) == 2                 # re-mint after a mid-run 401
+    assert len(calls) == 2                          # the second login really happened
+
+
+def test_login_minted_token_is_refreshable_by_another_provider(monkeypatch):
+    calls = _fake_send(monkeypatch, lambda c: _resp(200, json.dumps({"access_token": "LT"})))
+    a = AuthConfig(strategy=AuthStrategy.BEARER, login_url="http://127.0.0.1:5000/login",
+                   username="u", password="p")
+    CredentialProvider(a, _p_opts()).acquire()
+    later = CredentialProvider(a, _p_opts())        # shares the config, token already set
+    assert later.can_mint() and later.reauth(later.version) is not None
+    assert len(calls) == 2
+
+
+def test_static_token_with_login_url_never_mints(monkeypatch):
+    calls = _fake_send(monkeypatch, lambda c: _resp(200, json.dumps({"access_token": "LT"})))
+    a = AuthConfig(strategy=AuthStrategy.BEARER, token="static",
+                   login_url="http://127.0.0.1:5000/login", username="u", password="p")
+    p = CredentialProvider(a, _p_opts())
+    assert not p.can_mint() and not a.login_minted  # a static token keeps precedence
+    assert p.reauth(p.version) is None and calls == []
+    assert a.token == "static"
+
+
+def test_failed_login_does_not_mark_the_token_minted(monkeypatch):
+    _fake_send(monkeypatch, lambda c: _resp(401, "bad credentials"))
+    a = AuthConfig(strategy=AuthStrategy.BEARER, login_url="http://127.0.0.1:5000/login",
+                   username="u", password="p")
+    with pytest.raises(AuthAcquireError):
+        CredentialProvider(a, _p_opts()).acquire()
+    assert not a.login_minted and not a.token
+
+
+def test_login_minted_cannot_be_set_from_config():
+    # Only a real mint sets it, so no input can turn a static token into a refreshable one.
+    with pytest.raises(TypeError):
+        AuthConfig(strategy=AuthStrategy.BEARER, token="t", login_minted=True)
+
+
 def test_login_form_content_type_sends_form(monkeypatch):
     calls = _fake_send(monkeypatch, lambda c: _resp(200, json.dumps({"access_token": "LT"})))
     a = AuthConfig(strategy=AuthStrategy.BEARER, login_url="http://127.0.0.1:5000/login",

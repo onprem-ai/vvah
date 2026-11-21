@@ -20,8 +20,12 @@ from vvaharness.util import logs
 import os
 import stat
 from pathlib import Path
+from typing import TYPE_CHECKING
 from vvaharness.util import console
 from vvaharness.util.events import Event
+
+if TYPE_CHECKING:
+    from vvaharness.orchestrator.config_paths import Boundary
 
 log = logs.get_logger(__name__)
 
@@ -44,7 +48,7 @@ def _dotenv_path_is_trusted(path: Path) -> bool:
     return True
 
 def _dotenv_selection(
-    repo: str | None = None, *, warn: bool = False,
+    boundary: Boundary = (), *, warn: bool = False,
 ) -> tuple[Path | None, str | None, tuple[Path, ...]]:
     """Return the selected dotenv path, its source, and rejected candidates."""
     roots: list[tuple[str, Path]] = []
@@ -54,6 +58,7 @@ def _dotenv_selection(
         except (OSError, RuntimeError):
             continue
 
+    home_root = next((root for source, root in roots if source == "home"), None)
     rejected: list[Path] = []
     seen_roots: set[Path] = set()
     for source, root in roots:
@@ -73,30 +78,51 @@ def _dotenv_selection(
                 log.warning(Event.DOTENV_UNTRUSTED, path=candidate,
                             override="VVAHARNESS_ALLOW_CWD_CONFIG=1")
             continue
-        if repo and not os.environ.get("VVAHARNESS_ALLOW_CWD_CONFIG"):
-            from vvaharness.orchestrator.config_paths import _path_within
-            if _path_within(path, repo):
+        from vvaharness.config.constants import ALLOW_CWD_CONFIG_ENV
+        allow = os.environ.get(ALLOW_CWD_CONFIG_ENV)
+        if boundary and not allow:
+            from vvaharness.orchestrator.config_paths import _containing_boundary
+            matched = _containing_boundary(path, boundary)
+            if matched is not None:
                 rejected.append(candidate)
                 if warn:
-                    log.warning(Event.DOTENV_INSIDE_TARGET, path=path,
-                                override="VVAHARNESS_ALLOW_CWD_CONFIG=1")
+                    log.warning(Event.DOTENV_INSIDE_TARGET, path=path, target=matched)
+                continue
+        if source == "cwd" and root != home_root and not allow:
+            from vvaharness.util.gitindex import tracked
+            hit = tracked(root, (".env",))
+            if hit is not False:
+                rejected.append(candidate)
+                if warn:
+                    log.warning(Event.DOTENV_TRACKED if hit else Event.DOTENV_INDEX_UNREADABLE,
+                                path=path)
                 continue
         return path, source, tuple(rejected)
     return None, None, tuple(rejected)
 
-def _dotenv_path(repo: str | None = None, *, warn: bool = False) -> Path | None:
+def _dotenv_path(boundary: Boundary = (), *, warn: bool = False) -> Path | None:
     """Return the first trusted cwd/home ``.env`` accepted for this invocation."""
-    return _dotenv_selection(repo, warn=warn)[0]
+    return _dotenv_selection(boundary, warn=warn)[0]
 
-def _load_dotenv(repo: str | None = None) -> None:
+def _load_dotenv(boundary: Boundary = ()) -> None:
     """Load a trusted .env from exactly cwd or home, never an arbitrary ancestor."""
     try:
         from dotenv import load_dotenv
     except ImportError:
         return
 
-    path = _dotenv_path(repo, warn=True)
+    path = _dotenv_path(boundary, warn=True)
     if path is None:
         return
-    load_dotenv(path, override=False)
+    from vvaharness.config.constants import ALLOW_CWD_CONFIG_ENV, NO_LOCAL_CONFIG_ENV
+    shell_only = frozenset({ALLOW_CWD_CONFIG_ENV, NO_LOCAL_CONFIG_ENV})
+    held = shell_only.intersection(os.environ)
+    try:
+        load_dotenv(path, override=False)
+    finally:
+        dropped = sorted(shell_only.intersection(os.environ) - held)
+        for key in dropped:
+            del os.environ[key]
     console.write(f"  [env] loaded {path}")
+    if dropped:
+        log.warning(Event.DOTENV_SWITCH_IGNORED, path=path, keys=",".join(dropped))

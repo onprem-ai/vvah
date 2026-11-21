@@ -19,14 +19,13 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Protocol, runtime_checkable
 
-from context_graph_sdk.plugins import GraphEnricher
-
 from vvaharness.backends.harness import SubagentDefinition
 from vvaharness.codegraph.tools import (
     ToolFactory,
     clear_plugin_graph_tools,
     register_graph_tools,
 )
+from vvaharness.context_graph_sdk.plugins import GraphEnricher
 
 MAX_PLUGINS = 16
 MAX_PLUGIN_GRAPH_TOOLS = 8

@@ -21,6 +21,7 @@ import os
 import shlex
 import shutil
 import subprocess
+import sys
 import time
 from collections.abc import MutableMapping
 from dataclasses import dataclass
@@ -37,6 +38,7 @@ from vvaharness.backends.llm.tls import coerce_verify
 from vvaharness.codegraph import build_graph
 from vvaharness.injectors.cve_feed import load_cves
 from vvaharness.injectors.design_controls import load_controls
+from vvaharness.manifest import set_run_artifacts_dir
 from vvaharness.models import (
     ContextPackage,
     FinalReport,
@@ -46,14 +48,16 @@ from vvaharness.models import (
 )
 from vvaharness.orchestrator import store as _store
 from vvaharness.orchestrator.artifacts import (
-    SCAN_DIR_NAME,
     UnsafeArtifactDir,
     artifact_dir,
+    contained,
+    scan_output_dir,
 )
 from vvaharness.orchestrator.case_ids import mint_case_ids
 from vvaharness.orchestrator.checkpoints import (
     EV_COLLECTION_STEP,
     REPO_IDENTITY_STEP,
+    contained_repo_path,
     load_ckpt,
     load_stage_provenance,
     run_id_for,
@@ -175,7 +179,9 @@ def _prune_ev_replays(run_id: str, canonical, ctx) -> None:
         return
     try:
         from vvaharness.exploit_verification.verify.router import replay_key
-        removed = _store.prune_replays(run_id, {replay_key(f) for f in canonical})
+        # The key EV stamped when it stored the bundle; recomputing it misses a re-anchored line
+        keep = {getattr(f, "ev_replay_key", "") or replay_key(f) for f in canonical}
+        removed = _store.prune_replays(run_id, keep)
         if removed:
             console.write(f"  [s6-ev] pruned {removed} replay bundle(s) for finding(s) "
                           f"collapsed by dedup")
@@ -376,24 +382,90 @@ def _artifact_module_name(repo_name: str) -> str:
     return safe if safe and safe.strip(".") else "repo"
 
 
+def _seed_external_findings(ckpt_dir: Path, run_id: str, findings: list) -> None:
+    """Checkpoint ``--semgrep-report`` findings as S4's output, over an empty S2 and S3.
+
+    The same rows `sdk.handoff.inject_findings` writes, so S5 onward and a later ``--resume``
+    treat them as external input; written in this run's own state, inside the container too.
+    """
+    origins = {str(getattr(f, "origin", None) or "external") for f in findings}
+    save_ckpt(ckpt_dir, run_id, "s2", ThreatModel())
+    save_ckpt(ckpt_dir, run_id, "s3", TaskManifest(units=[]))
+    save_ckpt(ckpt_dir, run_id, "s4",
+              {"findings": list(findings), "outcomes": dict.fromkeys(sorted(origins), "injected"),
+               "input_kind": "external"})
+
+
 @with_injected_skills
 def scan_repo(repo: Path, repo_name: str, application_id: str | None,
               args, cfg,
               path_prefix: str | None = None,
               ev_collection_in=None) -> ScanOutcome:
-    """Run the profile-selected S0-S11 workflow against one local checkout, returning a :class:`ScanOutcome` (ra..."""
+    """Acquire the per-run_id advisory lock, then delegate to :func:`_scan_repo_locked`.
+
+    Two invocations against the same target (a shared CI checkout, a re-scan of a
+    redeployed target) must not interleave checkpoint/cache writes for one run_id —
+    refuse the second rather than silently racing it. Concurrent scans of *different*
+    targets are unaffected (the lock is keyed by run_id, one file per target).
+    """
+    run_id = run_id_for(repo)
+    # Contained, the gate holds this lock on the host for the container's lifetime; on Linux
+    # the mount shares it, so taking it again here would refuse this very run.
+    if contained():
+        return _scan_repo_locked(repo, repo_name, application_id, args, cfg,
+                                 path_prefix=path_prefix,
+                                 ev_collection_in=ev_collection_in)
+    with _store.run_lock(run_id) as acquired:
+        if not acquired:
+            print(f"  ✗ scan already in progress for this repo (run_id "
+                  f"{run_id[:12]}…); retry or use --resume when it "
+                  f"completes", file=sys.stderr)
+            return ScanOutcome(None, 0, exit_code=2)
+        return _scan_repo_locked(repo, repo_name, application_id, args, cfg,
+                                 path_prefix=path_prefix,
+                                 ev_collection_in=ev_collection_in)
+
+
+def _scan_repo_locked(repo: Path, repo_name: str, application_id: str | None,
+              args, cfg,
+              path_prefix: str | None = None,
+              ev_collection_in=None) -> ScanOutcome:
+    """Run the profile-selected S0-S11 workflow against one local checkout, returning a :class:`ScanOutcome`.
+
+    Raises on failure; the batch driver catches it. Only called while ``scan_repo`` holds the
+    per-run_id lock. ``ev_collection_in`` is the collection the offline gate already parsed this
+    invocation (``entry._ev_gate``), handed over in memory so EV prep does not re-read it from
+    disk. ``None`` on a ``--resume`` (the collection comes from the SQLite checkpoint instead) or
+    a batch run (EV is single-repo only).
+    """
     run_id = run_id_for(repo)
 
     # SECURITY: checkpoint state MUST NOT live in the scanned repo; state_root() never creates it
     _state = _store.state_root()
     ckpt_dir = _state / "checkpoints" / run_id
     # Checkpoints live in the SQLite state store; ckpt_dir is kept for save_ckpt/load_ckpt call-site compatibility and used on disk only for the --auto-step1 overlay.
-    _store.register_run(run_id, repo_root=str(repo.resolve()),
+    # repo_root is the audit column: under containment it must record the HOST target,
+    # matching what run_id_for hashed — never the constant /workspace mount path.
+    _store.register_run(run_id, repo_root=contained_repo_path(str(repo.resolve())),
                         repo_name=repo_name, app_id=application_id)
+    # Pins the instance every checkpoint read/write below is keyed to, so two scans of
+    # one path cannot overwrite each other's rows or serve each other cached verdicts.
+    if getattr(args, "stop_after", None) == "ev":
+        # Preflight only: adopt the instance the checkpoints belong to, and do not touch
+        # its lifecycle row — a fresh instance holding just ev_collection is what a later
+        # --resume would adopt, losing that run's s1..s9.
+        instance_id = (_store.latest_instance_with_step(run_id)
+                       or _store.begin_instance(run_id))
+        _store.set_current_instance(instance_id)
+    else:
+        instance_id = _store.begin_instance(
+            run_id, resume=bool(getattr(args, "resume", False)))
 
     # Fresh scan = start over: purge stale rows; --stop-after ev exempt, it returns before S1
     if not args.resume and args.stop_after != "ev":
-        _cleared = _store.reset_run(run_id)
+        # other_instances=True: this scan's own instance was minted empty a few lines up,
+        # so the rows a later --resume could wrongly adopt are the PRIOR instances'.
+        _cleared = _store.reset_run(run_id, other_instances=True)
         if _cleared:
             console.write(f"  [ckpt] reset {run_id[:12]}… — cleared {_cleared} stale "
                           f"checkpoint row(s) from a prior scan")
@@ -409,8 +481,14 @@ def scan_repo(repo: Path, repo_name: str, application_id: str | None,
     if repo_head:
         save_ckpt(ckpt_dir, run_id, REPO_IDENTITY_STEP, repo_head)
 
-    # SECURITY: a committed `security-scan` symlink would redirect every artifact AND the error log
-    out_dir = artifact_dir(repo, SCAN_DIR_NAME)
+    # Uncontained: <repo>/security-scan (a committed symlink there is refused — it would redirect
+    # every artifact AND the error log). Contained: the state artifacts dir, because the repo mount
+    # is read-only and a write into the clone would fail only after the full model spend.
+    out_dir = scan_output_dir(repo, run_id, instance_id)
+    # The run manifest follows the report ONLY under containment (cwd is the read-only image dir
+    # there). Uncontained, it keeps its historical cwd destination — out_dir is <repo>/security-scan.
+    if contained():
+        set_run_artifacts_dir(out_dir)
 
     # Step 10's exit code, carried to every return so an early --stop-after and a full run report the same way.
     rem_rc = 0
@@ -433,8 +511,9 @@ def scan_repo(repo: Path, repo_name: str, application_id: str | None,
     module_safe = _artifact_module_name(repo_name)
     out_path = out_dir / f"{module_safe}_{ts_safe}_report.md"
     sarif_path = out_dir / f"{module_safe}_{ts_safe}_report.sarif"
-    # Configure the per-scan error log BEFORE any stage can call _errlog.log(), so failures land in <repo>/security-scan/ rather than the module-global default.
+    # Configure the per-scan error log BEFORE any stage can call _errlog.log(), so failures land in the run's artifacts dir rather than the module-global default.
     _errlog.configure(out_dir / f"{module_safe}_{ts_safe}_errors.jsonl")
+    print(f"  [out] artifacts dir {out_dir}", file=sys.stderr)
 
     # Before auto-step1/S1 so --stop-after ev is spend-free; AFTER reset_run, which would delete it
     ev_collection = _ev_prep(repo, args, cfg, ckpt_dir=ckpt_dir, run_id=run_id,
@@ -586,8 +665,10 @@ def scan_repo(repo: Path, repo_name: str, application_id: str | None,
     _plugins.install_graph_tools()
     # One directory per invocation: a prior run's workspace is never reopened, so it is never stale
     graph_dir = _store.ensure_state_dir("graphs", run_id, uuid4().hex)
+    # The graph indexes the scan's scope, so graph tools and the scan agree
     graph_handle = build_graph(str(repo), run_id, graph_dir,
-                               enrichers=_plugins.contribution.enrichers)
+                               enrichers=_plugins.contribution.enrichers,
+                               files=getattr(seed, "all_files", None) or None)
     # Every exit from here (each --stop-after, the return, any exception) must release the workspace
     try:
         if args.stop_after == "s0":
@@ -613,9 +694,15 @@ def scan_repo(repo: Path, repo_name: str, application_id: str | None,
         if args.stop_after == "s1":
             return ScanOutcome(None, 0)
 
+        # --semgrep-report: its findings are seeded as S2-S4 here, so those three load them below
+        external = getattr(args, "external_findings", None)
+        if external:
+            _seed_external_findings(ckpt_dir, run_id, external)
+        seeded = bool(args.resume or external)
+
         # ── Step 2 — Threat model (always runs; S3/S4 mint nothing without it) ─
         tm: ThreatModel | None = (load_ckpt(ckpt_dir, run_id, "s2")
-                                  if args.resume else None)
+                                  if seeded else None)
         # Only a fresh s2 invalidates s3+: treating a restored checkpoint as "re-ran" would
         # re-run s3..s8 on every resume. Set as soon as a re-run is ATTEMPTED, not only on a
         # clean return -- an s2 that throws also leaves s3+ built from a stale threat model,
@@ -669,7 +756,7 @@ def scan_repo(repo: Path, repo_name: str, application_id: str | None,
 
         # Reuse s3 only if s2 was restored too: a rerun s2 makes the cached manifest stale
         manifest: TaskManifest | None = (load_ckpt(ckpt_dir, run_id, "s3")
-                                         if args.resume and not s2_reran else None)
+                                         if seeded and not s2_reran else None)
         s3_resumed = manifest is not None
         if manifest is None:
             _sp_start("s3", f"{_m('decompose')}")
@@ -686,7 +773,7 @@ def scan_repo(repo: Path, repo_name: str, application_id: str | None,
             return ScanOutcome(None, 0)
 
         # Reuse s4 only if s3 was restored too: a rerun s3 mints units a cached s4 never saw
-        s4_ckpt = load_ckpt(ckpt_dir, run_id, "s4") if args.resume and s3_resumed else None
+        s4_ckpt = load_ckpt(ckpt_dir, run_id, "s4") if seeded and s3_resumed else None
         # A non-dict s4_ckpt is a legacy bare-list checkpoint with no outcomes to trust either.
         if s4_ckpt is not None and not (isinstance(s4_ckpt, dict) and s4_stage_complete(s4_ckpt)):
             log.warning(Event.CKPT_STAGE_DEGRADED, step="s4")
@@ -943,7 +1030,8 @@ def scan_repo(repo: Path, repo_name: str, application_id: str | None,
 
         out_path.parent.mkdir(parents=True, exist_ok=True)
         # The typed result beside the rendering: the old MD round-trip lost refs and path fidelity
-        findings_path = write_findings_json(report, repo)
+        # out_dir, so a contained run writes it to the state tree with report.md, not the ro mount
+        findings_path = write_findings_json(report, repo, out_dir=out_dir)
         console.write(f"  [out] wrote {findings_path}")
         # emit_unreachable_appendix at BOTH ends: this gates RENDERING, the gate above populating
         md_text = redact(report.to_markdown(
@@ -955,6 +1043,9 @@ def scan_repo(repo: Path, repo_name: str, application_id: str | None,
         console.write(f"  [out] wrote {out_path}"
                       + (f"  ({n_redacted} sensitive values masked)"
                          if n_redacted else ""))
+        # The report is the run's deliverable, so the instance is marked complete here. Resume
+        # ordering is recency-first: `completed` is only a tie-break, never a preference.
+        _store.finish_instance(run_id, instance_id)
         if args.stop_after == "s8":
             return ScanOutcome(out_path, len(report.findings), rem_rc or degraded_rc)
 

@@ -29,18 +29,32 @@ from __future__ import annotations
 from pathlib import Path
 
 from vvaharness.orchestrator import store
-from vvaharness.orchestrator.checkpoints import REMEDIATE_PREFIX, load_ckpt
+from vvaharness.orchestrator.checkpoints import (
+    REMEDIATE_PREFIX,
+    contained_repo_path,
+    load_ckpt,
+)
 
 __all__ = ["owned_cases"]
 
+#: Mirrors backends.sandbox.config.REPO_TARGET as a literal, not an import: the sandbox package
+#: must stay off every validate run's import path.
+_CONTAINED_REPO = Path("/workspace")
 
-def owned_cases(run_id: str) -> set[tuple[str, Path]]:
+
+def owned_cases(run_id: str, repo: Path | str | None = None) -> set[tuple[str, Path]]:
     """Return ``{(finding_id, artifact_dir.resolve()), ...}`` for every S10 record *run_id* holds.
 
     Matching on both the finding id AND the resolved artifact directory (not
     either alone) stops a planted case that reuses a real case id under a
     different slug directory, or that reuses a real slug with a different id.
+
+    With *repo*, a directory recorded under the other side's name for the repository (the
+    container's mount, or the host path from inside one) is re-rooted onto *repo*, so a host
+    run and a contained run of the same target recognise each other's cases. Only the root
+    changes; the slug directory must still match exactly.
     """
+    roots = _repo_roots(repo) if repo is not None else ()
     owned: set[tuple[str, Path]] = set()
     for step in store.steps_with_prefix(run_id, REMEDIATE_PREFIX):
         record = load_ckpt(Path(), run_id, step)
@@ -51,7 +65,21 @@ def owned_cases(run_id: str) -> set[tuple[str, Path]]:
         if not finding_id or not artifact_dir:
             continue
         try:
-            owned.add((finding_id, Path(artifact_dir).resolve()))
+            owned.add((finding_id, _rebased(Path(artifact_dir).resolve(), roots)))
         except OSError:
             continue
     return owned
+
+
+def _repo_roots(repo: Path | str) -> tuple[Path, ...]:
+    """*repo* resolved, then every name the same repository has on either side of the mount."""
+    here = Path(repo).resolve()
+    return (here, Path(contained_repo_path(repo)).resolve(), _CONTAINED_REPO)
+
+
+def _rebased(path: Path, roots: tuple[Path, ...]) -> Path:
+    """*path* moved from whichever of *roots* it sits under onto ``roots[0]``; else unchanged."""
+    for root in roots:
+        if path.is_relative_to(root):
+            return (roots[0] / path.relative_to(root)).resolve()
+    return path

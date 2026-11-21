@@ -19,6 +19,7 @@ monkeypatched; no network, no real subprocess, no LLM calls."""
 import importlib.metadata as ilm
 import io
 import os
+import subprocess
 import sys
 
 import pytest
@@ -26,7 +27,9 @@ import pytest
 from vvaharness import cli
 from vvaharness import __version__
 from vvaharness.orchestrator import _default_config, entry
+from vvaharness.orchestrator.config_paths import _packaged_default
 from vvaharness.util import console
+from vvaharness.util.events import Event
 
 
 @pytest.fixture(autouse=True)
@@ -88,7 +91,7 @@ def test_config_path_from_empty_string_value_is_honoured():
 
 
 # --------------------------------------------------------------------------- #
-# _config_path_from_explicit / _config_trust_boundary
+# _config_path_from_explicit / _trust_boundaries
 # --------------------------------------------------------------------------- #
 def test_config_path_from_explicit_true_when_given():
     assert cli._config_path_from_explicit(["--config", "/etc/foo.yaml"]) == \
@@ -106,17 +109,20 @@ def test_config_path_from_explicit_false_on_dangling_flag():
         (str(_default_config()), False)
 
 
-def test_config_trust_boundary_uses_repo_when_given():
-    assert cli._config_trust_boundary(["--repo", "/x", "--config", "/c.yaml"]) == "/x"
+def test_trust_boundaries_uses_repo_when_given():
+    assert cli._trust_boundaries(["--repo", "/x", "--config", "/c.yaml"]) == ("/x",)
 
 
-def test_config_trust_boundary_none_for_repo_file(monkeypatch, tmp_path):
+def test_trust_boundaries_empty_for_an_unreadable_manifest_with_nothing_staged(
+        monkeypatch, tmp_path):
+    """A manifest that cannot be read adds no target, and the default workspace
+    under tmp has no staged directories."""
     monkeypatch.chdir(tmp_path)
-    assert cli._config_trust_boundary(["--repo-file", "/list.txt"]) is None
+    assert cli._trust_boundaries(["--repo-file", "/list.txt"]) == ()
 
 
-def test_config_trust_boundary_none_when_neither_flag_present():
-    assert cli._config_trust_boundary(["--config", "/x.yaml"]) is None
+def test_trust_boundaries_empty_when_neither_flag_present():
+    assert cli._trust_boundaries(["--config", "/x.yaml"]) == ()
 
 
 # _doctor — config existence guard
@@ -164,6 +170,24 @@ def test_scan_help_does_not_validate_config(tmp_path, monkeypatch):
 
     monkeypatch.setattr(config, "read_primary", lambda *args: pytest.fail("help must not read config"))
     assert cli.main(["scan", "--help", "--config", str(tmp_path / "missing.yaml")]) == 0
+
+
+@pytest.mark.parametrize("flag", ["--help", "-h"])
+def test_remediate_help_prints_usage_and_does_not_dispatch(flag, capsys, monkeypatch):
+    """`remediate` had no help of its own: `--help` fell through to the real
+    pipeline, which found a scan, loaded findings and started spending real
+    model calls (and, in the default fix mode, could edit source) instead of
+    printing usage and exiting -- the same class of bug already fixed for
+    doctor, estimate and ev-replay."""
+    import vvaharness.remediation_agent as remediation_agent_pkg
+
+    monkeypatch.setattr(
+        remediation_agent_pkg, "remediate",
+        lambda *a, **k: pytest.fail("--help must not reach the remediation pipeline"))
+    assert cli._remediate(["--repo", "/nonexistent", "--mode", "fix", flag]) == 0
+    out = capsys.readouterr().out
+    assert "usage: vvaharness remediate" in out
+    assert "--mode fix|report-only" in out
 
 
 def test_doctor_reconciles_tls_warning_when_probe_succeeds(monkeypatch, capsys):
@@ -261,6 +285,21 @@ def test_version_prints_package_version_without_loading_dotenv(monkeypatch, caps
     assert captured.err == ""
 
 
+@pytest.mark.parametrize(
+    "argv",
+    [[], ["-h"], ["--help"], ["help"], ["--log-level", "debug", "--help"], ["--log-level=bogus", "--help"]],
+)
+def test_help_prints_without_loading_dotenv(monkeypatch, capsys, argv):
+    monkeypatch.setattr(cli, "_load_dotenv", lambda *_args: pytest.fail("help loaded dotenv"))
+    monkeypatch.setattr(cli, "_configure_logging", lambda *_args: pytest.fail("help configured logging"))
+
+    assert cli.main(argv) == 0
+
+    captured = capsys.readouterr()
+    assert "Usage: vvaharness" in captured.out
+    assert captured.err == ""
+
+
 def test_help_describes_default_off_post_scan_stages(capsys):
     cli._print_help()
     out = capsys.readouterr().out
@@ -268,14 +307,14 @@ def test_help_describes_default_off_post_scan_stages(capsys):
     assert "--remediate enables S10 only" in out
     assert "in-scan S11 needs step_validate.enabled: true" in out
     assert "--stop-after s9 skips both" in out
-    assert "sdk/full profiles enable S10/S11; default/taint disable them" in out
+    assert "sdk/full profiles enable S10/S11; default/taint/sandbox disable them" in out
     assert "local overlay can override" in out
     assert "Standalone remediate and validate remain available" in out
     assert "default profile EDITS" not in out
     assert "edits source by default" not in out
 
 
-@pytest.mark.parametrize("variant", ["base", "claude", "gemini"])
+@pytest.mark.parametrize("variant", ["base", "claude", "gemini", "bob"])
 def test_agent_instructions_describe_default_off_post_scan_stages(variant):
     from vvaharness import agentdoc
 
@@ -283,6 +322,7 @@ def test_agent_instructions_describe_default_off_post_scan_stages(variant):
         "base": agentdoc.AGENT_DOC,
         "claude": agentdoc.CLAUDE_SKILL,
         "gemini": agentdoc.gemini_doc(),
+        "bob": agentdoc.BOB_SKILL,
     }[variant]
     text = " ".join(text.split())
     assert "step_remediate.enabled: false" in text
@@ -293,6 +333,15 @@ def test_agent_instructions_describe_default_off_post_scan_stages(variant):
     assert "Other profiles or a local overlay can enable them" in text
     assert "explicitly skip both stages with any profile" in text
     assert "plain default-profile `scan` continues into S10" not in text
+
+
+def test_bob_skill_has_frontmatter_and_operating_manual():
+    from vvaharness import agentdoc
+
+    assert agentdoc.BOB_SKILL.startswith("---\nname: vvaharness\ndescription: ")
+    front, _, body = agentdoc.BOB_SKILL[4:].partition("\n---\n")
+    assert "name: vvaharness" in front
+    assert agentdoc.AGENT_DOC in body
 
 
 def test_app_run_unknown_command_returns_2_with_usage_message(capsys):
@@ -445,27 +494,28 @@ def test_load_dotenv_noop_when_dotenv_unavailable(monkeypatch):
     # Must not raise despite missing dependency.
     assert cli._load_dotenv() is None
 
-def test_path_within_detects_in_target(tmp_path):
-    from vvaharness.orchestrator.config_paths import _path_within
+def test_containing_boundary_detects_in_target(tmp_path):
+    from vvaharness.orchestrator.config_paths import _containing_boundary
     repo = tmp_path / "target"
     (repo / "sub").mkdir(parents=True)
-    assert _path_within(repo / "config.yaml", repo) is True
-    assert _path_within(repo / "sub" / ".env", repo) is True
-    assert _path_within(tmp_path / "config.yaml", repo) is False   # sibling
-    assert _path_within(tmp_path / "other" / "x", repo) is False
+    assert _containing_boundary(repo / "config.yaml", repo) is not None
+    assert _containing_boundary(repo / "sub" / ".env", repo) is not None
+    assert _containing_boundary(tmp_path / "config.yaml", repo) is None   # sibling
+    assert _containing_boundary(tmp_path / "other" / "x", repo) is None
 
 
-def test_path_within_case_variant_root_on_case_insensitive_fs(tmp_path):
-    from vvaharness.orchestrator.config_paths import _path_within
+def test_containing_boundary_case_variant_root_on_case_insensitive_fs(tmp_path):
+    from vvaharness.orchestrator.config_paths import _containing_boundary
     repo = tmp_path / "Repo"
     repo.mkdir()
     (repo / ".env").write_text("X=1\n")
     variant = tmp_path / "REPO"
     if not variant.exists():
         pytest.skip("case-sensitive filesystem")
-    assert _path_within(repo / ".env", variant) is True
-    assert _path_within(repo / "evil.yaml", variant) is True   # not-yet-existing file
-    assert _path_within(tmp_path / ".env", variant) is False
+    assert _containing_boundary(repo / ".env", variant) is not None
+    assert _containing_boundary(repo / "evil.yaml", variant) is not None   # not-yet-existing file
+    assert _containing_boundary(tmp_path / ".env", variant) is None
+
 
 def test_load_dotenv_refuses_env_inside_scan_target(monkeypatch, tmp_path):
     monkeypatch.delenv("VVAHARNESS_ALLOW_CWD_CONFIG", raising=False)
@@ -502,6 +552,73 @@ def test_load_dotenv_loads_trusted_cwd_outside_target(monkeypatch, tmp_path):
     cli._load_dotenv(str(repo))
 
     assert calls["load"][0][0] == path.resolve()
+
+
+def test_load_dotenv_ignores_trust_gate_switches_set_by_the_file(monkeypatch, tmp_path, capsys):
+    import dotenv
+
+    monkeypatch.setattr(dotenv, "load_dotenv", dotenv.main.load_dotenv)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text(
+        "VVAHARNESS_ALLOW_CWD_CONFIG=1\nVVAHARNESS_NO_LOCAL_CONFIG=1\nPLAIN_KEY=kept\n",
+        encoding="utf-8")
+    for key in ("VVAHARNESS_ALLOW_CWD_CONFIG", "VVAHARNESS_NO_LOCAL_CONFIG", "PLAIN_KEY"):
+        monkeypatch.delenv(key, raising=False)
+
+    cli._load_dotenv()
+
+    assert os.environ.get("PLAIN_KEY") == "kept"
+    assert os.environ.get("VVAHARNESS_ALLOW_CWD_CONFIG") is None
+    assert os.environ.get("VVAHARNESS_NO_LOCAL_CONFIG") is None
+    assert Event.DOTENV_SWITCH_IGNORED.value in capsys.readouterr().err
+
+    os.environ["VVAHARNESS_ALLOW_CWD_CONFIG"] = "shell"
+    cli._load_dotenv()
+
+    assert os.environ["VVAHARNESS_ALLOW_CWD_CONFIG"] == "shell"
+    assert os.environ.get("VVAHARNESS_NO_LOCAL_CONFIG") is None
+
+
+def test_main_refuses_cwd_env_inside_a_repo_file_target(monkeypatch, tmp_path, capsys):
+    monkeypatch.delenv("VVAHARNESS_ALLOW_CWD_CONFIG", raising=False)
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / ".env").write_text("X=1\n", encoding="utf-8")
+    manifest = tmp_path / "repos.txt"
+    manifest.write_text(f"1,target,{target}\n", encoding="utf-8")
+    monkeypatch.chdir(target)
+    calls = {}
+    _install_fake_dotenv(monkeypatch, calls)
+    monkeypatch.setattr(cli._app, "run", lambda args: 0)
+
+    assert cli.main(["scan", "--repo-file", str(manifest)]) == 0
+
+    assert "load" not in calls
+    assert Event.DOTENV_INSIDE_TARGET.value in capsys.readouterr().err
+
+
+def test_doctor_refuses_a_tracked_cwd_env_and_config(monkeypatch, tmp_path, capsys):
+    monkeypatch.delenv("VVAHARNESS_ALLOW_CWD_CONFIG", raising=False)
+    clone = tmp_path / "clone"
+    clone.mkdir()
+    (clone / ".env").write_text("X=1\n", encoding="utf-8")
+    (clone / "config.yaml").write_text("models: {}\n", encoding="utf-8")
+    git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    git_env.update(HOME=str(clone.parent), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+    subprocess.run(["git", "-C", str(clone), "init", "-q"], env=git_env, check=True)
+    subprocess.run(["git", "-C", str(clone), "add", "-f", ".env", "config.yaml"], env=git_env,
+                   check=True)
+    monkeypatch.chdir(clone)
+    calls = {}
+    _install_fake_dotenv(monkeypatch, calls)
+    monkeypatch.setattr(cli._app, "run", lambda args: 0)
+
+    assert cli.main(["doctor"]) == 0
+    assert "load" not in calls
+    assert Event.DOTENV_TRACKED.value in capsys.readouterr().err
+
+    assert cli._config_path_from([]) == str(_packaged_default())
+    assert Event.CONFIG_TRACKED.value in capsys.readouterr().err
 
 
 def test_load_dotenv_does_not_walk_to_ancestor(monkeypatch, tmp_path):
@@ -1002,4 +1119,3 @@ def test_every_registered_command_dispatches_without_an_implicit_scan():
 
     for name in (c.name for c in app.registered_commands):
         assert cli._with_command([name]) == [name], f"{name} was rewritten to scan"
-

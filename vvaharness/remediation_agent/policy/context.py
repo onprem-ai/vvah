@@ -79,3 +79,28 @@ def build_context(cfg, repo_root: str | Path) -> PolicyContext:
         fw = set()
     return PolicyContext(gate=gate, playbook=pb, frameworks=fw,
                          enabled=policy_enabled(cfg))
+
+
+def policy_banner(ctx: PolicyContext) -> list[str]:
+    """Console lines announcing the policy gate's state for one run; empty when disabled.
+
+    "policy gate ENABLED" alone reads as CWE/path-restrictive. With the shipped
+    policy (``default_action: allow``, empty ``deny``/``deny_paths``) that is
+    false: everything except ``forbid_patch_paths`` (CI/VCS/build files) is
+    patch-eligible. A second line makes that explicit instead of letting
+    "enabled" imply restrictions the operator never configured.
+    """
+    if not ctx.enabled:
+        return []
+    lines = [("  [Remediation Agent] policy gate ENABLED "
+              "(deny-list + playbook + diff post-gate)")]
+    if ctx.gate.is_permissive_default:
+        lines.append(
+            "  [Remediation Agent] ⚠ effective policy is PERMISSIVE: "
+            "default_action=allow, deny=0 CWE(s), deny_paths=0 — every CWE "
+            "and path is patch-eligible except forbid_patch_paths "
+            f"({len(ctx.gate.forbid_patch_paths)} glob(s): CI/VCS/build "
+            "files). Add entries to remediation_policy.yaml's deny/"
+            "deny_paths (or point step_remediate.policy_file at your own) "
+            "if you expected CWE or path restrictions.")
+    return lines

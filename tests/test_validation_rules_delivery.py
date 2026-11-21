@@ -125,6 +125,13 @@ def test_every_backend_gets_a_single_rules_section() -> None:
         assert prompt.count("## Rules") == 1, via
 
 
+def test_system_prompt_names_no_remediation_sidecar() -> None:
+    """Staging never copies the sidecar, so the prompt must not send the panel after it."""
+    prompt = _load_system_prompt(_config("sdk"), _PATH_CFG)
+    assert prompt is not None
+    assert "security-remediation" not in prompt
+
+
 def test_prompt_suffix_appends_to_every_persona() -> None:
     base = load_agents()
     suffixed = load_agents(prompt_suffix=persona_rules_text())

@@ -56,8 +56,8 @@ Calling the product from Python does not select the `sdk` model route.
 
 Use Python 3.11 or newer and a platform supported by the code-graph dependency:
 macOS arm64, supported Linux x86_64/aarch64, or Windows amd64. Linux binary
-wheels require glibc 2.34 or newer. The graph SDK ships inside vvaharness; do
-not install it separately.
+wheels require glibc 2.34 or newer. The code-graph engine is part of the
+`vvaharness` package (`vvaharness.context_graph_sdk`).
 
 From the harness checkout, outside the repository being scanned:
 
@@ -89,13 +89,14 @@ scanning rather than bypassing preflight.
 | `full` | DeepAgents | On / on | Broader investigation and post-scan stages; EV judge uses OpenAI |
 | `taint` | DeepAgents with Anthropic | Off / off | Alternate investigation tuning; its name does not imply a taint engine |
 | `semgrep` | DeepAgents with Semgrep integration | Off / off | Add configured deterministic rule evidence |
+| `sandbox` | DeepAgents with Anthropic | Off / off | Run the whole invocation inside a Docker container (Beta); see [docs/SBX.md](SBX.md) |
 
-All five profiles enable AI auto-exclusion. `--no-auto-step1` disables that
+All six profiles enable AI auto-exclusion. `--no-auto-step1` disables that
 additional model call. Without `--config`, a `./config.yaml` in the working
 directory replaces the packaged default. A `config.local.yaml` next to the
 selected profile overrides its settings. For a reproducible run, pass
-`--config` and set `VVAHARNESS_NO_LOCAL_CONFIG=1`, so the run uses only the
-profile you name.
+`--config` and set `VVAHARNESS_NO_LOCAL_CONFIG=1` in the process environment,
+so the run uses only the profile you name.
 
 ## CLI: Run and Manage Scans
 
@@ -257,6 +258,10 @@ print(verdict)
 
 `remediate()` also records its case in this machine's state store, as the CLI
 does, so a later `vvaharness validate` on the same checkout trusts that case.
+Like the `remediate` command, `remediate()` refuses a profile read from inside
+`repo`, because the target's own files are untrusted. An explicit `config` inside
+`repo` raises `ConfigPolicyError`, a `ValueError` subclass. A `./config.yaml`
+inside `repo` is ignored with a warning, and the packaged default runs.
 It refuses a symlinked `security-remediation/` or case directory with
 `UnsafeArtifactDir`, a `RuntimeError` subclass. It runs no policy gate, so
 the path gates and the patch content check do not apply; run fix mode on a
@@ -652,8 +657,9 @@ untrusted input. It stages the current checkout in a new directory under the
 OS temp directory (or under `--workspace`), outside the repository, and runs
 a read-only panel. The staged copy leaves out `CLAUDE.md`, `CLAUDE.local.md`,
 `AGENTS.md`, `GEMINI.md`, `.cursorrules` and `.mcp.json` in every directory,
-and links that dangle or leave the repository, because those files can give a
-model instructions or expose files outside the target.
+and links that dangle, leave the repository or point into a left-out path.
+Instruction files can give a model instructions. Such links would expose files
+outside the target or content the copy leaves out.
 
 It does not apply patches, build the application, run tests, or reproduce
 attacks. `--all` bypasses the
@@ -851,8 +857,11 @@ configure it; widening its bind creates an inbound surface even though outbound
 EV remains loopback-only. Keep the listener on loopback or set `oob: off` when
 callbacks are unnecessary.
 
-Authentication, reachability, and OOB traffic are separate from finding budgets;
-a re-auth retry can exceed the nominal HTTP cap by one. Replay runs
+Authentication, reachability, and OOB traffic are separate from finding budgets.
+A request rejected for an expired credential is retried once without using a
+budget slot, so live requests can exceed `max_requests_per_finding` by those
+retries. `max_reauth` caps credential re-mints per run, and reported request
+counts include every retry. Replay runs
 sequentially without S6's concurrency/rate limiters. Response evidence and
 replay bundles can be sensitive; injected authentication is reapplied at replay,
 while stored request payloads remain reproducible rather than fully redacted.

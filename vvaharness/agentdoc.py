@@ -17,9 +17,10 @@
 `vvaharness setup --install-agents` writes these into the files each agent
 reads, so an agent driving the tool RUNS it rather than editing it. AGENTS.md
 and .github/copilot-instructions.md are always written; CLAUDE.md and the
-Claude skill only when a `claude` CLI is on PATH, and GEMINI.md only when
-`gemini` is. Existing files are never overwritten. Kept in the package (not
-just the repo AGENTS.md) so pip-installed users have it too."""
+Claude skill only when a `claude` CLI is on PATH; GEMINI.md only when `gemini`
+is; and the Bob skill under `~/.bob/skills/vvaharness/` only when `bob` is.
+Existing files are never overwritten. Kept in the package (not just the repo
+AGENTS.md) so pip-installed users have it too."""
 from __future__ import annotations
 
 # Canonical cross-tool operating manual; leads with the Apache header like the rest of the tree
@@ -64,7 +65,8 @@ vvaharness scan --repo <path> --stop-after s9   # detection only; --application-
   is armed.
 - The packaged default sets `step_remediate.enabled: false` and
   `step_validate.enabled: false`, so a plain scan using it skips S10/S11.
-  Other profiles or a local overlay can enable them (`sdk` and `full` do).
+  Other profiles or a local overlay can enable them (`sdk`, `full` and
+  `sandbox` do).
   `--remediate` enables S10 only and S10 can **edit target source**. In-scan
   S11 requires `step_validate.enabled: true`; there is no scan `--validate`
   flag. Standalone `remediate` and `validate` remain available when these
@@ -104,3 +106,16 @@ CLAUDE_SKILL = (
 
 def gemini_doc() -> str:
     return AGENT_DOC.replace("(for AI coding agents)", "(for the Gemini CLI)")
+
+
+# IBM Bob skill: same content, with the required frontmatter so Bob
+# auto-discovers it from ~/.bob/skills/vvaharness/SKILL.md.
+BOB_SKILL = (
+    "---\n"
+    "name: vvaharness\n"
+    "description: Use when the user wants to operate the vvaharness security "
+    "scanner — install, setup, doctor, scan, remediate, or validate a repo. "
+    "Operate the tool; never edit its source or hand-write its config. "
+    "Exploit verification is Beta and API-only; do not arm it unless asked.\n"
+    "---\n\n"
+) + AGENT_DOC

@@ -146,9 +146,9 @@ def test_frozen_streaming_keeps_the_stock_writable_backend(tmp_path):
     """The S10/S11 shape (no permitted_tool_calls): stock backend, writes WORK.
 
     isinstance, not an exact type: this backend is _StockReadBackend, a
-    _PathJail-mixed FilesystemBackend subclass that narrows no read/write
-    reach — only converts a path-traversal crash into error=... — so it still
-    satisfies "frozen" in every behavioral sense this test checks."""
+    _PathJail-mixed FilesystemBackend subclass that narrows no inventory scope
+    or write reach — only converts a path-traversal crash into error=... — so
+    it still satisfies "frozen" in every behavioral sense this test checks."""
     options = StreamingOptions(model="claude-test", cwd=tmp_path)
     backend = _session_backend(options)
     assert isinstance(backend, FilesystemBackend)

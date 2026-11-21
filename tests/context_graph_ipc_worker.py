@@ -20,7 +20,7 @@ import os
 import pickle
 import sys
 
-from context_graph_sdk._process import FrameReader, FrameWriter
+from vvaharness.context_graph_sdk._process import FrameReader, FrameWriter
 
 
 def main() -> None:

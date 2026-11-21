@@ -33,6 +33,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="vvaharness validate",
         description="s11 — agentic validation agent (invoke as `validate` or `s11`).",
+        # allow_abbrev=False: an abbreviation the containment gate cannot see would split the
+        # gate's profile from the run's (see orchestrator/entry.py).
+        allow_abbrev=False,
     )
     parser.add_argument("--repo", type=Path, required=True, help="Target repository root")
     parser.add_argument("--config", default=None, help="Config profile path (else default)")

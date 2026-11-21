@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The context-graph-sdk boundary: one workspace, one graph, per scan."""
+"""The Context Graph SDK boundary: one workspace, one graph, per scan."""
 from __future__ import annotations
 
 from vvaharness.codegraph.build import build_graph

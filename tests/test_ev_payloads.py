@@ -57,6 +57,19 @@ def test_every_active_subtype_has_valid_template(subtype):
     assert t.kind == "active" and len(t.payloads) >= 1
 
 
+@pytest.mark.parametrize("subtype", sorted(ACTIVE_SUBTYPES | PASSIVE_SUBTYPES))
+def test_every_shipped_oob_payload_renders_one_callback_url(subtype):
+    """`{{OOB_URL}}` is already the whole callback URL, scheme and nonce included, so a template
+    that wrote `http://{{OOB_URL}}` sent `http://http://...`, and no blind callback could land."""
+    from vvaharness.exploit_verification.executor.oob import apply_placeholders
+
+    url = "http://127.0.0.1:9090/oobnonce"
+    for p in load_template(subtype).payloads:
+        if p.oob_required:
+            rendered = apply_placeholders(p.raw, "oobnonce", url)
+            assert url in rendered and rendered.count("://") == 1, (p.label, rendered)
+
+
 @pytest.mark.parametrize("subtype", sorted(PASSIVE_SUBTYPES))
 def test_every_passive_subtype_has_valid_template(subtype):
     t = load_template(subtype)

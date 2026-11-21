@@ -18,8 +18,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from context_graph_sdk.plugins import GraphEnricher
-
+from vvaharness.context_graph_sdk.plugins import GraphEnricher
 from vvaharness.plugins.semgrep.enricher import SemgrepEnricher
 from vvaharness.plugins.semgrep.tools import SEMGREP_TOOLS
 from vvaharness.plugins.semgrep.triage import semgrep_triage_subagent

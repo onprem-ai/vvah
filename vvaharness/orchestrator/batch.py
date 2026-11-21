@@ -18,6 +18,7 @@ from vvaharness.util import logs
 import csv
 import fnmatch
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -26,6 +27,7 @@ import subprocess
 import sys
 import time
 import traceback
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 
 from vvaharness.backends.harness.models import AuthenticationError, ProxyError
@@ -35,7 +37,12 @@ from vvaharness.backends.llm import cli
 from vvaharness.models import _md_cell
 from vvaharness.orchestrator import store as _store
 from vvaharness.orchestrator.case_rollup import EXIT_NOT_REMEDIATED
-from vvaharness.orchestrator.cleanup import _preserve_set, _purge_clone, _rmtree_rw
+from vvaharness.orchestrator.cleanup import (
+    _is_link,
+    _preserve_set,
+    _purge_clone,
+    _rmtree_rw,
+)
 from vvaharness.orchestrator.cmdb import _load_app_profile
 from vvaharness.orchestrator.scan import ScanOutcome, scan_repo
 from vvaharness.report.redact import reset_known_values as _reset_redact_known_values
@@ -58,8 +65,50 @@ def _module_name_from(ref: str) -> str:
     return tail or "repo"
 
 
+def _clone_dir_name(name: str) -> str:
+    """The workspace directory name for a clone of `name`: path-hostile characters become ``_``."""
+    return "".join(c if c.isalnum() or c in "._-" else "_" for c in name)
+
+
+def _app_dir_name(app_id: str) -> str:
+    """The workspace directory name for an application group; app ids come from the operator or the CMDB, so the name is sanitised and "../x" and "." cannot escape the workspace."""
+    return _clone_dir_name(str(app_id)).strip(".") or "app"
+
+
+def _require_plain_dir(path: Path, what: str) -> None:
+    """Refuse a *path* that exists as a link or as anything but a directory.
+
+    A batch workspace can be shared, so the entry named after an application or a repository can
+    be planted by someone else. A link there would send staging, the scan and the purge to
+    wherever it points, outside the workspace.
+    """
+    if os.path.lexists(path) and (_is_link(path) or not path.is_dir()):
+        raise RuntimeError(
+            f"refusing {what} {path}: it is a link or not a directory, so staging, the scan "
+            f"and the cleanup would act on what it points at instead of the workspace. "
+            f"Remove it, or use a workspace only this account can write to.")
+
+
+def _replace_planted_link(dest: Path) -> None:
+    """Remove a link standing at a clone/copy destination so it is never reused or cloned through."""
+    if _is_link(dest):
+        console.write(f"  [batch] {dest} is a link — removing the link (not its target)")
+        _rmtree_rw(dest)
+        if _is_link(dest):
+            raise RuntimeError(f"could not remove the link at {dest}; refusing to stage through it")
+
+
+def _is_url(ref: str) -> bool:
+    return ref.startswith(("http://", "https://", "git@", "ssh://"))
+
+
+# Scheme allow-list only: a ".git" suffix must not make `ext::<cmd> x.git` a clone URL.
 def _is_remote(ref: str) -> bool:
-    return ref.startswith(("http://", "https://", "git@", "ssh://")) or ref.endswith(".git")
+    return _is_url(ref)
+
+
+# Overrides every protocol.* config, so git refuses ext::/fd::/file:// even on a host that enabled them.
+_GIT_ALLOW_PROTOCOL = "http:https:ssh"
 
 
 # Strip `scheme://user:token@host` userinfo down to `scheme://***@host` so an inline credential in a repo URL never reaches stderr, an error string, or the batch summary.
@@ -147,6 +196,83 @@ def _check_manifest_size(list_file: Path) -> None:
             f"into smaller manifests")
 
 
+BATCH_WORKSPACE_DEFAULT = "./batch-workspace"
+
+
+def _csv_columns(header: list[str]) -> tuple[dict[str, int], int | None, int | None, int | None]:
+    """Header index map plus the AppID, RepoName and Path column indexes (case-insensitive aliases)."""
+    hdr = {str(h).strip().lower(): i for i, h in enumerate(header) if h}
+
+    def col(*names: str) -> int | None:
+        for n in names:
+            if n in hdr:
+                return hdr[n]
+        return None
+    return (hdr,
+            col("appid", "application_id", "app_id", "applicationid"),
+            col("reponame", "repository_name", "repo_name", "repo"),
+            col("path", "url", "repo_url", "ref"))
+
+
+def _txt_records(fh: Iterable[str], list_file: Path) -> Iterator[tuple[int, list[str]]]:
+    """Yield ``(lineno, fields)`` for each non-blank, non-comment line of a .txt batch sheet; raises past the line cap."""
+    for lineno, raw in enumerate(fh, 1):
+        if lineno > _MANIFEST_MAX_ROWS:
+            raise ValueError(
+                f"{list_file}: over {_MANIFEST_MAX_ROWS} lines — "
+                f"split the batch into smaller manifests")
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        yield lineno, [p.strip() for p in line.split(",")]
+
+
+def _cell(row: list[str], i: int | None) -> str:
+    return "" if i is None or i >= len(row) else str(row[i]).strip()
+
+
+def manifest_rows(list_file: Path) -> tuple[tuple[str, str, str], ...]:
+    """Every ``(app_id, repo_name, ref)`` a batch sheet holds, read tolerantly: never raises, and keeps the rows read before any error."""
+    rows: list[tuple[str, str, str]] = []
+    try:
+        if not list_file.is_file():
+            return ()
+        _check_manifest_size(list_file)
+        if list_file.suffix.lower() == ".csv":
+            with open(list_file, newline="", encoding="utf-8-sig", errors="surrogateescape") as fh:
+                reader = csv.reader(fh)
+                header = next(reader, None)
+                if header is not None:
+                    _, i_app, i_repo, i_path = _csv_columns(header)
+                    for row in itertools.islice(reader, _MANIFEST_MAX_ROWS):
+                        rows.append((_cell(row, i_app), _cell(row, i_repo), _cell(row, i_path)))
+        else:
+            with open(list_file, encoding="utf-8", errors="surrogateescape") as fh:
+                rows.extend((p[0], p[1], p[2]) for _, p in _txt_records(fh, list_file) if len(p) == 3)
+    except (OSError, ValueError, csv.Error):
+        pass  # fewer boundaries only; run_batch re-reads the sheet and reports the error
+    return tuple(rows)
+
+
+def scan_boundaries(repo: str | None, repo_file: str | None, workspace: str | None) -> tuple[str, ...]:
+    """The directories a scan command reads at start: the `--repo` path, or a batch's local entries and the existing workspace directories its rows stage into."""
+    if repo is not None:
+        return (repo,)
+    if repo_file is None:
+        return ()
+    rows = manifest_rows(Path(repo_file))
+    ws = Path(workspace if workspace is not None else BATCH_WORKSPACE_DEFAULT)
+    names: list[str] = []
+    for app_id, repo_name, ref in rows:
+        if app_id:
+            names.append(_app_dir_name(app_id))
+        if repo_name and (not ref or _is_remote(ref)) and _clone_dir_name(repo_name).strip("."):
+            names.append(_clone_dir_name(repo_name))
+    local = (ref for _, _, ref in rows if ref and not _is_url(ref))
+    staged = (str(ws / n) for n in dict.fromkeys(names) if os.path.isdir(ws / n))
+    return tuple(dict.fromkeys((*local, *staged)))
+
+
 def _parse_repo_csv(list_file: Path, git_base_url: str | None) -> list[dict]:
     """Parse a .csv batch sheet with an AppID/RepoName[/Path] header (case-insensitive aliases accepted)."""
     _check_manifest_size(list_file)
@@ -158,15 +284,7 @@ def _parse_repo_csv(list_file: Path, git_base_url: str | None) -> list[dict]:
         except StopIteration:
             raise ValueError(f"{list_file}: empty file")
 
-        hdr = {str(h).strip().lower(): i for i, h in enumerate(header) if h}
-        def col(*names):
-            for n in names:
-                if n in hdr:
-                    return hdr[n]
-            return None
-        i_app = col("appid", "application_id", "app_id", "applicationid")
-        i_repo = col("reponame", "repository_name", "repo_name", "repo")
-        i_path = col("path", "url", "repo_url", "ref")
+        hdr, i_app, i_repo, i_path = _csv_columns(header)
         if i_app is None or i_repo is None:
             raise ValueError(
                 f"{list_file}: header must contain AppID and RepoName columns "
@@ -184,11 +302,7 @@ def _parse_repo_csv(list_file: Path, git_base_url: str | None) -> list[dict]:
                 raise ValueError(
                     f"{list_file}: over {_MANIFEST_MAX_ROWS} data rows — "
                     f"split the batch into smaller manifests")
-            def at(i):
-                if i is None or i >= len(row):
-                    return ""
-                return str(row[i]).strip()
-            app_id, repo_name, ref = at(i_app), at(i_repo), at(i_path)
+            app_id, repo_name, ref = (_cell(row, i) for i in (i_app, i_repo, i_path))
             if not app_id and not repo_name:
                 continue
             if not app_id or not repo_name:
@@ -235,16 +349,7 @@ def _parse_repo_file(list_file: Path) -> list[dict]:
 
     # Stream lines rather than read_text().splitlines() so a manifest is never fully materialized into memory.
     with open(list_file, encoding="utf-8") as fh:
-        for lineno, raw in enumerate(fh, 1):
-            if lineno > _MANIFEST_MAX_ROWS:
-                raise ValueError(
-                    f"{list_file}: over {_MANIFEST_MAX_ROWS} lines — "
-                    f"split the batch into smaller manifests")
-            line = raw.strip()
-            if not line or line.startswith("#"):
-                continue
-
-            parts = [p.strip() for p in line.split(",")]
+        for lineno, parts in _txt_records(fh, list_file):
             if len(parts) != 3:
                 errors.append(f"line {lineno}: expected 3 comma-separated fields "
                               f"(application_id,repository_name,path) — got {len(parts)}")
@@ -304,14 +409,14 @@ def _acquire_repo(ref: str, workspace: Path, git_token: str | None,
         return p
 
     workspace.mkdir(parents=True, exist_ok=True)
-    safe = "".join(c if c.isalnum() or c in "._-" else "_"
-                   for c in (dest_name or _module_name_from(ref)))
+    safe = _clone_dir_name(dest_name or _module_name_from(ref))
     # "." and ".." survive the per-char allowlist and would escape the workspace, after which _purge_clone deletes the PARENT. Refuse.
     if safe in (".", "..") or not safe.strip("."):
         raise RuntimeError(
             f"refusing unsafe clone dest name {safe!r} derived from "
             f"{(dest_name or ref)!r}: '.'/'..' would escape the workspace")
     dest = workspace / safe
+    _replace_planted_link(dest)
     if dest.exists():
         has_content = any(p for p in dest.iterdir() if p.name != ".git")
         # Reuse ONLY a dir that is both non-empty AND bound (by a state-dir marker) to THIS ref — never a stale/foreign/pre-seeded dir.
@@ -328,7 +433,8 @@ def _acquire_repo(ref: str, workspace: Path, git_token: str | None,
             return dest
     clone_url = _with_token(ref, git_token)
     console.write(f"  [batch] git clone {_scrub_url_secrets(ref)} -> {dest}")
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0",
+           "GIT_ALLOW_PROTOCOL": _GIT_ALLOW_PROTOCOL}
     # Bound the clone so a network stall / unresponsive remote cannot hang the whole batch; GIT_TERMINAL_PROMPT=0 only suppresses interactive auth, not stalls.
     try:
         r = subprocess.run(["git", "-c", "core.longpaths=true",
@@ -513,6 +619,7 @@ def _stage_repo(ref: str, app_dir: Path, slug: str, git_token: str | None) -> No
     if not src.is_dir():
         raise RuntimeError(f"local path does not exist: {ref}")
     dest = app_dir / slug
+    _replace_planted_link(dest)
     if dest.exists():
         # Reuse ONLY a copy bound (by a state-dir marker) to THIS ref — never a stale/foreign/pre-seeded dir that happens to sit at the same path.
         if _stage_dir_bound(dest, ref):
@@ -554,10 +661,7 @@ def _run_batch_grouped(entries: list[dict], workspace: Path,
     batch_t0 = time.time()
 
     for n, (app_id, repos) in enumerate(sorted(groups.items()), 1):
-        # app_id is operator/CMDB-supplied; sanitise before using as a path component so "../x" / "." cannot escape the workspace root.
-        safe_app = "".join(c if c.isalnum() or c in "._-" else "_"
-                           for c in str(app_id)).strip(".") or "app"
-        app_dir = workspace / safe_app
+        app_dir = workspace / _app_dir_name(app_id)
         slugs = _assign_slugs(repos)
         console.write(f"\n{'='*72}\n[batch {n}/{len(groups)}] app_id={app_id}  "
                       f"({len(repos)} repos → {app_dir})\n  repos: {', '.join(slugs)}\n"
@@ -572,6 +676,7 @@ def _run_batch_grouped(entries: list[dict], workspace: Path,
         cli.reset_abort()  # don't let a prior app's guardrail abort poison this one
         t0 = time.time()
         try:
+            _require_plain_dir(app_dir, "application directory")
             staged: list[str] = []
             for r, slug in zip(repos, slugs):
                 try:

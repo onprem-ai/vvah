@@ -21,7 +21,7 @@ body:
     id: doc-set
     attributes:
       label: Documentation area
-      options: ["README.md", "AGENTS.md", "docs/USER_GUIDE.md", "docs/features.md", "docs/architecture.md", "docs/models.md", "docs/integrations.md", "docs/SKILLS.md", "docs/security.md", "docs/limitations.md", "SECURITY.md", "Other"]
+      options: ["README.md", "AGENTS.md", "docs/USER_GUIDE.md", "docs/features.md", "docs/architecture.md", "docs/models.md", "docs/integrations.md", "docs/SKILLS.md", "docs/security.md", "docs/limitations.md", "docs/SBX.md", "docs/errors.md", "SECURITY.md", "Other"]
     validations:
       required: true
   - type: input

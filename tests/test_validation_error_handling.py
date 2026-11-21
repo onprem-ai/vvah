@@ -13,9 +13,8 @@
 # limitations under the License.
 
 """Validation robustness: marker-gate removal, model-endpoint validation, hard-failure
-classification, the CLI error boundary, and the inputs/ hints override."""
+classification, the CLI error boundary, and the trusted-location hints override."""
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -166,32 +165,40 @@ def test_cli_unexpected_error_is_clean(monkeypatch, capsys) -> None:
     assert "validate: unexpected error (RuntimeError): boom" in capsys.readouterr().err
 
 
-# Hints: sole source is ./inputs/validator_hints.yaml — no bundled fallback
+# Hints: trusted locations only — the profile's dir, never cwd (which is the scanned target)
 
 
-def test_hints_loaded_from_inputs(monkeypatch, tmp_path) -> None:
+@pytest.fixture
+def hints_dir(tmp_path, monkeypatch):
+    """A trusted hints directory with no shipped fallback behind it."""
     from vvaharness.validation.hints import loader
 
-    inp = tmp_path / "inputs"
+    monkeypatch.setattr(loader, "_shipped_path", lambda: tmp_path / "no-shipped-hints.yaml")
+    loader.use_hints_dir(tmp_path)
+    yield tmp_path
+    loader.use_hints_dir(None)
+
+
+def test_hints_loaded_from_the_profile_inputs_dir(hints_dir) -> None:
+    from vvaharness.validation.hints import loader
+
+    inp = hints_dir / "inputs"
     inp.mkdir()
     (inp / "validator_hints.yaml").write_text("CWE-99:\n  - only-hint\n", encoding="utf-8")
-    monkeypatch.chdir(tmp_path)
     assert loader._resolve_raw() == {"CWE-99": ["only-hint"]}
 
 
-def test_hints_absent_is_empty(monkeypatch, tmp_path) -> None:
+def test_hints_absent_is_empty(hints_dir) -> None:
     from vvaharness.validation.hints import loader
 
-    monkeypatch.chdir(tmp_path)  # no inputs/ → no hints, no crash
-    assert loader._resolve_raw() == {}
+    assert loader._resolve_raw() == {}  # no inputs/, nothing beside the profile, nothing shipped
 
 
-def test_hints_malformed_is_empty_with_warning(monkeypatch, tmp_path, capsys) -> None:
+def test_hints_malformed_is_empty_with_warning(hints_dir, capsys) -> None:
     from vvaharness.validation.hints import loader
 
-    inp = tmp_path / "inputs"
+    inp = hints_dir / "inputs"
     inp.mkdir()
     (inp / "validator_hints.yaml").write_text("CWE-89: [unclosed\n: : :", encoding="utf-8")
-    monkeypatch.chdir(tmp_path)
     assert loader._resolve_raw() == {}  # malformed → empty, no bundled fallback
     assert "ignoring malformed hints file" in capsys.readouterr().out

@@ -55,7 +55,8 @@ class MyPlugin:
 Every `Contribution` field is optional, so fill only the seams you need:
 
 - **`enrichers`** reach `Workspace.analyze`, so every graph query downstream sees them. They
-  are `context_graph_sdk.plugins.GraphEnricher`, re-exported rather than redefined.
+  are `vvaharness.context_graph_sdk.plugins.GraphEnricher`, re-exported from `vvaharness.sdk`
+  rather than redefined.
 - **`graph_tools`** reach S2, S4 and S6, advertised and budgeted together.
 - **`subagents`** are accepted, but no stage runs them.
 
@@ -74,7 +75,15 @@ loads the plugin with the `p/security-audit`, `p/python` and `p/secrets` registr
 which Semgrep fetches over the network.
 
 > **Install `semgrep` on `PATH` first.** Without it, the scan continues, but Semgrep results
-> are absent or incomplete.
+> are absent or incomplete. Install it apart from vvaharness, since its pinned dependencies
+> cannot share an environment with vvaharness's, at the version the sandbox image uses:
+> `uv tool install semgrep==1.183.0` (or `pipx install semgrep==1.183.0`).
+
+At this version, two of Semgrep's own pinned dependencies carry moderate advisories that a fix
+cannot reach without breaking Semgrep's pins: `mcp` 1.29.0 (its HTTP client and server
+transports) and `opentelemetry-api` 1.37.0 (trace-state parsing). The plugin runs
+`semgrep scan` only, never Semgrep's MCP server, and keeping Semgrep in an environment of its
+own keeps these versions out of vvaharness's.
 
 ```bash
 vvaharness scan --repo <path> --config vvaharness/config/profiles/semgrep.yaml
@@ -104,6 +113,9 @@ sdk:
 See [Select and safely override a profile](USER_GUIDE.md#select-and-safely-override-a-profile)
 for the overlay's ownership rules.
 
+To run Semgrep in the sandbox, see
+[Run Semgrep in the sandbox](SBX.md#run-semgrep-in-the-sandbox).
+
 Only names in `BUILTIN_PLUGINS` resolve; `semgrep` is the only entry. A dotted import path is
 deliberately refused, since a profile naming an arbitrary module would make config a
 code-execution surface. Every key except `name` is passed to your constructor as a keyword.
@@ -111,8 +123,22 @@ code-execution surface. Every key except `name` is passed to your constructor as
 ## Verify findings you already have (mode B)
 
 Mode B verifies, dedupes and reports findings from an existing Semgrep report, with no S2–S4
-discovery spend. Convert the report, seed the S4 checkpoint in a fresh state directory, and
-resume.
+discovery spend. From the command line, pass the report to a fresh scan:
+
+```bash
+vvaharness scan --repo /path/to/app --semgrep-report semgrep.json --stop-after s9
+```
+
+The scan converts the report before any model spend, refuses one it cannot use, and makes its
+absolute paths repo-relative itself. It is a fresh scan, so it never resumes an earlier run's
+checkpoints and refuses `--resume`. It works in a contained run ([SBX.md](SBX.md)) too:
+the report travels into the container read-only, and needs no `semgrep` in the image.
+`ScanOptions(semgrep_report=...)` passes the same flag from Python.
+
+To hand over findings from another tool, or to edit them first, convert the report, seed the
+S4 checkpoint in a fresh state directory, and resume. A contained resume reads only the
+contained run's own state, so this route runs uncontained; use `--semgrep-report` for a
+contained run.
 
 > **Use a fresh, empty `VVAHARNESS_STATE_DIR` for each handoff.** `inject_findings` writes
 > only the s2–s4 checkpoints. If an earlier scan of the same path left s5–s8 checkpoints in

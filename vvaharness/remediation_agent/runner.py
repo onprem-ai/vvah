@@ -152,9 +152,8 @@ def process_targets(targets: list[RemediationTarget], *, layout: Layout, cfg,
 
     # No-op unless step_remediate.enforce_policy is true.
     policy_ctx = _policy.build_context(cfg, repo_path)
-    if policy_ctx.enabled:
-        console.write("  [Remediation Agent] policy gate ENABLED "
-                      "(deny-list + playbook + diff post-gate)")
+    for line in _policy.policy_banner(policy_ctx):
+        console.write(line)
     results: list[_Result] = []
     processed_ok = [
         remediate_one(target, idx=i, total=total, layout=layout, cfg=cfg,

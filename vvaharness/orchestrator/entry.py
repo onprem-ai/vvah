@@ -24,6 +24,7 @@ from pathlib import Path
 from vvaharness import config as config_mod
 from vvaharness.backends.harness.models import AuthenticationError, ProxyError
 from vvaharness.backends.llm.registry import resolve as resolve_model
+from vvaharness.orchestrator.checkpoints import contained_repo_path
 from vvaharness.exploit_verification.errors import EVInputError, EVUnreachableError
 from vvaharness.exploit_verification.options import (
     collection_path as ev_collection_path,
@@ -33,7 +34,11 @@ from vvaharness.exploit_verification.options import may_run as ev_may_run
 from vvaharness.exploit_verification.options import (
     resolution_error as ev_resolution_error,
 )
-from vvaharness.orchestrator.batch import run_batch
+from vvaharness.orchestrator.batch import (
+    BATCH_WORKSPACE_DEFAULT,
+    run_batch,
+    scan_boundaries,
+)
 from vvaharness.orchestrator.cmdb import _cmdb_path, _set_cmdb_path
 from vvaharness.orchestrator.config_paths import (
     EV_MODEL_ROLES,
@@ -100,6 +105,45 @@ def _ev_gate(args, cfg) -> tuple[int | None, object]:
     return None, result.collection
 
 
+def _semgrep_report_gate(args, repo: Path | None) -> int | None:
+    """Turn ``--semgrep-report`` into ``args.external_findings``; an exit code when refused.
+
+    Runs before any model spend, so a report that cannot be used fails the run rather than
+    letting S2-S4 hunt from scratch. The report's absolute paths name the HOST checkout, so
+    they are made repo-relative against the host path even inside the container.
+    """
+    args.external_findings = None
+    report = getattr(args, "semgrep_report", None)
+    if not report:
+        return None
+    reason = None
+    if args.repo_file or repo is None:
+        reason = "it is single-repo only; pass --repo instead of --repo-file"
+    elif args.resume:
+        reason = "it starts a fresh scan from the report, so it cannot be combined with --resume"
+    elif config_mod.is_network_path(report):
+        reason = "it is not a local path"
+    elif not os.path.isfile(report):
+        reason = "it is not a file"
+    if reason:
+        log.error(Event.SEMGREP_REPORT_REFUSED, path=report, detail=reason)
+        return 2
+    from vvaharness.plugins.semgrep.findings import SemgrepFindingsError, findings_from_semgrep
+    try:
+        findings = findings_from_semgrep(Path(report), repo=contained_repo_path(repo))
+    except SemgrepFindingsError as e:
+        log.error(Event.SEMGREP_REPORT_REFUSED, path=report, detail=str(e))
+        return 2
+    if not findings:
+        log.error(Event.SEMGREP_REPORT_REFUSED, path=report,
+                  detail="it holds no result with a file and line, so there is nothing to verify")
+        return 2
+    args.external_findings = findings
+    console.write(f"  semgrep report: {report} ({len(findings)} finding(s) stand in for "
+                  f"S2-S4 discovery)")
+    return None
+
+
 def _resolve_auto_step1(flag: bool, cfg,
                         disable: bool = False) -> tuple[bool, str | None]:
     """Resolve whether AI auto-exclude runs for this scan: ``--no-auto-step1`` wins over ``--auto-step1``, which wins over ``step1.auto_exclude`` in config; returns ``(enabled, source-label)``."""
@@ -117,7 +161,18 @@ def _repo_name(repo: Path, explicit: str | None) -> str:
     """Return a non-empty display name for a single-repository scan."""
     if explicit and explicit.strip():
         return explicit.strip()
-    return repo.resolve().name or "repo"
+    return Path(contained_repo_path(repo)).resolve().name or "repo"
+
+
+def _errlog_in_artifacts_dir() -> bool:
+    """True when the error log is the per-scan one under the state root, not the cwd default.
+
+    ``scan_repo`` calls ``errlog.configure`` only after it resolves the run's artifacts dir,
+    so a failure before that point wrote nowhere the operator can be pointed at.
+    """
+    from vvaharness.orchestrator import store
+    path = _errlog.current_path()
+    return path.is_file() and store.within_state_root(path)
 
 
 def _pricing_note(cfg) -> str | None:
@@ -140,7 +195,8 @@ def _pricing_note(cfg) -> str | None:
 def build_parser() -> argparse.ArgumentParser:
     """The `vvaharness scan` parser, extracted so the SDK inherits every CLI default."""
     ap = argparse.ArgumentParser(prog="vvaharness scan", description=__doc__,
-                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+                                 formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 allow_abbrev=False)
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument("--repo", help="path to a single local target codebase")
     src.add_argument("--repo-file",
@@ -150,6 +206,8 @@ def build_parser() -> argparse.ArgumentParser:
                           "(Path derived from batch.git_base_url when absent); "
                           "each entry is cloned/scanned in sequence with a "
                           "fresh context")
+    # default=None so the trust gate in main() can tell an operator-named profile from a
+    # cwd-discovered one; resolved to the same default immediately after parsing.
     ap.add_argument("--config", default=None,
                     help="config profile path (else the auto-detected "
                          "./config.yaml, or the packaged default)")
@@ -160,7 +218,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--application-id",
                     help="application/asset ID — drives CMDB AppProfile lookup, "
                          "VulContextSeverity scoring, and SARIF run.properties.applicationId")
-    ap.add_argument("--workspace", default="./batch-workspace",
+    ap.add_argument("--workspace", default=BATCH_WORKSPACE_DEFAULT,
                     help="directory to clone remote repos into (batch mode)")
     ap.add_argument("--keep-clones", action="store_true",
                     help="do not delete cloned repos after scanning (batch mode)")
@@ -220,6 +278,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "active profile. Wins over --auto-step1 and "
                          "any config default. (To also disable it persistently, "
                          "set step1.auto_exclude: false in your profile.)")
+    ap.add_argument("--semgrep-report", metavar="PATH",
+                    help="an existing `semgrep --json` report: its findings stand in for "
+                         "S2-S4 discovery, and S5 onward verifies, dedupes and reports them. "
+                         "Single-repo only; starts a fresh scan, so not with --resume.")
     return ap
 
 
@@ -227,7 +289,12 @@ def main(argv: list[str] | None = None) -> int:
     ap = build_parser()
     args = ap.parse_args(argv)
 
-    if not args.repo_file:
+    if args.repo_file:
+        list_file = Path(args.repo_file)
+        if not os.path.isfile(list_file):
+            log.error(Event.REPO_FILE_NOT_A_FILE, path=list_file)
+            return 2
+    else:
         from stat import S_ISDIR
 
         repo = Path(args.repo)
@@ -240,11 +307,11 @@ def main(argv: list[str] | None = None) -> int:
             log.error(Event.REPO_NOT_A_DIRECTORY, path=repo)
             return 2
 
-    # Trust gate: a config from INSIDE the scan target is attacker-influenced; --repo-file has none
+    # Trust gate: a config from INSIDE any scan target is attacker-influenced
     config_explicit = args.config is not None
     if not config_explicit:
         args.config = str(_default_config())
-    boundary = args.repo  # None for --repo-file
+    boundary = scan_boundaries(args.repo, args.repo_file, args.workspace)
     try:
         args.config = trusted_config(args.config, boundary, explicit=config_explicit)
         cfg = config_mod.load(args.config)
@@ -258,6 +325,10 @@ def main(argv: list[str] | None = None) -> int:
     cfg_display = "config.yaml" if cfg_path.resolve() == (Path.cwd() / "config.yaml").resolve() else str(cfg_path)
     console.write(f"  config: {cfg_display}")
     _set_cmdb_path(cfg, cfg_dir)
+
+    rc = _semgrep_report_gate(args, None if args.repo_file else repo)
+    if rc is not None:
+        return rc
 
     # --step1-config still wins over an enabled auto-derivation, handled below.
     args.auto_step1, auto_step1_src = _resolve_auto_step1(
@@ -338,10 +409,6 @@ def main(argv: list[str] | None = None) -> int:
             return 130
 
     if args.repo_file:
-        list_file = Path(args.repo_file)
-        if not list_file.is_file():
-            log.error(Event.REPO_FILE_NOT_A_FILE, path=list_file)
-            return 2
         try:
             return run_batch(list_file, args, cfg)
         except StoreError as e:
@@ -398,8 +465,12 @@ def main(argv: list[str] | None = None) -> int:
         if os.environ.get("VVAHARNESS_DEBUG"):
             traceback.print_exc(file=sys.stderr)
         else:
-            console.write("  (set VVAHARNESS_DEBUG=1 for the full traceback; details "
-                          "in the *_errors.jsonl under security-scan/)")
+            # Point at the error log only once scan_repo configured one (a refusal before
+            # that, e.g. a --resume state-store check, wrote nowhere). The path is the run's
+            # artifacts dir when contained, else <repo>/security-scan/ — _errlog knows which.
+            _err_log = _errlog.current_path()
+            console.write("  (set VVAHARNESS_DEBUG=1 for the full traceback"
+                          + (f"; details in {_err_log})" if _err_log.is_file() else ")"))
         return 1
     # Must return outcome.exit_code: discarding remediation's code once masked an s10 failure clean
     return outcome.exit_code

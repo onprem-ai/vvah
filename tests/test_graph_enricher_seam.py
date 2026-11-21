@@ -19,9 +19,9 @@ from pathlib import Path
 from typing import ClassVar
 
 import pytest
-from context_graph_sdk.models import GraphMutation, SnapshotInfo
-from context_graph_sdk.plugins import GraphEnricher, PluginMetadata, PluginPhase
-from context_graph_sdk.plugins.registry import PluginRegistry
+from vvaharness.context_graph_sdk.models import GraphMutation, SnapshotInfo
+from vvaharness.context_graph_sdk.plugins import GraphEnricher, PluginMetadata, PluginPhase
+from vvaharness.context_graph_sdk.plugins.registry import PluginRegistry
 
 from vvaharness.codegraph import build as build_mod
 from vvaharness.codegraph.build import build_graph
@@ -58,7 +58,8 @@ class _FakeWorkspace:
     def __init__(self, *args, **kwargs) -> None:
         pass
 
-    def analyze(self, repository, project_id, plugins=(), *, progress=None) -> _FakeGraph:
+    def analyze(self, repository, project_id, plugins=(), *, progress=None,
+                files=None) -> _FakeGraph:
         PluginRegistry(plugins)
         _FakeWorkspace.seen.append(tuple(plugins))
         return _FakeGraph()
@@ -106,7 +107,7 @@ def test_enricher_names_are_recorded_in_registry_order(tmp_path: Path) -> None:
 def test_a_rejected_plugin_fails_the_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """PluginRegistry raises on a non-conforming plugin; build_graph propagates it rather than
     handing the scan a missing graph, and releases the workspace on the way out."""
-    from context_graph_sdk.errors import ModelValidationError
+    from vvaharness.context_graph_sdk.errors import ModelValidationError
 
     closed: list[bool] = []
     monkeypatch.setattr(_FakeWorkspace, "close", lambda self: closed.append(True))

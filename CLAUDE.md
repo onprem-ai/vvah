@@ -37,13 +37,13 @@ spend).
 
 Detection-only quick start: `uv sync` → `uv run vvaharness setup` →
 `uv run vvaharness scan --repo <path> --stop-after s9`. `pipx install .` /
-`pip install .` also work and need no extra index, because the vendored
-code-graph SDK ships inside the `vvaharness` distribution.
+`pip install .` also work and need no extra index, because the code-graph
+engine (`vvaharness/context_graph_sdk`) is part of the `vvaharness` package.
 
 > [!WARNING]
 > **S10 remediation can edit the target's source.** The packaged default
-> profile disables S10 remediation and S11 validation; `sdk` and `full` enable
-> both. `--remediate` enables S10 only; in-scan S11 needs
+> profile disables S10 remediation and S11 validation, as does `sandbox`; `sdk`
+> and `full` enable both. `--remediate` enables S10 only; in-scan S11 needs
 > `step_validate.enabled: true`. `--stop-after s9` skips both with any profile.
 
 > [!WARNING]

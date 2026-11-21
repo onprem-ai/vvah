@@ -22,6 +22,8 @@ LOCAL_OVERLAY_NAME: Final[str] = "config.local.yaml"
 
 NO_LOCAL_CONFIG_ENV: Final[str] = "VVAHARNESS_NO_LOCAL_CONFIG"
 
+ALLOW_CWD_CONFIG_ENV: Final[str] = "VVAHARNESS_ALLOW_CWD_CONFIG"
+
 # Uppercase substrings that mark an env-var name as secret-bearing.
 SECRET_NAME_PATTERNS: Final[frozenset[str]] = frozenset(
     {
@@ -82,6 +84,7 @@ def is_secret_var_name(name: str) -> bool:
 
 
 __all__ = [
+    "ALLOW_CWD_CONFIG_ENV",
     "CREDENTIAL_DESTINATIONS",
     "ENDPOINT_KEYS",
     "LOCAL_OVERLAY_NAME",

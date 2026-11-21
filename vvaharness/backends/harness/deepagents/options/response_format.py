@@ -21,6 +21,7 @@ from typing import Any
 from langchain.agents.structured_output import ToolStrategy
 from pydantic import BaseModel, Field, create_model
 
+from vvaharness.backends.harness.deepagents.options.forcing import ForcingChatAnthropic
 from vvaharness.backends.harness.deepagents.options.model_building import (
     _FORCED_TOOL_CHOICE_UNSUPPORTED_MODELS,
 )
@@ -32,6 +33,12 @@ from vvaharness.util.warn_once import warn_once
 
 _WARNED_DROPS: set[str] = set()
 _WARNED_UNSUPPORTED: set[str] = set()
+
+#: Non-Anthropic ids that must deliver their outcome as a tool call. On native structured
+#: output grok-4.7 sends the outcome JSON as a status note with no tool call, ending an S10/S11
+#: session on its first message; a forced outcome tool keeps it working and is re-asked when
+#: invalid. Measured ids only, matched behind a ``vendor/`` gateway prefix.
+_TOOL_STRATEGY_MODELS: frozenset[str] = frozenset({"grok-4.7"})
 
 
 def _pydantic_response_format(schema: dict[str, Any]) -> type[BaseModel]:
@@ -54,9 +61,11 @@ def _pydantic_response_format(schema: dict[str, Any]) -> type[BaseModel]:
 
 
 def _strategy_for(schema: type, model_id: str, provider: str | None) -> ToolStrategy | type:
-    """Force tool-calling on Anthropic unless the model rejects it; else the bare schema."""
+    """The outcome as a tool on Anthropic (auto for a forcing rejecter) and for listed models."""
+    # Never bare on Anthropic, rejecters included: langchain sends it as output_config.format,
+    # which the gateway can hold for minutes compiling before it answers or 400s
     if (routes_to_anthropic(model_id, provider)
-            and model_id not in _FORCED_TOOL_CHOICE_UNSUPPORTED_MODELS):
+            or model_id.rsplit("/", 1)[-1].lower() in _TOOL_STRATEGY_MODELS):
         return ToolStrategy(schema=schema)
     return schema
 
@@ -65,15 +74,22 @@ def forcing_dropped_under_thinking(model: object, response_format: object) -> bo
     """True when langchain-anthropic will silently drop this build's forced ``tool_choice``.
 
     ``ChatAnthropic.bind_tools`` deletes a forced ``any``/``tool`` choice whenever
-    ``self.thinking.type`` is ``enabled``/``adaptive`` — client-side, before the request, on
-    every effort-bearing Anthropic call, not just a particular tier. Reading ``model.thinking``
-    (what langchain itself consults) rather than re-deriving from an effort string tracks
-    whatever `build_model` actually set; a non-Anthropic model has no such attribute.
+    ``self.thinking.type`` is ``enabled``/``adaptive`` — client-side, before the request.
+    ``ForcingChatAnthropic`` puts it back for ``adaptive``, so only ``enabled``, or ``adaptive``
+    on a plain ChatAnthropic, really loses it. Reading ``model.thinking`` (what langchain itself
+    consults) tracks whatever `build_model` actually set; a non-Anthropic model has none.
     """
     if not isinstance(response_format, ToolStrategy):
         return False
-    thinking = getattr(model, "thinking", None) or {}
-    return thinking.get("type") in ("enabled", "adaptive")
+    kind = _thinking_type(model)
+    # ForcingChatAnthropic puts the forcing back under adaptive thinking; only `enabled` loses it
+    return kind == "enabled" or (kind == "adaptive"
+                                 and not isinstance(model, ForcingChatAnthropic))
+
+
+def _thinking_type(model: object) -> str | None:
+    """The ``thinking.type`` *model* is built with; None without thinking or off Anthropic."""
+    return (getattr(model, "thinking", None) or {}).get("type")
 
 
 def _model_tag(model: object) -> str:
@@ -82,7 +98,7 @@ def _model_tag(model: object) -> str:
 
 
 def _warn_tool_choice_dropped(model: object) -> None:
-    """Name, once per model, that manual thinking cost deepagents a forced tool_choice.
+    """Name, once per model, that thinking cost deepagents a forced tool_choice.
 
     Mirrors `sdk._warn_tool_choice_dropped_for_thinking`: that route's equivalent drop already
     prints this once per model; this hook had the counter with no console line.
@@ -90,12 +106,12 @@ def _warn_tool_choice_dropped(model: object) -> None:
     tag = _model_tag(model)
     warn_once(
         _WARNED_DROPS, tag,
-        f"WARN [deepagents]: {tag} has manual (`enabled`) thinking, so langchain drops the "
-        "forced tool_choice for this build's structured output -- the session falls back to "
-        "a textual submit instruction in the system prompt instead of a forced tool call. "
-        "The structured-output tool is still advertised and validated when called; a reply "
-        "that skips it is re-asked in-session by the stage's own evidence or plan gate, not "
-        "by this hook.")
+        f"WARN [deepagents]: {tag} has `{_thinking_type(model)}` thinking, so langchain "
+        "drops the forced tool_choice for this build's structured output -- the session "
+        "falls back to tool_choice \"auto\" plus a textual submit instruction in the system "
+        "prompt. The outcome tool is still validated when called, but nothing forces it: a "
+        "reply that skips it is re-asked only where ForceVerdictOnly runs (S10/S11 sessions, "
+        "and a model that rejects forcing); elsewhere the stage gets no structured outcome.")
 
 
 def _forcing_unsupported(model: object) -> bool:
@@ -109,11 +125,10 @@ def _warn_tool_choice_unsupported(model: object) -> None:
     warn_once(
         _WARNED_UNSUPPORTED, tag,
         f"WARN [deepagents]: {tag} rejects a forced tool_choice (\"tool\"/\"any\") with a 400 "
-        "on this gateway, so for the rest of this process it gets the bare response schema "
-        "(langchain then uses the provider's native structured output where the model "
-        "supports it) plus a textual submit instruction in the system prompt, instead of a "
-        "forced tool call. A reply that skips the outcome is re-asked in-session by the "
-        "stage's own evidence or plan gate, not by this hook.")
+        "on this gateway, so for the rest of this process its outcome tool is offered with "
+        "tool_choice \"auto\" plus a textual submit instruction in the system prompt, instead "
+        "of a forced tool call. A reply that ends without the outcome is re-asked with only "
+        "the outcome tool offered.")
 
 
 def _tool_name_for(response_model: type) -> str:
@@ -128,6 +143,7 @@ def submit_instructed_prompt(
     """*system_prompt*, with the submit instruction appended when forcing is dropped.
 
     Forcing is dropped client-side under manual thinking, or server-side as a learned rejection.
+    Restored adaptive-thinking forcing keeps the instruction too, but is not counted or warned.
     """
     if response_model is None:
         return system_prompt
@@ -137,7 +153,7 @@ def submit_instructed_prompt(
     elif _forcing_unsupported(model):
         COUNTERS.bump("deepagents_tool_choice_unsupported")
         _warn_tool_choice_unsupported(model)
-    else:
+    elif not (isinstance(response_format, ToolStrategy) and _thinking_type(model) == "adaptive"):
         return system_prompt
     tool_name = _tool_name_for(response_model)
     return with_submit_instruction(system_prompt, response_model, tool_name=tool_name)

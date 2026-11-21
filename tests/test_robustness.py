@@ -546,13 +546,14 @@ def test_install_agents_writes_per_agent(monkeypatch, tmp_path):
     monkeypatch.chdir(proj)
     monkeypatch.setattr(pathlib.Path, "home", classmethod(lambda cls: home))
     monkeypatch.setattr(shutil, "which",
-                        lambda c: f"/usr/bin/{c}" if c in ("claude", "gemini") else None)
+                        lambda c: f"/usr/bin/{c}" if c in ("claude", "gemini", "bob") else None)
     assert _cli._install_agents() == 0
     assert (proj / "AGENTS.md").exists()
     assert (proj / ".github" / "copilot-instructions.md").exists()
     assert (proj / "CLAUDE.md").exists()                       # claude detected
     assert (proj / "GEMINI.md").exists()                       # gemini detected
     assert (home / ".claude" / "skills" / "vvaharness" / "SKILL.md").exists()
+    assert (home / ".bob" / "skills" / "vvaharness" / "SKILL.md").exists()  # bob detected
     # idempotent: re-run leaves existing files untouched, no error
     assert _cli._install_agents() == 0
 
@@ -570,3 +571,170 @@ def test_install_agents_skips_codex_only(monkeypatch, tmp_path):
     assert (proj / "AGENTS.md").exists()                       # always
     assert not (proj / "CLAUDE.md").exists()                   # claude absent
     assert not (proj / "GEMINI.md").exists()
+    assert not (home / ".bob").exists()                        # bob absent
+
+
+# ── findings.json's temp file is never followed out of the scan output dir ────
+def _empty_report():
+    from vvaharness.models import FinalReport
+    return FinalReport(repo_root="/w/repo", summary="s", chains=[],
+                       raw_findings_count=0, findings=[])
+
+
+def test_findings_json_refuses_a_symlink_planted_at_its_temp_name(tmp_path):
+    """Regression guard: the temp name is fixed and the scan output dir is container-writable, so
+    `tmp.write_text` followed a link planted there and wrote the result to that host path."""
+    from vvaharness.orchestrator import findings_json as fj
+    from vvaharness.orchestrator.store import StateIntegrityError
+
+    out = tmp_path / "artifacts"
+    out.mkdir()
+    elsewhere = tmp_path / "outside.json"
+    result = fj.findings_json_path(tmp_path, out_dir=out)
+    planted = result.with_suffix(f"{result.suffix}.tmp")
+    planted.symlink_to(elsewhere)
+
+    with pytest.raises(StateIntegrityError):
+        fj.write_findings_json(_empty_report(), tmp_path, out_dir=out)
+    assert not elsewhere.exists()      # the host path the link named is untouched
+    assert planted.is_symlink()        # and the link is left for the operator to inspect
+    assert not result.exists()
+
+
+def test_findings_json_still_replaces_a_leftover_temp_file(tmp_path):
+    """A crashed run's partial temp file is ordinary debris, not an attack: the write must
+    reclaim it rather than refuse, or one crash would break every later scan of that target."""
+    from vvaharness.orchestrator import findings_json as fj
+
+    out = tmp_path / "artifacts"
+    out.mkdir()
+    result = fj.findings_json_path(tmp_path, out_dir=out)
+    result.with_suffix(f"{result.suffix}.tmp").write_text("{partial", encoding="utf-8")
+
+    assert fj.write_findings_json(_empty_report(), tmp_path, out_dir=out) == result
+    assert "/w/repo" in result.read_text(encoding="utf-8")
+
+
+# ── the sandbox gate judges the daemon docker-py will ACTUALLY talk to ────────
+#
+# A real Docker CLI context store, not a mock: `DOCKER_CONFIG` relocates the whole store
+# (`docker.utils.config.find_config_file`), so these write the files `docker context create`
+# writes and let docker-py's own resolver read them. No daemon is contacted — the refusal
+# lands before `connect()` opens a socket.
+
+_REMOTE_CONTEXT_HOST = "tcp://build-host.example:2376"
+
+
+def _daemon_module():
+    """The sandbox's docker client module, skipped when the optional extra is absent."""
+    pytest.importorskip("docker", reason="the sandbox extra (pip install '.[sandbox]')")
+    from vvaharness.backends.sandbox.docker import client as daemon
+    return daemon
+
+
+def _docker_context_store(root, name, host):
+    """Write a CLI context store selecting *name* at *host*; returns it for DOCKER_CONFIG."""
+    import hashlib
+    import json
+
+    meta = root / "contexts" / "meta" / hashlib.sha256(name.encode()).hexdigest()
+    meta.mkdir(parents=True)
+    (meta / "meta.json").write_text(json.dumps({
+        "Name": name, "Metadata": {"Description": "test"},
+        "Endpoints": {"docker": {"Host": host, "SkipTLSVerify": True}},
+    }), encoding="utf-8")
+    (root / "config.json").write_text(json.dumps({"currentContext": name}), encoding="utf-8")
+    return root
+
+
+def test_a_context_selected_remote_daemon_is_refused_without_the_opt_in(tmp_path, monkeypatch):
+    """Regression guard: a gate reading DOCKER_HOST alone let `docker context use
+    remote-builder` with DOCKER_HOST unset pass the local-daemon check while `from_env` talked
+    to that other machine -- where none of the plan's mount paths mean what preflight judged."""
+    daemon = _daemon_module()
+    from vvaharness.backends.sandbox.models import SandboxUnavailableError
+    monkeypatch.setenv("DOCKER_CONFIG", str(
+        _docker_context_store(tmp_path / "store", "remote-builder", _REMOTE_CONTEXT_HOST)))
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    monkeypatch.delenv("DOCKER_CONTEXT", raising=False)
+
+    assert daemon._effective_daemon_host() == _REMOTE_CONTEXT_HOST
+    with pytest.raises(SandboxUnavailableError) as exc:
+        daemon._require_local_daemon(allow_remote=False)
+    assert "build-host.example" in str(exc.value)
+    daemon._require_local_daemon(allow_remote=True)   # the operator's own opt-in still works
+
+
+def test_docker_host_still_decides_when_a_context_also_names_one(tmp_path, monkeypatch):
+    """docker-py fills base_url from the context only when DOCKER_HOST is unset, so the env
+    var keeps winning here too — otherwise a stale context would refuse a local run."""
+    daemon = _daemon_module()
+    monkeypatch.setenv("DOCKER_CONFIG", str(
+        _docker_context_store(tmp_path / "store", "remote-builder", _REMOTE_CONTEXT_HOST)))
+    monkeypatch.setenv("DOCKER_HOST", "unix:///var/run/docker.sock")
+
+    assert daemon._effective_daemon_host() == "unix:///var/run/docker.sock"
+    daemon._require_local_daemon(allow_remote=False)
+
+
+def test_no_context_store_at_all_still_reads_as_the_local_daemon(tmp_path, monkeypatch):
+    """An operator with no context files (or an unreadable store) must not be refused: the
+    fallback is the default socket, i.e. exactly what reading DOCKER_HOST alone concluded."""
+    daemon = _daemon_module()
+    empty = tmp_path / "store"
+    empty.mkdir()
+    monkeypatch.setenv("DOCKER_CONFIG", str(empty))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))       # no ~/.docker either
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    monkeypatch.delenv("DOCKER_CONTEXT", raising=False)
+
+    assert daemon.local_daemon(daemon._effective_daemon_host()) is True
+    daemon._require_local_daemon(allow_remote=False)
+
+
+def test_a_corrupt_context_store_is_a_refusal_not_a_traceback(tmp_path, monkeypatch):
+    """docker-py raises a BARE `Exception` for an unparseable context meta file
+    (`docker/context/context.py`), which `connect`'s `except DockerException` did not catch —
+    so `from_env` tracebacked straight out of the containment gate. It must be the same typed
+    refusal every other unreachable-daemon case is."""
+    daemon = _daemon_module()
+    from vvaharness.backends.sandbox.models import SandboxUnavailableError
+    store = _docker_context_store(tmp_path / "store", "broken", _REMOTE_CONTEXT_HOST)
+    meta = next((store / "contexts" / "meta").iterdir())
+    (meta / "meta.json").write_text("{not json", encoding="utf-8")
+    monkeypatch.setenv("DOCKER_CONFIG", str(store))
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    monkeypatch.delenv("DOCKER_CONTEXT", raising=False)
+
+    # The gate itself already tolerates it — an unreadable store reads as the local socket.
+    assert daemon._effective_daemon_host() is None
+    with pytest.raises(SandboxUnavailableError) as exc:
+        daemon.connect()
+    assert "reachable Docker daemon" in str(exc.value)
+
+
+# ── `gc --run` says what it deleted, artifacts included ──────────────────────
+def test_gc_run_reports_how_many_artifact_trees_it_deleted(monkeypatch, capsys):
+    """`purge_run_artifacts`' count was thrown away, so an operator evicting a run could not
+    see whether the artifact trees — which quote scanned source — went with the DB rows."""
+    from vvaharness import cli as _cli
+    from vvaharness.orchestrator import checkpoints, store
+
+    calls = []
+
+    def fake_purge(rid):
+        calls.append("purge")
+        return 3
+
+    def fake_delete(rid):
+        calls.append("delete")
+        return True
+
+    monkeypatch.setattr(checkpoints, "run_id_for", lambda path: "a" * 32)
+    monkeypatch.setattr(store, "purge_run_artifacts", fake_purge)
+    monkeypatch.setattr(store, "delete_run", fake_delete)
+
+    assert _cli._gc(["--run", "/tmp/target"]) == 0
+    out = capsys.readouterr().out
+    assert "evicted" in out and "3 artifact dir(s)" in out, out
+    assert calls == ["purge", "delete"]   # purged first, so the count is the real one

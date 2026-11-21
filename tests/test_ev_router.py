@@ -629,6 +629,29 @@ def test_fresh_credential_proceeds_normally(monkeypatch, spy_static):
     assert sum(getattr(x, "ev_status", "") == "CONFIRMED" for x in verified) == 2
 
 
+@pytest.mark.parametrize("knobs, want_reauth, want_skew", [
+    ({"max_reauth": 0, "auth_expiry_skew_s": 0}, 0, 0.0),        # 0 is honoured, not defaulted
+    ({"max_reauth": 5, "auth_expiry_skew_s": 30}, 5, 30.0),
+    ({"max_reauth": None, "auth_expiry_skew_s": None}, 3, 60.0),  # unset → the default
+])
+def test_auth_knobs_reach_the_provider_as_configured(monkeypatch, spy_static,
+                                                     knobs, want_reauth, want_skew):
+    _bearer_auth(monkeypatch)
+    _classify_by_title(monkeypatch)
+    _fake_map(monkeypatch, _MATCH)
+    _fake_verify(monkeypatch, Verdict(status="NOT_CONFIRMED", subtype="sqli"))
+    seen = {}
+
+    def spy_fresh(p, reachable, **k):
+        seen["max_reauth"], seen["skew"] = p._max_reauth, k.get("skew")
+        return Freshness.FRESH
+    monkeypatch.setattr(R, "ensure_fresh", spy_fresh)
+    cfg = SimpleNamespace(models=SimpleNamespace(verify="m"),
+                          step6_exploit_verification=ev_block(**knobs))
+    R.run([_f(title="SQLi via id")], _ctx(), cfg)
+    assert seen == {"max_reauth": want_reauth, "skew": want_skew}
+
+
 # ── rescue: an EV-confirmed finding the static verifier rejects still lives ────
 
 def test_ev_confirmed_finding_static_rejects_is_rescued(monkeypatch):
@@ -773,6 +796,28 @@ def test_store_probes_flag_gates_persistence(monkeypatch, spy_static):
                              step6_exploit_verification=ev_block(store_probes=True))
     R.run([_f()], ctx, cfg_on)
     assert calls["n"] == 1
+
+
+def test_a_stored_bundle_key_is_stamped_on_the_finding(monkeypatch, spy_static):
+    """The prune after S7 matches bundles to findings by this stamp, so it must equal the key
+    the bundle was stored under: recomputing it later misses a finding a later stage moved."""
+    from test_ev_replay import _bundle_bytes
+
+    from vvaharness.exploit_verification.replay.model import ReplayBundle
+
+    saved: dict = {}
+    monkeypatch.setattr("vvaharness.orchestrator.store.save_replays",
+                        lambda run_id, bundles: saved.update(bundles) or len(bundles))
+    _fake_map(monkeypatch, _MATCH)
+    _fake_verify(monkeypatch, Verdict(status="CONFIRMED", subtype="sqli", param="id",
+                                      evidence="SQL error", repro="GET /user [id]",
+                                      confidence="high", method="deterministic-backed",
+                                      replay_bundle=ReplayBundle.model_validate_json(
+                                          _bundle_bytes())))
+    ctx = SimpleNamespace(ev_collection=NormalizedCollection().model_dump(), repo_root="/tmp/r")
+    verified, _ = R.run([_f()], ctx, _cfg_llm(ev_overrides_static=True))
+    assert len(saved) == 1
+    assert verified[0].ev_replay_key == next(iter(saved))
 
 
 # ── stored probes must never persist a credential ─────────────────────────────

@@ -25,7 +25,7 @@ from vvaharness.util.git_paths import git_dir_spellings, is_git_metadata
 @pytest.mark.parametrize("path", [
     ".git", ".git/config", ".GIT/config", ".Git/HEAD", "sub/.git/hooks/x",
     "wt/.git", "/.git/config", "/repo/.gIt/index", "a\\.git\\config",
-    Path(".git") / "config",
+    Path(".git") / "config", ".g\u200cit/config",
 ])
 def test_metadata_paths(path):
     assert is_git_metadata(path)

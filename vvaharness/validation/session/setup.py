@@ -19,6 +19,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from vvaharness.backends.harness import PermissionsPolicy
+from vvaharness.validation.constants.artifacts import CLAUDE_DIRNAME, LOGGING_DIRNAME
 from vvaharness.validation.constants.policy import (
     DEFAULT_ALLOWED_OUTPUT_FILES,
     VALIDATION_POLICY,
@@ -33,9 +34,6 @@ VALIDATION_GRAPH_NAME = "validation"
 
 def validation_skill_root(workspace: Path) -> Path:
     """Return the skill-package root for validation agents, inside *workspace*."""
-    # Imported lazily: the session package pulls in the launcher, which imports this module.
-    from vvaharness.validation.constants.artifacts import CLAUDE_DIRNAME
-
     return workspace / CLAUDE_DIRNAME / "skills"
 
 
@@ -47,12 +45,18 @@ def validation_write_gate(workspace: Path) -> PermissionsPolicy:
     )
 
 
+def validation_log_dir(workspace: Path) -> Path:
+    """The live session-log directory for *workspace*: a sibling, so no session tool can read it."""
+    return workspace.parent / f".{workspace.name}.{LOGGING_DIRNAME}"
+
+
 __all__ = [
     "DEFAULT_FACT_TOOLS",
     "VALIDATION_GRAPH_NAME",
     "VALIDATION_POLICY",
     "ValidationOutput",
     "build_validation_tools",
+    "validation_log_dir",
     "validation_skill_root",
     "validation_write_gate",
 ]

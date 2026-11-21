@@ -64,8 +64,7 @@ def _force_single_cli_role(monkeypatch):
     only the prompt()-based probe under test here ever touches it.
     """
     # check_backends/probe_backends live in the preflight submodule and resolve
-    # these names through preflight's own bindings (confirmed via cartograph),
-    # so patch them there.
+    # these names through preflight's own bindings, so patch them there.
     monkeypatch.setattr(orchestrator.preflight, "_iter_model_roles",
                         lambda cfg: [("decompose", "model-node")])
     monkeypatch.setattr(orchestrator.preflight, "resolve_model",
@@ -1690,6 +1689,14 @@ def test_an_absent_ev_purpose_demands_no_credential():
 
 def test_no_ev_block_yields_nothing_extra():
     assert list(_iter_model_roles(_cfg_models(deepdive="m"))) == [("deepdive", "m")]
+
+
+def test_a_config_with_no_models_block_has_no_roles_instead_of_crashing():
+    """Regression guard against `AttributeError: models`: `Config.__getattr__` raises for an absent
+    block, so `vvaharness doctor --config <minimal.yaml>` died in `configure_backends` before
+    a single check line printed instead of reporting the missing block as a config problem."""
+    from vvaharness.config import Config
+    assert list(_iter_model_roles(Config({"step1": {"enabled": True}}))) == []
 
 
 def _two_backend_roles(monkeypatch):

@@ -32,6 +32,7 @@
 # with reasoning_effort='none' on tool turns, same as before this transport existed.
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
@@ -109,6 +110,7 @@ from vvaharness.backends.llm.openai_responses import (
 )
 from vvaharness.backends.llm.tls import (
     coerce_verify,
+    http_client_kwargs,
     scoped_no_proxy_env,
     warn_verify_disabled,
 )
@@ -312,8 +314,14 @@ def _get_client():
             # constructing it outside meant `no_proxy` + `ca_cert`/`verify_ssl: false` got no
             # bypass at all — the case that needs it most.
             with scoped_no_proxy_env(_cfg.get("no_proxy")):
-                if verify is not True:
-                    kw["http_client"] = openai.DefaultHttpxClient(verify=verify)
+                # http_client_kwargs carries the mediated-sandbox proxy (OPENAI_PROXY, which the
+                # SDK does not read on its own) plus TLS material; None leaves the SDK default
+                # (verify True, no proxy). Built inside the no_proxy scope: DefaultHttpxClient
+                # reads the proxy env in its own __init__, so constructing it outside would give
+                # no_proxy + ca_cert/verify=false no bypass — the case that needs it most.
+                http_kwargs = http_client_kwargs(verify, "OPENAI_PROXY")
+                if http_kwargs is not None:
+                    kw["http_client"] = openai.DefaultHttpxClient(**http_kwargs)
                 _client = openai.OpenAI(**kw)
     return _client
 
@@ -1573,13 +1581,13 @@ def _handle_effort_rejection(
     return _dispatch_effort_class(model, base_kw, e, transport, override)
 
 
-def _run_localtool(name: str, args: dict, *, ok_tools: list[str], cwd: str,
-                   tag: str | None) -> str:
+def _run_localtool(name: str, args: dict, *, ok_tools: list[str],
+                   run: Callable[[str, dict], str], tag: str | None) -> str:
     """Execute, cap and log one localtool call, or refuse a name the session never granted."""
     if name not in ok_tools:
         # Same ungranted-tool gate as sdk.agentic
         return _localtools.UNGRANTED_TOOL_ERROR.format(name=name)
-    result = _cap_tool_result(_localtools.execute(name, args, cwd=cwd))
+    result = _cap_tool_result(run(name, args))
     if not is_stage_only():
         console.write(f"      [openai] tool {name}({_localtools.summarize_args(args)}) -> "
                       f"{len(result)} chars{f' [{tag}]' if tag else ''}")
@@ -1637,6 +1645,8 @@ def agentic(
     # trigger — see `_initial_transport`. Tool-less calls never read this; `prompt()` has no
     # such parameter and always stays on Chat Completions.
     use_responses_api: bool | None = None,
+    # S10 only: the read tools also refuse earlier remediation cases.
+    post_scan: bool = False,
 ) -> str:
     _warn_max_budget_unenforced("agentic", max_budget_usd)
     client = _get_client()
@@ -2037,7 +2047,9 @@ def agentic(
             if args_valid:
                 result = extra_dispatch(name, args) if extra_dispatch is not None else None
                 if result is None:
-                    result = _run_localtool(name, args, ok_tools=ok_tools, cwd=cwd, tag=tag)
+                    run = _localtools.execute_post_scan if post_scan else _localtools.execute
+                    result = _run_localtool(name, args, ok_tools=ok_tools, tag=tag,
+                                            run=functools.partial(run, cwd=cwd))
             else:
                 COUNTERS.bump("openai_tool_args_invalid_json")
                 # Model-emitted and ungated (any string): redact() BEFORE the cut

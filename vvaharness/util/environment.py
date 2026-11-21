@@ -22,9 +22,11 @@ import os
 import shutil
 import socket
 import ssl
+import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Final
 from urllib.parse import urlparse
 
 import yaml
@@ -193,52 +195,7 @@ def dep_checks() -> list[Check]:
         else:
             out.append(Check(f"dep: {label}", WARN,
                              "missing (optional — needed only for via:openai)"))
-    out.append(graph_sdk_check())
     return out
-
-
-_SDK_VENDOR_PARTS = ("vendor", "context_graph_sdk", "src", "context_graph_sdk")
-
-
-def _module_dir(name: str) -> Path | None:
-    """The directory *name* resolves to, or None when it cannot be imported at all."""
-    try:
-        spec = importlib.util.find_spec(name)
-    except (ImportError, ValueError):
-        return None
-    origin = getattr(spec, "origin", None) if spec else None
-    return Path(origin).resolve().parent if origin else None
-
-
-def _separately_installed_sdk() -> str:
-    """The version of a standalone context-graph-sdk distribution, or "" when correctly bundled."""
-    try:
-        return importlib.metadata.version("context-graph-sdk")
-    except importlib.metadata.PackageNotFoundError:
-        return ""
-
-
-def graph_sdk_check() -> Check:
-    """Confirm context_graph_sdk resolves inside this install, not a stray external checkout."""
-    sdk = _module_dir("context_graph_sdk")
-    if sdk is None:
-        return Check("dep: context-graph-sdk", FAIL,
-                     "not importable — S0/S1 cannot build the code graph", required=True)
-    stray = _separately_installed_sdk()
-    if stray:
-        return Check("dep: context-graph-sdk", FAIL,
-                     f"a standalone context-graph-sdk {stray} is installed at {sdk}. The copy "
-                     f"vvaharness needs is bundled inside its own distribution and is NOT a "
-                     f"separate package, so this one shadows it and fails S0/S1. "
-                     f"Uninstall it: pip uninstall context-graph-sdk", required=True)
-    own = _module_dir("vvaharness")
-    if own is None or sdk.parent == own.parent or sdk == own.parent / Path(*_SDK_VENDOR_PARTS):
-        return Check("dep: context-graph-sdk", OK, f"bundled ({sdk})")
-    return Check("dep: context-graph-sdk", FAIL,
-                 f"SHADOWED by an external install at {sdk} — the bundled copy under "
-                 f"{own.parent} is being ignored, which fails S0/S1 with "
-                 f"SnapshotLifecycleError. Uninstall it: pip uninstall context-graph-sdk",
-                 required=True)
 
 
 def _release(version: str) -> tuple[int, ...]:
@@ -475,7 +432,7 @@ def overlay_check(cfg_path: str | Path) -> Check:
             name, FAIL,
             f"{local} untrusted — must be owned by the invoking user (or "
             f"root) and not group/world-writable; `chmod go-w` / `chown` it, "
-            f"or set {NO_LOCAL_CONFIG_ENV} to skip it",
+            f"or set {NO_LOCAL_CONFIG_ENV} in the process environment to skip it",
             required=True)
     else:
         check = _applied_overlay_check(name, local, cfg_path)
@@ -593,6 +550,7 @@ def config_check(cfg_path: str | Path) -> list[Check]:
     # s10/s11 never block the core scan (a bad step is just disabled), so their checks are WARN
     out += _remediate_checks(cfg)
     out += _validate_checks(cfg)
+    out += sandbox_checks(cfg)
     return out
 
 
@@ -743,6 +701,317 @@ def _validate_checks(cfg) -> list[Check]:
     else:
         out.append(Check("step11: claude_agent_sdk", WARN,
                          "claude_agent_sdk missing — reinstall vvaharness (pip install .)"))
+    return out
+
+
+def _sandbox_daemon_detail(*, allow_remote: bool = False) -> tuple[str, object | None, str]:
+    """(status, client-or-None, detail) for a profile that wants Docker containment.
+
+    Both a missing extra and an unreachable daemon FAIL: each one stops the run outright,
+    so a readiness check must fail closed rather than warn. Never raises."""
+    try:
+        from vvaharness.backends.sandbox.docker import client as daemon
+        from vvaharness.backends.sandbox.models import SandboxUnavailableError
+    except ImportError:
+        return FAIL, None, ("docker extra not installed — pip install '.[sandbox]' "
+                            "(or set sandbox.via: none)")
+    try:
+        cli = daemon.connect(allow_remote=allow_remote)
+    except SandboxUnavailableError as exc:
+        return FAIL, None, str(exc)
+    return OK, cli, "daemon reachable"
+
+
+#: What docker-py's own adapters set `base_url` to for a unix socket / named pipe: sentinels,
+#: not hostnames, so they answer "this machine" rather than going through `local_daemon`.
+_DAEMON_LOCAL_SENTINELS: Final[frozenset[str]] = frozenset({
+    "http+docker://localhost", "http+docker://localnpipe",
+})
+
+
+def _daemon_endpoint(client) -> tuple[str, bool]:
+    """(endpoint to display, is it this machine's daemon) for the daemon that answered.
+
+    Locality is `client.local_daemon`'s answer, never a second predicate here, so the two cannot
+    disagree about what "local" MEANS. They can still be asked about different endpoints: with
+    `DOCKER_HOST` unset docker-py resolves the current CLI context
+    (`DOCKER_CONTEXT`/`~/.docker/config.json`), which the env var cannot show, so this reads the
+    connected client's own base_url — post-resolution ground truth for the daemon that answered.
+    """
+    from vvaharness.backends.sandbox.docker import client as daemon
+    host = os.environ.get("DOCKER_HOST", "").strip()
+    if host:
+        return host, daemon.local_daemon(host)
+    resolved = str(getattr(getattr(client, "api", None), "base_url", "") or "")
+    if not resolved or resolved in _DAEMON_LOCAL_SENTINELS:
+        return "default local socket", True
+    return f"{resolved} (Docker CLI context)", daemon.local_daemon(resolved)
+
+
+def _daemon_endpoint_check(client, *, allow_remote: bool = False) -> Check:
+    """Which daemon answered, and whether it is this machine's.
+
+    `connect` already refused an un-opted-in remote (`client._require_local_daemon` resolves
+    DOCKER_HOST and the CLI context), so a remote endpoint here means the opt-in is set — the
+    caveat names that, not a refusal that has already happened."""
+    endpoint, is_local = _daemon_endpoint(client)
+    try:
+        server_version = client.version().get("Version", "?")
+    except Exception as exc:  # noqa: BLE001 — informational only
+        return Check("sandbox daemon", WARN, f"{endpoint} — could not read version ({exc})")
+    caveat = ""
+    if not is_local and allow_remote:
+        caveat = (" — accepted only because sandbox.allow_remote_daemon is set; the plan's "
+                  "mounts are this machine's paths, so unset DOCKER_HOST / `docker context use "
+                  "default` unless that daemon shares this filesystem")
+    elif not is_local:
+        # The gate asked `_effective_daemon_host`, which falls back to the local socket when the
+        # context store is unreadable — so it can pass a host this row reads off base_url.
+        caveat = (" — the sandbox gate resolved a local endpoint instead (an unreadable Docker "
+                  "context store falls back to the default socket), so it did not refuse this "
+                  "one; `docker context use default` if the mounts are meant to be this "
+                  "machine's paths")
+    return Check("sandbox daemon", OK if is_local else WARN,
+                 f"{endpoint} ({'local' if is_local else 'REMOTE'}), "
+                 f"server {server_version}{caveat}")
+
+
+def _image_version_check(client, image: str, *, allow_pull: bool = False) -> Check:
+    """Image presence plus baked-identity drift.
+
+    Uses `images.get`, never `require_image`: doctor never pulls, so an absent image is
+    reported even when `sandbox.allow_pull` would let a scan fetch one."""
+    from docker.errors import ImageNotFound
+    try:
+        img = client.images.get(image)
+    except ImageNotFound:
+        consequence = ("this profile sets sandbox.allow_pull: true, so a scan would fetch "
+                       "whatever a registry answers with under that tag" if allow_pull else
+                       "a scan refuses an absent image too")
+        return Check("sandbox image", FAIL,
+                     f"{image!r} is not present locally; build it: docker build -f "
+                     f"docker/sandbox/Dockerfile -t {image} . — doctor never pulls, and "
+                     f"{consequence}",
+                     required=True)
+    except Exception as exc:  # noqa: BLE001
+        return Check("sandbox image", WARN, f"could not inspect {image!r}: {exc}")
+    labels = img.labels or {}
+    baked = labels.get("org.vvaharness.image-version", "unknown")
+    sha = labels.get("org.vvaharness.image-git-sha", "unknown")
+    try:
+        host_version = importlib.metadata.version("vvaharness")
+    except importlib.metadata.PackageNotFoundError:
+        # An uninstalled source tree has no dist metadata; drift is then unknowable, not a
+        # mismatch — and a readiness check must never be the thing that breaks doctor.
+        host_version = ""
+    if baked in ("unknown", None):
+        return Check("sandbox image", WARN,
+                     f"{image!r} has no baked version label (built without "
+                     f"--build-arg VVAHARNESS_IMAGE_VERSION), so a contained run's "
+                     f"manifest cannot record which image scanned")
+    if not host_version:
+        return Check("sandbox image", WARN,
+                     f"{image!r} was built from vvaharness {baked} (git {sha}); this host has no "
+                     f"installed vvaharness metadata (running from a checkout), so image drift "
+                     f"cannot be checked — `pip install .` to compare versions")
+    if baked != host_version:
+        return Check("sandbox image", WARN,
+                     f"{image!r} was built from vvaharness {baked} (git {sha}); this host "
+                     f"runs {host_version} — a stale image scans with old detection logic")
+    return Check("sandbox image", OK,
+                 f"{image!r} matches installed vvaharness {host_version} (git {sha})")
+
+
+#: fstypes meaning "not the same kernel": SQLite's WAL assumes same-kernel byte-range
+#: locking, which none of these honour.
+_NETWORK_FS_TYPES: Final[frozenset[str]] = frozenset({
+    "nfs", "nfs3", "nfs4", "cifs", "smbfs", "smb2", "afpfs", "fuse.sshfs",
+})
+
+
+def _mount_fstype(path: Path) -> str | None:
+    """Best-effort fstype of the mount point containing *path*.
+
+    POSIX only; None means "not determined" (Windows, or the probe failed) and skips the
+    check — this is advisory and must never be a reason to fail doctor."""
+    if sys.platform.startswith("win"):
+        return None
+    resolved = str(path if path.is_absolute() else path.resolve())
+    try:
+        if sys.platform == "darwin":
+            out = subprocess.run(["mount"], capture_output=True, text=True,  # noqa: S603,S607
+                                 timeout=2, check=False).stdout
+            entries = []
+            for line in out.splitlines():
+                if " on " not in line or "(" not in line:
+                    continue
+                mountpoint = line.split(" on ", 1)[1].rsplit(" (", 1)[0]
+                fstype = line.rsplit("(", 1)[1].split(",", 1)[0].strip()
+                entries.append((mountpoint, fstype))
+        else:
+            with open("/proc/mounts", encoding="utf-8") as f:
+                entries = [(parts[1], parts[2]) for parts in
+                           (ln.split() for ln in f) if len(parts) >= 3]
+    except (OSError, subprocess.SubprocessError):
+        return None
+    candidates = [mp for mp, _ in entries if resolved.startswith(mp)]
+    if not candidates:
+        return None
+    best = max(candidates, key=len)
+    return next(fstype for mp, fstype in entries if mp == best)
+
+
+def state_dir_fs_check() -> Check:
+    """WARN when the state root sits on a network filesystem: SQLite WAL is unsafe there,
+    and a contained run mounts a per-target subtree of it (`<state>/contained/<run_id>`), so
+    two writers can corrupt a DB.
+
+    The state root also holds each run's report and SARIF (artifacts/<run_id>/<instance_id>/),
+    so it is the output location now, not just the DB's home."""
+    from vvaharness.orchestrator.store import state_root
+    path = state_root()
+    probe = path if path.exists() else next(
+        (p for p in path.parents if p.exists()), Path("/"))
+    fstype = _mount_fstype(probe)
+    if fstype is None:
+        return Check("state dir filesystem", OK, f"{path} (not checked on this platform)")
+    if fstype.lower() in _NETWORK_FS_TYPES:
+        return Check("state dir filesystem", WARN,
+                     f"{path} is on a {fstype} mount — SQLite WAL is unsafe over a "
+                     f"network filesystem, and this is also where each run writes its "
+                     f"report (artifacts/<run_id>/<instance_id>/); point "
+                     f"VVAHARNESS_STATE_DIR at local disk")
+    return Check("state dir filesystem", OK, f"{path} ({fstype})")
+
+
+def _ev_reachability_check(cfg, scfg=None) -> Check | None:
+    """For an EV-armed profile, probe the target port from the host.
+
+    A contained run reaches the target on this machine either way: through
+    `host.docker.internal` under `egress: open`, or under `scoped` through a loopback port the
+    sidecar forwards here. So probing host:port here is the faithful host-side equivalent, and
+    *scfg* (the `sandbox:` block) only picks the advice for a target that does not answer.
+    None when EV will not run."""
+    from vvaharness.exploit_verification import options as ev_options
+    from vvaharness.exploit_verification import safety as ev_safety
+    if not ev_options.may_run(cfg):
+        return None
+    target = os.environ.get("EV_TARGET_URL", "").strip()
+    if not target:
+        return Check("sandbox EV reachability", WARN,
+                     "EV_API_COLLECTION is set but EV_TARGET_URL is not — cannot probe "
+                     "host.docker.internal reachability until it is")
+    url = target if "://" in target else f"http://{target}"
+    # The same envelope every EV request passes: even a payload-free handshake is contact
+    try:
+        ev_safety.check_allowed(url)
+    except (ev_safety.SafetyError, ValueError) as exc:
+        return Check("sandbox EV reachability", FAIL,
+                     f"EV_TARGET_URL {target!r} is not a target exploit verification may "
+                     f"contact ({exc}); nothing was probed")
+    u = urlparse(url)
+    host = u.hostname or "127.0.0.1"
+    try:
+        port = u.port or (443 if u.scheme == "https" else 80)
+    except ValueError as exc:  # out of range or not a number: `check_allowed` reads the host only
+        return Check("sandbox EV reachability", FAIL,
+                     f"EV_TARGET_URL {target!r} names no valid port ({exc}); nothing was probed")
+    try:
+        with socket.create_connection((host, port), timeout=3):
+            pass
+    except Exception as exc:  # noqa: BLE001 — advisory: name it, never raise
+        return Check("sandbox EV reachability", WARN,
+                     f"{host}:{port} unreachable ({type(exc).__name__}) — {_ev_route_advice(scfg)}")
+    return Check("sandbox EV reachability", OK, f"{host}:{port} reachable")
+
+
+def _ev_route_advice(scfg) -> str:
+    """What to do about an unreachable EV target, for the route this profile's egress gives."""
+    from vvaharness.backends.sandbox.models import SandboxEgress
+    if scfg is not None and scfg.egress is SandboxEgress.SCOPED:
+        return ("a scoped run forwards this port from the container's loopback, through the "
+                "egress sidecar, to this machine; start the target here before the run")
+    return ("a contained run reaches it via host.docker.internal; make sure the target binds "
+            "an interface Docker's gateway can reach, not only 127.0.0.1")
+
+
+def _ev_egress_check(cfg, scfg) -> Check | None:
+    """An EV-armed profile needs egress `open`, or `scoped` with the `ev` grant.
+
+    The gate refuses anything else; surfaced here because the refusal would otherwise only land
+    after `scan` starts. A route that is there is reported too, as the row docs/SBX.md lists;
+    None only when EV will not run."""
+    from vvaharness.backends.sandbox.models import EgressGrant, SandboxEgress
+    from vvaharness.exploit_verification import options as ev_options
+    scoped_ev = (scfg.egress is SandboxEgress.SCOPED
+                 and EgressGrant.EV in scfg.egress_grants)
+    if not ev_options.may_run(cfg):
+        return None
+    if scfg.egress is SandboxEgress.OPEN or scoped_ev:
+        route = "open" if scfg.egress is SandboxEgress.OPEN else "scoped with the ev grant"
+        return Check("sandbox EV egress", OK,
+                     f"exploit verification is armed and sandbox.egress {route} gives it a "
+                     f"route to its target")
+    return Check("sandbox EV egress", FAIL,
+                 f"exploit verification is armed but sandbox.egress is "
+                 f"{scfg.egress.value!r}: S6-EV runs inline in the contained scan and needs a "
+                 f"route to its target. Set sandbox.egress: open, or scoped with "
+                 f"egress_grants: [ev], or unset EV_API_COLLECTION", required=True)
+
+
+def _egress_image_checks(client, scfg) -> list[Check]:
+    """Under `egress: mediated` or `scoped`, the proxy sidecar's image must be tagged locally.
+
+    It is never pulled — not even under allow_pull — so an absent tag blocks the run."""
+    from vvaharness.backends.sandbox.models import is_mediated
+    if not is_mediated(scfg.egress):
+        return []
+    from vvaharness.backends.sandbox.docker import client as daemon
+    from vvaharness.backends.sandbox.docker import egress as egress_mod
+    from vvaharness.backends.sandbox.models import SandboxUnavailableError
+    try:
+        daemon.require_local_image(client, egress_mod.PROXY_IMAGE)
+    except SandboxUnavailableError as exc:
+        return [Check("sandbox egress proxy", FAIL, str(exc), required=True)]
+    grants = (f", grants: {', '.join(sorted(scfg.egress_grants))}"
+              if scfg.egress_grants else "")
+    return [Check("sandbox egress proxy", OK,
+                  f"{egress_mod.PROXY_IMAGE!r} present; {scfg.egress.value} egress allowlists "
+                  f"{len(scfg.egress_allowlist)} host(s){grants}")]
+
+
+def sandbox_checks(cfg) -> list[Check]:
+    """Sandbox readiness — empty unless the profile asks for containment.
+
+    Blocking when it fails: a profile that requests a sandbox and cannot get one must not
+    quietly run the scan on the host instead. A `sandbox:` block doctor cannot even read is the
+    case doctor exists for, so it is reported as a FAIL naming the key, never as a traceback."""
+    from vvaharness.backends.sandbox.config import load_sandbox_config, requested
+    from vvaharness.backends.sandbox.models import SandboxError
+    try:
+        scfg = load_sandbox_config(cfg)
+    except SandboxError as exc:
+        return [Check("sandbox", FAIL, f"unusable `sandbox:` block — {exc}", required=True)]
+    if not requested(scfg):
+        return []
+    if scfg.via != "docker":
+        return [Check("sandbox", WARN,
+                      f"via:{scfg.via} is a third-party backend — readiness not checked here")]
+    status, cli, detail = _sandbox_daemon_detail(allow_remote=scfg.allow_remote_daemon)
+    out = [Check("sandbox (docker)", status,
+                 f"fs:{scfg.fs.value} egress:{scfg.egress.value} — {detail}",
+                 required=status == FAIL)]
+    if cli is None:
+        return out
+    try:
+        out.append(_daemon_endpoint_check(cli, allow_remote=scfg.allow_remote_daemon))
+        out.append(_image_version_check(cli, scfg.image, allow_pull=scfg.allow_pull))
+        out.extend(_egress_image_checks(cli, scfg))
+    finally:
+        cli.close()
+    out.append(state_dir_fs_check())
+    out += [c for c in (_ev_egress_check(cfg, scfg), _ev_reachability_check(cfg, scfg))
+            if c is not None]
     return out
 
 

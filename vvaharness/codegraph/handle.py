@@ -17,9 +17,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from context_graph_sdk.api import Workspace
-from context_graph_sdk.code_graph import CodeGraph
-
+from vvaharness.context_graph_sdk.api import Workspace
+from vvaharness.context_graph_sdk.code_graph import CodeGraph
 from vvaharness.util import logs
 
 log = logs.get_logger(__name__)

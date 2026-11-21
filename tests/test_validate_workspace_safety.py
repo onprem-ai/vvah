@@ -105,20 +105,24 @@ def test_cleanup_workspace_missing_is_noop(tmp_path: Path) -> None:
     _cleanup_workspace(tmp_path / "never_existed")
 
 
+@pytest.mark.parametrize("spelling", ["repo", "REPO"])
 def test_dispatch_refuses_workspace_inside_repo(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], spelling: str
 ) -> None:
     """A --workspace under --repo would put Claude Code's ancestor-directory settings
-    walk back onto the target's own CLAUDE.md."""
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    ws = repo / "security-remediation" / "validation"
+    walk back onto the target's own CLAUDE.md; also when --repo is spelled in another
+    letter case on a case-insensitive volume."""
+    (tmp_path / "repo").mkdir()
+    repo = tmp_path / spelling
+    if not repo.exists():
+        pytest.skip("case-sensitive filesystem")
+    ws = tmp_path / "repo" / "security-remediation" / "validation"
     called: list[object] = []
 
     with (
         patch(f"{_CLI}._apply_model_env", return_value=(0, {})),
         patch(f"{_CLI}.load_config", return_value=SimpleNamespace(max_findings=None)),
-        patch(f"{_CLI}.run_validation", side_effect=lambda **k: called.append(k) or 0),
+        patch(f"{_CLI}.run_validation", side_effect=lambda **k: called.append(k) or _CLEAN_RUN),
     ):
         rc = _dispatch(["--repo", str(repo), "--workspace", str(ws)])
 

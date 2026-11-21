@@ -47,6 +47,7 @@ from vvaharness.backends.harness.claude import facts
 from vvaharness.backends.harness.claude import options as claude_options
 from vvaharness.backends.harness.claude.client import _merge_persona_reports
 from vvaharness.backends.harness.claude.options import (
+    SUBAGENT_DISPATCH_TOOLS,
     _sanitize_schema,
     _to_agent_definition,
     build_streaming_sdk_options,
@@ -370,7 +371,8 @@ def _dispatch_hook(tmp_path, report_model=_Report):
         _streaming(tmp_path, agents=_persona_agents()), fact_server=server,
         fact_tool_names=names)
     matchers = (opts.hooks or {}).get("PreToolUse", [])
-    return matchers[-1] if matchers else None
+    dispatch_matcher = "|".join(SUBAGENT_DISPATCH_TOOLS)
+    return next((m for m in matchers if m.matcher == dispatch_matcher), None)
 
 
 def _call_hook(matcher, tool_name, tool_input):
@@ -409,10 +411,12 @@ def test_no_dispatch_hook_without_the_submit_tool(tmp_path):
 
 
 def test_no_dispatch_hook_without_personas(tmp_path):
+    """No dispatch matcher without personas; the read jail (every streaming session) still is."""
     server, names, _ = facts.build_fact_mcp([_spec()], report_model=_Report)
     opts = build_streaming_sdk_options(
         _streaming(tmp_path), fact_server=server, fact_tool_names=names)
-    assert not (opts.hooks or {}).get("PreToolUse")
+    matchers = (opts.hooks or {}).get("PreToolUse", [])
+    assert "|".join(SUBAGENT_DISPATCH_TOOLS) not in {m.matcher for m in matchers}
 
 
 def test_submitted_reports_are_merged_with_scraped_ones():

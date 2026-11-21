@@ -21,7 +21,7 @@ import time
 from pathlib import Path
 
 # Module import keeps the monkeypatch seam for tests.
-from langchain.agents.middleware import TodoListMiddleware
+from langchain.agents.middleware import AgentMiddleware, TodoListMiddleware
 
 from vvaharness.backends.harness.deepagents.evidence_gate import EvidenceGate
 from vvaharness.backends.harness.deepagents.model_call_budget import ModelCallBudget
@@ -96,7 +96,7 @@ _HOLLOW_RETRY_DIRECTIVES = {
 }
 
 
-def _call_budget(s2) -> ModelCallBudget | None:
+def _call_budget(s2, gate: EvidenceGate | None = None) -> ModelCallBudget | None:
     """s2's in-session cut: on the last permitted call every tool but ThreatModel is withdrawn."""
     # This is the cut-and-report that step2.deadline approximated from OUTSIDE the session. The
     # budget does it from INSIDE: same conversation, same message objects, prompt cache intact,
@@ -106,7 +106,9 @@ def _call_budget(s2) -> ModelCallBudget | None:
         return None
     return ModelCallBudget(limit=limit,
                            outcome_tools=frozenset({ThreatModel.__name__}),
-                           counter="s2_model_call_budget_final_turn")
+                           counter="s2_model_call_budget_final_turn",
+                           evidence_gate=gate,
+                           evidence_counter="s2_model_call_budget_evidence_turn")
 
 
 def _graph_tool_route_ok(cfg: object, *, agentic: bool = True) -> bool:
@@ -134,8 +136,8 @@ def _threatmodel_call(user: str, cfg: object, repo_root: str,
     tool_builder = None
     fact_tools: tuple[str, ...] = ()
     graph_tools_line = ""
-    parent_middleware: tuple[ToolCallBudget, ...] = ()
-    gate_installed = False
+    parent_middleware: tuple[AgentMiddleware, ...] = ()
+    gate: EvidenceGate | None = None
     if (ctx is not None and getattr(ctx, "graph_handle", None) is not None
             and getattr(s2, "graph_tools", True)
             and _graph_tool_route_ok(cfg, agentic=True)):
@@ -166,22 +168,21 @@ def _threatmodel_call(user: str, cfg: object, repo_root: str,
                     "requirement down; the todo-list gate still applies.")
                 COUNTERS.bump("evidence_gate_stood_down_degenerate_graph")
                 required_tools = frozenset()
-            parent_middleware += (EvidenceGate(
+            gate = EvidenceGate(
                 max_rejections=_cap_int(s2, "require_graph_rejections", 2),
                 counter="s2_evidence_gate_rejected",
                 required_tools=required_tools,
                 require_tool_call=require_tool_call,
                 ignored_tools=frozenset({"write_todos", ThreatModel.__name__}),
-            ),)
-            gate_installed = True
-    if not gate_installed and require_tool_call and via == "deepagents":
-        parent_middleware += (EvidenceGate(
+            )
+    if gate is None and require_tool_call and via == "deepagents":
+        gate = EvidenceGate(
             max_rejections=_cap_int(s2, "require_graph_rejections", 2),
             counter="s2_evidence_gate_rejected",
             required_tools=frozenset(),
             require_tool_call=True,
             ignored_tools=frozenset({"write_todos", ThreatModel.__name__}),
-        ),)
+        )
     max_turns = _cap_int(s2, "max_turns", 12)
     # RESPONSE_MODEL_VIAS, not a local set: s2/s4/s6 must agree on the same route or a scan splits
     threat_model_arg = (
@@ -193,9 +194,9 @@ def _threatmodel_call(user: str, cfg: object, repo_root: str,
     session_id = session_id_for("s2", "threatmodel")
     transcript = Transcript()
     parent_middleware += (RecordTranscript(transcript),)
-    budget = _call_budget(s2)
-    if budget is not None:
-        parent_middleware += (budget,)
+    # Budget outside the gate: the gate then sees the final turn's withdrawn tools and accepts
+    budget = _call_budget(s2, gate)
+    parent_middleware += tuple(m for m in (budget, gate) if m is not None)
     deadline = _cap_int(s2, "deadline", 0)
     effort = None if drop_thinking else (getattr(s2, "effort", None) or None)
     try:

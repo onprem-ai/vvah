@@ -108,7 +108,7 @@ def _graph_enabled(cfg, s6) -> bool:
     return ok
 
 
-def _call_budget(s6, members: int) -> ModelCallBudget | None:
+def _call_budget(s6, members: int, gate: EvidenceGate | None = None) -> ModelCallBudget | None:
     """The session's model-call cap, or None when `step6_verify.max_model_calls` is <= 0."""
     limit = _cap_int(s6, "max_model_calls", 0)
     if limit <= 0:
@@ -116,7 +116,8 @@ def _call_budget(s6, members: int) -> ModelCallBudget | None:
     return ModelCallBudget(limit=limit + max(0, members - 1),
                            outcome_tools=frozenset({VerificationOutcomes.__name__,
                                                     VerificationOutcome.__name__}),
-                           counter="s6_model_call_budget_final_turn")
+                           counter="s6_model_call_budget_final_turn", evidence_gate=gate,
+                           evidence_counter="s6_model_call_budget_evidence_turn")
 
 
 def _per_item(base: int, members: int) -> int:
@@ -130,6 +131,7 @@ def _tool_setup(ctx: ContextPackage, cfg, s6, members: int = 1
                            tuple[AgentMiddleware, ...]]:
     """Compose the verifier's tool builder, fact-tool names and per-session middleware."""
     middleware: list[AgentMiddleware | None] = []
+    gate: EvidenceGate | None = None
     builder: ToolBuilder | None = None
     names: tuple[str, ...] = ()
     if _graph_enabled(cfg, s6):
@@ -152,12 +154,13 @@ def _tool_setup(ctx: ContextPackage, cfg, s6, members: int = 1
                     "the graph-tool requirement down.")
                 COUNTERS.bump("evidence_gate_stood_down_degenerate_graph")
                 required_tools = frozenset()
-            middleware.append(EvidenceGate(
+            gate = EvidenceGate(
                 max_rejections=_per_item(_cap_int(s6, "evidence_gate_refusals", 3), members),
                 counter="s6_evidence_gate_rejected",
                 required_tools=required_tools,
-            ))
-    middleware.append(_call_budget(s6, members))
+            )
+    # Budget outside the gate: the gate then sees the final turn's withdrawn tools and accepts
+    middleware.extend([_call_budget(s6, members, gate), gate])
     return builder, names, tuple(m for m in middleware if m)
 
 

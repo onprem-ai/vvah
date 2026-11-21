@@ -16,13 +16,17 @@
 from __future__ import annotations
 
 import fnmatch
+import os
 import re
-from collections.abc import Collection
+import stat
+from collections.abc import Collection, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 
+from vvaharness.scope.git_listing import GitListingError, list_git_files
 from vvaharness.util import console, logs
 from vvaharness.util import errlog as _errlog
+from vvaharness.util.git_paths import fold_name
 
 log = logs.get_logger(__name__)
 
@@ -35,10 +39,15 @@ _DEFAULT_EXCLUDE_DIRS = {
     ".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv",
     "dist", "build", ".idea", ".vscode", "target", "vendor", ".terraform",
     ".next", ".nuxt", "coverage", ".pytest_cache", ".mypy_cache",
+    # Tool caches and copied dependencies
+    ".gradle", ".bloop", ".metals", ".dart_tool", ".build", ".tox", ".eggs", ".svelte-kit",
+    ".turbo", "bower_components", ".bundle", "third_party", "third-party", "thirdparty",
+    # Build output only beside a build file (_BUILD_OUTPUT_MARKERS)
+    "bin", "obj", "out", "pods", "artifacts", "cache",
     # `target` excluded only with a build marker; "spec"/"specs" NOT here (UI component folders)
     "test", "tests", "__tests__", "__test__", "e2e", "testdata",
-    "fixtures", "__fixtures__", "mocks", "__mocks__", "stubs",
-    # IaC/CI dirs are KEPT in scope (only .terraform excluded); below: our own output dirs
+    "fixtures", "__fixtures__", "mocks", "__mocks__", "stubs", "__snapshots__",
+    # IaC/CI dirs are KEPT in scope (only .terraform excluded); below: harness output (checkpoints: 1.0.0 only)
     "checkpoints", "security-scan", "security-remediation", ".vvaharness",
 }
 _DEFAULT_EXCLUDE_EXTS = {
@@ -46,6 +55,9 @@ _DEFAULT_EXCLUDE_EXTS = {
     ".tar", ".7z", ".jar", ".war", ".class", ".exe", ".dll", ".so", ".dylib",
     ".bin", ".o", ".a", ".obj", ".pyc", ".pyo", ".pkl", ".lock", ".min.js", ".map",
     ".woff", ".woff2", ".ttf", ".eot", ".mp4", ".mp3", ".wav",
+    ".rlib", ".wasm", ".whl", ".egg", ".apk", ".aab", ".ipa", ".nupkg", ".pdb", ".lib",
+    # Recorded test output and translated strings
+    ".snap", ".resx", ".po",
 }
 # Globs matched against the repo-relative posix path: co-located test files and root infra files
 _DEFAULT_EXCLUDE_GLOBS = (
@@ -53,7 +65,15 @@ _DEFAULT_EXCLUDE_GLOBS = (
     "**/*_test.go", "**/*.test.js", "**/*.test.ts", "**/*.test.jsx", "**/*.test.tsx",
     "**/*.spec.js", "**/*.spec.ts", "**/*.spec.jsx", "**/*.spec.tsx",
     "**/*Test.java", "**/*Tests.java", "**/*IT.java",
-    "**/*Test.cs", "**/*Tests.cs", "**/*Test.kt",
+    "**/*Test.cs", "**/*Tests.cs", "**/*Test.kt", "**/*Tests.kt",
+    "**/*Test.scala", "**/*Spec.scala", "**/*Suite.scala",
+    "**/*_spec.rb", "**/*_test.rb", "**/*Test.php", "**/*Test.swift", "**/*Tests.swift",
+    "**/*_test.dart", "**/*_test.cc", "**/*_test.cpp", "**/*_unittest.cc", "**/*_unittest.cpp",
+    "**/*.t.sol",
+    # Generated code and UI stories: findings belong in their source
+    "**/*_pb2.py", "**/*_pb2_grpc.py", "**/*.pb.go", "**/*.pb.cc", "**/*.pb.h",
+    "**/*.g.cs", "**/*.Designer.cs", "**/*.designer.cs", "**/*.generated.*",
+    "**/*.stories.js", "**/*.stories.jsx", "**/*.stories.ts", "**/*.stories.tsx",
     # Dockerfile/Jenkinsfile/Makefile/*.tf and Helm YAML are KEPT; below is repo metadata only
     "**/.gitignore", "**/.gitattributes", "**/.gitmodules", "**/.gitkeep",
     "**/.editorconfig", "**/.dockerignore", "**/.npmignore", "**/.eslintignore",
@@ -61,25 +81,35 @@ _DEFAULT_EXCLUDE_GLOBS = (
     "**/LICENSE", "**/LICENSE.*", "**/NOTICE",
 )
 
-# Proof a `target/` is real build output, in target/'s own PARENT; absent, it is ordinary app code
-_TARGET_BUILD_MARKERS = (
-    "pom.xml", "build.gradle", "build.gradle.kts", "Cargo.toml",
-    "build.sbt", "project.clj",
-)
+# Build output only beside one of its ecosystem's build files; without one the folder is source
+_DOTNET_PROJECTS = ("*.csproj", "*.fsproj", "*.vbproj", "*.sln")
+_HARDHAT_CONFIGS = ("hardhat.config.js", "hardhat.config.ts", "hardhat.config.cjs",
+                    "hardhat.config.mjs")
+_BUILD_OUTPUT_MARKERS: dict[str, tuple[str, ...]] = {
+    "target": ("pom.xml", "build.gradle", "build.gradle.kts", "Cargo.toml", "build.sbt",
+               "project.clj"),
+    "build": ("build.gradle", "build.gradle.kts", "CMakeLists.txt", "meson.build", "setup.py",
+              "pyproject.toml", "package.json", "pubspec.yaml"),
+    "bin": _DOTNET_PROJECTS,
+    "obj": _DOTNET_PROJECTS,
+    "out": ("foundry.toml",),
+    "pods": ("Podfile",),
+    "artifacts": _HARDHAT_CONFIGS,
+    "cache": _HARDHAT_CONFIGS,
+}
 
 
-def _has_target_build_marker(root: Path, parent_parts: list[str]) -> bool:
-    """True when a Maven/Gradle/Cargo/sbt/Leiningen build marker file sits in
-    the directory that directly contains a `target/` dir — i.e. `target/` is
-    genuine build output and should stay excluded. Without a marker, a
-    directory merely named target/ is ordinary app code and must be walked."""
-    parent = root.joinpath(*parent_parts) if parent_parts else root
-    return any((parent / marker).is_file() for marker in _TARGET_BUILD_MARKERS)
+def _is_source_dir(parent: Path, name: str) -> bool:
+    """True when *name* is a build-output folder name with none of its build files in *parent*."""
+    markers = _BUILD_OUTPUT_MARKERS.get(fold_name(name))
+    return markers is not None and not any(
+        any(parent.glob(marker)) if "*" in marker else (parent / marker).is_file()
+        for marker in markers)
 
 
 def _exclusion_sets(cfg) -> tuple[set[str], set[str], list[str]]:
     """Resolve (dirs, exts, globs) once — built-in defaults + config.yaml step1.* appends."""
-    excl_dirs = {d.lower() for d in
+    excl_dirs = {fold_name(d) for d in
                  _DEFAULT_EXCLUDE_DIRS | set(getattr(cfg.step1, "exclude_dirs", None) or [])}
     excl_exts = _DEFAULT_EXCLUDE_EXTS | set(getattr(cfg.step1, "exclude_exts", None) or [])
     excl_globs = list(_DEFAULT_EXCLUDE_GLOBS) + list(
@@ -164,6 +194,128 @@ def scope_after(repo_root: str, cfg, *, dirs=(), exts=(), globs=(),
     return _walk_repo(repo_root, shadow)[0]
 
 
+def _candidate_files(top: Path, root: Path, excl_dirs: set[str]) -> Iterator[Path]:
+    """Paths under *top*, from git in a repository and from the disk elsewhere."""
+    where = top.relative_to(root).as_posix() if top != root else "the scan root"
+    try:
+        listed = list_git_files(top)
+    except GitListingError as exc:
+        console.write(f"  [s1] NOTE: {exc} ({where}); walking it from disk, so its "
+                      ".gitignore rules are not applied")
+        # Recovered: no file is lost, only the ignore rules
+        _errlog.log("s1", where, exc, reason="git_list_failed", note="walked from disk instead",
+                    recovered=True)
+        listed = None
+    if listed == []:
+        console.write(f"  [s1] NOTE: git lists no file in {where} (an enclosing repository "
+                      "ignores it); walking it from disk")
+        listed = None
+    if listed is None:
+        yield from _disk_files(top, root, excl_dirs)
+        return
+    folders: _FolderSpelling = {}
+    ignores_case = _ignores_case(top)
+    for entry in listed:
+        path = (_disk_spelling(top, entry.rstrip("/"), folders) if ignores_case
+                else top / entry.rstrip("/"))
+        if path.is_dir() and not _is_link(path):
+            # A submodule or nested repository: git lists the folder, not its files
+            if (path / ".git").exists():
+                yield from _candidate_files(path, root, excl_dirs)
+            else:
+                yield from _disk_files(path, root, excl_dirs)
+        else:
+            yield path
+
+
+def _ignores_case(directory: Path) -> bool:
+    """True when *directory*'s filesystem ignores case (macOS and Windows by default)."""
+    spelled = str(directory.resolve())
+    swapped = spelled.swapcase()
+    return swapped != spelled and os.path.exists(swapped)
+
+
+_FolderSpelling = dict[str, tuple[Path, frozenset[str], dict[str, str]]]
+
+
+def _disk_spelling(top: Path, entry: str, folders: _FolderSpelling) -> Path:
+    """*entry* under *top* as spelled on disk, which the rest of the scan uses.
+
+    On a case-insensitive filesystem git's spelling of a folder can differ from the disk's.
+    """
+    folder, _, name = entry.rpartition("/")
+    path, exact, folded = _spelled_folder(top, folder, folders)
+    return path / (name if name in exact else folded.get(name.casefold(), name))
+
+
+def _spelled_folder(top: Path, folder: str,
+                    folders: _FolderSpelling) -> tuple[Path, frozenset[str], dict[str, str]]:
+    """The disk path and names of git folder *folder*, cached in *folders*."""
+    cached = folders.get(folder)
+    if cached is None:
+        path = _disk_spelling(top, folder, folders) if folder else top
+        try:
+            names = os.listdir(path)
+        except OSError:
+            names = []
+        cached = (path, frozenset(names), {name.casefold(): name for name in names})
+        folders[folder] = cached
+    return cached
+
+
+def _disk_files(top: Path, root: Path, excl_dirs: set[str]) -> Iterator[Path]:
+    """Paths under *top* on disk; a nested repository outside an excluded folder goes to its git.
+
+    Excluded folders are still walked so their files are counted as excluded.
+    """
+    in_excluded: set[Path] = set()
+    for dirpath, dirnames, filenames in os.walk(top):
+        current = Path(dirpath)
+        excluded = current in in_excluded
+        if not excluded and current != top and (current / ".git").exists():
+            dirnames[:] = []
+            yield from _candidate_files(current, root, excl_dirs)
+            continue
+        in_excluded.update(
+            current / name for name in dirnames
+            if excluded or (fold_name(name) in excl_dirs and not _is_source_dir(current, name)))
+        for name in filenames:
+            yield current / name
+
+
+# Windows symlink and junction tags; other reparse points (cloud placeholders) are real entries
+_LINK_REPARSE_TAGS = frozenset({
+    getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
+    getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
+})
+
+
+def _is_link(path: Path) -> bool:
+    """True when *path* is a symlink or a Windows junction (is_symlink() misses junctions)."""
+    try:
+        status = path.lstat()
+    except OSError:
+        return False
+    return stat.S_ISLNK(status.st_mode) or getattr(status, "st_reparse_tag", 0) in _LINK_REPARSE_TAGS
+
+
+def _folder_inside(folder: Path, root_resolved: Path, cache: dict[Path, bool]) -> bool:
+    """True when *folder* resolves inside the root; only a linked folder is resolved."""
+    inside = cache.get(folder)
+    if inside is None:
+        if folder.parent == folder or not _folder_inside(folder.parent, root_resolved, cache):
+            inside = False
+        elif _is_link(folder):
+            try:
+                inside = folder.resolve().is_relative_to(root_resolved)
+            except OSError:
+                inside = False
+        else:
+            inside = True
+        cache[folder] = inside
+    return inside
+
+
 def _walk_repo(repo_root: str, cfg) -> tuple[list[str], dict]:
     root = Path(repo_root)
     root_resolved = root.resolve()
@@ -184,15 +336,21 @@ def _walk_repo(repo_root: str, cfg) -> tuple[list[str], dict]:
     skipped_symlinks: dict[str, int] = {}
     skipped_symlink_targets: dict[str, int] = {}
 
+    # Cached per folder: _rule_hit runs once per file
+    source_dirs: dict[tuple[str, str], bool] = {}
+
+    def _source_dir(parent_rel: str, name: str) -> bool:
+        key = (parent_rel, fold_name(name))
+        if key not in source_dirs:
+            source_dirs[key] = _is_source_dir(root / parent_rel, name)
+        return source_dirs[key]
+
     def _rule_hit(r: str) -> tuple[dict[str, int], str] | None:
         """(bucket, key) of the first dir/ext/glob rule excluding path *r*."""
         parts = r.split("/")
         hit_idx = next(
             (i for i, part in enumerate(parts[:-1])
-             if part.lower() in excl_dirs
-             # "target" is excluded only when a build marker sits in its parent dir
-             and (part.lower() != "target"
-                  or _has_target_build_marker(root, parts[:i]))),
+             if fold_name(part) in excl_dirs and not _source_dir("/".join(parts[:i]), part)),
             None)
         if hit_idx is not None:
             return skipped_dirs, "/".join(parts[:hit_idx + 1])
@@ -206,11 +364,16 @@ def _walk_repo(repo_root: str, cfg) -> tuple[list[str], dict]:
             return skipped_globs, hit_glob
         return None
 
-    for p in root.rglob("*"):
+    folders_inside: dict[Path, bool] = {root: True}
+    for p in _candidate_files(root, root, excl_dirs):
         if not p.is_file():
             continue
         rel = str(p.relative_to(root)).replace("\\", "/")
-        # rglob follows symlinks, so this containment check is UNCONDITIONAL: no config re-opens it
+        # A crafted git index can name a file through a symlinked folder
+        if not _folder_inside(p.parent, root_resolved, folders_inside):
+            skipped_symlinks[rel] = skipped_symlinks.get(rel, 0) + 1
+            continue
+        # UNCONDITIONAL: no config re-opens an escaping symlink
         tgt_rel = None
         if p.is_symlink():
             try:

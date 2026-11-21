@@ -55,7 +55,6 @@ from vvaharness.validation.config import Config
 from vvaharness.validation.constants.artifacts import (
     ANTHROPIC_API_KEY,
     ANTHROPIC_AUTH_TOKEN,
-    LOGGING_DIRNAME,
     MANIFEST_FILENAME,
     ORCHESTRATOR_LOG_DIRNAME,
     SESSION_ENV_FLAG,
@@ -88,6 +87,7 @@ from vvaharness.validation.session.setup import (
     VALIDATION_POLICY,
     ValidationOutput,
     build_validation_tools,
+    validation_log_dir,
     validation_skill_root,
     validation_write_gate,
 )
@@ -157,7 +157,7 @@ def _build_env(
         SESSION_ENV_TARGET_DIR: str(workspace),
         SESSION_ENV_OUTPUT_DIR: str(output_dir),
         SESSION_ENV_MANIFEST: str(workspace / MANIFEST_FILENAME),
-        SESSION_ENV_LOG_DIR: str(workspace / LOGGING_DIRNAME),
+        SESSION_ENV_LOG_DIR: str(validation_log_dir(workspace)),
         SESSION_ENV_JIRA_KEY: manifest.case_id,
         SESSION_ENV_SESSION_ID: manifest.session_id,
         SESSION_ENV_PROJECT_DIR: str(workspace),
@@ -623,7 +623,7 @@ async def launch_session(
         prompt=build_launch_prompt(manifest),
         options=options,
         session_id=manifest.session_id,
-        log_dir=workspace_dir / LOGGING_DIRNAME,
+        log_dir=validation_log_dir(workspace_dir),
         workspace=workspace_dir,
         tracking_ids=tracking_ids,
         host_gate_synthesis=_synthesizes_gates_on_host(config),

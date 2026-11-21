@@ -61,6 +61,7 @@ _REGISTRY_SITES: tuple[tuple[str, str], ...] = (
     ("vvaharness.backends.llm.sdk", "_WARNED_DROPS"),
     ("vvaharness.backends.llm.tool_adapter", "_WARNED"),
     ("vvaharness.backends.llm.cli_mcp", "_WARNED"),
+    ("vvaharness.backends.llm.tools", "_WARNED_POST_SCAN_READ"),
     ("vvaharness.backends.llm.deepagents", "_WARNED_DROPPED_KNOBS"),
     ("vvaharness.backends.llm.registry", "_WARNED_CLI_DROPPED"),
     ("vvaharness.backends.llm.cli", "_WARNED_CAPS"),

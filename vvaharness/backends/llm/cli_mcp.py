@@ -16,7 +16,7 @@
 
 # In-process is not an optimisation, it is the only possible transport: the tools close over a
 # live ArcadeDB GraphHandle that a second process cannot reopen, so a stdio MCP server could
-# never serve them. The SDK spawns the SAME pinned binary (cli._CLAUDE_CMD[0]) as cli.py.
+# never serve them. The SDK spawns the SAME pinned binary (cli.claude_cmd()[0]) as cli.py.
 # Security posture: the read jail is the `_pre_tool_use_gate` PreToolUse hook, NOT
 # ``--restricted`` — that flag is mutually exclusive with ``setting_sources=("user",)``'s
 # apiKeyHelper auth rationale and would break gateway auth outright. Do not add it.
@@ -52,6 +52,7 @@ from vvaharness.backends.llm.models import (
 from vvaharness.report.redact import redact
 from vvaharness.util import console
 from vvaharness.util.counters import COUNTERS
+from vvaharness.util.git_paths import fold_name
 from vvaharness.util.response_quality import check_response_quality
 from vvaharness.util.scan_progress import is_stage_only
 from vvaharness.util.tokens import TOKENS, TokenUsage
@@ -265,7 +266,10 @@ def _build_options(*, model: str, system_prompt: str | None,
         ) from e
     from vvaharness.backends.llm.agent_sdk import (  # noqa: PLC0415 — shared gate/hook helpers
         _build_redaction_hooks,
-        _resolve_within_root,
+        _read_refusal,
+        _ReadJudge,
+        gate_error_reason,
+        pre_tool_deny,
     )
 
     root = Path(cwd).resolve()
@@ -274,8 +278,14 @@ def _build_options(*, model: str, system_prompt: str | None,
     if not allow_shell:
         native = [n for n in native if n != "Bash"]
     granted = frozenset(native)
-    # Casefolded: resolve() does not case-normalise, so `Read(./.GIT/config)` slips a compare
-    deny_dirs_cf = frozenset(d.casefold() for d in _cli._READ_DENY_DIRS)
+    # fold_name: resolve() does not case-normalise, so `Read(./.GIT/config)` slips a compare
+    deny_dirs_cf = frozenset(fold_name(d) for d in _cli._READ_DENY_DIRS)
+
+    # Top-level only here: the `./{d}/**` rules in this session already deny nested copies
+    def _top_level_hit(_key: str, parts: tuple[str, ...]) -> str | None:
+        return parts[0] if parts and fold_name(parts[0]) in deny_dirs_cf else None
+
+    read_judge = _ReadJudge(_top_level_hit, "a scan session", None)
 
     async def _pre_tool_use_gate(input_data, tool_use_id, context):  # noqa: ANN001, ARG001
         """PreToolUse hook: deny-by-default availability + read-jail path confinement."""
@@ -284,19 +294,12 @@ def _build_options(*, model: str, system_prompt: str | None,
         # consulted, so that check (and any path check added to it) never ran.
         # DETECTION session: unlike agent_sdk's remediation gate there is no write arm at all —
         # Edit/Write is denied like any other tool absent from `granted`.
-        # Read jail: `disallowed_tools`'s `Read(./{d}/**)` grammar is unconfirmed for Glob/Grep and
-        # a regex cannot follow a symlink, so this hook ALSO resolves every path-typed argument
-        # against `root`. `Grep`'s `pattern` stays unresolved: it is a content regex, so a literal
-        # `"../"` in a search string must still search, not deny.
+        # Read jail: the `Read(./{d}/**)` rules below also filter Glob/Grep results, but miss
+        # non-ASCII folds and cannot follow a symlink, so this hook ALSO resolves every
+        # path-typed argument against `root`. `Grep`'s `pattern` stays unresolved: it is a
+        # content regex, so a literal `"../"` in a search string must still search, not deny.
         # Fail-closed: an unexpected exception must deny, never fall through to the CLI's own
         # (looser) rule evaluation.
-        def _deny(reason: str) -> dict:
-            return {"hookSpecificOutput": {
-                "hookEventName": "PreToolUse",
-                "permissionDecision": "deny",
-                "permissionDecisionReason": reason,
-            }}
-
         try:
             tool_name = (input_data or {}).get("tool_name") or ""
             tool_input = (input_data or {}).get("tool_input") or {}
@@ -307,50 +310,24 @@ def _build_options(*, model: str, system_prompt: str | None,
             if tool_name == CLI_STRUCTURED_OUTPUT_TOOL:
                 # CLI-published, never in `allowed_tools`: without this arm every submit is denied
                 if response_model is None:
-                    return _deny(f"{tool_name} is not permitted — this session has "
-                                 f"no response_model configured.")
+                    return pre_tool_deny(f"{tool_name} is not permitted — this session has "
+                                         f"no response_model configured.")
                 # No mid-loop seam: this denial is how the EvidenceGate nudge reaches the model
                 hold_text = _submit_guard(parent_middleware)
                 if hold_text is not None:
-                    return _deny(hold_text)
+                    return pre_tool_deny(hold_text)
                 return {}
             if tool_name not in granted:
-                return _deny(f"{tool_name} is not permitted in this detection "
-                             f"session — only {sorted(granted)} and this scan's "
-                             f"fact tools are available, and nothing may modify "
-                             f"the scanned repository.")
-            keys = ("file_path", "path", "notebook_path")
-            if tool_name == "Glob":
-                keys = (*keys, "pattern")
-            elif tool_name == "Grep":
-                # `glob` is path-shaped and was NOT denied; `pattern` stays out (content regex)
-                keys = (*keys, "glob")
-            found_path_arg = False
-            for key in keys:
-                raw = tool_input.get(key)
-                if not raw:
-                    continue
-                found_path_arg = True
-                resolved = _resolve_within_root(root, raw)
-                if resolved is None:
-                    return _deny(f"{tool_name} target {raw!r} is outside the "
-                                 f"repository root, unresolvable, or a symlink — "
-                                 f"reads are confined to {root}")
-                # Top-level only, like cli.py's `./{d}/**`: a nested same-named dir is not a target
-                parts = resolved.relative_to(root).parts
-                if parts and parts[0].casefold() in deny_dirs_cf:
-                    return _deny(f"{tool_name} target {raw!r} falls under the "
-                                 f"internal {parts[0]!r} directory, which is "
-                                 f"never readable in a scan session.")
-            # Read's path must FAIL CLOSED: "no decision" auto-approves a pathless, unconfined Read
-            if tool_name == "Read" and not found_path_arg:
-                return _deny(f"{tool_name} requires a file path argument, and none "
-                             f"was found in this call — denied as a precaution "
-                             f"rather than defaulting to an unconfined read.")
+                return pre_tool_deny(f"{tool_name} is not permitted in this detection "
+                                     f"session — only {sorted(granted)} and this scan's "
+                                     f"fact tools are available, and nothing may modify "
+                                     f"the scanned repository.")
+            reason = _read_refusal(tool_name, tool_input, root, read_judge)
+            if reason is not None:
+                return pre_tool_deny(reason)
             return {}
         except Exception as exc:  # noqa: BLE001 — a gate must fail closed, not open
-            return _deny(f"the security gate could not evaluate this call "
-                         f"({type(exc).__name__}) and denies it as a precaution.")
+            return pre_tool_deny(gate_error_reason(exc))
 
     # Masks NATIVE tool output (MCP results in `_content`); best-effort: an old SDK returns None
     redaction_hooks = _build_redaction_hooks() or {}
@@ -363,7 +340,7 @@ def _build_options(*, model: str, system_prompt: str | None,
         model=model,
         cwd=str(root),
         env=_session_env(extra_env, tier),
-        cli_path=_cli._CLAUDE_CMD[0],
+        cli_path=_cli.claude_cmd()[0],
         mcp_servers={SERVER_NAME: server},
         # Verified: without this a target repo's `.mcp.json` server IS spawned into the session
         strict_mcp_config=True,
@@ -374,13 +351,15 @@ def _build_options(*, model: str, system_prompt: str | None,
         # AVAILABILITY, not an allowlist: `--permission-mode auto` can approve an unlisted tool
         tools=native,
         allowed_tools=[*native, *mcp_tool_names],
-        # `.git` holds tokens; prior output is not evidence. Read only — the hook covers Glob/Grep
+        # `.git` holds tokens; prior output is not evidence. The rules filter Glob/Grep too.
         disallowed_tools=[
             *([] if allow_shell else ["Bash"]),
-            *(f"Read(./{d}/**)" for d in _cli._READ_DENY_DIRS),
+            *_cli._READ_DENY_RULES,
         ],
         permission_mode="default",
         hooks=hooks,
+        # Own pipe: an inherited stderr comes back non-blocking and breaks a merged 2>&1 stdout
+        stderr=console.write,
         # Covers the @path-expansion half the disable-slash-commands arg above doesn't;
         # scanned-repo text (code snippets, finding descriptions) reaches this prompt.
         verbatim_prompts=True,

@@ -12,8 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Load per-CWE adversarial bypass hints from the operator-supplied ``inputs/`` file."""
-# No bundled fallback: an absent file means no hints, a malformed one warns and is ignored.
+"""Load per-CWE adversarial bypass hints from an operator-supplied ``validator_hints.yaml``.
+
+Hints steer the S11 panel, so they are read only from operator-controlled locations: the active
+profile's directory first, then the shipped/configured ``inputs/`` dir. Never cwd — inside a
+sandbox cwd is the scanned target, which could plant its own hints. An absent file means no
+hints, and a malformed one is ignored with a warning rather than aborting.
+"""
 from __future__ import annotations
 
 from pathlib import Path
@@ -26,10 +31,36 @@ from vvaharness.validation.constants.artifacts import (
     VALIDATOR_HINTS_FILENAME,
 )
 
+#: The active profile's directory, set by the validate CLI once the config path is resolved.
+_CONFIG_DIR: Path | None = None
 
-def _hints_path() -> Path:
-    """The sole hints source: ``./inputs/validator_hints.yaml`` (cwd-relative)."""
-    return Path.cwd() / INPUTS_DIRNAME / VALIDATOR_HINTS_FILENAME
+
+def _shipped_path() -> Path:
+    """The shipped/configured hints file, via the resolver the remediation rules already use.
+
+    ``locate_rule`` searches the source checkout's ``inputs/``, then
+    ``<sys.prefix>/share/vvaharness/rules``, then the ``inputs_dir`` ``vvaharness setup`` recorded.
+    """
+    # Imported here: `remediation_agent.__init__` pulls ~130 modules, and this is a cold path.
+    from vvaharness.remediation_agent.rule_paths import locate_rule
+
+    return locate_rule(VALIDATOR_HINTS_FILENAME, __file__)
+
+
+def _candidate_paths() -> tuple[Path, ...]:
+    """Trusted hints locations, most specific first; cwd is never one of them."""
+    if _CONFIG_DIR is None:
+        return (_shipped_path(),)
+    return (
+        _CONFIG_DIR / INPUTS_DIRNAME / VALIDATOR_HINTS_FILENAME,
+        _CONFIG_DIR / VALIDATOR_HINTS_FILENAME,
+        _shipped_path(),
+    )
+
+
+def _hints_path() -> Path | None:
+    """The first trusted hints file that exists, or None when the operator supplied none."""
+    return next((path for path in _candidate_paths() if path.is_file()), None)
 
 
 def _parse_hints(path: Path) -> dict[str, object] | None:
@@ -42,14 +73,14 @@ def _parse_hints(path: Path) -> dict[str, object] | None:
 
 
 def _resolve_raw() -> dict[str, object]:
-    """Return the raw hints mapping from ``inputs/``; empty when absent or malformed."""
+    """Return the raw hints mapping from a trusted location; empty when absent or malformed."""
     path = _hints_path()
-    if not path.exists():
+    if path is None:
         return {}  # optional operator input — run without per-CWE bypass hints
     raw = _parse_hints(path)
     if raw is None:
         print(
-            f"validate: ignoring malformed hints file {path}; "
+            f"validate: ignoring malformed hints file; "
             f"proceeding without per-CWE bypass hints"
         )
         return {}
@@ -65,7 +96,7 @@ class CweHints(BaseModel):
 
     @classmethod
     def load(cls) -> CweHints:
-        """Load hints from ``./inputs/validator_hints.yaml``; empty when absent or malformed."""
+        """Load hints from the profile dir or shipped inputs/; empty when absent or malformed."""
         raw = _resolve_raw()
         cleaned: dict[str, list[str]] = {}
         for key, val in raw.items():
@@ -83,6 +114,13 @@ def _registry() -> CweHints:
     if _REGISTRY is None:
         _REGISTRY = CweHints.load()
     return _REGISTRY
+
+
+def use_hints_dir(config_dir: Path | str | None) -> None:
+    """Anchor hints to *config_dir* (the active profile's dir); drops the cached registry."""
+    global _CONFIG_DIR, _REGISTRY  # module-level state, set once per invocation by the validate CLI
+    _CONFIG_DIR = Path(config_dir) if config_dir is not None else None
+    _REGISTRY = None
 
 
 def hints_for(category: str) -> list[str]:

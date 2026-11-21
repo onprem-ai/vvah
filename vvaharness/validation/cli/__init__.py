@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import shutil
+import sys
 import tempfile
 from collections.abc import MutableMapping
 from pathlib import Path
@@ -26,7 +27,9 @@ import yaml
 from pydantic import ValidationError
 
 from vvaharness.config import ConfigPolicyError, is_network_path
-from vvaharness.orchestrator import _default_config, trusted_config
+from vvaharness.orchestrator import _containing_boundary, _default_config, trusted_config
+from vvaharness.orchestrator.checkpoints import adopt_run_instance, run_id_for
+from vvaharness.orchestrator.store import StateIntegrityError
 from vvaharness.util import console
 from vvaharness.validation.cli._model import (
     ModelEnvResult,
@@ -38,6 +41,7 @@ from vvaharness.validation.cli._run import Selection, ValidationRunResult, run_v
 from vvaharness.validation.cli.args import ValidateArgs
 from vvaharness.validation.config import Config, load_config
 from vvaharness.validation.config.overrides import ValidateOverrides
+from vvaharness.validation.hints import use_hints_dir
 from vvaharness.validation.ingest.errors import IngestError
 from vvaharness.validation.session.errors import ValidationSessionError
 
@@ -49,6 +53,8 @@ _KNOWN_ERRORS = (
     IngestError,
     ValidationSessionError,
     ValidationError,
+    # A planted run/instance id in the container-writable state store: a refusal, not a bug.
+    StateIntegrityError,
     FileNotFoundError,
     OSError,
     yaml.YAMLError,
@@ -98,7 +104,7 @@ def _workspace_inside_repo_error(args: ValidateArgs) -> str | None:
     """
     if args.workspace is None:
         return None
-    if not args.workspace.resolve().is_relative_to(args.repo.resolve()):
+    if _containing_boundary(args.workspace, args.repo) is None:
         return None
     return (
         f"validate: --workspace {args.workspace} is inside --repo {args.repo}; "
@@ -134,6 +140,9 @@ def _trusted_model_env(args: ValidateArgs) -> ModelEnvResult:
     except ConfigPolicyError as e:
         console.write(f"validate: {e}")
         return ModelEnvResult(2, ValidateOverrides())
+    # Per-CWE hints steer the whole panel, so they come from the trusted profile's directory
+    # (which the gate mounts), never cwd — inside a sandbox that is the scanned target.
+    use_hints_dir(Path(cfg_path).resolve().parent)
     return _apply_model_env(cfg_path)
 
 
@@ -155,7 +164,7 @@ def _resolve_workspace_plan(args: ValidateArgs, repo: Path) -> _WorkspacePlan:
     if args.workspace is not None:
         return _WorkspacePlan(args.workspace.resolve(), owns_workspace=False, error=None)
     workspace_root = Path(tempfile.mkdtemp(prefix=_WORKSPACE_PREFIX)).resolve()
-    if not workspace_root.is_relative_to(repo):
+    if _containing_boundary(workspace_root, repo) is None:
         return _WorkspacePlan(workspace_root, owns_workspace=True, error=None)
     # Defensive: only reachable via a TMPDIR pointed inside --repo; _check_path_guards
     # already refused an explicit --workspace inside the repo.
@@ -219,6 +228,9 @@ def _dispatch(
     config = load_config(overrides=overrides)
     # Resolve to absolute so the Write gate and report reader agree on one path.
     repo: Path = args.repo.resolve()
+    # Standalone: adopt the instance this repo's checkpoints belong to before
+    # run_validation reads or prunes them. A no-op under an in-scan S11.
+    adopt_run_instance(run_id_for(repo))
     plan = _resolve_workspace_plan(args, repo)
     if plan.error:
         console.write(plan.error)
@@ -269,4 +281,9 @@ def main(
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # Routed through the top-level CLI rather than calling `main` here, because containment is
+    # decided there: `vvaharness.cli.main` is the one place `sandbox.maybe_contain` runs, and
+    # entering validation directly would run it on the host even under a containing profile.
+    from vvaharness.cli import main as _harness_main
+
+    raise SystemExit(_harness_main(["validate", *sys.argv[1:]]))

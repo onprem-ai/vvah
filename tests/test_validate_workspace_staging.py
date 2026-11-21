@@ -25,11 +25,15 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from vvaharness.models import RemediationKind
+from vvaharness.validation.cli import _run
 from vvaharness.validation.constants.artifacts import DIFF_FILENAME
 from vvaharness.validation.ingest.workspace import stage_workspace
+from vvaharness.validation.session.setup import validation_log_dir
 
 
 def _repo(tmp_path: Path) -> Path:
@@ -120,14 +124,45 @@ def test_staging_copies_content_and_writes_the_diff(tmp_path: Path) -> None:
 
 
 def test_staging_excludes_git_and_scan_dirs(tmp_path: Path) -> None:
-    """The ignore list still applies: no .git, no prior scan output in the staged tree."""
+    """The ignore list still applies: no version-control metadata, no prior scan output,
+    no injected skills in the staged tree."""
     repo = _repo(tmp_path)
+    for vcs_file in (".svn/entries", ".hg/hgrc"):
+        (repo / vcs_file).parent.mkdir()
+        (repo / vcs_file).write_text("vcs\n", encoding="utf-8")
+    (repo / ".vvaharness" / "skills" / "x").mkdir(parents=True)
+    (repo / ".vvaharness" / "skills" / "x" / "SKILL.md").write_text("lens\n", encoding="utf-8")
     workspace = tmp_path / "ws"
 
     stage_workspace(repo, workspace, "diff-body")
 
-    assert not (workspace / ".git").exists()
-    assert not (workspace / "security-scan").exists()
+    for name in (".git", ".svn", ".hg", "security-scan", ".vvaharness"):
+        assert not (workspace / name).exists()
+
+
+def test_a_link_into_a_left_out_path_is_skipped(tmp_path: Path) -> None:
+    """A link that resolves inside the repo, but under a path the copy itself leaves out,
+    must not stage that content under the link's own name."""
+    repo = _repo(tmp_path)
+    (repo / "vcs").symlink_to(repo / ".git")
+    workspace = tmp_path / "ws"
+
+    stage_workspace(repo, workspace, "diff-body")
+
+    assert not (workspace / "vcs").exists()
+
+
+def test_staging_drops_a_stale_session_log_left_by_a_killed_run(tmp_path: Path) -> None:
+    """A reused workspace path must not adopt the log of a run that never cleaned up."""
+    repo = _repo(tmp_path)
+    workspace = tmp_path / "ws"
+    stale = validation_log_dir(workspace)
+    (stale / "orchestrator").mkdir(parents=True)
+    (stale / "orchestrator" / "session.jsonl").write_text("stale\n", encoding="utf-8")
+
+    stage_workspace(repo, workspace, "diff-body")
+
+    assert not stale.exists()
 
 
 def test_staging_excludes_root_claude_md(tmp_path: Path) -> None:
@@ -263,6 +298,17 @@ def test_staging_excludes_mcp_json(tmp_path: Path) -> None:
     assert not (workspace / ".mcp.json").exists()
 
 
+def test_staging_leaves_out_a_case_variant_instruction_file(tmp_path: Path) -> None:
+    """A case-insensitive volume opens a staged `claude.md` as `CLAUDE.md`."""
+    repo = _repo(tmp_path)
+    (repo / "claude.md").write_text("target instructions\n", encoding="utf-8")
+    workspace = tmp_path / "ws"
+
+    stage_workspace(repo, workspace, "diff-body")
+
+    assert "claude.md" not in os.listdir(workspace)
+
+
 def test_restaging_replaces_a_previous_workspace(tmp_path: Path) -> None:
     """Staging twice must not merge a stale tree into the new one."""
     repo = _repo(tmp_path)
@@ -322,3 +368,24 @@ def test_an_in_repository_link_is_still_copied_by_value(tmp_path: Path) -> None:
     staged = workspace / "app" / "alias.py"
     assert staged.read_text(encoding="utf-8") == "original\n"
     assert not staged.is_symlink()  # dereferenced to a real file, same as today
+
+
+def test_validate_one_removes_the_live_session_log(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The live log sits outside the workspace, so removing the workspace alone would leave it."""
+    log = validation_log_dir(tmp_path / "c1") / "orchestrator" / "session.jsonl"
+
+    def _stub_run_plan(*_args: object) -> None:
+        log.parent.mkdir(parents=True)
+        log.write_text("{}\n", encoding="utf-8")
+
+    monkeypatch.setattr(_run, "assert_remediation_applied", lambda *_a: None)
+    monkeypatch.setattr(_run, "_run_plan", _stub_run_plan)
+    attempt = SimpleNamespace(remediation=SimpleNamespace(
+        kind=RemediationKind.EDITS_APPLIED, disposition=None, files_touched=["a.py"],
+    ))
+    loaded = SimpleNamespace(case_id="c1", case=SimpleNamespace(attempts=[attempt]))
+
+    _run._validate_one(loaded, SimpleNamespace(workspace_root=tmp_path, repo=tmp_path / "repo"))
+
+    assert not validation_log_dir(tmp_path / "c1").exists()

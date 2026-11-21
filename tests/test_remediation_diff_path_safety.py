@@ -32,6 +32,7 @@ from vvaharness.remediation_agent.artifacts.diff import (
     snapshot_files,
     synth_unified_diff,
 )
+from vvaharness.util.git_hardening import HostGit
 
 
 def test_safe_repo_path_accepts_in_repo(tmp_path: Path) -> None:
@@ -136,12 +137,20 @@ def test_capture_git_diff_pins_deterministic_safe_git_options(
         fake_run,
     )
 
+    # `host_git` reads the target's git config through the same `subprocess.run`; its own tests
+    # cover that, and this one pins only the options `capture_git_diff` adds on top.
+    monkeypatch.setattr(
+        "vvaharness.remediation_agent.artifacts.diff.gitcapture.host_git",
+        lambda _repo: HostGit(["git", "-C", str(repo)], {}),
+    )
+
     assert capture_git_diff(repo, ["app/x.py"]) is not None
     assert all(kwargs["env"]["LC_ALL"] == "C" for _, kwargs in calls)
     assert all("color.ui=false" in command for command, _ in calls)
     diff_command = next(command for command, _ in calls if "diff" in command)
     assert "--no-ext-diff" in diff_command
-    assert diff_command[-3:] == ["--no-ext-diff", "--", "app/x.py"]
+    # --no-textconv: a textconv program named by the target's git config must not run
+    assert diff_command[-4:] == ["--no-ext-diff", "--no-textconv", "--", "app/x.py"]
 
 
 def test_snapshot_skips_absolute_path(tmp_path: Path) -> None:

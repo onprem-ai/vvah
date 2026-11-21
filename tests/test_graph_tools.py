@@ -175,7 +175,7 @@ def test_ambiguous_symbol_hint_names_duplication_not_absence():
     """SymbolAmbiguousError used to get the same "holds no symbol" wording as a real
     miss; the symbol is not absent here, it is duplicated, so the hint must say so and
     point at the way to disambiguate it."""
-    from context_graph_sdk import SymbolAmbiguousError
+    from vvaharness.context_graph_sdk import SymbolAmbiguousError
 
     def _raise_ambiguous(*_args, **_kwargs):
         raise SymbolAmbiguousError("post", ("id-1", "id-2"))
@@ -228,7 +228,7 @@ def test_result_kind_counters_split_error_empty_hit():
 def test_graph_context_line_selects_one_of_two_same_name_definitions():
     """Two definitions named ``find`` in one file are ambiguous without ``line``; passing
     the line of the one the caller means resolves it instead of erroring."""
-    from context_graph_sdk import SymbolAmbiguousError
+    from vvaharness.context_graph_sdk import SymbolAmbiguousError
 
     def _context(selector, limits=None):
         if selector.line is None:

@@ -22,6 +22,7 @@ import time
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import cache
 from typing import Final
 
 from vvaharness.backends.harness.deepagents.limits import MODEL_MAX_OUTPUT_TOKENS
@@ -47,7 +48,7 @@ from vvaharness.util import console, logs
 from vvaharness.util import errlog as _errlog
 from vvaharness.util.counters import COUNTERS
 from vvaharness.util.events import Event
-from vvaharness.util.git_paths import git_dir_spellings
+from vvaharness.util.git_paths import dir_spellings, git_dir_spellings, non_ascii_fold_spellings
 from vvaharness.util.tokens import TOKENS
 from vvaharness.util.warn_once import warn_once
 
@@ -80,6 +81,40 @@ _RESUME_EXIT_GRACE_S: Final = 5
 #: Never-read dirs; a deliberate literal copy of tools._ALWAYS_EXCLUDED_DIRS, pinned by test
 _READ_DENY_DIRS: Final[tuple[str, ...]] = (".git", ".hg", ".svn",
                                           "checkpoints", "security-scan")
+
+#: The CLI matches a `./d/**` deny rule at any depth. It ignores ASCII case but not non-ASCII
+#: folds, so the VC-dir spellings stay listed.
+_READ_DENY_RULES: Final[tuple[str, ...]] = tuple(
+    f"Read(./{spelling}/**)"
+    for d in _READ_DENY_DIRS
+    for spelling in (dir_spellings(d) if d.startswith(".") else (d,)))
+
+#: S10 also never reads earlier remediation cases.
+_POST_SCAN_CASE_DIR: Final = "security-remediation"
+_POST_SCAN_EXTRA_READ_DENY_RULES: Final[tuple[str, ...]] = (f"Read(./{_POST_SCAN_CASE_DIR}/**)",)
+
+
+@cache
+def _post_scan_non_ascii_read_deny_rules() -> tuple[str, ...]:
+    """Every `Read(./{spelling}/**)` deny rule for a non-ASCII fold of a post-scan deny name.
+
+    Only U+017F (folds to "s") and U+212A (folds to "k") fold to a letter in these names.
+    `non_ascii_fold_spellings` derives them by scanning Unicode, so the scan runs here, on the
+    one route that needs it, not at import.
+    """
+    return tuple(
+        f"Read(./{spelling}/**)"
+        for d in (*_READ_DENY_DIRS, _POST_SCAN_CASE_DIR)
+        for spelling in non_ascii_fold_spellings(d))
+
+
+def post_scan_read_deny_rules() -> tuple[str, ...]:
+    """The S10 `via: cli` deny rules beyond the scan set: earlier cases and non-ASCII folds.
+
+    S10 `via: cli` has no hook, so these rules are its only post-scan layer.
+    """
+    return (*_POST_SCAN_EXTRA_READ_DENY_RULES, *_post_scan_non_ascii_read_deny_rules())
+
 
 #: A .git/config write is RCE; the CLI's rule matcher is case-sensitive, so list every spelling
 _GIT_WRITE_DENY_RULES: Final[tuple[str, ...]] = tuple(
@@ -162,7 +197,7 @@ def _finalize_via_resume(session_id: str, *, model: str, cwd: str,
     """
     if fail_detail is None:
         fail_detail = {}
-    cmd = [*_discovery._CLAUDE_CMD, "-p", "--resume", session_id, "--model", model,
+    cmd = [*_discovery.claude_cmd(), "-p", "--resume", session_id, "--model", model,
            "--tools", "", "--output-format", "json"]
     # Without --json-schema a resume answers in free text; `--tools ""` does not prevent it.
     if json_schema and _discovery._cli_capabilities()["json_schema"]:
@@ -295,9 +330,10 @@ def _confinement_argv(*, allowed_tools, disallowed_tools,
               "tool availability is NOT confined to zero tools — the session keeps "
               "the CLI's full default toolset (Bash/Edit/Write included) instead of "
               "running with none. Upgrade the CLI.")
-    # `--restricted` cannot exclude in-repo `.git`; Read() rules only, so Grep can still match there
+    # `--restricted` cannot exclude in-repo `.git`; these Read() rules do, and filter
+    # Grep/Glob results too
     deny = [*(str(t) for t in (disallowed_tools or ())),
-            *(f"Read(./{d}/**)" for d in _READ_DENY_DIRS),
+            *_READ_DENY_RULES,
             *_GIT_WRITE_DENY_RULES]
     if deny:
         _gate("disallowed_tools", ["--disallowedTools", *deny],
@@ -353,7 +389,7 @@ def agentic(
 
     if _cancel._ABORT.is_set():
         raise RuntimeError("aborted by user (Ctrl-C)")
-    cmd = [*_discovery._CLAUDE_CMD, "-p", "--model", model, *_env._effort_argv(effort)]
+    cmd = [*_discovery.claude_cmd(), "-p", "--model", model, *_env._effort_argv(effort)]
 
     if system_prompt:
         # REPLACES, not --append-system-prompt: deliberate, so output cannot drift with the binary

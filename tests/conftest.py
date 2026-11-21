@@ -56,10 +56,30 @@ from pathlib import Path
 import ipaddress
 import os
 
-# Must precede every vvaharness import: the cli backend resolves its binary once, at import.
+# The cli backend resolves its binary before the first cli-route use and caches it per override value.
 os.environ["VVAHARNESS_CLAUDE_BINARY"] = "/usr/bin/false"
 
 import pytest
+
+#: Opt-in for the tests marked `live_docker`. They start containers on whatever Docker daemon
+#: this shell reaches, publish host ports, and reach the internet, so a plain `pytest` on a
+#: machine that happens to run Docker must not run them.
+LIVE_DOCKER_ENV = "VVAHARNESS_LIVE_DOCKER_TESTS"
+
+
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers", f"live_docker: drives a real Docker daemon; runs only with {LIVE_DOCKER_ENV}=1")
+
+
+def pytest_collection_modifyitems(config, items):
+    """Skip every `live_docker` test unless this run opted in."""
+    if os.environ.get(LIVE_DOCKER_ENV) == "1":
+        return
+    skip = pytest.mark.skip(reason=f"live Docker test: set {LIVE_DOCKER_ENV}=1 to run it")
+    for item in items:
+        if "live_docker" in item.keywords:
+            item.add_marker(skip)
 
 
 @pytest.fixture(autouse=True)
@@ -143,6 +163,22 @@ def _isolate_state_store(tmp_path, monkeypatch):
     its mode repair) still `monkeypatch.delenv`s this and patches ``Path.home``,
     which is what keeps them off the real home too."""
     monkeypatch.setenv("VVAHARNESS_STATE_DIR", str(tmp_path / "vvah-state"))
+
+
+@pytest.fixture
+def sandbox_image_marker(tmp_path, monkeypatch):
+    """Stand in for the sandbox image's baked marker file (`/etc/vvaharness/contained`).
+
+    A process counts as contained (`artifacts.contained`) only with the gate's env marker AND
+    this file, so a test that models a contained run sets the env marker and uses this fixture.
+    On its own it widens nothing.
+    """
+    from vvaharness.orchestrator import artifacts
+
+    marker = tmp_path / "contained-marker"
+    marker.touch()
+    monkeypatch.setattr(artifacts, "_CONTAINED_MARKER", marker)
+    return marker
 
 
 @pytest.fixture(autouse=True)

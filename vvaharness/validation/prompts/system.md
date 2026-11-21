@@ -32,12 +32,10 @@ branch; `git` is neither available nor permitted.
 - **`manifest.json`** (workspace root) — the finding, pre-parsed into
   `manifest.finding` by the host. There are no JIRA tools in this sandbox; the
   host posts results after you finish.
-- **Per-finding sidecar** at `app/security-remediation/<idx>_<slug>/` — contains
-  `evidence/` (the diff and a summary) and the remediation agent's `triage.json`.
-  Use these to reconstruct remediation history and the pre-remediation base. The
-  remediator's `verdict` and gate-passes are an **unverified claim you must
-  independently confirm or refute** — never treat them as evidence. Its
-  `root_cause`/`remaining_risks` prose is useful context; its verdict is not.
+- **No remediation history.** This workspace holds no sidecar directory and no
+  triage record — the remediator's own evidence and verdict never reach this
+  session. Form your judgment from `diff.patch`, `manifest.json`, and the
+  patched tree alone; nothing here confirms the fix is correct or complete.
 - **The validation rules** — gate definitions, persona isolation,
   anti-manipulation safeguards, and evidence requirements. How you receive them is
   stated in the Rules section at the end of this prompt; take them in before

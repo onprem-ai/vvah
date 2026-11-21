@@ -16,8 +16,8 @@
 
 Exercises the live hints loader (``vvaharness.validation.hints``) and the
 prompt renderer (``vvaharness.validation.session.launch_prompt``) directly --
-no model/SDK call is made. The hints data ships at
-``vvaharness/validation/hints/validator_hints.yaml``.
+no model/SDK call is made. The hints data ships at ``inputs/validator_hints.yaml``
+(installed under ``share/vvaharness/rules``, resolved via ``locate_rule``).
 """
 from vvaharness.models import Finding
 from vvaharness.validation.hints import hints_for

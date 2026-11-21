@@ -119,15 +119,35 @@ class Event(StrEnum):
     CONFIG_INSIDE_TARGET = "ignoring config inside the scan target; using the packaged default"
     DOTENV_UNTRUSTED = ("ignoring an untrusted .env; it must be a user-owned, "
                         "non-group/world-writable file")
-    DOTENV_INSIDE_TARGET = "ignoring a .env inside the scan target"
+    DOTENV_INSIDE_TARGET = ("ignoring a .env inside the scan target; move it outside the "
+                            "target, or set VVAHARNESS_ALLOW_CWD_CONFIG=1 in the process "
+                            "environment if you trust it")
+    DOTENV_SWITCH_IGNORED = ("ignoring a switch set by a .env; set VVAHARNESS_ALLOW_CWD_CONFIG "
+                             "or VVAHARNESS_NO_LOCAL_CONFIG in the process environment instead")
+    DOTENV_TRACKED = ("ignoring a .env that the enclosing git repository tracks; untrack it and "
+                      "add it to .gitignore, or move it to ~/.env")
+    DOTENV_INDEX_UNREADABLE = ("ignoring a .env because the enclosing git repository's index "
+                               "cannot be read (for example missing, corrupt, an unsupported "
+                               "version, or above 256 MiB); move it to ~/.env or run from a "
+                               "directory outside the repository")
+    CONFIG_TRACKED = ("ignoring a config.yaml because the enclosing git repository tracks it or "
+                      "its config.local.yaml; using the packaged default; pass --config to use "
+                      "it on purpose")
+    CONFIG_INDEX_UNREADABLE = ("ignoring a config.yaml because the enclosing git repository's "
+                               "index cannot be read (for example missing, corrupt, an "
+                               "unsupported version, or above 256 MiB); using the packaged "
+                               "default; pass --config to use it")
     PYTHON_UNSUPPORTED = "this Python runtime cannot run vvaharness"
     STEP1_OVERLAY_REFUSED = "the --step1-config overlay was refused"
     STEP1_OVERLAY_NOT_FOUND = "--step1-config not found"
+    SEMGREP_REPORT_REFUSED = "the --semgrep-report file was refused"
     REPO_NOT_A_DIRECTORY = "--repo is not a directory"
     REPO_FILE_NOT_A_FILE = "--repo-file is not a file"
     CMDB_MISSING = ("no CMDB file; VulContextSeverity environmental scoring skipped, CVSS and "
                     "OffensivePriority still computed")
     STORE_UNUSABLE = "the checkpoint store could not be used"
+    STORE_RUN_ID_REFUSED = ("a stored run id does not have the shape the tool mints; deleting its "
+                            "row and leaving every path it names alone")
     STATE_DIR_REFUSED = "refusing to use state directory"
     CKPT_TOO_LARGE = "checkpoint payload exceeds the cap; not persisted"
     CKPT_STORED_TOO_LARGE = ("the stored checkpoint exceeds the cap; ignoring it and re-running "
@@ -143,6 +163,7 @@ class Event(StrEnum):
     REPLAY_STORED_TOO_LARGE = "the stored replay bundle exceeds the cap; ignoring it"
     REPLAY_PRUNE_FAILED = "could not prune replay bundles"
     PURGE_LEFTOVER = "item(s) survived the purge"
+    PURGE_REFUSED = "refusing to purge a path that is a link or not a directory"
 
     # ── orchestration: preflight, batch, scan ───────────────────────────────
     PREFLIGHT_ROUTE_UNSUPPORTED = "this route is supported only for some roles"
@@ -159,6 +180,8 @@ class Event(StrEnum):
                                  "finding will be dropped as a file outside the repo inventory")
     SEMGREP_SCAN_DEGRADED = ("the Semgrep scan produced no report; its graph tools will answer "
                              "from an absent scan rather than from evidence")
+    SEMGREP_SCAN_INCOMPLETE = ("the Semgrep scan exited with an error, so its graph evidence is "
+                               "missing or incomplete")
     INVESTIGATION_STAGE_FAILED = ("a required investigation stage failed; the findings count is "
                                   "not a trustworthy result for this repo")
     MODEL_KEY_UNRECOGNIZED = "unrecognized model key(s) ignored"
@@ -193,6 +216,7 @@ class Event(StrEnum):
                                 "exposure; last-wins")
     RULEPACK_LOAD_FAILED = "failed to load a rule pack"
     ERRLOG_WRITE_FAILED = "failed to write the error log entry"
+    POST_SCAN_COUNTER_FAILED = "recording a post-scan read-gate counter failed; the decision stands"
     JSON_SALVAGE_FAILED = "could not salvage JSON from the reply"
     JSON_INPUT_TRUNCATED = "input exceeds the JSON scan cap; scanning the head only"
     RESPONSE_QUALITY_FLOOR = "reply fell below the stage response-quality floor"

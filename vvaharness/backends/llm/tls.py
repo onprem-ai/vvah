@@ -110,6 +110,27 @@ def warn_verify_disabled(base: str | None, *, label: str,
                 base_url=base or default_endpoint, ca_hint=ca_hint)
 
 
+def http_client_kwargs(verify, proxy_env: str,
+                       env: dict[str, str] | None = None) -> dict | None:
+    """Vendor httpx-client kwargs for this TLS/proxy pair, or None to build no client.
+
+    *proxy_env* names the vendor's first-class proxy hook (``ANTHROPIC_PROXY`` /
+    ``OPENAI_PROXY``), which the mediated sandbox forces in and neither vendor SDK reads
+    on its own. ``verify is True`` with no proxy needs no client at all, which leaves an
+    unconfigured run's requests exactly as the vendor SDK builds them.
+    """
+    e = os.environ if env is None else env
+    proxy = (e.get(proxy_env) or "").strip() or None
+    if verify is True and not proxy:
+        return None
+    kwargs: dict = {}
+    if verify is not True:
+        kwargs["verify"] = verify
+    if proxy:
+        kwargs["proxy"] = proxy
+    return kwargs
+
+
 def _restore_env_value(key: str, value: str | None) -> None:
     """Restore *key* to *value*, or delete it entirely when *value* is None."""
     if value is None:

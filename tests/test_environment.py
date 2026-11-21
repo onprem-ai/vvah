@@ -320,60 +320,6 @@ def test_required_deps_present():
     assert deps["dep: anthropic"].status == OK
 
 
-def _sdk_at(monkeypatch, sdk, own):
-    """Point the provenance check at a synthetic layout, so no install has to be staged."""
-    monkeypatch.setattr(env, "_module_dir",
-                        lambda name: sdk if name == "context_graph_sdk" else own)
-
-
-def test_graph_sdk_check_accepts_both_real_install_layouts(monkeypatch):
-    """A wheel puts the SDK beside vvaharness; an editable checkout leaves it under vendor/."""
-    site = Path("/opt/py/lib/python3.12/site-packages")
-    _sdk_at(monkeypatch, site / "context_graph_sdk", site / "vvaharness")
-    assert env.graph_sdk_check().status == OK
-    _sdk_at(monkeypatch, Path("/repo/vendor/context_graph_sdk/src/context_graph_sdk"),
-            Path("/repo/vvaharness"))
-    assert env.graph_sdk_check().status == OK
-
-
-def test_graph_sdk_check_blocks_a_stray_install_sitting_beside_vvaharness(monkeypatch):
-    """The path test alone waves this through: a stray install lands in the same site-packages."""
-    site = Path("/opt/py/lib/python3.12/site-packages")
-    _sdk_at(monkeypatch, site / "context_graph_sdk", site / "vvaharness")
-    monkeypatch.setattr(env, "_separately_installed_sdk", lambda: "1.5.0")
-    check = env.graph_sdk_check()
-    assert check.status == FAIL and check.required is True
-    assert "standalone context-graph-sdk 1.5.0" in check.detail
-
-
-def test_graph_sdk_check_is_silent_when_the_sdk_is_not_a_separate_dist():
-    """A correct install registers no context-graph-sdk distribution, so nothing must be raised."""
-    assert env._separately_installed_sdk() == ""
-
-
-def test_graph_sdk_check_blocks_a_stray_external_install(monkeypatch):
-    """a shadowing checkout fails S0/S1, so doctor must not report green through it."""
-    site = Path("/opt/py/lib/python3.12/site-packages")
-    _sdk_at(monkeypatch, Path("/elsewhere/context_graph_sdk-1.5/src/context_graph_sdk"),
-            site / "vvaharness")
-    check = env.graph_sdk_check()
-    assert check.status == FAIL and check.required is True
-    assert "SHADOWED" in check.detail and "pip uninstall context-graph-sdk" in check.detail
-
-
-def test_graph_sdk_check_blocks_when_the_sdk_is_absent(monkeypatch):
-    """Without the SDK the graph cannot be built at all, which is a blocking install fault."""
-    _sdk_at(monkeypatch, None, Path("/opt/site-packages/vvaharness"))
-    check = env.graph_sdk_check()
-    assert check.status == FAIL and check.required is True
-    assert "not importable" in check.detail
-
-
-def test_graph_sdk_check_is_part_of_doctor():
-    """The check is worthless if `doctor` does not actually run it."""
-    assert "dep: context-graph-sdk" in {c.name for c in env.dep_checks()}
-
-
 def test_dep_checks_warn_when_tree_sitter_missing(monkeypatch):
     real_find_spec = env.importlib.util.find_spec
 

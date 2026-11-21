@@ -19,7 +19,6 @@ import functools
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
-from context_graph_sdk import SymbolAmbiguousError, SymbolSelector
 from langchain_core.tools import BaseTool, tool
 
 from vvaharness.backends.harness import StreamingOptions
@@ -27,6 +26,7 @@ from vvaharness.backends.harness.deepagents.tools import (
     build_tools as build_reader_tools,
 )
 from vvaharness.codegraph.handle import GraphHandle
+from vvaharness.context_graph_sdk import SymbolAmbiguousError, SymbolSelector
 from vvaharness.models import ContextPackage
 from vvaharness.util.counters import COUNTERS
 
@@ -147,7 +147,7 @@ def _context_tool(gtx: GraphToolContext) -> BaseTool:
     @_counted
     def GraphContext(file: str, symbol: str, line: int | None = None) -> dict:  # noqa: N802
         """Callers, callees, imports, implementors and call paths of *symbol* in *file*, in one call. Prefer this over GraphNeighbors. `file` is the exact repo-relative path; `symbol` is the bare defined name, not `Class.method`, a route, or a template; `line` disambiguates a name defined more than once in the file."""  # noqa: E501
-        from context_graph_sdk import ContextLimits
+        from vvaharness.context_graph_sdk import ContextLimits
         try:
             res = gtx.handle.graph.context(
                 _selector(file, symbol, line), limits=ContextLimits(**_CONTEXT_LIMITS))
@@ -173,7 +173,7 @@ def _impact_tool(gtx: GraphToolContext) -> BaseTool:
     def GraphImpact(file: str, symbol: str, direction: str = "upstream",  # noqa: N802
                      line: int | None = None) -> dict:
         """Transitive reachability of *symbol*: direction "upstream" = everything that can reach it (an empty result means nothing calls it, so it is an entry point or dead code), "downstream" = everything it reaches. `file` is the exact repo-relative path; `symbol` is the bare defined name, not `Class.method`, a route, or a template; `line` disambiguates a name defined more than once in the file."""  # noqa: E501
-        from context_graph_sdk import ImpactDirection, ImpactLimits
+        from vvaharness.context_graph_sdk import ImpactDirection, ImpactLimits
         want = (ImpactDirection.DOWNSTREAM if str(direction).lower().startswith("down")
                 else ImpactDirection.UPSTREAM)
         try:

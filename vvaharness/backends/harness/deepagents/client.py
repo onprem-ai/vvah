@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import os
 from collections.abc import AsyncIterator
 from typing import NamedTuple, cast
 from uuid import uuid4
@@ -106,6 +107,26 @@ _RESPONSES_FALLBACK_COUNTER = "deepagents_responses_fallback"
 
 #: Gemini 400 marker for a replay missing thought_signature; classified in llm.deepagents, not here
 _THOUGHT_SIGNATURE_MARKER = "thought_signature"
+
+#: langchain-anthropic's text when a model is called with no credential at all (it raises TypeError)
+_NO_CREDENTIAL_MARKER = "no API key or authorization credentials were provided"
+
+
+def _stream_failure_headline(error: BaseException) -> str:
+    """The `HarnessProcessError` message for *error*: its class, or why no credential was sent.
+
+    A missing credential surfaces as a bare `TypeError`, and the class name alone says nothing.
+    In a contained run under `sandbox.egress: none` no credential crosses at all, so say why.
+    """
+    if _NO_CREDENTIAL_MARKER not in str(error):
+        return f"DeepAgents stream failed: {type(error).__name__}"
+    headline = "DeepAgents could not call the model: no API key or credentials were provided"
+    from vvaharness.backends.sandbox.models import SANDBOX_EGRESS_ENV  # noqa: PLC0415 — lazy
+
+    if os.environ.get(SANDBOX_EGRESS_ENV) == "none":
+        headline += (" — sandbox.egress: none gives the run no network, so no model credential "
+                     "is passed in; use sandbox.egress: mediated to reach a model")
+    return headline
 
 
 def _is_reasoning_effort_rejection(exc: Exception) -> bool:
@@ -296,7 +317,7 @@ async def _recover_oneshot_exception(
     Responses-shape fallback to Chat Completions.
     """
     if unforced := _rejecting_models(exc, options):
-        # Bounded: learning flips _strategy_for's choice, so the re-entry cannot come back here
+        # Bounded: a learned model binds auto and leaves the candidates, so no re-entry returns
         learn_tool_choice_unsupported(*unforced)
         return await harness.run_oneshot(prompt, options)
     if sent_tier is not None and _is_persistent_server_error(exc):
@@ -635,7 +656,7 @@ class DeepAgentHarness(Harness):
                                 ),
                             ) from second_error
                         raise HarnessProcessError(
-                            f"DeepAgents stream failed: {type(error).__name__}",
+                            _stream_failure_headline(error),
                             exit_code=1,
                             stderr=str(error),
                             recursion_limited=isinstance(error, GraphRecursionError),
@@ -653,7 +674,7 @@ class DeepAgentHarness(Harness):
                     _bank_partial_usage(usage_acc)
                 # Class name is only a fallback signal: consumers check recursion_limited FIRST
                 raise HarnessProcessError(
-                    f"DeepAgents stream failed: {type(error).__name__}",
+                    _stream_failure_headline(error),
                     exit_code=1,
                     stderr=str(error),
                     recursion_limited=recursion_limited,

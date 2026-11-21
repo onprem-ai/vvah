@@ -26,6 +26,8 @@ from vvaharness.models import (
     Finding,
     FindingCase,
     Remediation,
+    is_already_closed_claim,
+    is_no_change_claim,
 )
 from vvaharness.util import logs
 
@@ -43,6 +45,9 @@ SKIPPED = "skipped"
 
 # Reason for a finding never handed to the remediation agent — it still gets a block so no finding is left ambiguous.
 _NOT_PROCESSED_REASON = "finding not processed for remediation"
+
+ALREADY_RESOLVED_NOT_REVIEWED = (
+    "already_resolved: S10 closed this case with no patch; S11 does not review it")
 
 # Bucket per derived case state; DECLINED lands as skipped, re-routed to DENY only when policy refused it.
 _STATE_BUCKET: Final[dict[CaseState, str]] = {
@@ -109,6 +114,10 @@ def _bucket_and_reason(case: FindingCase, triage: dict) -> tuple[str, str]:
                   or "policy gate denied automated remediation")
         return DENY, str(reason)
     bucket = _STATE_BUCKET[case.state]
+    if bucket == REMEDIATED and remediation is not None and is_already_closed_claim(remediation):
+        # Persisted here because S11 skips this case and writes nothing of its own.
+        return REMEDIATED, (f"{summary or 'vulnerability already absent; no patch needed'}"
+                            f" ({ALREADY_RESOLVED_NOT_REVIEWED})")
     if bucket == REMEDIATED:
         return REMEDIATED, summary or "remediation applied"
     return SKIPPED, summary or _skipped_reason(case)
@@ -118,6 +127,13 @@ def _skipped_reason(case: FindingCase) -> str:
     """Explain a non-success bucket, distinguishing a failed validation from an untried fix."""
     if _disposition_of(case) is Disposition.FALSE_POSITIVE:
         return "finding rejected as a false positive"
+    remediation = _remediation_of(case)
+    if remediation is not None and is_no_change_claim(remediation):
+        # A verdict here means S11 actually ran _unsupported_no_change; absent one (S11
+        # off, the packaged default) must not imply an attempt that never happened.
+        if case.attempts and case.attempts[-1].verdict is not None:
+            return "engine reported no fix was needed; S11 could not independently confirm it"
+        return "engine reported no fix was needed; not independently reviewed"
     if case.state is CaseState.FAILED:
         return "fix applied but failed validation; needs rework"
     if case.state is CaseState.OPEN and case.attempts:
@@ -130,6 +146,12 @@ def _remediation_of(case: FindingCase | None) -> Remediation | None:
     if case is None or not case.attempts:
         return None
     return case.attempts[-1].remediation
+
+
+def _is_already_resolved(record: CaseRecord) -> bool:
+    """True when the newest attempt closed the case as already resolved, with no patch."""
+    remediation = _remediation_of(record.case)
+    return remediation is not None and is_already_closed_claim(remediation)
 
 
 def _disposition_of(case: FindingCase | None) -> Disposition | None:

@@ -29,6 +29,9 @@ from vvaharness.orchestrator.checkpoints import (
     save_ckpt as save_ckpt,
 )
 from vvaharness.orchestrator.config_paths import (
+    _containing_boundary as _containing_boundary,
+)
+from vvaharness.orchestrator.config_paths import (
     _default_config as _default_config,
 )
 from vvaharness.orchestrator.config_paths import (

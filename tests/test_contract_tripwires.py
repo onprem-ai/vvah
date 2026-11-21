@@ -561,14 +561,16 @@ def test_every_module_binds_the_structlog_logger_not_the_stdlib_one():
 
     ``util/logs.py`` is where the stdlib root logger is deliberately configured,
     and ``models/`` must stay a stdlib+pydantic leaf (see the import test above),
-    so neither may take the structlog factory.
+    so neither may take the structlog factory. ``context_graph_sdk/`` is the
+    self-contained graph engine: it logs through stdlib ``logging`` with
+    positional messages only and does not import harness utilities.
     """
     exempt = {"vvaharness/util/logs.py"}
     offenders = sorted(
-        str(p) for p in pathlib.Path("vvaharness").rglob("*.py")
+        p.as_posix() for p in pathlib.Path("vvaharness").rglob("*.py")
         if "logging.getLogger(" in p.read_text(encoding="utf-8")
-        and str(p) not in exempt
-        and not str(p).startswith("vvaharness/models/")
+        and p.as_posix() not in exempt
+        and not p.as_posix().startswith(("vvaharness/models/", "vvaharness/context_graph_sdk/"))
     )
     assert offenders == [], (
         "bind the logger with vvaharness.util.logs.get_logger(__name__) instead: "

@@ -20,6 +20,7 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
+from langchain.agents.structured_output import ToolStrategy
 from pydantic import BaseModel
 
 from vvaharness.backends.harness.deepagents import client, tool_choice_rejection
@@ -27,6 +28,7 @@ from vvaharness.backends.harness.deepagents.options import (
     model_building,
     response_format,
 )
+from vvaharness.backends.harness.deepagents.options.forcing import ForcingChatAnthropic
 from vvaharness.backends.harness.deepagents.options.response_format import _strategy_for
 
 _GATEWAY_STDERR = (
@@ -61,10 +63,30 @@ def _rejection() -> Exception:
     return exc
 
 
-def test_known_rejecting_model_is_never_forced(learned):
+def _bound_choice(model_id: str) -> object:
+    """The tool_choice *model_id* binds when langchain's ToolStrategy asks for "any"."""
+    chat = ForcingChatAnthropic(model=model_id, api_key="test-key")
+    return chat.bind_tools([_Report], tool_choice="any").kwargs.get("tool_choice")
+
+
+def test_known_rejecting_model_keeps_the_outcome_tool_but_is_never_forced(learned):
+    """A bare schema would become output_config.format, which the gateway can hold for minutes."""
     assert "claude-opus-5-5" in learned
-    assert _strategy_for(_Report, "claude-opus-5-5", "anthropic") is _Report
-    assert _strategy_for(_Report, "claude-opus-5", "anthropic") is not _Report
+    for model_id in ("claude-opus-5-5", "claude-opus-5"):
+        assert isinstance(_strategy_for(_Report, model_id, "anthropic"), ToolStrategy)
+    assert _bound_choice("claude-opus-5-5") is None
+    assert _bound_choice("claude-opus-5") == {"type": "any"}
+
+
+def test_a_rejection_learned_mid_run_unforces_the_next_bind(learned):
+    learned.discard("claude-opus-5-5")
+    assert _bound_choice("claude-opus-5-5") == {"type": "any"}
+    tool_choice_rejection.learn_tool_choice_unsupported("claude-opus-5-5")
+    assert _bound_choice("claude-opus-5-5") is None
+
+
+def test_non_anthropic_routes_keep_the_bare_schema(learned):
+    assert _strategy_for(_Report, "gpt-5.5", "openai") is _Report
 
 
 def test_candidates_cover_every_subagent_model_and_skip_learned_or_non_anthropic(learned):

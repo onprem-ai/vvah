@@ -363,6 +363,121 @@ def test_prune_replays_drops_bundles_for_findings_dedup_collapsed(state_dir):
     assert {k for k, _ in store.load_replays("run1")} == {"keep"}
 
 
+def test_a_bundle_survives_a_later_stage_moving_its_finding(state_dir):
+    """S6 static, S7 and S8 may move a finding's line or retitle it after EV stored its
+    bundle. The prune must follow the key EV stamped, or it deletes a live bundle as if dedup
+    had collapsed the finding, and `ev-replay` silently re-checks fewer findings."""
+    from vvaharness.exploit_verification.verify.router import replay_key
+    from vvaharness.orchestrator import scan
+
+    f = _finding()
+    key = replay_key(f)
+    store.save_replays("run1", [(key, _bundle_bytes())])
+    moved = SimpleNamespace(**{**vars(f), "line_start": f.line_start + 3, "ev_replay_key": key})
+    scan._prune_ev_replays("run1", [moved], SimpleNamespace(ev_collection={"endpoints": []}))
+    assert {k for k, _ in store.load_replays("run1")} == {key}
+
+
+@pytest.mark.usefixtures("sandbox_image_marker")
+def test_a_contained_replay_report_is_named_after_the_host_repo(tmp_path, monkeypatch):
+    """Inside the container the repo is the /workspace mount; the report must carry the host
+    repo's name, as the scan's own report does."""
+    from pathlib import Path
+
+    from vvaharness.exploit_verification.replay.report import write_report
+
+    monkeypatch.setenv("VVAHARNESS_IN_SANDBOX", "a" * 32)
+    monkeypatch.setenv("VVAHARNESS_REPO_HOST_PATH", "/h/projects/shop-api")
+    md, sidecar = write_report(Path("/workspace"), [], "http://127.0.0.1:8000", out_dir=tmp_path)
+    assert md.name.startswith("shop-api_") and sidecar.name.startswith("shop-api_")
+
+    monkeypatch.delenv("VVAHARNESS_IN_SANDBOX")          # uncontained: the path given is used
+    md, _ = write_report(Path("/r/local-app"), [], "http://127.0.0.1:8000", out_dir=tmp_path)
+    assert md.name.startswith("local-app_")
+
+
+def test_the_replay_report_write_does_not_follow_a_planted_symlink(tmp_path, monkeypatch):
+    """out_dir is vetted but the predictable report name is not; a symlink dropped at it would
+    redirect this host-side write. The write refuses it rather than following it."""
+    from pathlib import Path
+
+    from vvaharness.exploit_verification.errors import EVError
+    from vvaharness.exploit_verification.replay.report import write_report
+
+    monkeypatch.delenv("VVAHARNESS_IN_SANDBOX", raising=False)
+    # The name write_report will choose, planted as a link to a file outside out_dir.
+    module = "app"
+    outside = tmp_path / "outside.md"
+    import vvaharness.util.metrics as _metrics
+    monkeypatch.setattr(_metrics, "now_iso", lambda: "2026-01-02T030405Z")
+    planted = tmp_path / f"{module}_20260102T030405Z_ev-replay.md"
+    planted.symlink_to(outside)
+    with pytest.raises(EVError, match="refusing to write"):
+        write_report(Path(f"/r/{module}"), [], "http://127.0.0.1:8000", out_dir=tmp_path)
+    assert not outside.exists()  # the write never reached the link target
+
+
+def test_a_partial_report_write_leaves_no_truncated_file_behind(tmp_path, monkeypatch):
+    """A write that dies partway (a full disk) must not leave a half-written report that a later
+    read would take as whole. `_write_new` unlinks the file it created on any failure."""
+    import os
+    from pathlib import Path
+
+    from vvaharness.exploit_verification.replay import report as rep
+
+    target = Path(tmp_path) / "r.md"
+
+    def boom(fd, *args, **kwargs):
+        os.close(fd)                       # close the fd we were handed, then fail the write
+        raise OSError("disk full")
+
+    monkeypatch.setattr(rep.os, "fdopen", boom)
+    with pytest.raises(OSError, match="disk full"):
+        rep._write_new(target, "partial content")
+    assert not target.exists()
+
+
+def test_two_replays_in_the_same_second_both_write_a_report(tmp_path, monkeypatch):
+    """The report name has one-second resolution; a second replay finishing in the same second
+    used to fail after sending all its traffic (O_EXCL on the taken name). It now takes a
+    suffixed name, so both reports survive."""
+    from pathlib import Path
+
+    import vvaharness.util.metrics as _metrics
+    from vvaharness.exploit_verification.replay.report import write_report
+
+    monkeypatch.delenv("VVAHARNESS_IN_SANDBOX", raising=False)
+    monkeypatch.setattr(_metrics, "now_iso", lambda: "2026-01-02T030405Z")
+    first = write_report(Path("/r/app"), [], "http://127.0.0.1:8000", out_dir=tmp_path)
+    second = write_report(Path("/r/app"), [], "http://127.0.0.1:8000", out_dir=tmp_path)
+    assert first != second
+    for md, sidecar in (first, second):
+        assert md.is_file() and sidecar.is_file()
+
+
+def test_a_failed_sidecar_write_leaves_no_orphan_report(tmp_path, monkeypatch):
+    """Both or neither: if the JSON sidecar write fails, the Markdown report is removed so a
+    half-written pair is never left in the output directory."""
+    from pathlib import Path
+
+    from vvaharness.exploit_verification.replay import report as report_mod
+
+    monkeypatch.delenv("VVAHARNESS_IN_SANDBOX", raising=False)
+    calls: list[Path] = []
+    real = report_mod._write_new
+
+    def fail_on_json(path, text):
+        calls.append(path)
+        if path.suffix == ".json":
+            raise OSError("disk full")
+        return real(path, text)
+
+    monkeypatch.setattr(report_mod, "_write_new", fail_on_json)
+    with pytest.raises(OSError, match="disk full"):
+        report_mod.write_report(Path("/r/app"), [], "http://127.0.0.1:8000", out_dir=tmp_path)
+    assert not list(tmp_path.glob("*ev-replay*"))  # the .md was rolled back
+
+
 def test_prune_replays_is_a_no_op_when_everything_survives(state_dir):
     store.save_replays("run1", [("a", _bundle_bytes()), ("b", _bundle_bytes())])
     assert store.prune_replays("run1", {"a", "b"}) == 0
@@ -631,9 +746,83 @@ def test_replay_run_reports_and_exits_1_when_still_vulnerable(state_dir, tmp_pat
 
     rc = replay_run_mod.replay_run(repo, [], _replay_cfg())
     assert rc == 1
-    reports = list((repo / "security-scan").glob("*_ev-replay.md"))
+    out_dir = repo / "security-scan"                       # uncontained: beside the scan's report
+    reports = list(out_dir.glob("*_ev-replay.md"))
     assert len(reports) == 1
     assert "STILL VULNERABLE" in reports[0].read_text()
+    assert list(out_dir.glob("*_ev-replay.json"))          # the sidecar lands beside it
+
+
+@pytest.mark.usefixtures("sandbox_image_marker")
+def test_a_contained_replay_report_lands_in_the_replayed_instances_artifacts_dir(
+        state_dir, tmp_path, monkeypatch):
+    """Contained, the repo mount may be read-only, so the report goes to the state artifacts dir
+    of the instance whose bundles were replayed — the one `load_replays` resolves — and nothing
+    goes into the checkout."""
+    monkeypatch.setenv("VVAHARNESS_IN_SANDBOX", "a" * 32)
+    monkeypatch.setenv("EV_TARGET_URL", _BASE)
+    monkeypatch.setattr(core_mod, "_send",
+                        _send_const(200, "You have an error in your SQL syntax"))
+    repo = tmp_path / "repo"
+    run_id = run_id_for(repo)
+    payload = _sqli_bundle().model_dump_json().encode()
+    # Minted-shaped ids: the store validates one read back out of the container-writable DB
+    # before using it as a host path component, so a synthetic name is refused there.
+    old_inst, new_inst = "aa" * 16, "bb" * 16
+    store.save_replays(run_id, [("k-old", payload)], instance_id=old_inst)
+    store.save_replays(run_id, [("k-new", payload)], instance_id=new_inst)
+
+    assert replay_run_mod.replay_run(repo, [], _replay_cfg()) == 1
+
+    assert store.latest_replay_instance(run_id) == new_inst
+    assert len(list(store.state_artifacts_dir(run_id, new_inst).glob("*_ev-replay.md"))) == 1
+    assert list(store.state_artifacts_dir(run_id, old_inst).glob("*_ev-replay.*")) == []
+    assert not (repo / "security-scan").exists()           # nothing written into the repo
+    assert not repo.exists()                               # ...not even the repo dir itself
+
+
+def test_an_uncontained_replay_report_lands_beside_the_scans_and_never_through_a_symlink(
+        state_dir, tmp_path, monkeypatch):
+    """Uncontained, a scan's report is in `<repo>/security-scan/`, and the replay's goes beside
+    it rather than into a state folder `gc` removes with the run. A committed symlink there is
+    refused before any request reaches the target, and one planted while the replay runs is
+    refused before the report is written."""
+    monkeypatch.setenv("EV_TARGET_URL", _BASE)
+    sent: list[object] = []
+    plant: list[tuple] = []
+
+    def _record(*args, **kwargs):
+        sent.append(args)
+        while plant:
+            link, dest = plant.pop()
+            link.symlink_to(dest)
+        return _send_const(200, "You have an error in your SQL syntax")(*args, **kwargs)
+
+    monkeypatch.setattr(core_mod, "_send", _record)
+    repo = tmp_path / "repo"
+    run_id = run_id_for(repo)
+    store.save_replays(run_id, [("k", _sqli_bundle().model_dump_json().encode())])
+
+    assert replay_run_mod.replay_run(repo, [], _replay_cfg()) == 1
+    assert sent                                             # the recorder sees live traffic
+    assert len(list((repo / "security-scan").glob("*_ev-replay.md"))) == 1
+    assert not store.state_artifacts_root(run_id).exists()
+
+    import shutil
+    shutil.rmtree(repo / "security-scan")
+    other = tmp_path / "elsewhere"
+    other.mkdir()
+    (repo / "security-scan").symlink_to(other)
+    sent.clear()
+    assert replay_run_mod.replay_run(repo, [], _replay_cfg()) == 2
+    assert sent == []                                       # refused before any request
+    assert list(other.iterdir()) == []
+
+    (repo / "security-scan").unlink()
+    plant.append((repo / "security-scan", other))           # planted mid-replay
+    assert replay_run_mod.replay_run(repo, [], _replay_cfg()) == 2
+    assert sent                                             # this time traffic went out
+    assert list(other.iterdir()) == []                      # but the report did not follow
 
 
 def test_replay_run_bills_the_judge_to_its_own_phase(state_dir, tmp_path, monkeypatch):

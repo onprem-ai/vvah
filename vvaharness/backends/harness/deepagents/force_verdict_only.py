@@ -44,13 +44,25 @@ if TYPE_CHECKING:
 #: Bumped once per session end the middleware turned into a forced outcome call.
 FORCED_VERDICT_COUNTER = "deepagents_verdict_forced_after_auto"
 
+#: Bumped when a rejecter exhausted every re-ask below and still never called the outcome tool.
+DECLINED_AFTER_REASKS_COUNTER = "deepagents_verdict_declined_after_reasks"
 
-def _report_now(tool_names: list[str]) -> HumanMessage:
+#: Hard cap on re-asking a rejecter's outcome call after it ends on prose. A rejecter can
+#: never be forced at the API level (it 400s), so this is the only lever to raise its
+#: completion rate -- kept a small fixed constant, not a loop that runs until it complies, so
+#: a model that keeps declining still ends the session instead of recreating an
+#: unbounded tool-calling loop. Each attempt withdraws every regular tool, so
+#: there is nothing left to loop on even at the cap.
+_MAX_OUTCOME_REASKS = 2
+
+
+def _report_now(tool_names: list[str], *, final: bool = False) -> HumanMessage:
     """The turn appended when the model stopped working without reporting its outcome."""
     names = " or ".join(f"`{n}`" for n in tool_names) or "the outcome tool"
+    last_chance = " This is the last chance to do so." if final else ""
     return HumanMessage(content=(
         f"You have finished working. Report your outcome NOW by calling {names} with the "
-        "conclusion you just reached. Every other tool has been withdrawn."
+        f"conclusion you just reached. Every other tool has been withdrawn.{last_chance}"
     ))
 
 
@@ -74,12 +86,16 @@ class ForceVerdictOnly(AgentMiddleware):
     A model that rejects the forcing with a 400 is learned and its outcome call re-issued on
     auto in the same session, with only the outcome tool offered, instead of the client
     re-running the whole session.
+
+    *unforceable_only* limits it to models in the rejecter set, the only ones that can end a
+    session on prose without it; every other model's calls pass through untouched.
     """
     # The forced outcome call is one extra model call an outer ModelCallBudget does not count
 
-    def __init__(self) -> None:
+    def __init__(self, *, unforceable_only: bool = False) -> None:
         """Start with no auto-binding model copies; one is made per model on first use."""
         super().__init__()
+        self._unforceable_only = unforceable_only
         self._auto: dict[int, ForcingChatAnthropic] = {}
         self._lock = threading.Lock()
 
@@ -91,12 +107,13 @@ class ForceVerdictOnly(AgentMiddleware):
                 copy = self._auto[id(model)] = model.model_copy(update={"force_tool_choice": False})
             return copy
 
-    @staticmethod
-    def _applies(request: ModelRequest) -> bool:
+    def _applies(self, request: ModelRequest) -> bool:
         """Whether *request* forces an outcome on a model that can bind auto."""
         # Duck-typed on ForcingChatAnthropic.force_tool_choice, for the import cycle above
         return (isinstance(request.response_format, ToolStrategy)
-                and getattr(request.model, "force_tool_choice", None) is True)
+                and getattr(request.model, "force_tool_choice", None) is True
+                and (not self._unforceable_only
+                     or _forcing(request).model in UNSUPPORTED_MODELS))
 
     def _unforced(self, request: ModelRequest) -> ModelRequest:
         """*request* on the auto-binding copy of its model."""
@@ -110,27 +127,63 @@ class ForceVerdictOnly(AgentMiddleware):
         return True
 
     @staticmethod
-    def _forced(request: ModelRequest, reply: AIMessage) -> ModelRequest:
+    def _forced(request: ModelRequest, reply: AIMessage, *, final: bool = False) -> ModelRequest:
         """*request* re-issued after *reply* with only the outcome tool, which langchain forces."""
         strategy = request.response_format
         names = [spec.name for spec in strategy.schema_specs] if isinstance(
             strategy, ToolStrategy) else []
         COUNTERS.bump(FORCED_VERDICT_COUNTER)
-        return request.override(tools=[],
-                                messages=[*request.messages, reply, _report_now(names)])
+        return request.override(
+            tools=[],
+            messages=[*request.messages, reply, _report_now(names, final=final)])
+
+    def _auto_outcome(
+        self, request: ModelRequest, handler: Callable[[ModelRequest], ModelCallResult],
+    ) -> ModelCallResult:
+        """The outcome-only *request* on auto, re-asked up to `_MAX_OUTCOME_REASKS` times."""
+        unforced = self._unforced(request)
+        result = handler(unforced)
+        reply = _reply(result)
+        attempt = 0
+        while reply is not None and not reply.tool_calls and attempt < _MAX_OUTCOME_REASKS:
+            unforced = self._forced(unforced, reply, final=attempt == _MAX_OUTCOME_REASKS - 1)
+            result = handler(unforced)
+            reply = _reply(result)
+            attempt += 1
+        if reply is not None and not reply.tool_calls:
+            COUNTERS.bump(DECLINED_AFTER_REASKS_COUNTER)
+        return result
+
+    async def _aauto_outcome(
+        self, request: ModelRequest,
+        handler: Callable[[ModelRequest], Awaitable[ModelCallResult]],
+    ) -> ModelCallResult:
+        """Async counterpart of :meth:`_auto_outcome`."""
+        unforced = self._unforced(request)
+        result = await handler(unforced)
+        reply = _reply(result)
+        attempt = 0
+        while reply is not None and not reply.tool_calls and attempt < _MAX_OUTCOME_REASKS:
+            unforced = self._forced(unforced, reply, final=attempt == _MAX_OUTCOME_REASKS - 1)
+            result = await handler(unforced)
+            reply = _reply(result)
+            attempt += 1
+        if reply is not None and not reply.tool_calls:
+            COUNTERS.bump(DECLINED_AFTER_REASKS_COUNTER)
+        return result
 
     def _force(
         self, request: ModelRequest, handler: Callable[[ModelRequest], ModelCallResult],
     ) -> ModelCallResult:
         """Run the outcome-only *request* forced, or on auto for a model that rejects forcing."""
         if _forcing(request).model in UNSUPPORTED_MODELS:
-            return handler(self._unforced(request))
+            return self._auto_outcome(request, handler)
         try:
             return handler(request)
         except Exception as exc:
             if not self._learn_rejection(request, exc):
                 raise
-        return handler(self._unforced(request))
+        return self._auto_outcome(request, handler)
 
     async def _aforce(
         self, request: ModelRequest,
@@ -138,13 +191,13 @@ class ForceVerdictOnly(AgentMiddleware):
     ) -> ModelCallResult:
         """Async counterpart of :meth:`_force`."""
         if _forcing(request).model in UNSUPPORTED_MODELS:
-            return await handler(self._unforced(request))
+            return await self._aauto_outcome(request, handler)
         try:
             return await handler(request)
         except Exception as exc:
             if not self._learn_rejection(request, exc):
                 raise
-        return await handler(self._unforced(request))
+        return await self._aauto_outcome(request, handler)
 
     def wrap_model_call(
         self,

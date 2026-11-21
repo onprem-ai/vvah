@@ -619,6 +619,16 @@ def _steps(run_id):
         con.close()
 
 
+def _instance_steps(run_id, instance_id):
+    con = store.connect()
+    try:
+        return sorted(r[0] for r in con.execute(
+            "SELECT step FROM checkpoints WHERE run_id = ? AND instance_id = ?",
+            (run_id, instance_id)))
+    finally:
+        con.close()
+
+
 def _scan_to_the_reset(tmp_path, monkeypatch, stop_after):
     """Run scan_repo far enough to make the reset decision, then abort."""
     repo = _repo(tmp_path)
@@ -638,10 +648,33 @@ def test_stop_after_ev_keeps_a_prior_runs_checkpoints(tmp_path, state_dir, monke
 
 
 def test_a_normal_fresh_scan_still_resets(tmp_path, state_dir, monkeypatch):
-    """The other half: the reset is right for a scan that actually runs stages, so the
-    exemption above must be narrow rather than a blanket disable."""
+    """The other half: a fresh scan must neither SEE nor leave a prior invocation's
+    rows. It pins a fresh instance whose step set starts empty, and the reset purges
+    every OTHER instance of this run — RED before the fix, where reset_run ran after
+    the mint and deleted only the new, empty instance."""
     run_id = _scan_to_the_reset(tmp_path, monkeypatch, stop_after=None)
+    mine = store.current_instance_id()
+    assert mine != store.LEGACY_INSTANCE_ID
+    assert _instance_steps(run_id, mine) == []
     assert _steps(run_id) == []
+
+
+@pytest.mark.usefixtures("sandbox_image_marker")
+def test_register_run_records_the_host_repo_root_under_containment(tmp_path, state_dir,
+                                                                   monkeypatch):
+    """Regression guard: register_run recorded str(repo.resolve()) — the constant /workspace
+    mount path under containment — while run_id_for hashed the host path, so the audit
+    column disagreed with the key derived from it."""
+    monkeypatch.setenv("VVAHARNESS_IN_SANDBOX", "a" * 32)
+    monkeypatch.setenv("VVAHARNESS_REPO_HOST_PATH", "/h/appA/service-foo")
+    run_id = _scan_to_the_reset(tmp_path, monkeypatch, stop_after="ev")
+    con = store.connect()
+    try:
+        root = con.execute("SELECT repo_root FROM runs WHERE run_id = ?",
+                           (run_id,)).fetchone()[0]
+    finally:
+        con.close()
+    assert root == "/h/appA/service-foo"
 
 
 def test_stop_after_ev_returns_a_scanoutcome_not_a_bare_tuple(tmp_path, state_dir,

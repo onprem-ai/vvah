@@ -101,7 +101,8 @@ def _batch_limit(limit: int, members: int) -> int:
     return limit + max(0, members - 1)
 
 
-def _call_budget(s4, outcome: str, members: int = 1, *, tag: str = "") -> ModelCallBudget | None:
+def _call_budget(s4, outcome: str, members: int = 1, *, tag: str = "",
+                 gate: EvidenceGate | None = None) -> ModelCallBudget | None:
     """The session's model-call cap, or None when `step4.max_model_calls` is <= 0 (unmetered)."""
     # VVAH-E007: no raise_when_exhausted loops to max_turns uncaused; *tag* must match the caller's
     limit = _cap_int(s4, "max_model_calls", 0)
@@ -110,7 +111,8 @@ def _call_budget(s4, outcome: str, members: int = 1, *, tag: str = "") -> ModelC
     return ModelCallBudget(limit=_batch_limit(limit, members),
                            outcome_tools=frozenset({outcome}),
                            counter="s4_model_call_budget_final_turn",
-                           raise_when_exhausted=True, stage=tag)
+                           raise_when_exhausted=True, stage=tag, evidence_gate=gate,
+                           evidence_counter="s4_model_call_budget_evidence_turn")
 
 
 def _graph_tools_registered(ctx: ContextPackage, cfg: object = None) -> bool:
@@ -168,10 +170,10 @@ def _tool_setup(ctx: ContextPackage, s4, outcome: str = InvestigationOutcome.__n
         names += KB_TOOL_NAMES
         middleware.append(_budget(s4, "cwe_tool_budget", KB_TOOL_NAMES,
                                   "s4_cwe_tool_budget_exhausted"))
-    middleware.extend([_planner(s4, graph),
-                       _gate(s4, ctx, cfg,
-                            degenerate_stand_down_counted=degenerate_stand_down_counted),
-                       _call_budget(s4, outcome, members, tag=tag)])
+    gate = _gate(s4, ctx, cfg, degenerate_stand_down_counted=degenerate_stand_down_counted)
+    # Budget outside the gate: the gate then sees the final turn's withdrawn tools and accepts
+    middleware.extend([_planner(s4, graph), _call_budget(s4, outcome, members, tag=tag, gate=gate),
+                       gate])
     return compose_tool_builders(*builders), names, tuple(m for m in middleware if m)
 
 

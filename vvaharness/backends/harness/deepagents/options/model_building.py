@@ -145,6 +145,17 @@ def _config_no_proxy(env: dict[str, str]) -> str | None:
     return raw.removeprefix(_TLS_VERIFY_STAMP) or None
 
 
+def _proxy_for(var: str, env: dict[str, str]) -> str | None:
+    """The first-class proxy hook's value, env-then-ambient like :func:`_tls_fingerprint`.
+
+    A public name (``ANTHROPIC_PROXY``/``OPENAI_PROXY``), not an internal
+    carrier: the mediated sandbox forces it, and an operator may legitimately
+    export it. Set explicitly on the client rather than sniffed from the
+    environment, because an injected transport otherwise shadows it.
+    """
+    return (env.get(var) or os.environ.get(var) or "").strip() or None
+
+
 def _resolve_verify(env: dict[str, str], *, allow_ambient: bool) -> str | bool | None:
     """Return the effective httpx ``verify=`` value, or None when only defaults apply."""
     verify = _ca_bundle(env, allow_ambient=allow_ambient) or _config_verify(env)
@@ -229,7 +240,8 @@ def _ssl_context(
 
 
 def _inject_anthropic_clients(chat: ChatAnthropic, ssl_context: ssl.SSLContext | None,
-                              token: str, *, timeout: float = MODEL_TIMEOUT_SECONDS) -> None:
+                              token: str, *, proxy: str | None = None,
+                              timeout: float = MODEL_TIMEOUT_SECONDS) -> None:
     """Pre-seed *chat*'s anthropic clients with TLS-configured httpx clients."""
     # No http_client field: a kwarg breaks every call, so seed __dict__; fail CLOSED, not unpinned
     sync_http = None
@@ -244,6 +256,10 @@ def _inject_anthropic_clients(chat: ChatAnthropic, ssl_context: ssl.SSLContext |
         http_kwargs: dict[str, object] = {"timeout": timeout}
         if ssl_context is not None:
             http_kwargs["verify"] = ssl_context
+        # Injection bypasses ChatAnthropic's own anthropic_proxy handling, which is what
+        # langchain_anthropic._client_utils turns into httpx's `proxy=`.
+        if proxy:
+            http_kwargs["proxy"] = proxy
         sync_http = anthropic.DefaultHttpxClient(**http_kwargs)
         chat.__dict__["_client"] = anthropic.Client(
             **{**params, **anthropic_auth_kwargs(token), "http_client": sync_http}
@@ -477,10 +493,12 @@ def build_model(
     )
     if anthropic_route:
         token = anthropic_key(env)
+        proxy = _proxy_for("ANTHROPIC_PROXY", env)
         chat = ForcingChatAnthropic(
             model_name=model_id,
             api_key=token,  # type: ignore[arg-type]
             base_url=anthropic_base(env),
+            anthropic_proxy=proxy,
             timeout=request_timeout,
             max_retries=MODEL_MAX_RETRIES,  # 429/5xx ladder — bound in limits.py
             # Passed under the field's declared alias; only that alias is visible to a type checker.
@@ -489,13 +507,20 @@ def build_model(
         )
         if ssl_context is not None or is_anthropic_oauth_token(token):
             with scoped_no_proxy_env(no_proxy):
-                _inject_anthropic_clients(chat, ssl_context, token or "", timeout=request_timeout)
+                _inject_anthropic_clients(chat, ssl_context, token or "",
+                                          proxy=proxy, timeout=request_timeout)
         return chat
     # OpenAI-compatible endpoints; transport per resolve_use_responses_api.
     # Always inject our own clients: langchain_openai's shared client cache is not event-loop safe.
     client_kwargs: dict[str, Any] = {"timeout": request_timeout}
     if ssl_context is not None:
         client_kwargs["verify"] = ssl_context
+    # langchain-openai RAISES when its own OPENAI_PROXY-derived field meets an injected
+    # http_client, so a configured proxy travels inside that client instead (see the
+    # openai_proxy=None below).
+    proxy = _proxy_for("OPENAI_PROXY", env)
+    if proxy:
+        client_kwargs["proxy"] = proxy
     with scoped_no_proxy_env(no_proxy):
         http_client = openai.DefaultHttpxClient(**client_kwargs)
         http_async_client = openai.DefaultAsyncHttpxClient(**client_kwargs)
@@ -503,6 +528,8 @@ def build_model(
     socket_options_kwargs: dict[str, Any] = {}
     if "http_socket_options" in ToolCallStateChatOpenAI.model_fields:
         socket_options_kwargs["http_socket_options"] = ()
+    # Silence the field-level proxy only when one is set, so a proxy-less call stays unchanged.
+    proxy_kwargs: dict[str, Any] = {"openai_proxy": None} if proxy else {}
     resolved_transport = bool(resolve_use_responses_api(model_id, provider, use_responses_api))
     effort_kwargs = _openai_effort_kwargs(
         model_id, effort, think_in_prompt=think_in_prompt, resolved_transport=resolved_transport)
@@ -515,6 +542,7 @@ def build_model(
         max_retries=MODEL_MAX_RETRIES,  # 429/5xx ladder — parity with the Anthropic arm above
         http_client=http_client,
         http_async_client=http_async_client,
+        **proxy_kwargs,
         **socket_options_kwargs,
         **effort_kwargs,
         **transport_kwargs,
@@ -527,6 +555,10 @@ _TLS_ENV_VARS: tuple[str, ...] = (
     TLS_CLIENT_KEY_VAR,
     TLS_VERIFY_VAR,
     NO_PROXY_VAR,
+    # The mediated sandbox forces these; an unproxied client built earlier in the process must
+    # not keep being served once they are set.
+    "ANTHROPIC_PROXY",
+    "OPENAI_PROXY",
     SSL_CERT_FILE_VAR,
     SSL_CERT_DIR_VAR,
     "REQUESTS_CA_BUNDLE",

@@ -100,6 +100,9 @@ class Finding(BaseModel):
     ev_cvss_rating: str | None = None         # None/Low/Medium/High/Critical
     # Confirming request/response for a replayable repro; a plain dict so this module stays a leaf
     ev_repro_detail: dict = Field(default_factory=dict)
+    # Key of this finding's ev_replays row, fixed when EV stores the bundle. Later stages move
+    # line_start/title, so recomputing the key from them would no longer find the bundle.
+    ev_replay_key: str = ""
 
     # ── Post-s7 environmental enrichment (set by pipeline._enrich_findings) ──
     vsvs_vector: str | None = None            # CVSS env vector w/ CR/IR/AR/MAV

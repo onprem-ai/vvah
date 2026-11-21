@@ -23,14 +23,14 @@ from pathlib import Path
 from typing import cast
 
 import pytest
-from context_graph_sdk._process import FrameReader, FrameWriter
-from context_graph_sdk.extractors.runtime import (
+from vvaharness.context_graph_sdk._process import FrameReader, FrameWriter
+from vvaharness.context_graph_sdk.extractors.runtime import (
     WorkItem,
     _load_worker_message,
     run_bounded,
 )
-from context_graph_sdk.query.contracts import WorkerPoolLimits
-from context_graph_sdk.query.worker import (
+from vvaharness.context_graph_sdk.query.contracts import WorkerPoolLimits
+from vvaharness.context_graph_sdk.query.worker import (
     SpawnQueryWorkerManager,
     _fd_count,
     _rss_bytes,
@@ -66,7 +66,11 @@ def test_extraction_unpickler_rejects_unapproved_globals() -> None:
         _load_worker_message(pickle.dumps(Path("untrusted")))
 
 
-def test_worker_pool_reuses_processes_and_releases_reader_threads() -> None:
+def test_worker_pool_reuses_processes_and_releases_reader_threads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Workers start with -P, so the helper module needs an explicit, trusted import root.
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parent))
     before = {thread.ident for thread in threading.enumerate()}
     items = [WorkItem(f"{index}.py", "python") for index in range(12)]
 
@@ -74,7 +78,7 @@ def test_worker_pool_reuses_processes_and_releases_reader_threads() -> None:
         ".",
         items,
         max_workers=2,
-        worker_module="tests.context_graph_ipc_worker",
+        worker_module="context_graph_ipc_worker",
     )
 
     assert failures == []
@@ -104,7 +108,7 @@ def test_cancel_terminates_only_the_captured_worker(monkeypatch: pytest.MonkeyPa
         terminated.append(process)
         manager._process = replacement
 
-    monkeypatch.setattr("context_graph_sdk.query.worker._terminate_process", terminate)
+    monkeypatch.setattr("vvaharness.context_graph_sdk.query.worker._terminate_process", terminate)
 
     assert manager.cancel("first")
     assert terminated == [first]

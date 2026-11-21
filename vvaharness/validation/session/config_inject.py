@@ -20,12 +20,7 @@ import shutil
 from pathlib import Path
 
 from vvaharness.util import logs
-from vvaharness.validation.constants.artifacts import (
-    CLAUDE_DIRNAME,
-    LOGGING_DIRNAME,
-    ORCHESTRATOR_LOG_DIRNAME,
-    SUBAGENTS_LOG_DIRNAME,
-)
+from vvaharness.validation.constants.artifacts import CLAUDE_DIRNAME, LOGGING_DIRNAME
 
 log = logs.get_logger(__name__)
 
@@ -65,9 +60,6 @@ def inject_claude_config(workspace_dir: Path) -> None:
             CLAUDE_CONFIG_SOURCE / "settings.json",
             dest_claude / "settings.json",
         )
-        log_dir = workspace_dir / LOGGING_DIRNAME
-        (log_dir / ORCHESTRATOR_LOG_DIRNAME).mkdir(parents=True, exist_ok=True)
-        (log_dir / SUBAGENTS_LOG_DIRNAME).mkdir(parents=True, exist_ok=True)
     except OSError:
         log.exception("Failed to inject claude config into %s", workspace_dir)
         raise

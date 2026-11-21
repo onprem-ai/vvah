@@ -16,7 +16,6 @@
 from __future__ import annotations
 from vvaharness.util import logs
 
-import os
 import re
 from collections import Counter
 from pathlib import Path, PurePosixPath
@@ -41,6 +40,7 @@ from vvaharness.util import console
 from vvaharness.util import errlog as _errlog
 from vvaharness.util.config import knob
 from vvaharness.util.counters import COUNTERS
+from vvaharness.util.git_paths import fold_name
 from vvaharness.util.response_quality import dispatch_or_retry_unforced, stage_floors
 from vvaharness.util.events import Event
 
@@ -122,76 +122,49 @@ _TAG = "s1 autoexclude"
 _AGGRESSIVE_KEEP_RATIO = 0.10
 
 
-def _survey(repo_root: Path, base_dirs: set[str], base_exts: set[str],
-            base_globs: list[str]) -> tuple[str, int]:
-    """Return the rendered survey blocks and the file count that survives the current exclusions."""
-    def globbed(rel: str) -> bool:
-        # Shared helper, so the survey can't disagree with what s1 excludes.
-        return glob_hit(rel, base_globs) is not None
-
+def _survey(repo_root: Path, inventory: list[str]) -> tuple[str, int]:
+    """Return the rendered survey blocks and the file count of *inventory*, the walk's scope."""
     # rel-posix-dir → (subdirs:set[str], file_count:int, depth:int)
     tree: dict[str, list] = {"": [set(), 0, 0]}
     ext_hist: Counter[str] = Counter()
     excerpts: list[tuple[str, str]] = []
     largest: list[tuple[int, str]] = []
-    n_files = 0
     root_resolved = Path(repo_root).resolve()
 
-    for dirpath, dirnames, filenames in os.walk(repo_root):
-        rel_dir = str(PurePosixPath(Path(dirpath).relative_to(repo_root)))
-        rel_dir = "" if rel_dir == "." else rel_dir
-        depth = 0 if not rel_dir else rel_dir.count("/") + 1
-        dirnames[:] = sorted(
-            d for d in dirnames
-            if d.lower() not in base_dirs
-            and not globbed(f"{rel_dir}/{d}" if rel_dir else d)
-        )
-        if depth <= _TREE_DEPTH:
-            node = tree.setdefault(rel_dir, [set(), 0, depth])
-            node[0].update(dirnames)
-        for fn in filenames:
-            rel = f"{rel_dir}/{fn}" if rel_dir else fn
-            # Mirror _walk_repo exactly (suffix OR full-name endswith) so counts match the walk
-            name = fn.lower()
-            suffix = Path(fn).suffix.lower()
-            if any(suffix == e or name.endswith(e) for e in base_exts) or globbed(rel):
-                continue
-            ext = suffix or "(none)"
-            n_files += 1
-            ext_hist[ext] += 1
-            try:
-                sz = (Path(dirpath) / fn).stat().st_size
-            except OSError:
-                sz = 0
-            if len(largest) < _LARGEST_N or sz > largest[-1][0]:
-                largest.append((sz, rel))
-                largest.sort(reverse=True)
-                del largest[_LARGEST_N:]
-            anc = rel_dir
-            while True:
-                if anc in tree:
-                    tree[anc][1] += 1
-                if not anc:
-                    break
-                anc = anc.rpartition("/")[0]
-            if (depth <= _TREE_DEPTH and len(excerpts) < _EXCERPT_MAX
-                    and sz <= 5_000_000 and _EXCERPT_NAMES.match(fn)):
-                # Size cap: no multi-GB README in memory; int compare short-circuits the regex
-                fp = Path(dirpath) / fn
-                # A symlink out of the repo would embed off-host content in the prompt
-                if fp.is_symlink():
-                    try:
-                        if not fp.resolve(strict=False).is_relative_to(
-                                root_resolved):
-                            continue
-                    except OSError:
-                        continue
+    for rel in inventory:
+        rel_dir, _, fn = rel.rpartition("/")
+        parts = rel_dir.split("/") if rel_dir else []
+        depth = len(parts)
+        for i in range(min(depth, _TREE_DEPTH) + 1):
+            node = tree.setdefault("/".join(parts[:i]), [set(), 0, i])
+            node[1] += 1
+            if i < depth:
+                node[0].add(parts[i])
+        ext_hist[Path(fn).suffix.lower() or "(none)"] += 1
+        fp = Path(repo_root) / rel
+        try:
+            sz = fp.stat().st_size
+        except OSError:
+            sz = 0
+        if len(largest) < _LARGEST_N or sz > largest[-1][0]:
+            largest.append((sz, rel))
+            largest.sort(reverse=True)
+            del largest[_LARGEST_N:]
+        if (depth <= _TREE_DEPTH and len(excerpts) < _EXCERPT_MAX
+                and sz <= 5_000_000 and _EXCERPT_NAMES.match(fn)):
+            # Size cap: no multi-GB README in memory; int compare short-circuits the regex
+            # A symlink out of the repo would embed off-host content in the prompt
+            if fp.is_symlink():
                 try:
-                    txt = fp.read_text(
-                        encoding="utf-8", errors="replace")[:_EXCERPT_CHARS]
-                    excerpts.append((rel, txt.rstrip()))
+                    if not fp.resolve(strict=False).is_relative_to(root_resolved):
+                        continue
                 except OSError:
-                    pass
+                    continue
+            try:
+                txt = fp.read_text(encoding="utf-8", errors="replace")[:_EXCERPT_CHARS]
+                excerpts.append((rel, txt.rstrip()))
+            except OSError:
+                pass
 
     def render_tree() -> str:
         lines = [f"./    ({tree[''][1]} files)"]
@@ -232,7 +205,7 @@ def _survey(repo_root: Path, base_dirs: set[str], base_exts: set[str],
         f"```\n{large_block}\n```\n\n"
         f"## Build / README excerpts\n{exc_block}"
     )
-    return survey, n_files
+    return survey, len(inventory)
 
 
 # Every fenced block, labelled or not; \Z closes on EOT so a truncated block still yields its YAML
@@ -394,10 +367,11 @@ def _removes_protected_files(protected: list[str], kind: str,
     """Which of the `protected` files the exclusion `entry` of the given kind would remove from scope."""
     # Reproduces _walk_repo's dir/ext/glob predicates in memory so the veto cannot disagree with it
     entry_l = entry.lower()
+    entry_f = fold_name(entry)
     hits: list[str] = []
     for rel in protected:
         if kind == "dir":
-            if all(part.lower() != entry_l for part in rel.split("/")[:-1]):
+            if all(fold_name(part) != entry_f for part in rel.split("/")[:-1]):
                 continue
         elif kind == "ext":
             # endswith catches compound suffixes like '.blade.php'; Path.suffix returns '.php'
@@ -596,7 +570,9 @@ def run(repo_root: str | Path, cfg, *, out_path: str | Path) -> Path:
         # Drop None as s1_preprocess._dedup_configs does: `exts: null` else crashes list(cur_dedup)
         cur_dedup.update({k: v for k, v in raw_dd.items() if v is not None})
 
-    survey, n_files = _survey(Path(repo_root), base_dirs, base_exts, base_globs)
+    # One walk, shared by the survey and the scope gate below
+    inv = scope_after(repo_root, cfg)
+    survey, n_files = _survey(Path(repo_root), inv)
     model = getattr(cfg.models, "autoexclude", None) or cfg.models.preprocess
     max_tok = int(getattr(cfg.step1, "auto_exclude_max_tokens", 8000))
 
@@ -677,8 +653,6 @@ be excluded via exclude_globs (e.g. "that-repo/**"). Be conservative."""
     globs = [g for g in _norm_list(data.get("exclude_globs"))
              if g not in set(base_globs)]
 
-    # One walk, reused as the scope gate's n_before below.
-    inv = scope_after(repo_root, cfg)
     dirs, exts, globs = vet_overlay(repo_root, cfg, dirs=dirs, exts=exts,
                                     globs=globs, inventory=inv)
 
@@ -687,7 +661,7 @@ be excluded via exclude_globs (e.g. "that-repo/**"). Be conservative."""
     new_max_kb = (int(mfk) if isinstance(mfk, (int, float)) and int(mfk) > 0
                   and int(mfk) != cur_max_kb else None)
 
-    # Gate on the walk's measured effect: the vetoes miss catch-all globs and max_file_kb entirely, and _survey has no max_file_kb filter.
+    # Gate on the walk's measured effect: the vetoes miss catch-all globs and max_file_kb entirely
     n_before = len(inv)
     after = scope_after(repo_root, cfg, dirs=dirs, exts=exts, globs=globs,
                         max_file_kb=new_max_kb)

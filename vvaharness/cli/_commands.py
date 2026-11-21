@@ -150,6 +150,7 @@ def _estimate(rest: list[str]) -> int:
 def _gc(rest: list[str]) -> int:
     """Delete old run records from the SQLite state DB and their code-graph workspaces, keeping reports under security-scan/ untouched."""
     import argparse
+    import contextlib
 
     from vvaharness.orchestrator.checkpoints import prune_checkpoints, run_id_for
     ap = argparse.ArgumentParser(prog="vvaharness gc")
@@ -177,20 +178,48 @@ def _gc(rest: list[str]) -> int:
                 print(f"  [dry-run] gc: would evict run {rid} for {a.run}")
             else:
                 print(f"  [dry-run] gc: no run recorded for {a.run} (run_id {rid}); nothing to do")
+            if store.contained_state_location(rid).is_dir():
+                print(f"  [dry-run] gc: would remove the contained-run state for {a.run}")
             return 0
+        # Held across all three, as the age prune does: a scan or contained command against
+        # this target is using the rows, artifacts and contained state being deleted. With no
+        # state root nothing holds it, and taking it would create the root gc must not.
+        lock = (store.run_lock(rid) if store.state_root().exists()
+                else contextlib.nullcontext(True))
         try:
-            ok = store.delete_run(rid)
+            with lock as acquired:
+                if not acquired:
+                    console.mark("fail", f"gc: a command is using {a.run} (run_id {rid[:12]}…); "
+                                         f"nothing was removed, retry when it completes")
+                    return 2
+                # Purge the relocated artifact trees FIRST so the eviction message can report
+                # how many were removed (the real count, before delete_run drops the rows they
+                # key off).
+                removed = store.purge_run_artifacts(rid)
+                ok = store.delete_run(rid)
+                contained = store.purge_contained_state(rid)
         except store.StoreError as e:
             log.error(Event.STORE_UNUSABLE, detail=str(e))
             return 2
-        print(f"  gc: {'evicted' if ok else 'no run found for'} {a.run} "
-              f"(run_id {rid})")
+        except OSError as e:
+            # An unusable locks/ dir (bad perms, a planted non-directory) reached run_lock as a
+            # bare OSError; report it like a StoreError rather than a traceback, exit 2.
+            log.error(Event.STORE_UNUSABLE, detail=str(e))
+            return 2
+        if ok:
+            print(f"  gc: evicted {a.run} (run_id {rid}) — "
+                  f"{removed} artifact dir(s)")
+        else:
+            print(f"  gc: no run found for {a.run} (run_id {rid})")
+        if contained:
+            print(f"  gc: removed the contained-run state for {a.run}")
         return 0
 
     try:
         r = prune_checkpoints(keep_runs=a.keep_runs,
                               max_age_days=a.max_age_days,
                               dry_run=a.dry_run)
+        contained, _ = store.prune_contained_states(a.max_age_days, dry_run=a.dry_run)
     except store.StoreError as e:
         log.error(Event.STORE_UNUSABLE, detail=str(e))
         return 2
@@ -202,7 +231,10 @@ def _gc(rest: list[str]) -> int:
     print(f"  {tag}kept {r['kept']} run(s), "
           f"{'would delete' if a.dry_run else 'deleted'} {len(r['deleted'])}")
     for rid in r["deleted"]:
-        print(f"    - {rid}")
+        print(f"    - {rid if store.is_run_id(rid) else repr(rid)}")
+    if contained:
+        print(f"  {tag}{'would delete' if a.dry_run else 'deleted'} {len(contained)} "
+              f"contained-run state dir(s) older than {a.max_age_days} day(s)")
     return 0
 
 def _validate(rest: list[str]) -> int:
@@ -212,6 +244,30 @@ def _validate(rest: list[str]) -> int:
 
 def _remediate(rest: list[str]) -> int:
     """Drive remediation from a prior scan's findings, using the configured `models.remediate` role."""
+    if "--help" in rest or "-h" in rest:
+        # Without this, asking for help runs the real remediation engine instead —
+        # live model spend and, in the default fix mode, an edit to the target's source.
+        print(
+            "usage: vvaharness remediate --repo <path> [--config PATH]\n"
+            "                            [--mode fix|report-only] [--top N|all|*]\n"
+            "                            [-i|--interactive] [--resume] [-v|--verbose]\n"
+            "\n"
+            "Apply or propose fixes for a prior scan's findings (step 10), reading\n"
+            "<repo>/security-scan/ and writing case DTOs to <repo>/security-remediation/.\n"
+            "\n"
+            "  --repo <path>            target repo whose security-scan/ findings are\n"
+            "                           remediated. Required.\n"
+            "  --config <file>          config profile path; else ./config.yaml, else the\n"
+            "                           packaged default.yaml.\n"
+            "  --mode fix|report-only   fix (default) applies minimal diffs; report-only\n"
+            "                           proposes fixes only and edits nothing.\n"
+            "  --top <N|all|*>          remediate only the N highest-CVSS findings;\n"
+            "                           all/* does every finding.\n"
+            "  -i, --interactive        pick which findings to remediate from a menu.\n"
+            "  --resume                 skip findings already remediated in a prior run.\n"
+            "  -v, --verbose            print the prompt + raw LLM response per finding.\n"
+        )
+        return 0
     from vvaharness import config as config_mod
     from vvaharness.orchestrator import trusted_config
     from vvaharness.remediation_agent import remediate
@@ -231,10 +287,32 @@ def _remediate(rest: list[str]) -> int:
     cfg = _load_and_configure(cfg_path, "remediate")
     if cfg is None:
         return 2
-    return remediate(repo, rest, cfg)
+    from vvaharness.orchestrator import store
+    try:
+        return remediate(repo, rest, cfg)
+    except store.StateIntegrityError as e:
+        # A value read back from the state DB that this code could not have written (a planted
+        # instance id): name the refusal at the CLI boundary and exit non-zero, not a traceback.
+        console.write(f"remediate: {e}")
+        return 1
+    except store.StoreError:
+        # A refused/symlinked state dir or an unusable state root: let cli.main surface it as
+        # exit 2, like every other structural state-store fault.
+        raise
+    except Exception as e:  # noqa: BLE001
+        # A state path a contained scan can write may simply vanish under us (a path race);
+        # report that at the CLI boundary, not as a traceback.
+        console.write(f"remediate: {e}")
+        return 1
 
 def _ev_replay(rest: list[str]) -> int:
     """Re-check previously exploit-verified findings against a REDEPLOYED target."""
+    if "--help" in rest or "-h" in rest:
+        # Without this, asking for help sends the stored requests to the target.
+        print("usage: vvaharness ev-replay --repo <path> [--config PATH]\n"
+              "Re-send the requests exploit verification stored for this repo to the redeployed\n"
+              "target (EV_TARGET_URL) and report which findings still reproduce.")
+        return 0
     from vvaharness import config as config_mod
     from vvaharness.exploit_verification.replay.run import replay_run
     from vvaharness.orchestrator import trusted_config
@@ -251,4 +329,20 @@ def _ev_replay(rest: list[str]) -> int:
     cfg = _load_and_configure(cfg_path, "ev-replay")
     if cfg is None:
         return 2
-    return replay_run(repo, rest, cfg)
+    from vvaharness.orchestrator import store
+    try:
+        return replay_run(repo, rest, cfg)
+    except store.StateIntegrityError as e:
+        # A value read back from the state DB that this code could not have written (a planted
+        # instance id): name the refusal at the CLI boundary and exit non-zero, not a traceback.
+        console.write(f"ev-replay: {e}")
+        return 1
+    except store.StoreError:
+        # A refused/symlinked state dir or an unusable state root: let cli.main surface it as
+        # exit 2, like every other structural state-store fault.
+        raise
+    except Exception as e:  # noqa: BLE001
+        # A state path a contained scan can write may simply vanish under us (a path race);
+        # report that at the CLI boundary, not as a traceback.
+        console.write(f"ev-replay: {e}")
+        return 1

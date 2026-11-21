@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import hashlib
+import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -30,6 +31,7 @@ from vvaharness.models import (
     ThreatModel,
 )
 from vvaharness.models.scan import SeedPackage
+from vvaharness.orchestrator import checkpoints as ck
 from vvaharness.orchestrator import entry, scan, store
 from vvaharness.orchestrator.checkpoints import load_ckpt, run_id_for
 from vvaharness.pipeline.stages.s9.typed_sarif import build_sarif
@@ -343,7 +345,7 @@ def test_resume_across_a_config_switch_does_not_misattribute_a_cached_stage(
     assert calls == [], "s1 must load from its checkpoint, not re-run under cfg_b"
 
     prov = stage_telemetry.CACHED_PROVENANCE.snapshot()["s1"]
-    assert prov["model"] == "claude-sonnet-4-6"   # cfg_a's, never cfg_b's gpt-5.5
+    assert prov["model"] == "claude-sonnet-5-5"   # cfg_a's, never cfg_b's gpt-5.5
     assert prov["via"] == "deepagents"
     assert prov["config_sha256"] == hashlib.sha256(config_path.read_bytes()).hexdigest()
 
@@ -1178,3 +1180,715 @@ def test_a_hollow_s2_writes_no_s2_checkpoint_to_poison_a_resume(tmp_path, monkey
                    _args(config_path, resume=False, stop_after="s9"), cfg)
 
     assert load_ckpt(None, run_id_for(repo), "s2") is None
+
+
+@pytest.mark.skip(
+    reason="needs an s6 harness this suite does not have: _stub_scan_stages takes no "
+           "stub_s6 kwarg, and s6_verify exposes no _deepagents dispatch seam to stub")
+def test_per_finding_cache_respects_the_s5_gate_with_the_real_verifier(
+        tmp_path, monkeypatch):
+    """The existing canary stubs ``s6_verify.run`` wholesale, so it is blind
+    to a per-finding cache. This sibling drives the REAL ``run()``:
+
+    (a) the fresh pass writes one verdict row (one model dispatch);
+    (b) a resume with the s6 stage row deleted but s5 intact re-runs S6 and
+        serves the verdict from the row — zero new dispatches;
+    (c) with s5 deleted too, the read gate closes and S6 re-dispatches.
+    """
+    monkeypatch.setenv("VVAHARNESS_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("VVAHARNESS_NO_LOCAL_CONFIG", "1")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "app.py").write_text("sink(value)\n", encoding="utf-8")
+    config_path = Path("vvaharness/config/profiles/default.yaml").resolve()
+    cfg = config_mod.load(config_path)
+    cfg._data["step2"]["enabled"] = False
+    cfg._data["scan_progress"]["enabled"] = False
+    calls: list[str] = []
+    _stub_scan_stages(monkeypatch, repo, calls, stub_s6=False)
+
+    dispatches: list[str] = []
+
+    def fake_dispatch(user, *, tag="", **kw):
+        dispatches.append(tag)
+        return ("VERDICT: TRUE_POSITIVE (confidence: 9/10) — ok\n"
+                "CVSS: CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H\n")
+    monkeypatch.setattr(
+        scan.s6_verify._deepagents, "dispatch_agentic", fake_dispatch)
+
+    def _scan(*, resume: bool) -> None:
+        scan.scan_repo(repo, "repo", None,
+                       _args(config_path, resume=resume, stop_after="s6"), cfg)
+
+    def _delete(*steps: str) -> None:
+        con = store.connect()
+        with con:
+            for step in steps:
+                con.execute("DELETE FROM checkpoints WHERE run_id=? AND step=?",
+                            (run_id, step))
+        con.close()
+
+    run_id = run_id_for(repo)
+    _scan(resume=False)
+    assert dispatches == ["s6 verify#0"]
+
+    _delete("s6")
+    _scan(resume=True)
+    assert dispatches == ["s6 verify#0"], "s5 intact — the row must be served"
+    checkpoint = load_ckpt(None, run_id, "s6")
+    assert len(checkpoint["verified"]) == 1
+    assert checkpoint["verified"][0].verdict == "TRUE_POSITIVE"
+
+    _delete("s5", "s6")
+    _scan(resume=True)
+    assert dispatches == ["s6 verify#0"] * 2, (
+        "s5 re-ran — the per-finding rows must not be trusted")
+
+
+# ── instance-keyed state ──────────────────────────────────────────────────────
+
+#: A pre-v4 database's keyed tables, verbatim from the shipped v3 schema.
+_V3_SHAPE = """
+CREATE TABLE runs (
+  run_id     TEXT PRIMARY KEY,
+  repo_root  TEXT NOT NULL,
+  repo_name  TEXT,
+  app_id     TEXT,
+  started_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE checkpoints (
+  run_id     TEXT    NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+  step       TEXT    NOT NULL,
+  payload    BLOB    NOT NULL,
+  size       INTEGER NOT NULL CHECK (size <= 104857600),
+  created_at TEXT    NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (run_id, step)
+);
+"""
+
+
+def _instance_state(tmp_path, monkeypatch) -> None:
+    """Private state dir + a process with no instance begun (the legacy default)."""
+    monkeypatch.setenv("VVAHARNESS_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("VVAHARNESS_NO_LOCAL_CONFIG", "1")
+    monkeypatch.setattr(store, "_CURRENT_INSTANCE", None)
+
+
+def test_two_instances_of_one_run_do_not_overwrite_each_other(tmp_path, monkeypatch):
+    """Regression guard, twice over: save_ckpt has no instance_id keyword there
+    (TypeError), and checkpoints' PK is (run_id, step), so the second INSERT OR REPLACE
+    would clobber the first even if it did."""
+    _instance_state(tmp_path, monkeypatch)
+    rid = "run-a"
+    # Minted-shaped ids throughout: the store only validates ids it READS (a container
+    # can poison those), but a fixture must not read as evidence that any id is supported.
+    a, b, c = "1a" * 16, "1b" * 16, "1c" * 16
+    ck.save_ckpt(None, rid, "s9", "/a/report.sarif", quiet=True, instance_id=a)
+    ck.save_ckpt(None, rid, "s9", "/b/report.sarif", quiet=True, instance_id=b)
+
+    assert ck.load_ckpt(None, rid, "s9", quiet=True, instance_id=a) == "/a/report.sarif"
+    assert ck.load_ckpt(None, rid, "s9", quiet=True, instance_id=b) == "/b/report.sarif"
+    assert ck.load_ckpt(None, rid, "s9", quiet=True, instance_id=c) is None
+
+
+def test_resume_adopts_the_latest_completed_instance(tmp_path, monkeypatch):
+    _instance_state(tmp_path, monkeypatch)
+    rid = "run-b"
+    old = store.begin_instance(rid)
+    ck.save_ckpt(None, rid, "s9", "/old.sarif", quiet=True)
+    store.finish_instance(rid, old)
+    new = store.begin_instance(rid)
+    ck.save_ckpt(None, rid, "s9", "/new.sarif", quiet=True)
+    store.finish_instance(rid, new)
+    assert old != new
+
+    assert store.latest_instance_with_step(rid, "s9") == new
+    monkeypatch.setattr(store, "_CURRENT_INSTANCE", None)
+    assert store.begin_instance(rid, resume=True) == new
+    assert ck.load_ckpt(None, rid, "s9", quiet=True) == "/new.sarif"
+    # A fresh scan of the same target never lands on either instance.
+    assert store.begin_instance(rid) not in {old, new}
+
+
+def test_legacy_rows_survive_the_rebuild_and_still_resume(tmp_path, monkeypatch):
+    """Regression guard: _SCHEMA_VERSION is 3, so nothing rebuilds and
+    ``checkpoints`` has no instance_id column for the assertion to read."""
+    _instance_state(tmp_path, monkeypatch)
+    blob = b'"/legacy.sarif"'
+    con = sqlite3.connect(store.db_path())
+    con.executescript(_V3_SHAPE)
+    con.executescript(store._DDL_V3)          # v3's ev tables, pre-instance shape
+    con.execute("INSERT INTO runs(run_id, repo_root) VALUES ('run-c', '/r')")
+    con.execute("INSERT INTO checkpoints(run_id, step, payload, size) "
+                "VALUES ('run-c', 's9', ?, ?)", (blob, len(blob)))
+    con.execute("INSERT INTO ev_replays(run_id, finding_key, payload, size) "
+                "VALUES ('run-c', 'k1', ?, ?)", (b"{}", 2))
+    con.execute("PRAGMA user_version = 3")
+    con.commit()
+    con.close()
+
+    c = store.connect()
+    try:
+        assert c.execute("PRAGMA user_version").fetchone()[0] == store._SCHEMA_VERSION
+        assert c.execute("SELECT instance_id FROM checkpoints WHERE run_id='run-c'"
+                         ).fetchone()[0] == store.LEGACY_INSTANCE_ID
+        assert c.execute("SELECT instance_id FROM ev_replays WHERE run_id='run-c'"
+                         ).fetchone()[0] == store.LEGACY_INSTANCE_ID
+        assert "instance_id" in {r[1] for r in c.execute("PRAGMA table_info(ev_probes)")}
+        assert c.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
+                         "AND name='run_instances'").fetchone()[0] == 1
+    finally:
+        c.close()
+
+    # No instance begun: the default read still finds the migrated row.
+    assert ck.load_ckpt(None, "run-c", "s9", quiet=True) == "/legacy.sarif"
+    assert store.latest_instance_with_step("run-c", "s9") == store.LEGACY_INSTANCE_ID
+
+
+def test_reset_run_only_clears_the_current_instance(tmp_path, monkeypatch):
+    """Regression guard: reset_run deletes every checkpoint row for the run_id,
+    so a concurrent scan of the same path loses state it is still using."""
+    _instance_state(tmp_path, monkeypatch)
+    rid = "run-d"
+    other = "1d" * 16
+    ck.save_ckpt(None, rid, "s9", "/keep.sarif", quiet=True, instance_id=other)
+    mine = store.begin_instance(rid)
+    ck.save_ckpt(None, rid, "s9", "/mine.sarif", quiet=True)
+
+    assert store.reset_run(rid) == 1
+    assert ck.load_ckpt(None, rid, "s9", quiet=True, instance_id=mine) is None
+    assert ck.load_ckpt(None, rid, "s9", quiet=True,
+                        instance_id=other) == "/keep.sarif"
+
+
+def test_ev_replays_are_instance_scoped_and_ev_replay_reads_the_newest(tmp_path,
+                                                                      monkeypatch):
+    _instance_state(tmp_path, monkeypatch)
+    rid = "run-e"
+    # Minted-shaped ids: an unqualified read resolves the instance out of the DB, and
+    # store refuses any id it could not have minted itself (see _validated_instance_id).
+    old, new = "0a" * 16, "0b" * 16
+    store.save_replays(rid, [("k-old", b"{}")], instance_id=old)
+    store.save_replays(rid, [("k-new", b"{}")], instance_id=new)
+
+    assert {k for k, _ in store.load_replays(rid, instance_id=old)} == {"k-old"}
+    # `ev-replay` is a separate invocation with no instance: newest wins, never a mix.
+    assert {k for k, _ in store.load_replays(rid)} == {"k-new"}
+
+
+def test_resume_picks_up_the_crashed_instance_not_the_older_completed_one(tmp_path,
+                                                                         monkeypatch):
+    """Regression guard: the ORDER BY led with ``status = 'completed'``, and only the success
+    path marks an instance finished — so after a crash, --resume adopted the PREVIOUS
+    completed run, re-emitted its old report under a fresh timestamp and abandoned the
+    crashed run's work. The per-run_id flock makes "still-running sibling" (the case that
+    ordering was written for) impossible, so a running row can only be a crash.
+    """
+    _instance_state(tmp_path, monkeypatch)
+    rid = "run-crash"
+    done = store.begin_instance(rid)
+    ck.save_ckpt(None, rid, "s9", "/old.sarif", quiet=True)
+    store.finish_instance(rid, done)
+    # A later scan that died at s3: registered, holding checkpoints, never finished.
+    crashed = store.begin_instance(rid)
+    ck.save_ckpt(None, rid, "s3", TaskManifest(units=[]),
+                 quiet=True)
+
+    assert store.latest_instance_with_step(rid) == crashed
+    monkeypatch.setattr(store, "_CURRENT_INSTANCE", None)
+    assert store.begin_instance(rid, resume=True) == crashed
+    # The completed run's rows are still there — resuming the crash must not destroy them.
+    assert ck.load_ckpt(None, rid, "s9", quiet=True, instance_id=done) == "/old.sarif"
+
+
+def test_reset_run_can_purge_every_other_instance_of_the_run(tmp_path, monkeypatch):
+    """What a FRESH scan needs: its own instance was minted empty, so the rows a later
+    --resume could wrongly adopt are the prior instances'. Regression guard: reset_run could
+    only delete the current (empty) instance, making the fresh-scan purge a no-op."""
+    _instance_state(tmp_path, monkeypatch)
+    rid = "run-purge"
+    ck.save_ckpt(None, rid, "s9", "/prior.sarif", quiet=True, instance_id="ab" * 16)
+    mine = store.begin_instance(rid)
+    ck.save_ckpt(None, rid, "s1", ContextPackage(repo_root="/r", language="python"),
+                 quiet=True)
+
+    assert store.reset_run(rid, other_instances=True) == 1
+    assert ck.load_ckpt(None, rid, "s9", quiet=True, instance_id="ab" * 16) is None
+    assert ck.load_ckpt(None, rid, "s1", quiet=True, instance_id=mine) is not None
+
+
+@pytest.mark.parametrize("finish_the_drop", [False, True])
+def test_an_interrupted_v4_rebuild_still_opens(tmp_path, monkeypatch, finish_the_drop):
+    """Regression guard: the rebuild's first statement was a bare ``CREATE TABLE
+    checkpoints_v4``, so a migration interrupted after the scratch table existed left
+    every later open failing on the duplicate table — the DB was unopenable forever.
+
+    Both interruption points: scratch beside the original, and scratch alone with the
+    original already dropped.
+    """
+    _instance_state(tmp_path, monkeypatch)
+    blob = b'"/legacy.sarif"'
+    con = sqlite3.connect(store.db_path())
+    con.executescript(_V3_SHAPE)
+    con.executescript(store._DDL_V3)
+    con.execute("INSERT INTO runs(run_id, repo_root) VALUES ('run-i', '/r')")
+    con.execute("INSERT INTO checkpoints(run_id, step, payload, size) "
+                "VALUES ('run-i', 's9', ?, ?)", (blob, len(blob)))
+    # Replay the rebuild and stop partway, exactly as a Ctrl-C between statements would.
+    con.executescript("""
+      CREATE TABLE checkpoints_v4 (
+        run_id      TEXT    NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+        instance_id TEXT    NOT NULL DEFAULT 'legacy',
+        step        TEXT    NOT NULL,
+        payload     BLOB    NOT NULL,
+        size        INTEGER NOT NULL CHECK (size <= 104857600),
+        created_at  TEXT    NOT NULL DEFAULT (datetime('now')),
+        PRIMARY KEY (run_id, instance_id, step)
+      );
+      INSERT INTO checkpoints_v4(run_id, instance_id, step, payload, size, created_at)
+        SELECT run_id, 'legacy', step, payload, size, created_at FROM checkpoints;
+    """)
+    if finish_the_drop:
+        con.execute("DROP TABLE checkpoints")
+    con.execute("PRAGMA user_version = 3")
+    con.commit()
+    con.close()
+
+    c = store.connect()
+    try:
+        assert c.execute("PRAGMA user_version").fetchone()[0] == store._SCHEMA_VERSION
+        assert c.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
+                         "AND name='checkpoints_v4'").fetchone()[0] == 0
+    finally:
+        c.close()
+    assert ck.load_ckpt(None, "run-i", "s9", quiet=True) == "/legacy.sarif"
+
+
+def _scan_instance_with_a_remediate_row(repo) -> tuple[str, str, str]:
+    """An in-scan S10's state: one instance holding s9 plus one ``remediate_*`` row."""
+    rid = run_id_for(repo)
+    inst = store.begin_instance(rid)
+    key = ck.step_key_for(ck.REMEDIATE_PREFIX, engine_id="rem", engine_version="1",
+                          case_id="finding-1")
+    ck.save_ckpt(None, rid, "s9", "/report.sarif", quiet=True)
+    ck.save_ckpt(None, rid, key, {"verdict": "fixed"}, quiet=True)
+    store.finish_instance(rid, inst)
+    return rid, inst, key
+
+
+def test_standalone_remediate_adopts_the_scan_instance(tmp_path, monkeypatch):
+    """Regression guard: prepare_layout left the process on LEGACY_INSTANCE_ID, so
+    `remediate --resume` after `scan --remediate` saw none of the rows the scan wrote and
+    re-ran the agent on every finding at full model spend."""
+    from vvaharness.remediation_agent.discovery import prepare_layout
+
+    _instance_state(tmp_path, monkeypatch)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    rid, inst, key = _scan_instance_with_a_remediate_row(repo)
+
+    # A separate invocation: no instance of its own.
+    monkeypatch.setattr(store, "_CURRENT_INSTANCE", None)
+    assert ck.load_ckpt(None, rid, key, quiet=True) is None, "legacy bucket is empty"
+
+    layout = prepare_layout(repo)
+
+    assert layout.run_id == rid
+    assert store.current_instance_id() == inst
+    assert ck.load_ckpt(None, rid, key, quiet=True) == {"verdict": "fixed"}
+    # …and the prune now reaps the instance the rows are actually in.
+    assert ck.prune_stale_steps(rid, ck.REMEDIATE_PREFIX, []) == [key]
+
+
+def test_standalone_validate_adopts_the_scan_instance(tmp_path, monkeypatch):
+    """Same defect on the validate entry point, where run_validation read
+    and pruned `legacy` while the in-scan S11 rows sat under the scan's instance."""
+    from types import SimpleNamespace
+
+    from vvaharness.validation import cli as vcli
+
+    _instance_state(tmp_path, monkeypatch)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    rid, inst, _key = _scan_instance_with_a_remediate_row(repo)
+    monkeypatch.setattr(store, "_CURRENT_INSTANCE", None)
+
+    seen: list[str] = []
+    monkeypatch.setattr(vcli, "_apply_model_env", lambda _p: (0, {}))
+    monkeypatch.setattr(vcli, "load_config", lambda **_kw: SimpleNamespace(max_findings=1))
+    monkeypatch.setattr(
+        vcli, "run_validation",
+        lambda **_kw: seen.append(store.current_instance_id()) or SimpleNamespace(
+            exit_code=0))
+
+    assert vcli._dispatch(["--repo", str(repo)]) == 0
+    assert seen == [inst], "validation must read the instance the checkpoints are in"
+    assert store.latest_instance_with_step(rid, "s9") == inst
+
+
+def test_an_in_scan_stage_keeps_the_scan_instance(tmp_path, monkeypatch):
+    """Adoption must be a no-op when the process already began an instance: in-scan S10/S11
+    run inside the scan's, and re-pointing them at an older one would split the run."""
+    _instance_state(tmp_path, monkeypatch)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    rid, older, _key = _scan_instance_with_a_remediate_row(repo)
+    mine = store.begin_instance(rid)
+    assert mine != older
+
+    assert ck.adopt_run_instance(rid) == mine
+    assert store.current_instance_id() == mine
+
+
+def test_a_state_dir_with_no_instanced_rows_stays_on_legacy(tmp_path, monkeypatch):
+    """A pre-v4 (or empty) state dir has nothing to adopt and must keep resuming legacy."""
+    _instance_state(tmp_path, monkeypatch)
+    # No state root at all: answered without creating one (api.remediate calls this).
+    assert ck.adopt_run_instance("run-none") == store.LEGACY_INSTANCE_ID
+    assert not store.state_root().exists()
+    # Root and DB present, but this run has no rows.
+    ck.save_ckpt(None, "run-other", "s9", "/x.sarif", quiet=True)
+    assert ck.adopt_run_instance("run-none") == store.LEGACY_INSTANCE_ID
+    assert store.current_instance_id() == store.LEGACY_INSTANCE_ID
+    # A legacy row IS adoptable as the sentinel, which is where it already reads.
+    assert ck.adopt_run_instance("run-other") == store.LEGACY_INSTANCE_ID
+
+
+def test_prune_checkpoints_also_reaps_the_relocated_artifacts(tmp_path, monkeypatch):
+    """Regression guard: prune_checkpoints dropped the rows and left the artifacts — report,
+    SARIF, findings.json, *_errors.jsonl, all quoting scanned source — on disk forever."""
+    _instance_state(tmp_path, monkeypatch)
+    # Minted-shaped run_id: gc validates every id it reads out of `runs` against the shape
+    # run_id_for produces, so a fixture id must be one this code could have written.
+    rid, inst = "da" * 16, "ab" * 16
+    store.register_run(rid, repo_root="/r")
+    ck.save_ckpt(None, rid, "s9", "/report.sarif", quiet=True, instance_id=inst)
+    art = store.state_artifacts_dir(rid, inst)
+    (art / "repo_report.md").write_text("# quotes scanned source\n", encoding="utf-8")
+
+    kept = ck.prune_checkpoints(keep_runs=0, dry_run=True)
+    assert kept["deleted"] == [rid]
+    assert art.is_dir(), "a dry run must touch nothing"
+
+    result = ck.prune_checkpoints(keep_runs=0)
+
+    assert result["deleted"] == [rid]
+    assert not store.state_artifacts_root(rid).exists()
+    assert ck.load_ckpt(None, rid, "s9", quiet=True, instance_id=inst) is None
+
+
+def test_prune_checkpoints_never_derives_a_path_from_a_planted_run_id(tmp_path, monkeypatch):
+    """The state DB is container-writable, so a `runs` row can carry a run_id this code
+    could not have written — and the prune turns a run_id into a lock path and two rmtree
+    paths. A planted id loses its row and nothing else: the directory it names survives,
+    and the good victim beside it is still pruned, so one junk row cannot block gc.
+    """
+    _instance_state(tmp_path, monkeypatch)
+    good, inst = "ba" * 16, "bb" * 16
+    store.register_run(good, repo_root="/r")
+    # Where `artifacts/../escape` and `graphs/../escape` both land
+    canary = store.state_root() / "escape"
+    canary.mkdir()
+    (canary / "keep.txt").write_text("keep", encoding="utf-8")
+    ck.save_ckpt(None, good, "s9", "/report.sarif", quiet=True, instance_id=inst)
+    art = store.state_artifacts_dir(good, inst)
+    (art / "repo_report.md").write_text("# quotes scanned source\n", encoding="utf-8")
+    con = store.connect()
+    with con:
+        con.execute("INSERT INTO runs(run_id, repo_root) VALUES ('../escape', '/r')")
+        con.execute("UPDATE runs SET updated_at = datetime('now', '-10 days') "
+                    "WHERE run_id = ?", (good,))
+    con.close()
+
+    result = ck.prune_checkpoints(keep_runs=0)
+
+    assert set(result["deleted"]) == {good, "../escape"}
+    assert (canary / "keep.txt").exists(), "no path may be built from a planted id"
+    assert not (art / "repo_report.md").exists()
+    con = store.connect()
+    try:
+        assert con.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == 0
+    finally:
+        con.close()
+
+
+def test_gc_leaves_alone_a_run_whose_scan_still_holds_the_lock(tmp_path, monkeypatch):
+    """Bulk gc deletes files now, and takes no run lock: without this skip it rmtree'd the
+    report and SARIF a scan older than --max-age-days was still writing."""
+    _instance_state(tmp_path, monkeypatch)
+    rid, inst = "ca" * 16, "cb" * 16
+    store.register_run(rid, repo_root="/r")
+    ck.save_ckpt(None, rid, "s9", "/report.sarif", quiet=True, instance_id=inst)
+    art = store.state_artifacts_dir(rid, inst)
+    (art / "repo_report.md").write_text("# still being written\n", encoding="utf-8")
+
+    with store.run_lock(rid) as held:   # stands in for the scan process
+        assert held
+        result = ck.prune_checkpoints(keep_runs=0)
+
+    assert result["skipped"] == [rid]
+    assert result["deleted"] == []
+    assert (art / "repo_report.md").exists()
+    assert ck.load_ckpt(None, rid, "s9", quiet=True, instance_id=inst) == "/report.sarif"
+
+
+def test_gc_skips_a_planted_run_id_with_a_control_character(tmp_path, monkeypatch):
+    """Regression guard: a check that only asked for a single path component ACCEPTED a planted
+    ``"ba\\x00d"``, and the next step — ``run_lock``'s ``os.open`` — raised
+    ``ValueError: embedded null character in path``, a bare traceback out of `gc`."""
+    _instance_state(tmp_path, monkeypatch)
+    # Canary OUTSIDE the state dir: a planted id must touch nothing anywhere.
+    canary = tmp_path / "canary"
+    canary.mkdir()
+    (canary / "keep.txt").write_text("keep", encoding="utf-8")
+    good, inst = "ea" * 16, "eb" * 16
+    store.register_run(good, repo_root="/r")
+    ck.save_ckpt(None, good, "s9", "/report.sarif", quiet=True, instance_id=inst)
+    art = store.state_artifacts_dir(good, inst)
+    (art / "repo_report.md").write_text("# quotes scanned source\n", encoding="utf-8")
+    con = store.connect()
+    with con:
+        con.execute("INSERT INTO runs(run_id, repo_root) VALUES (?, '/r')", ("ba\x00d",))
+    con.close()
+
+    result = ck.prune_checkpoints(keep_runs=0)
+
+    assert set(result["deleted"]) == {good, "ba\x00d"}
+    assert not (art / "repo_report.md").exists()
+    assert (canary / "keep.txt").exists()
+
+
+def test_gc_holds_the_run_lock_while_it_deletes_each_victim(tmp_path, monkeypatch):
+    """Regression guard: gc probed every victim's lock and THEN deleted, so a scan that acquired
+    the lock in that window had its row and its artifacts deleted underneath it."""
+    _instance_state(tmp_path, monkeypatch)
+    rid, inst = "fa" * 16, "fb" * 16
+    store.register_run(rid, repo_root="/r")
+    ck.save_ckpt(None, rid, "s9", "/report.sarif", quiet=True, instance_id=inst)
+    store.state_artifacts_dir(rid, inst)
+    real_purge = store.purge_run_artifacts
+    held_at_delete: list[bool] = []
+
+    def probing_purge(victim: str) -> int:
+        # flock conflicts across fds even inside one process, so "someone holds it" here
+        # can only be gc itself — i.e. the delete happens under the lock.
+        held_at_delete.append(ck._scan_is_running(victim))
+        return real_purge(victim)
+
+    monkeypatch.setattr(store, "purge_run_artifacts", probing_purge)
+
+    assert ck.prune_checkpoints(keep_runs=0)["deleted"] == [rid]
+    assert held_at_delete == [True]
+
+
+def test_an_adopted_prune_re_probes_the_lock_before_deleting(tmp_path, monkeypatch):
+    """Regression guard: adoption's liveness check was the only one, so a scan that started
+    between adoption and the prune lost its remediate rows — and its later --resume then
+    re-edited operator source it had already fixed."""
+    _instance_state(tmp_path, monkeypatch)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    rid, inst, key = _scan_instance_with_a_remediate_row(repo)
+    monkeypatch.setattr(store, "_CURRENT_INSTANCE", None)
+    monkeypatch.setattr(ck, "_PRUNED", set())
+    monkeypatch.setattr(ck, "_NO_PRUNE", set())
+    monkeypatch.setattr(ck, "_ADOPTED", set())
+
+    assert ck.adopt_run_instance(rid) == inst    # nothing running at adoption time
+    assert rid not in ck._NO_PRUNE
+
+    with store.run_lock(rid) as held:            # …a scan starts in the window
+        assert held
+        assert ck.prune_stale_steps(rid, ck.REMEDIATE_PREFIX, []) == []
+
+    assert store.steps_with_prefix(rid, ck.REMEDIATE_PREFIX, instance_id=inst) == [key]
+
+
+def test_an_in_scan_prune_still_reaps_its_own_stale_rows(tmp_path, monkeypatch):
+    """The other side of that re-probe: it must NOT fire for a process holding the run lock
+    itself. flock conflicts across fds within one process, so an unconditional probe would
+    silently disable every in-scan prune (S6's verdict cache, S10's remediate rows)."""
+    _instance_state(tmp_path, monkeypatch)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    rid = run_id_for(repo)
+    store.begin_instance(rid)                    # this process owns it: nothing adopted
+    key = ck.step_key_for(ck.REMEDIATE_PREFIX, engine_id="v", engine_version="1",
+                          case_id="finding-1")
+    ck.save_ckpt(None, rid, key, {"verdict": "tp"}, quiet=True)
+    monkeypatch.setattr(ck, "_PRUNED", set())
+    monkeypatch.setattr(ck, "_NO_PRUNE", set())
+    monkeypatch.setattr(ck, "_ADOPTED", set())
+
+    with store.run_lock(rid) as held:            # the lock scan_repo holds for the run
+        assert held
+        assert ck.prune_stale_steps(rid, ck.REMEDIATE_PREFIX, []) == [key]
+
+
+def test_a_failure_before_the_artifacts_dir_exists_points_at_no_error_log(
+        tmp_path, monkeypatch, capsys):
+    """Regression guard: the generic handler always pointed at "the *_errors.jsonl in the run's
+    artifacts dir", including for a failure that fires before scan_repo resolves that dir or
+    configures the log. (A store refusal now exits 2 via its own handler, so the generic
+    'scan failed' path is exercised here with a plain exception instead.)"""
+    from unittest.mock import MagicMock
+
+    from vvaharness.util import errlog as _el
+
+    _instance_state(tmp_path, monkeypatch)
+    monkeypatch.setattr(_el, "_path", tmp_path / "unconfigured-errors.jsonl")
+    cfg_mock = MagicMock()
+    cfg_mock._data = {}
+    monkeypatch.setattr(config_mod, "load", MagicMock(return_value=cfg_mock))
+    monkeypatch.setattr(entry, "configure_backends", MagicMock())
+    monkeypatch.setattr(entry, "_set_cmdb_path", MagicMock())
+    monkeypatch.setattr(entry, "_cmdb_path", MagicMock(return_value=None))
+    monkeypatch.setattr(entry, "scan_repo", MagicMock(
+        side_effect=RuntimeError("boom")))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    rc = entry.main(["--repo", str(repo), "--application-id", "APP-TEST",
+                     "--skip-preflight"])
+
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "scan failed" in err
+    assert "artifacts dir" not in err
+    assert "_errors.jsonl" not in err
+
+
+def test_the_error_log_pointer_fires_only_for_the_per_run_log(tmp_path, monkeypatch):
+    """The pointer's precondition: the log is the one scan_repo configured under the state
+    root, not the module default in cwd."""
+    from vvaharness.util import errlog as _el
+
+    _instance_state(tmp_path, monkeypatch)
+    default = tmp_path / "cwd-errors.jsonl"
+    default.write_text("{}\n", encoding="utf-8")
+    monkeypatch.setattr(_el, "_path", default)
+    assert entry._errlog_in_artifacts_dir() is False
+
+    per_run = (store.state_artifacts_dir("ad" * 16, "ae" * 16)
+               / "repo_20260101T000000Z_errors.jsonl")
+    per_run.write_text("{}\n", encoding="utf-8")
+    monkeypatch.setattr(_el, "_path", per_run)
+    assert entry._errlog_in_artifacts_dir() is True
+
+
+def test_a_running_scans_rows_survive_a_concurrent_standalone_run(tmp_path, monkeypatch):
+    """A standalone command takes no run lock, so adoption can land it inside the instance
+    of a scan that is still running. RED before the guard: `prune_stale_steps` keys on the
+    adopted instance and reaped that scan's remediate rows, making its later --resume
+    re-edit operator source it had already fixed."""
+    _instance_state(tmp_path, monkeypatch)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    # finish_instance has already marked this instance 'completed' (scan.py does that at
+    # report time, with S10/S11 still to come), so the flock is the only live signal.
+    rid, inst, key = _scan_instance_with_a_remediate_row(repo)
+    monkeypatch.setattr(store, "_CURRENT_INSTANCE", None)
+    monkeypatch.setattr(ck, "_PRUNED", set())
+    monkeypatch.setattr(ck, "_NO_PRUNE", set())
+
+    with store.run_lock(rid) as held:   # stands in for the running scan
+        assert held
+        assert ck.adopt_run_instance(rid) == inst
+        assert ck.load_ckpt(None, rid, key, quiet=True) == {"verdict": "fixed"}
+        assert ck.prune_stale_steps(rid, ck.REMEDIATE_PREFIX, []) == []
+
+    assert store.steps_with_prefix(rid, ck.REMEDIATE_PREFIX, instance_id=inst) == [key]
+
+
+def test_remediate_reports_a_planted_instance_id_instead_of_a_traceback(
+        tmp_path, monkeypatch, capsys):
+    """Adoption is the first DB instance-id read on the remediate path, and the store
+    refuses a planted one: the CLI boundary has to name that refusal and exit non-zero."""
+    from vvaharness import cli, remediation_agent
+    from vvaharness.cli import _commands as cmds
+    from vvaharness.remediation_agent.discovery import prepare_layout
+
+    _instance_state(tmp_path, monkeypatch)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    ck.save_ckpt(None, run_id_for(repo), "s9", "/x.sarif", quiet=True,
+                 instance_id="../../../etc")
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir()
+    (cfg_dir / "config.yaml").write_text("{}\n", encoding="utf-8")
+    # _remediate looks _load_and_configure up in its own module, so patch it there.
+    monkeypatch.setattr(cmds, "_load_and_configure", lambda *_a: SimpleNamespace())
+    # The real adoption path runs; only config loading and the agent itself are stubbed.
+    monkeypatch.setattr(remediation_agent, "remediate",
+                        lambda repo_, _rest, _cfg: prepare_layout(Path(repo_)) and 0)
+
+    rc = cli._remediate(["--repo", str(repo),
+                         "--config", str(cfg_dir / "config.yaml")])
+
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "remediate: refusing instance id" in err
+    assert "Traceback" not in err
+
+
+def test_ev_replay_reports_a_planted_instance_id_instead_of_a_traceback(
+        tmp_path, monkeypatch, capsys):
+    """`ev-replay`'s first act is `latest_replay_instance` — a validated DB read, before
+    any EV env check — and `cli.main` catches only KeyboardInterrupt. RED before the
+    guard: the refusal left the CLI as a bare StateIntegrityError traceback."""
+    from vvaharness import cli
+    from vvaharness.cli import _commands as cmds
+
+    _instance_state(tmp_path, monkeypatch)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    store.save_replays(run_id_for(repo), [("k1", b"{}")], instance_id="../../../etc")
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir()
+    (cfg_dir / "config.yaml").write_text("{}\n", encoding="utf-8")
+    # _ev_replay looks _load_and_configure up in its own module, so patch it there.
+    monkeypatch.setattr(cmds, "_load_and_configure", lambda *_a: SimpleNamespace())
+
+    rc = cli._ev_replay(["--repo", str(repo),
+                         "--config", str(cfg_dir / "config.yaml")])
+
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "ev-replay: refusing instance id" in err
+    assert "Traceback" not in err
+
+
+def test_validate_reports_a_planted_instance_id_as_a_refusal(tmp_path, monkeypatch,
+                                                             capsys):
+    """Same read on the validate path: a typed refusal, not 'unexpected error'."""
+    from vvaharness.validation import cli as vcli
+
+    _instance_state(tmp_path, monkeypatch)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    ck.save_ckpt(None, run_id_for(repo), "s9", "/x.sarif", quiet=True,
+                 instance_id="../../../etc")
+    monkeypatch.setattr(vcli, "_apply_model_env", lambda _p: (0, {}))
+    monkeypatch.setattr(vcli, "load_config", lambda **_kw: SimpleNamespace(max_findings=1))
+
+    rc = vcli.main(["--repo", str(repo)])
+
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "validate: refusing instance id" in err
+    assert "unexpected error" not in err
+
+
+def test_dynamic_step_pruning_stays_inside_the_instance(tmp_path, monkeypatch):
+    """The S6 verdict cache is a checkpoint row, so one instance's prune must not reap
+    another's — the wrong-verdict hazard instance keying exists to close."""
+    _instance_state(tmp_path, monkeypatch)
+    rid = "run-f"
+    one, two = "1e" * 16, "1f" * 16
+    ck.save_ckpt(None, rid, "remediate_aaa", {"v": 1}, quiet=True, instance_id=one)
+    ck.save_ckpt(None, rid, "remediate_bbb", {"v": 2}, quiet=True, instance_id=two)
+
+    assert store.steps_with_prefix(rid, "remediate_", instance_id=one) == ["remediate_aaa"]
+    assert store.delete_steps(rid, "remediate_", (), instance_id=one) == ["remediate_aaa"]
+    assert store.steps_with_prefix(rid, "remediate_", instance_id=two) == ["remediate_bbb"]

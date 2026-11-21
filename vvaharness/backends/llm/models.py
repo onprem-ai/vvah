@@ -582,7 +582,8 @@ def _refusal_link(exc: BaseException) -> tuple[BaseException, str | None] | None
                     or getattr(link, "body", None) is not None)
         if api_link and _CYBER_POLICY_REJECTION_RX.search(rejection_text(link)):
             return link, _CYBER_POLICY_CATEGORY
-        refused, category = ai_message_refused(getattr(link, "ai_message", None))
+        refused_message = getattr(link, "ai_message", None) or getattr(link, "raw_message", None)
+        refused, category = ai_message_refused(refused_message)
         if refused:
             return link, category
     return None

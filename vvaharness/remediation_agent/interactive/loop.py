@@ -85,9 +85,8 @@ def run_interactive(findings, *, report_path, rem_dir, ckpt_dir, run_id,
     session = 0
     # Build the policy context once (no-op unless step_remediate.enforce_policy).
     policy_ctx = _policy.build_context(cfg, rem_dir.parent)
-    if policy_ctx.enabled:
-        console.write("  [Remediation Agent] policy gate ENABLED "
-                      "(deny-list + playbook + diff post-gate)")
+    for line in _policy.policy_banner(policy_ctx):
+        console.write(line)
     try:
         interactive_tty = sys.stdin.isatty() and out.isatty()
     except Exception:  # noqa: BLE001

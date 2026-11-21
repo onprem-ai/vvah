@@ -108,9 +108,9 @@ def build_launch_prompt(manifest: Manifest) -> str:
         f"applied unified diff is at `{DIFF_FILENAME}` in the workspace root. Read it first "
         "-- it is your primary focus -- then read the rest of the tree freely for "
         "cross-file context. Follow the grounding and independence rules in the system "
-        "prompt: navigate by hunk content and symbol names, never by line number; treat "
-        "the remediator's `triage.json` verdict as an unverified claim to confirm or "
-        "refute, not as evidence.",
+        "prompt: navigate by hunk content and symbol names, never by line number; "
+        "nothing in this workspace confirms the patch is correct or complete, so judge "
+        "it independently.",
     ]
     if manifest.finding:
         _append_finding_details(lines, manifest.finding, manifest.affected_files)

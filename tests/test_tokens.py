@@ -277,11 +277,12 @@ def test_spend_reading_separates_reported_zero_from_unreported():
     c = _TokenCounter()
     before = c.spend()
     c.add({"input_tokens": 10, "output_tokens": 5})            # deepagents: no cost channel
-    assert reported_between(before, c.spend()) == (None, None)
+    # usd/turns are unreported, but tokens ride on calls_with_usage and ARE reported.
+    assert reported_between(before, c.spend()) == (None, None, 10, 5, 15)
 
     mid = c.spend()
     c.add({"input_tokens": 1}, usd=0.0, turns=0)               # a genuinely free call
-    assert reported_between(mid, c.spend()) == (0.0, 0)
+    assert reported_between(mid, c.spend()) == (0.0, 0, 1, 0, 1)
 
 
 def test_spend_delta_is_per_window():
@@ -295,8 +296,28 @@ def test_spend_delta_is_per_window():
     c.add({"input_tokens": 1}, usd=0.75, turns=4)
     a2 = c.spend()
 
-    assert reported_between(a0, a1) == (0.25, 3)
-    assert reported_between(a1, a2) == (0.75, 4)               # not the cumulative 1.00 / 7
+    assert reported_between(a0, a1) == (0.25, 3, 1, 0, 1)
+    assert reported_between(a1, a2) == (0.75, 4, 1, 0, 1)      # not the cumulative 1.00 / 7
+
+
+def test_reported_between_tokens_absent_when_no_usage_at_all():
+    """No call in the window reported usage, so tokens read as unreported, not zero."""
+    from vvaharness.util.tokens import _TokenCounter, reported_between
+
+    c = _TokenCounter()
+    before = c.spend()
+    after = c.spend()  # nothing happened between the two readings
+    assert reported_between(before, after) == (None, None, None, None, None)
+
+
+def test_reported_between_tokens_are_a_genuine_zero_when_usage_dict_is_empty():
+    """An empty usage dict still counts as a usage report, so its zero tokens are real, not absent."""
+    from vvaharness.util.tokens import _TokenCounter, reported_between
+
+    c = _TokenCounter()
+    before = c.spend()
+    c.add({})  # a usage dict was present, all fields just happened to be zero
+    assert reported_between(before, c.spend()) == (None, None, 0, 0, 0)
 
 
 def test_bucket_usd_and_turns_are_unset_not_zero_when_never_reported():

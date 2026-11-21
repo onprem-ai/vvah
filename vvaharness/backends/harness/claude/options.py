@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
+from pathlib import Path
 from typing import Any, Literal, cast
 
 from claude_agent_sdk import (
@@ -39,6 +40,7 @@ from vvaharness.backends.harness.models import (
 )
 from vvaharness.backends.harness.permissions import PermissionsPolicy
 from vvaharness.backends.llm.cli import _NO_REFUSAL_RESEND_ENV
+from vvaharness.util import console
 
 # Duplicated, not imported from .facts, to break a cycle; pinned equal by test_claude_fact_mcp
 FACT_SERVER_NAME = "facts"
@@ -111,6 +113,13 @@ def _to_agent_definition(subagent: SubagentDefinition, *,
     )
 
 
+def _append_pre_tool_use(opts: ClaudeAgentOptions, matcher: str, hook: Any) -> None:
+    """Add a PreToolUse *hook* for tools matching *matcher*, after the hooks already set."""
+    hooks = dict(opts.hooks or {})
+    hooks["PreToolUse"] = [*hooks.get("PreToolUse", []), HookMatcher(matcher=matcher, hooks=[hook])]
+    opts.hooks = hooks
+
+
 def _foreground_subagent_hook(agent_names: Collection[str]) -> Any:
     """PreToolUse hook that runs dispatches of the named subagents in the foreground."""
     names = frozenset(agent_names)
@@ -141,13 +150,27 @@ def _apply_foreground_subagents(opts: ClaudeAgentOptions, options: StreamingOpti
 
     if not options.agents or mcp_name(SUBMIT_TOOL) not in fact_tool_names:
         return
-    hooks = dict(opts.hooks or {})
-    hooks["PreToolUse"] = [
-        *hooks.get("PreToolUse", []),
-        HookMatcher(matcher="|".join(SUBAGENT_DISPATCH_TOOLS),
-                    hooks=[_foreground_subagent_hook(options.agents)]),
-    ]
-    opts.hooks = hooks
+    _append_pre_tool_use(opts, "|".join(SUBAGENT_DISPATCH_TOOLS),
+                         _foreground_subagent_hook(options.agents))
+
+
+def _apply_read_jail(opts: ClaudeAgentOptions, options: StreamingOptions) -> None:
+    """Attach the post-scan read jail (S11: `.git`/`.hg`/`.svn`/scan/case output) to *opts*.
+
+    S11 never restricts tool availability, and its own `can_use_tool` allows a read with no
+    path check (permissions.py), so this is the only confinement a streaming session's reads get.
+    """
+    from vvaharness.backends.llm import agent_sdk  # noqa: PLC0415
+
+    root = Path(options.cwd).resolve()
+
+    async def gate(input_data: Any, _tool_use_id: str | None, _context: Any) -> dict[str, Any]:
+        # The label is a literal: backends must not import validation.constants for it.
+        return agent_sdk.post_scan_read_verdict(
+            input_data, root, session="a validation session",
+            counter="validation_post_scan_read_refused", label="s11")
+
+    _append_pre_tool_use(opts, "|".join(sorted(agent_sdk.READ_TOOLS)), gate)
 
 
 def _build_output_format(schema: Mapping[str, object]) -> dict[str, object]:
@@ -182,6 +205,8 @@ def _base_opts(options: OneShotOptions | StreamingOptions) -> ClaudeAgentOptions
         # The SDK spreads os.environ beneath this env, so the pins override an ambient "0"
         env={**options.env, **_NO_REFUSAL_RESEND_ENV},
         effort=_to_effort(options.effort),
+        # Own pipe: an inherited stderr comes back non-blocking and breaks a merged 2>&1 stdout
+        stderr=console.write,
         # Scanned-repo text (code snippets, finding descriptions) reaches this prompt;
         # verbatim keeps it from being parsed as an @path expansion or a slash command.
         verbatim_prompts=True,
@@ -234,7 +259,10 @@ def build_streaming_sdk_options(
     fact_server: object | None = None,
     fact_tool_names: Sequence[str] = (),
 ) -> ClaudeAgentOptions:
-    """Translate StreamingOptions into ClaudeAgentOptions for a streaming session."""
+    """Translate StreamingOptions into ClaudeAgentOptions for a streaming session.
+
+    Every streaming session gets a read jail rooted at its cwd.
+    """
     opts = _base_opts(options)
     if options.max_turns is not None:
         opts.max_turns = options.max_turns
@@ -253,4 +281,5 @@ def build_streaming_sdk_options(
         name.removeprefix(FACT_TOOL_PREFIX) for name in fact_tool_names
     ])
     _apply_foreground_subagents(opts, options, fact_tool_names)
+    _apply_read_jail(opts, options)
     return opts

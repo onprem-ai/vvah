@@ -19,10 +19,12 @@ SDK resolved a bare 'claude' against PATH. These tests lock in that (a) the
 configured binary is resolved to an absolute path and (b) it reaches the SDK as
 ClaudeAgentOptions.cli_path, so the override is actually effective."""
 import asyncio
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+from claude_agent_sdk import create_sdk_mcp_server
 from claude_agent_sdk._internal.transport import subprocess_cli
 
 from vvaharness.backends.harness import HarnessCLINotFoundError, OneShotOptions, StreamingOptions
@@ -30,6 +32,7 @@ from vvaharness.backends.harness.claude.options import (
     build_oneshot_sdk_options,
     build_streaming_sdk_options,
 )
+from vvaharness.backends.llm import agent_sdk, cli_mcp
 from vvaharness.validation.session import launcher
 
 
@@ -147,21 +150,56 @@ def test_streaming_options_sets_cli_path():
     assert opts.cli_path == "/abs/claude"
 
 
+def _connect_and_capture_spawn_kwargs(monkeypatch, opts) -> dict:
+    """Connect a SubprocessCLITransport with open_process captured; return the
+    kwargs the SDK would have spawned the child process with."""
+    seen: dict[str, object] = {}
+
+    async def _capture(_cmd, **kwargs):
+        seen.update(kwargs)
+        raise RuntimeError("captured")
+
+    monkeypatch.setattr(subprocess_cli.anyio, "open_process", _capture)
+    with pytest.raises(subprocess_cli.CLIConnectionError):
+        asyncio.run(subprocess_cli.SubprocessCLITransport("x", opts).connect())
+    return seen
+
+
 def test_harness_spawned_cli_env_pins_no_refusal_resend_over_ambient(monkeypatch):
     keys = ("CLAUDE_CODE_DISABLE_REFUSAL_RETRY", "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK")
     for key in keys:
         monkeypatch.setenv(key, "0")
     monkeypatch.setenv("CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK", "1")
-    seen: dict[str, str] = {}
-
-    async def _capture(_cmd, **kwargs):
-        seen.update(kwargs["env"])
-        raise RuntimeError("captured")
-
-    monkeypatch.setattr(subprocess_cli.anyio, "open_process", _capture)
     o = StreamingOptions(model="m", cwd=Path("."), cli_path=sys.executable,
                          env={"CLAUDE_CODE_DISABLE_REFUSAL_RETRY": "0"})
     opts = build_streaming_sdk_options(o)
-    with pytest.raises(subprocess_cli.CLIConnectionError):
-        asyncio.run(subprocess_cli.SubprocessCLITransport("x", opts).connect())
-    assert {key: seen[key] for key in keys} == dict.fromkeys(keys, "1")
+    seen = _connect_and_capture_spawn_kwargs(monkeypatch, opts)
+    assert {key: seen["env"][key] for key in keys} == dict.fromkeys(keys, "1")
+
+
+def _s11():
+    return build_streaming_sdk_options(
+        StreamingOptions(model="m", cwd=Path("."), cli_path=sys.executable))
+
+
+def _bridge():
+    return cli_mcp._build_options(
+        model="m", system_prompt=None, allowed_tools=["Read"], cwd=".", mcp_tool_names=[],
+        max_turns=None, max_budget_usd=None, effort=None, allow_shell=False,
+        server=create_sdk_mcp_server("x", tools=[]))
+
+
+def _remediate():
+    return agent_sdk._build_options(
+        model="m", system_prompt=None, allowed_tools=["Read"], cwd=".",
+        max_budget_usd=None, max_turns=None)
+
+
+@pytest.mark.parametrize("build", [_s11, _bridge, _remediate],
+                         ids=["s11", "cli-bridge", "sdk-remediate"])
+def test_sdk_spawned_cli_never_inherits_parent_stderr(monkeypatch, build):
+    monkeypatch.setenv("CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK", "1")
+    opts = build()
+    opts.cli_path = sys.executable
+    seen = _connect_and_capture_spawn_kwargs(monkeypatch, opts)
+    assert seen["stderr"] is subprocess.PIPE

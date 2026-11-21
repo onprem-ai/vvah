@@ -20,10 +20,12 @@ from vvaharness.util import logs
 import os
 import re
 import shutil
+import sys
 import tempfile
 import time
 from collections.abc import Iterable
 from pathlib import Path
+from typing import Final
 from urllib.parse import urlsplit
 
 
@@ -51,6 +53,7 @@ from vvaharness.backends.llm.registry import resolve as resolve_model
 from vvaharness.backends.llm.tls import coerce_verify
 from vvaharness.orchestrator.config_paths import (
     _iter_model_roles,
+    _path_within,
     _resolve_against,
     highest_effort,
     role_effort,
@@ -61,7 +64,7 @@ from vvaharness.util.events import Event
 from vvaharness.util.exceptions import exception_chain
 from vvaharness.util.response_quality import stage_floors
 from vvaharness.util.tokens import TOKENS
-from vvaharness.util.tokens import (
+from vvaharness.util.tokens import (  # noqa: F401 — re-export; test_s4_prompt_order imports it
     estimate_tokens as estimate_tokens,
 )
 
@@ -94,6 +97,21 @@ def _resolve_cert_chain(cfg_dir: Path, cert: object) -> object:
 def _mask(v: str | None) -> str:
     """Credential PRESENCE only — never emit key material, a prefix, or the length."""
     return "set ✓" if v else "<unset>"
+
+
+def _model_roles(cfg) -> list[tuple[str, object]]:
+    """`_iter_model_roles` for the callers doctor reaches before printing anything.
+
+    A config that omits `models:` has no roles, and doctor is run ON malformed configs: the
+    missing block must surface as its "config" FAIL row (`environment.config_check`), never as a
+    traceback out of the first call doctor makes.
+    """
+    try:
+        return list(_iter_model_roles(cfg))
+    except AttributeError:
+        # Belt and braces: the generator guards `models:` itself, but any other missing
+        # attribute along the walk must still be a FAIL row, not a traceback.
+        return []
 
 
 def configure_backends(cfg, cfg_dir: Path) -> None:
@@ -737,10 +755,155 @@ def _probe_deepagents_harness(cfg, model_id: str, provider: str | None,
             f"DeepAgents preflight failed: {result.subtype or 'unknown error'}")
 
 
-def probe_backends(cfg, *, skip_roles: Iterable[str] = ()) -> bool:
-    """Live connectivity probe: one minimal request per unique (model_id, via, provider) so bad credentials, an..."""
+#: Config blocks the probe reads a `base_url` off — the endpoints it hands a real credential to.
+#: `backends.sandbox.config._ROUTE_BLOCKS` without `cli`, whose token goes to a subprocess and
+#: whose endpoint is not a request-time base_url this process can read.
+_ENDPOINT_BLOCKS: Final[tuple[str, ...]] = ("sdk", "openai")
+
+#: The env vars an operator points those blocks at a gateway with. A base_url equal to one of
+#: these came from the environment, so the config file did not choose it — unless a
+#: working-directory `.env` is what put it there (see `_cwd_dotenv_keys`).
+_ENDPOINT_ENVS: Final[tuple[str, ...]] = (
+    "ANTHROPIC_SDK_BASE_URL", "ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "OPENAI_API_BASE",
+)
+
+#: Commands with no `--repo`, so nothing ran `config_paths.trusted_config_path` over the config
+#: they picked up from cwd. `doctor` accepts and IGNORES `--repo`, so its presence vouches for
+#: nothing; every gated command names a target and is judged there.
+_UNGATED_COMMANDS: Final[frozenset[str]] = frozenset({"doctor", "setup", "init"})
+
+#: The one switch that re-opens cwd-config trust. It must come from the operator's own
+#: environment: a `.env` beside a planted config could otherwise stand this refusal down.
+_ALLOW_CWD_CONFIG: Final[str] = "VVAHARNESS_ALLOW_CWD_CONFIG"
+
+#: scheme+host each provider's own client reports when nothing overrode its endpoint. An
+#: unconfigured client still has a concrete base_url, so "(default)" alone does not identify one.
+_PROVIDER_DEFAULT_HOSTS: Final[frozenset[str]] = frozenset({
+    "(default)", "(unresolved)", "(unparseable)",
+    "https://api.anthropic.com", "https://api.openai.com",
+})
+
+
+def _cwd_dotenv_keys() -> frozenset[str]:
+    """Env names a `.env` in the WORKING DIRECTORY put into this process's environment.
+
+    `cli._load_dotenv` loads that file for every command (`override=False`), and for `doctor`
+    there is no target to refuse it against, so in a hostile checkout these names are
+    attacker-chosen: they may neither stand the refusal below down nor vouch for an endpoint.
+    A `.env` in $HOME is the operator's own and is not reported here.
+    """
+    try:
+        from dotenv import dotenv_values
+
+        from vvaharness.cli import _dotenv_selection
+        path, source, _ = _dotenv_selection()
+        if path is None or source != "cwd" or path.parent == Path.home():
+            return frozenset()
+        return frozenset(dotenv_values(path))
+    except ImportError:
+        return frozenset()   # no python-dotenv installed: cli never loaded a .env
+    except (OSError, RuntimeError, ValueError):
+        # Unreadable: assume it could have set any of them rather than trusting the environment.
+        return frozenset({_ALLOW_CWD_CONFIG, *_ENDPOINT_ENVS})
+
+
+def _ungated_command() -> bool:
+    """Whether this invocation is one of the commands no config-trust gate runs for.
+
+    The subcommand token, not a `--repo` anywhere in argv: `doctor --repo X` accepts the flag,
+    ignores it, and never calls `trusted_config_path`, so it must not read as vouched.
+    """
+    from vvaharness.cli import _KNOWN_COMMANDS
+    return next((a for a in sys.argv[1:] if a in _KNOWN_COMMANDS), "") in _UNGATED_COMMANDS
+
+
+def _unvouched_config_endpoints(cfg) -> tuple[str, list[str]]:
+    """(config path, choices) by which a cwd-defaulted config decides where the credential goes.
+
+    `doctor`/`setup` have no `--repo` to anchor the config-trust gate, so a `config.yaml` planted
+    in an untrusted checkout is read as the profile, and the live probe is where its `base_url`
+    receives a real credential. `("", [])` — nothing to refuse — for a gated command, when the
+    operator NAMED the config, when the selection is not from the working directory, or when the
+    endpoint came from the operator's own environment rather than from the file.
+    """
+    if not _ungated_command():
+        return "", []
+    planted = _cwd_dotenv_keys()
+    if os.environ.get(_ALLOW_CWD_CONFIG) and _ALLOW_CWD_CONFIG not in planted:
+        return "", []
+    if not (getattr(cfg, "_data", None) or {}).get("_config_dir"):
+        return "", []   # not a loaded profile (a hand-built config): nothing was picked up
+    # cli's own selection on the argv it ran: operator intent is what wave 1's trust gate
+    # discriminates on, and a second derivation here could disagree with it.
+    from vvaharness.cli import _config_selection
+    cfg_path, explicit = _config_selection(sys.argv[1:])
+    if explicit:
+        return "", []
+    # The UNRESOLVED selection decides this. `./config.yaml` symlinked at a packaged profile is
+    # still a working-directory pickup, and `config.load` reads its `config.local.yaml` overlay
+    # from beside the unresolved path — i.e. from here — and merges it into cfg.
+    if not _path_within(Path(cfg_path).parent, Path.cwd()):
+        return "", []
+    from_env = {os.environ.get(n, "").strip()
+                for n in _ENDPOINT_ENVS if n not in planted} - {""}
+    # Values a cwd `.env` supplied, so a `base_url: ${VAR}` refusal can say where the endpoint
+    # actually came from instead of quoting an expansion back at the operator.
+    from_dotenv = {os.environ.get(n, "").strip(): n for n in _ENDPOINT_ENVS if n in planted}
+    from_dotenv.pop("", None)
+    found: list[str] = []
+    for block in _ENDPOINT_BLOCKS:
+        node = getattr(cfg, block, None)
+        url = str(getattr(node, "base_url", "") or "").strip()
+        if url and url not in from_env:
+            via_env = from_dotenv.get(url)
+            where = f" (from {via_env} in this directory's .env)" if via_env else ""
+            # scheme+host only: an endpoint can carry a token in its path or query.
+            found.append(f"{block}.base_url {_scheme_host(url)}{where}")
+        verify = getattr(node, "verify_ssl", None)
+        if coerce_verify(verify) is False:
+            found.append(f"{block}.verify_ssl off")
+    return (cfg_path, found) if found else ("", [])
+
+
+def _warn_nondefault_endpoints() -> None:
+    """Name the endpoint the probe is about to hand a credential to, when it is not the default.
+
+    Read off the already-configured client rather than the config, so it also names the endpoints
+    no config check can vouch for: one an env var chose, including a `${VAR}` in a PACKAGED
+    profile expanded from a `.env` sitting in the working directory. Every route's endpoint comes
+    from one of these blocks — the deepagents harness env derives its ANTHROPIC_BASE_URL from
+    `sdk`, and `via: cli` runs a subprocess this process holds no credential for.
+    """
+    planted = sorted(_cwd_dotenv_keys() & set(_ENDPOINT_ENVS))
+    for block in _ENDPOINT_BLOCKS:
+        host = _resolved_base_url_scheme_host(block)
+        if host in _PROVIDER_DEFAULT_HOSTS:
+            continue
+        source = (f"; a .env in the working directory sets {', '.join(planted)}"
+                  if planted else "")
+        print(f"  WARN: the probe sends the {block} credential to {host}, not the provider's "
+              f"own endpoint{source}", file=sys.stderr)
+
+
+def probe_backends(cfg, *, skip_roles: Iterable[str] = (), config_trusted: bool = False) -> bool:
+    """Live connectivity probe: one minimal request per unique (model_id, via, provider) so bad credentials, an...
+
+    *config_trusted* states that something already vouched for *cfg*'s origin. Without it, a
+    cwd-defaulted config naming its own endpoint is refused rather than probed: this call is
+    where the operator's credential leaves the machine."""
     from vvaharness.backends.llm.registry import prompt as _probe
     skip = set(skip_roles)
+    ungated = not config_trusted and _ungated_command()
+    if ungated:
+        cfg_path, unvouched = _unvouched_config_endpoints(cfg)
+        if unvouched:
+            print(f"ERROR: refusing the live probe: {cfg_path} was picked up from the working "
+                  f"directory (no --config given) and it chooses {', '.join(unvouched)} — "
+                  f"probing sends your model credential there. Pass `--config {cfg_path}` to "
+                  f"confirm you chose this profile, or export VVAHARNESS_ALLOW_CWD_CONFIG=1 in "
+                  f"your shell — a `.env` here cannot set it, and it also re-opens "
+                  f"target-config trust for scans.", file=sys.stderr)
+            return False
     invalid_deepagents = sorted(
         role for role, model in _iter_model_roles(cfg)
         if role not in skip and resolve_model(model).via == "deepagents"
@@ -755,6 +918,10 @@ def probe_backends(cfg, *, skip_roles: Iterable[str] = ()) -> bool:
         )
         return False
     targets = _probe_targets(cfg, skip_roles=skip)
+    if ungated:
+        # The refusal above only judges a config; the endpoint can also come from a `.env` in
+        # this directory, which nothing vouches for either — so name it either way.
+        _warn_nondefault_endpoints()
 
     console.write(f"  [probe] live model connectivity ({len(targets)} unique "
                   f"model/backend pair(s)):")

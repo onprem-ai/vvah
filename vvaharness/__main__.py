@@ -14,6 +14,8 @@
 
 import sys
 
+# The cwd `sys.path` scrub lives at the top of `vvaharness/__init__.py`, which runpy has already
+# executed by the time this module runs — a scrub here would be too late for that file's imports.
 from vvaharness.cli import main
 
 if __name__ == '__main__':

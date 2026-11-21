@@ -82,6 +82,15 @@ def test_sqli_no_error_refuted():
     assert _c([_rec(text="normal page", params={"p": "1'"})], "sqli").status == "NOT_CONFIRMED"
 
 
+def test_request_count_includes_reauth_retries():
+    # One record whose response came from a re-auth retry is two requests on the wire
+    retried = _rec(text="normal page", params={"p": "1'"}, seq=2)
+    retried.reauth_retried = True
+    v = _c([_rec(text="normal page", params={"p": "1"}, seq=1), retried], "sqli")
+    assert v.status == "NOT_CONFIRMED" and v.requests_made == 3
+    assert v.evidence.startswith("3 live request(s) were sent")
+
+
 def test_sqli_time_based_confirms_medium():
     v = _c([_rec(label="time_based_mysql_5s", elapsed=5.0, params={"p": "' AND SLEEP(5)"})], "sqli")
     assert v.status == "CONFIRMED" and v.confidence == "medium"

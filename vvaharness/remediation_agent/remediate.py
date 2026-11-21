@@ -24,6 +24,7 @@ from vvaharness.remediation_agent.discovery import (
     load_findings,
     locate_report,
     prepare_layout,
+    verify_report_trust,
 )
 from vvaharness.remediation_agent.options import parse_options
 from vvaharness.remediation_agent.runner import (
@@ -58,6 +59,16 @@ def remediate(repo: str | None, args=None, cfg=None) -> int:
     report, rc = locate_report(repo_path)
     if report is None:
         return rc
+
+    try:
+        # A findings.json this host did not just scan here must not drive fix mode.
+        trust_err = verify_report_trust(repo_path, opts.mode, report=report)
+    except InvalidFindingsJSON as e:
+        console.mark("fail", f"{e}", indent=2)
+        return 1
+    if trust_err:
+        console.mark("fail", trust_err, indent=2)
+        return 1
 
     # Interactive mode is a manual picker, so a profile cap must not silently pre-truncate the list; an explicit --top N still applies.
     if opts.interactive and opts.top is None:

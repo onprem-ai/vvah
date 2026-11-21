@@ -265,7 +265,7 @@ def test_the_s11_gate_requires_findings_like_the_s10_gate_does() -> None:
 
     from vvaharness.orchestrator import scan
 
-    src = inspect.getsource(scan.scan_repo)
+    src = inspect.getsource(getattr(scan, "_scan_repo_locked", scan.scan_repo))
     assert 'if not (rem_on and report.findings):' in src
     assert 'if not (val_on and report.findings):' in src, (
         "the s11 gate no longer requires report.findings: a scan with zero findings "
@@ -289,7 +289,7 @@ def test_only_the_returns_after_s11_carry_validations_code() -> None:
 
     from vvaharness.orchestrator import scan
 
-    src = inspect.getsource(scan.scan_repo)
+    src = inspect.getsource(getattr(scan, "_scan_repo_locked", scan.scan_repo))
     assert src.count("rem_rc or val_rc or degraded_rc") == 2, (
         "expected exactly the two ScanOutcome returns after the s11 block to fold in "
         "val_rc (and degraded_rc)"

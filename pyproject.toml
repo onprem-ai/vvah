@@ -18,11 +18,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vvaharness"
-version = "1.5.1"
+version = "1.6.0"
 description = "Visa's open-source harness for autonomous vulnerability discovery and validation, using large language models"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
+# Declared so tests/test_packaging_rules.py can assert both are in the sandbox image's
+# build context; setuptools' default globs skip a missing one without failing.
+license-files = ["LICENSE", "NOTICE"]
 dependencies = [
     "pydantic>=2.13.5,<3",
     "pydantic-settings>=2.15.0,<3",
@@ -50,12 +53,9 @@ dependencies = [
     "rich>=13.9.0,<15",
     "typing_extensions>=4.16.0,<5",
     "claude-agent-sdk>=0.2.163,<0.3",
-    # Pinned to what context-graph-sdk conformance-tested its bundled queries
-    # against. The vendored SDK (vendor/context_graph_sdk) is packaged into
-    # this wheel rather than installed as a separate distribution, so its
-    # runtime dependencies -- including these two grammar packages -- are
-    # restated here; tests/test_packaging.py keeps every restated pin equal
-    # to vendor/context_graph_sdk/pyproject.toml, one source of truth.
+    # The code-graph engine (vvaharness/context_graph_sdk) conformance-tests its
+    # bundled Tree-sitter queries against these exact versions; keep them pinned.
+    # tree-sitter 0.26.0 has crashed natively on larger source files.
     "tree-sitter==0.25.2",
     "tree-sitter-language-pack==1.15.8",
     "arcadedb-embedded==26.10.1",
@@ -78,6 +78,9 @@ dependencies = [
     # requires-python >=3.11 means supported installs always include it.
     "deepagents>=0.7.21,<0.8; python_version >= '3.11'",
     "langchain>=1.4.3,<2",
+    # Imported directly by the deepagents backend. 1.7.5 added ModelRefusalError, which
+    # backends/llm/models.py reads to count, re-send and categorize a model refusal.
+    "langchain-core>=1.7.5,<2",
     # Floor is load-bearing twice: pre-1.7.0 releases conflict with the anthropic
     # pin above, and every allowed version has the tool_result cache_control hoist
     # (upstream since 1.3.4) that our deepagents tool-result markers depend on.
@@ -91,18 +94,21 @@ dependencies = [
 # undefined-name gate (pyflakes).
 dev = ["pytest>=9.1.1,<10", "pyflakes>=4.0.1,<5", "ruff>=0.16.9,<0.17", "pyright>=1.1.414,<2",
        "jsonschema>=4.26.0,<5"]  # SARIF 2.1.0 schema-compliance test
+# Whole-invocation containment (`sandbox: {via: docker}`); opt-in, so the default install
+# never pulls in docker-py for a capability most runs don't use.
+sandbox = ["docker>=7.2.0"]
 
 [project.scripts]
 vvaharness = "vvaharness.cli:main"
 
 [tool.setuptools.packages.find]
-where = [".", "vendor/context_graph_sdk/src"]
-include = ["vvaharness*", "context_graph_sdk*"]
+where = ["."]
+include = ["vvaharness*"]
 
 [tool.setuptools.package-data]
-context_graph_sdk = ["py.typed", "extractors/queries/*.scm"]
 vvaharness = [
     "py.typed",
+    "context_graph_sdk/extractors/queries/*.scm",
     "config/profiles/*.yaml",
     "exploit_verification/payloads/templates/*.yaml",
     # Explicit allowlist — do NOT use a broad rules/*.yaml glob. Org-specific
@@ -110,9 +116,7 @@ vvaharness = [
     # must live OUTSIDE the package and be referenced by path, never packaged.
     # See vvaharness/rules/__init__.py.
     "rules/generic.kb.yaml",
-    "rules/README.md",
     "sdk/README.md",
-    "validation/hints/*.yaml",
     "validation/prompts/*.md",
     "validation/subagents/*.md",
     "validation/claude_config/**/*",
@@ -132,6 +136,7 @@ vvaharness = [
 "share/vvaharness/rules" = [
     "inputs/remediation_policy.yaml",
     "inputs/remediation_playbook.yaml",
+    "inputs/validator_hints.yaml",
 ]
 
 # vvaharness ships production modules named test_*.py (fact tools the agent calls);
@@ -150,6 +155,7 @@ testpaths = ["tests"]
 [tool.pyright]
 include = ["vvaharness/validation", "vvaharness/backends/harness", "vvaharness/models",
            "vvaharness/remediation_agent", "vvaharness/detect", "vvaharness/codegraph",
+           "vvaharness/context_graph_sdk",
            "vvaharness/api.py",
            "vvaharness/orchestrator/artifacts.py", "vvaharness/orchestrator/case_ids.py",
            "vvaharness/orchestrator/findings_json.py",

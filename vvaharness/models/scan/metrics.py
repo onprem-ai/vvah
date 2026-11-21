@@ -96,6 +96,15 @@ class ScanMetrics(BaseModel):
     # step2 EvidenceGate: deepagents refused a verdict until a tool call/the todo plan completed
     s2_evidence_gate_rejected: int = 0
     s2_evidence_gate_rejected_relented: int = 0
+    # Relents accepted at once because the final turn had withdrawn every tool that could help
+    s2_evidence_gate_rejected_relented_unsatisfiable: int = 0
+    # What each relent shipped without (one relent can count under several)
+    s2_evidence_gate_rejected_relented_missing_graph: int = 0
+    s2_evidence_gate_rejected_relented_missing_plan: int = 0
+    s2_evidence_gate_rejected_relented_missing_tool_call: int = 0
+    # step2.max_model_calls: forced final turns, and turns deferred for the gate's graph call
+    s2_model_call_budget_final_turn: int = 0
+    s2_model_call_budget_evidence_turn: int = 0
     s3_unknown_file_ids: int = 0
     s3_dropped_paths: int = 0
     s3_relocated_paths: int = 0
@@ -119,6 +128,11 @@ class ScanMetrics(BaseModel):
     # step4 EvidenceGate rejected a premature verdict; the pair counts refusals and relents
     s4_evidence_gate_rejected: int = 0
     s4_evidence_gate_rejected_relented: int = 0
+    s4_evidence_gate_rejected_relented_unsatisfiable: int = 0
+    s4_evidence_gate_rejected_relented_missing_graph: int = 0
+    s4_evidence_gate_rejected_relented_missing_plan: int = 0
+    s4_model_call_budget_final_turn: int = 0
+    s4_model_call_budget_evidence_turn: int = 0
     # VVAH-E004: deepagents-route calls refused pre-dispatch as over-ceiling.
     deepagents_oversize_prompts: int = 0
     # VVAH-E006: deepagents tool replay rejected for missing per-turn state (thought_signature)
@@ -137,6 +151,10 @@ class ScanMetrics(BaseModel):
     # step6_verify EvidenceGate rejected a premature verdict; the pair counts refusals and relents
     s6_evidence_gate_rejected: int = 0
     s6_evidence_gate_rejected_relented: int = 0
+    s6_evidence_gate_rejected_relented_unsatisfiable: int = 0
+    s6_evidence_gate_rejected_relented_missing_graph: int = 0
+    s6_model_call_budget_final_turn: int = 0
+    s6_model_call_budget_evidence_turn: int = 0
     # max_turns exhausted and forced to a final turn: not an error, and not a truncated budget
     llm_turn_cap_exhausted: int = 0
     # Provider refused the request, counted per call; route + category live in the errors log
@@ -192,8 +210,8 @@ class ScanMetrics(BaseModel):
     # via:sdk drops the FORCING only for a model memoised as rejecting it, or under manual
     # thinking (adaptive thinking otherwise keeps forcing; tool stays advertised, asked by name, validated)
     sdk_tool_choice_dropped_for_thinking: int = 0
-    # via:deepagents drops the FORCING under thinking on every effort-bearing Messages API call
-    # (the ToolStrategy seam, options/response_format.py); a submit instruction compensates for it
+    # via:deepagents drops the FORCING under manual thinking; adaptive is restored by
+    # ForcingChatAnthropic (options/response_format.py); a submit instruction compensates for it
     deepagents_tool_choice_dropped: int = 0
     # dispatch_or_retry_unforced on the other stages it wraps (s6's pairs are above): one whole
     # primary call re-dispatched without the tier after a rejected structured reply / a clip

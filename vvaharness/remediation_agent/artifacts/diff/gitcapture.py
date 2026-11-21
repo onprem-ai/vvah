@@ -23,8 +23,25 @@ from pathlib import Path
 
 from vvaharness.remediation_agent.artifacts.diff.paths import _norm_path, _safe_repo_path
 from vvaharness.util import logs
+from vvaharness.util.git_hardening import GitHardeningError, host_git
 
 log = logs.get_logger(__name__)
+
+
+def git_path(repo: Path, name: str, env: dict[str, str] | None = None) -> Path | None:
+    """``git rev-parse --git-path <name>`` made absolute, or ``None`` when git cannot say."""
+    # --git-path, not --git-dir/<name>: a linked worktree keeps `objects` in the common dir
+    try:
+        git = host_git(repo)
+    except GitHardeningError:
+        return None
+    r = subprocess.run([*git.argv, "rev-parse", "--git-path", name],
+                       capture_output=True, text=True, timeout=15, env=env or git.env)
+    out = r.stdout.strip()
+    if r.returncode != 0 or not out:
+        return None
+    path = Path(out)
+    return path if path.is_absolute() else Path(repo) / path
 
 
 def changed_files_whole_tree(repo: Path) -> list[str]:
@@ -33,14 +50,17 @@ def changed_files_whole_tree(repo: Path) -> list[str]:
     repo = Path(repo)
     root = repo.resolve()
     try:
+        # `status` compares files, so it would run a driver or fsmonitor program the target's own
+        # git config names; the hardened prefix and environment turn each into a no-op.
+        git = host_git(repo)
         chk = subprocess.run(
-            ["git", "-C", str(repo), "rev-parse", "--is-inside-work-tree"],
-            capture_output=True, text=True, timeout=15)
+            [*git.argv, "rev-parse", "--is-inside-work-tree"],
+            capture_output=True, text=True, timeout=15, env=git.env)
         if chk.returncode != 0 or chk.stdout.strip() != "true":
             return []
         top = subprocess.run(
-            ["git", "-C", str(repo), "rev-parse", "--show-toplevel"],
-            capture_output=True, text=True, timeout=15)
+            [*git.argv, "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, timeout=15, env=git.env)
         if top.returncode != 0 or not top.stdout.strip():
             return []
         toplevel = Path(top.stdout.strip()).resolve()
@@ -48,9 +68,11 @@ def changed_files_whole_tree(repo: Path) -> list[str]:
             # Pathspec confines the scan to repo's own subtree even when repo has no
             # .git of its own and sits nested inside a larger enclosing work tree --
             # without it, git silently reports the WHOLE enclosing tree's changes.
-            ["git", "-C", str(repo), "status", "--porcelain", "-z",
+            # `dirty`: a submodule's own config is not the one `host_git` read, so its worktree is
+            # not entered; a moved submodule commit is still reported
+            [*git.argv, "status", "--porcelain", "-z", "--ignore-submodules=dirty",
              "--untracked-files=all", "--", "."],
-            capture_output=True, text=True, timeout=60)
+            capture_output=True, text=True, timeout=60, env=git.env)
         if out.returncode != 0:
             return []
     except Exception:  # noqa: BLE001 — never break a run
@@ -103,8 +125,14 @@ def capture_git_diff(repo: Path, files: list[str], *,
             paths.append(safe.relative_to(root).as_posix())
     if not paths:
         return None
-    env = {**os.environ, "LC_ALL": "C"}
-    git = ["git", "-C", str(repo), "-c", "color.ui=false"]
+    try:
+        # `add -N` and `diff` run the clean filter and textconv the target's own git config names;
+        # see `host_git`. `diff` also passes --no-textconv, which `-c` cannot name away.
+        hardened = host_git(repo)
+    except GitHardeningError:
+        return None
+    env = {**hardened.env, "LC_ALL": "C"}
+    git = [*hardened.argv, "-c", "color.ui=false"]
     try:
         chk = subprocess.run(
             [*git, "rev-parse", "--is-inside-work-tree"],
@@ -124,6 +152,14 @@ def capture_git_diff(repo: Path, files: list[str], *,
             if real_index is not None and real_index.exists():
                 shutil.copyfile(real_index, tmp_index)
             scoped_env = {**env, "GIT_INDEX_FILE": str(tmp_index)}
+            objects = git_path(repo, "objects", env) if baseline else None
+            if objects is not None and not os.access(objects, os.W_OK):
+                # A read-only object store (the sandbox mounts .git read-only) refuses the
+                # baseline blobs below: write them to scratch and keep reading the real ones.
+                scratch = Path(tmp) / "objects"
+                scratch.mkdir()
+                scoped_env |= {"GIT_OBJECT_DIRECTORY": str(scratch),
+                               "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(objects)}
 
             if baseline:
                 baseline_norm = {_norm_path(k): v for k, v in baseline.items()}
@@ -136,7 +172,7 @@ def capture_git_diff(repo: Path, files: list[str], *,
                         subprocess.run([*git, "update-index", "--force-remove", "--", rel],
                                        capture_output=True, text=True, timeout=30, env=scoped_env)
                         continue
-                    blob = subprocess.run([*git, "hash-object", "-w", "--stdin"],
+                    blob = subprocess.run([*git, "hash-object", "--no-filters", "-w", "--stdin"],
                                           input=old, capture_output=True, text=True,
                                           timeout=30, env=scoped_env)
                     sha = blob.stdout.strip()
@@ -149,7 +185,7 @@ def capture_git_diff(repo: Path, files: list[str], *,
             subprocess.run([*git, "add", "-N", "--", *paths],
                            capture_output=True, text=True, timeout=30, env=scoped_env)
             out = subprocess.run(
-                [*git, "diff", "--no-ext-diff", "--", *paths],
+                [*git, "diff", "--no-ext-diff", "--no-textconv", "--", *paths],
                 capture_output=True, text=True, timeout=60, env=scoped_env)
             diff = out.stdout
             return diff if diff.strip() else None

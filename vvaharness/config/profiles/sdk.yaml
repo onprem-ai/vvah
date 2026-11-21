@@ -24,36 +24,36 @@
 # Every value below was tuned against deepagents. Re-measure before trusting it on a
 # hard-cap backend.
 models:
-  # autoexclude: {id: claude-opus-4-7, via: sdk}   # same route, stronger model
-  autoexclude: {id: claude-sonnet-4-6, via: sdk}
-  preprocess:  {id: claude-sonnet-4-6, via: sdk}
-  threatmodel: {id: claude-sonnet-4-6, via: sdk}
-  decompose:   {id: claude-sonnet-4-6, via: sdk}
-  deepdive:    {id: claude-sonnet-4-6, via: sdk, temperature: 0.4}
-  verify:      {id: claude-sonnet-4-6, via: sdk}
-  dedup:       {id: claude-sonnet-4-6, via: sdk}
-  chain:       {id: claude-sonnet-4-6, via: sdk}
+  # autoexclude: {id: claude-opus-5-5, via: sdk}   # same route, stronger model
+  autoexclude: {id: claude-sonnet-5-5, via: sdk}
+  preprocess:  {id: claude-sonnet-5-5, via: sdk}
+  threatmodel: {id: claude-sonnet-5-5, via: sdk}
+  decompose:   {id: claude-sonnet-5-5, via: sdk}
+  deepdive:    {id: claude-sonnet-5-5, via: sdk, temperature: 0.4}
+  verify:      {id: claude-sonnet-5-5, via: sdk}
+  dedup:       {id: claude-sonnet-5-5, via: sdk}
+  chain:       {id: claude-sonnet-5-5, via: sdk}
 
   # S10. WARNING: fix mode EDITS FILES IN THE TARGET REPO (up to
   # step_remediate.top_n_findings) and writes <repo>/security-remediation/. On
   # via:sdk the Edit/Write grant hands the session to the Claude Agent SDK.
-  remediate:   {id: claude-opus-4-8, via: sdk}
+  remediate:   {id: claude-opus-5-5, via: sdk}
 
   validate:
-    orchestrator:       {id: claude-sonnet-4-6, via: sdk}
-    security_architect: {id: claude-opus-4-8}
-    penetration_tester: {id: claude-sonnet-4-6}
-    cross_repo_analyzer: {id: claude-sonnet-4-6}
+    orchestrator:       {id: claude-sonnet-5-5, via: sdk}
+    security_architect: {id: claude-opus-5-5}
+    penetration_tester: {id: claude-sonnet-5-5}
+    cross_repo_analyzer: {id: claude-sonnet-5-5}
 
   # Exploit verification (behaviour knobs and the live-traffic warning:
   # step6_exploit_verification). `judge` is stronger than `attacker` because it
   # is the confirmation authority. `attacker` carries its own http_request tool,
   # so needs sdk, openai or deepagents, never cli.
   exploit_verification:
-    attacker: {id: claude-sonnet-4-6, via: sdk}
-    judge:    {id: claude-opus-4-8,   via: sdk}
-    classify: {id: claude-sonnet-4-6, via: sdk}
-    mapper:   {id: claude-sonnet-4-6, via: sdk}
+    attacker: {id: claude-sonnet-5-5, via: sdk}
+    judge:    {id: claude-opus-5-5,   via: sdk}
+    classify: {id: claude-sonnet-5-5, via: sdk}
+    mapper:   {id: claude-sonnet-5-5, via: sdk}
 
 # Transport block. Keep every credential in .env, never inline here.
 # Certificate paths must be absolute.
@@ -135,7 +135,7 @@ step2:
   max_tokens: 64000
   effort: high
   max_turns: 60
-  max_model_calls: 4
+  max_model_calls: 12
   deadline: 400
   replay_timeout: 300
   replay_max_tokens: 16000

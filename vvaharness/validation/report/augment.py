@@ -85,6 +85,9 @@ def _augment(repo: Path, pairs: list[ValidatedFinding], report_md: Path | None) 
     sarif_dst, md_dst = located
     _augment_sarif(sarif_dst, pairs)
     _augment_md(md_dst, pairs)
+    # Lazy: keeps the validation package importable without the remediation agent.
+    from vvaharness.remediation_agent.report_augment.markdown import refresh_md_summary
+    refresh_md_summary(md_dst)
     log.info("validation results written to combined report under %s", sarif_dst.parent)
 
 

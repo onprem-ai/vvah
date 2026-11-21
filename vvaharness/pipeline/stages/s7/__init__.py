@@ -24,6 +24,7 @@ from vvaharness.pipeline.stages.s7.collapse import (
     cwe_conflict,
     dedup_locations,
     dup_location,
+    title_overlap,
 )
 from vvaharness.pipeline.stages.s7.outcomes import (
     DedupDecision,
@@ -41,6 +42,5 @@ __all__ = [
     "MIN_RESPONSE_CHARS", "MIN_RESPONSE_TOKENS", "STRICT_CWE_CLASS", "SYSTEM",
     "TRIVIAL_REASON", "DedupDecision", "DedupDecisions", "attach_duplicates",
     "build_payload", "collapse_trivial", "cwe_conflict", "dedup_locations",
-    "title_overlap",
-    "dup_location", "parse_decisions", "semantic_dedup",
+    "dup_location", "parse_decisions", "semantic_dedup", "title_overlap",
 ]

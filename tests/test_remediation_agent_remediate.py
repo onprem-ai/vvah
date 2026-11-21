@@ -914,6 +914,23 @@ def test_apply_plugin_wires_backend_and_validates(tmp_path, cfg, monkeypatch):
     assert (out / "finding_case.json").is_file()
 
 
+def test_invoke_asks_the_in_process_tool_routes_to_refuse_earlier_cases(
+        tmp_path, cfg, monkeypatch):
+    calls = {}
+
+    def fake_agentic(user, *, model, **kw):
+        calls.update(kw)
+        return _canned_verdict_json()
+
+    monkeypatch.undo()
+    cfg._data["models"]["remediate"] = {"id": "m", "via": "sdk"}
+    monkeypatch.setattr(plugin_runner, "agentic", fake_agentic)
+
+    plugin_runner._invoke(parse_findings(_SAMPLE_REPORT)[0], cfg, tmp_path, "report")
+
+    assert calls["post_scan"] is True
+
+
 def test_invoke_routes_deepagents_through_hoisted_harness(
         tmp_path, cfg, monkeypatch):
     calls = {}
@@ -2001,6 +2018,42 @@ def test_provenance_leaves_spend_absent_when_unreported(tmp_path, cfg):
     rem = plugin_runner.apply_plugin(target, tmp_path / "out", cfg=cfg, repo=repo, mode="fix")
     assert rem.produced_by.usd is None
     assert rem.produced_by.turns is None
+    assert rem.produced_by.prompt_tokens is None
+    assert rem.produced_by.completion_tokens is None
+    assert rem.produced_by.total_tokens is None
+
+
+def test_provenance_records_reported_tokens(tmp_path, cfg, monkeypatch):
+    """prompt/completion/total tokens come from what the backend reported for THIS attempt."""
+    from vvaharness.util.tokens import TOKENS
+
+    def _spending(finding, cfg_, repo, mode, verbose=False, *, pre=None, ctx=None):
+        TOKENS.add({"input_tokens": 100, "output_tokens": 20})
+        return _canned_verdict_json()
+
+    monkeypatch.setattr(plugin_runner, "_invoke", _spending)
+    repo = _make_scan(tmp_path)
+    target = parse_findings(_SAMPLE_REPORT)[0]
+    rem = plugin_runner.apply_plugin(target, tmp_path / "o1", cfg=cfg, repo=repo, mode="fix")
+    stamp = rem.produced_by
+    assert (stamp.prompt_tokens, stamp.completion_tokens, stamp.total_tokens) == (100, 20, 120)
+
+    # A second attempt reports its own tokens, not the accumulated total.
+    second = plugin_runner.apply_plugin(target, tmp_path / "o2", cfg=cfg, repo=repo, mode="fix")
+    stamp2 = second.produced_by
+    assert (stamp2.prompt_tokens, stamp2.completion_tokens, stamp2.total_tokens) == (100, 20, 120)
+
+
+def test_provenance_tokens_are_zero_not_none_when_policy_denied(tmp_path, cfg):
+    """A policy-denied attempt never calls the model; its tokens are a genuine 0, like usd/turns."""
+    from vvaharness.remediation_agent.plugin_runner.run import EngineRequest, _provenance
+
+    repo = _make_scan(tmp_path)
+    target = parse_findings(_SAMPLE_REPORT)[0]
+    request = EngineRequest(target=target, repo=repo, mode="fix", cfg=cfg)
+    stamp = _provenance(request, denied=True)
+    assert (stamp.usd, stamp.turns) == (0.0, 0)
+    assert (stamp.prompt_tokens, stamp.completion_tokens, stamp.total_tokens) == (0, 0, 0)
 
 
 # ── findings.json-first discovery ──
@@ -2069,6 +2122,154 @@ def test_corrupt_findings_json_fails_loud_not_silent_md(tmp_path, cfg, capsys):
     rc = remediate(str(repo), [], cfg=cfg)
     assert rc == 1
     assert "not a readable scan result" in capsys.readouterr().err
+
+
+# ── standalone remediate must not trust a committed findings.json ──
+
+def test_remediate_refuses_fix_mode_with_missing_git_sha(tmp_path, cfg, monkeypatch, capsys):
+    """A findings.json with no ``git_sha`` (e.g. committed to a repo this host
+    never scanned) must refuse fix mode before the engine is ever invoked —
+    the in-scan HEAD check is skipped entirely when ``git_sha`` is null, so a
+    planted report with that field absent would otherwise sail through."""
+    monkeypatch.setattr(
+        plugin_runner, "_invoke",
+        lambda *a, **k: pytest.fail("engine must not run without a verified scan binding"))
+    repo, typed = _typed_scan(tmp_path)
+    assert typed.git_sha is None
+    rc = remediate(str(repo), cfg=cfg)
+    assert rc != 0
+    assert "git_sha" in capsys.readouterr().err
+
+
+def test_remediate_report_only_is_not_gated_by_the_scan_binding_check(tmp_path):
+    """report-only never edits source, so a missing/mismatched git_sha (or no
+    recorded local scan) must not block it — only fix mode is gated."""
+    from vvaharness.remediation_agent.discovery import verify_report_trust
+
+    repo, typed = _typed_scan(tmp_path)
+    assert typed.git_sha is None
+    assert verify_report_trust(repo, "report-only") is None
+    assert verify_report_trust(repo, "fix") is not None
+
+
+def test_remediate_refuses_fix_mode_when_git_sha_matches_but_no_scan_was_recorded(
+        tmp_path, cfg, monkeypatch, capsys):
+    """A git_sha that happens to equal the clone's own current HEAD must still
+    be refused unless THIS host's state store recorded a scan of THIS checkout
+    at THIS HEAD. Otherwise an attacker who predicts (or simply regenerates)
+    the post-clone HEAD could forge a matching git_sha into a committed
+    findings.json and bypass a HEAD-only check entirely — the real gap
+    (Impact: 'no binding to this host's scan exists')."""
+    import subprocess
+
+    from vvaharness.models import FinalReport, Finding, RankedFinding, Severity
+    from vvaharness.orchestrator.findings_json import write_findings_json
+
+    repo = tmp_path / "target"
+    repo.mkdir()
+    (repo / "app").mkdir()
+    (repo / "app" / "db.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.email=t@t", "-c", "user.name=t",
+                    "commit", "-qm", "init"], check=True, capture_output=True)
+    head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
+                          capture_output=True, text=True, check=True).stdout.strip()
+
+    finding = Finding(title="SQLi", file="app/db.py", line_start=1,
+                      vuln_class="injection", severity=Severity.CRITICAL,
+                      description="d", cwe="CWE-89", case_id="vvaf1_" + "a" * 32)
+    report = FinalReport(
+        repo_root=str(repo), repo_name="target", summary="s", chains=[],
+        raw_findings_count=1, git_sha=head,
+        findings=[RankedFinding(finding=finding, severity=finding.severity,
+                                exploitability_notes="n")])
+    write_findings_json(report, repo)
+    (repo / "security-scan" / "app_20260618T032453Z_report.md").write_text(
+        report.to_markdown(), encoding="utf-8")
+
+    monkeypatch.setattr(
+        plugin_runner, "_invoke",
+        lambda *a, **k: pytest.fail("engine must not run without a verified scan binding"))
+    rc = remediate(str(repo), cfg=cfg)
+    assert rc != 0
+    err = capsys.readouterr().err
+    assert "state store" in err
+
+
+def test_fix_mode_trusts_a_scan_recorded_under_its_own_instance(tmp_path, monkeypatch):
+    """A real scan saves `repo_identity` under the instance it began, not `legacy`. Standalone
+    remediate starts unpinned, so the trust check must adopt that instance before reading the
+    row; reading `legacy` refused fix mode after every real scan."""
+    import subprocess
+
+    from vvaharness.models import FinalReport, Finding, RankedFinding, Severity
+    from vvaharness.orchestrator import store
+    from vvaharness.orchestrator.checkpoints import (
+        REPO_IDENTITY_STEP,
+        run_id_for,
+        save_ckpt,
+    )
+    from vvaharness.orchestrator.findings_json import write_findings_json
+    from vvaharness.remediation_agent.discovery import verify_report_trust
+
+    repo = tmp_path / "target"
+    (repo / "app").mkdir(parents=True)
+    (repo / "app" / "db.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.email=t@t", "-c", "user.name=t",
+                    "commit", "-qm", "init"], check=True, capture_output=True)
+    head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
+                          capture_output=True, text=True, check=True).stdout.strip()
+    finding = Finding(title="SQLi", file="app/db.py", line_start=1,
+                      vuln_class="injection", severity=Severity.CRITICAL,
+                      description="d", cwe="CWE-89", case_id="vvaf1_" + "a" * 32)
+    write_findings_json(FinalReport(
+        repo_root=str(repo), repo_name="target", summary="s", chains=[],
+        raw_findings_count=1, git_sha=head,
+        findings=[RankedFinding(finding=finding, severity=finding.severity,
+                                exploitability_notes="n")]), repo)
+
+    run_id = run_id_for(repo)
+    store.register_run(run_id, repo_root=str(repo))
+    save_ckpt(repo, run_id, REPO_IDENTITY_STEP, head, quiet=True, instance_id="cd" * 16)
+    # A fresh, unpinned process: an earlier test in the run may have left one pinned
+    monkeypatch.setattr(store, "_CURRENT_INSTANCE", None)
+    assert store.current_instance_id() == store.LEGACY_INSTANCE_ID
+
+    assert verify_report_trust(repo, "fix") is None
+
+
+def test_the_no_report_hint_names_the_host_path_when_contained(tmp_path, monkeypatch, capsys):
+    """Contained, the repo is the `/workspace` mount; a hint telling the operator to run
+    `vvaharness scan --repo /workspace` names a path that does not exist on their machine."""
+    from vvaharness.remediation_agent import discovery
+
+    repo = tmp_path / "mounted"
+    repo.mkdir()
+    monkeypatch.setattr(discovery, "contained_repo_path", lambda _repo: "/host/checkout")
+    report, rc = discovery.locate_report(repo)
+    assert (report, rc) == (None, 1)
+    err = capsys.readouterr().err
+    assert "vvaharness scan --repo /host/checkout" in err and str(repo) not in err
+
+
+def test_remediate_refuses_a_symlinked_security_scan_on_read(tmp_path, cfg, capsys):
+    """A ``security-scan`` symlink would redirect the report/findings.json
+    read anywhere on disk the operator can reach — the same risk an unguarded
+    write already refuses (``artifact_dir``); the read path must too."""
+    real = tmp_path / "elsewhere"
+    real.mkdir()
+    (real / "app_20260618T032453Z_report.md").write_text(_SAMPLE_REPORT, encoding="utf-8")
+
+    repo = tmp_path / "target"
+    repo.mkdir()
+    (repo / "security-scan").symlink_to(real, target_is_directory=True)
+
+    rc = remediate(str(repo), cfg=cfg)
+    assert rc == 1
+    assert "symbolic link" in capsys.readouterr().err.lower()
 
 
 def test_typed_targets_share_step_keys_with_in_scan_s10(tmp_path, cfg):

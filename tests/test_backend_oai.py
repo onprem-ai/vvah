@@ -1582,6 +1582,21 @@ def test_agentic_extra_dispatch_defers_to_localtools(monkeypatch):
     assert _tool_msgs(rec[1])[0]["content"] == "FILE:Read"   # localtools ran on the defer
 
 
+def test_agentic_post_scan_read_refuses_an_earlier_remediation_case(monkeypatch, tmp_path):
+    case = tmp_path / "security-remediation" / "01_x"
+    case.mkdir(parents=True)
+    (case / "triage.json").write_text("prior verdict\n", encoding="utf-8")
+    call = _json.dumps({"path": "security-remediation/01_x/triage.json"})
+    rec = _seq_oai_client(monkeypatch, [
+        _ARsp(_AMsg(tool_calls=[_ATC("t1", "Read", call)])),
+        _ARsp(_AMsg(content="ok")),
+    ])
+
+    oai.agentic("go", model="m", allowed_tools=["Read"], cwd=str(tmp_path), post_scan=True)
+
+    assert "prior verdict" not in _tool_msgs(rec[1])[0]["content"]
+
+
 def test_agentic_forces_final_at_turn_budget(monkeypatch):
     def tool_turn():
         return _ARsp(_AMsg(tool_calls=[_ATC("t", "probe", "{}")]))

@@ -20,6 +20,7 @@ import os
 import re
 import shutil
 import subprocess
+from functools import cache
 from pathlib import Path
 
 from vvaharness.report.redact import redact
@@ -86,8 +87,20 @@ def _find_claude_cmd() -> list[str]:
     return ["claude"]
 
 
-# Resolve once at import time
-_CLAUDE_CMD = _find_claude_cmd()
+if os.name == "nt":
+    # Also at import: a batch clone can run before the first cli-route use
+    os.environ.setdefault("NoDefaultCurrentDirectoryInExePath", "1")
+
+
+@cache
+def _cmd_for(_override: str | None) -> list[str]:
+    return _find_claude_cmd()
+
+
+def claude_cmd() -> list[str]:
+    """The cli-route command, resolved at first use and cached per override value."""
+    return _cmd_for(os.environ.get("VVAHARNESS_CLAUDE_BINARY"))
+
 
 # MOST RESTRICTIVE FIRST; `bypassPermissions` deliberately ABSENT — it would unrestrict the host
 _PERMISSION_FALLBACKS = ("dontAsk", "manual", "default", "acceptEdits")
@@ -100,7 +113,7 @@ _PROBE_SENTINELS = ("--vvah-capability-probe-aaa", "--vvah-capability-probe-bbb"
 def _cli_output(*args: str, timeout: int = 20) -> str:
     """Both streams of one `claude` invocation, or "" when it could not be run at all."""
     try:
-        r = subprocess.run([*_CLAUDE_CMD, *args], capture_output=True, text=True,
+        r = subprocess.run([*claude_cmd(), *args], capture_output=True, text=True,
                            timeout=timeout, stdin=subprocess.DEVNULL)
     except Exception:
         return ""

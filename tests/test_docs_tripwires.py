@@ -27,6 +27,7 @@ they fail the moment the retracted wording returns.
 from __future__ import annotations
 
 import re
+import tomllib
 from pathlib import Path
 
 from vvaharness.agentdoc import AGENT_DOC
@@ -99,8 +100,9 @@ def test_user_guide_matches_scan_and_result_contracts():
     text = _read(_REPO / "docs/USER_GUIDE.md")
     assert "For scans that proceed past the EV readiness gate, S0 runs" in text
     assert "There is no supported\n`step0.enabled` switch" in text
-    assert "Five ready profiles" in text
+    assert "Six ready profiles" in text
     assert "`semgrep.yaml`" in text
+    assert "`sandbox.yaml`" in text
     assert "according to `step4.batch_size`" in text
     assert "`findings.json` | Typed `FinalReport`" in text
     assert "A `DEGRADED` marker" in text
@@ -337,3 +339,24 @@ def test_docs_never_list_the_removed_precision_property_as_pending():
                     f"{path.relative_to(_REPO)}:{lineno} still schedules the removed property: "
                     f"{line.strip()[:120]}"
                 )
+
+
+def test_release_docs_name_the_project_version():
+    """The README badge, the architecture overview and the newest CHANGELOG
+    entry all name the version in ``pyproject.toml``. README.md is also the
+    package long description, so a stale badge ships in the package metadata."""
+    version = tomllib.loads(_read(_REPO / "pyproject.toml"))["project"]["version"]
+    readme = _read(_REPO / "README.md")
+    badge = re.search(r"badge/version-([^-]+)-", readme)
+    assert badge is not None, "README.md has no version badge"
+    assert badge.group(1) == version, f"README badge reads {badge.group(1)}, project is {version}"
+    overview = re.search(r"how vvaharness (\S+) turns", _read(_REPO / "docs/architecture.md"))
+    assert overview is not None, "docs/architecture.md no longer names its version"
+    assert overview.group(1) == version, (
+        f"docs/architecture.md reads {overview.group(1)}, project is {version}"
+    )
+    newest = re.search(r"^## \[([^\]]+)\]", _read(_REPO / "CHANGELOG.md"), re.MULTILINE)
+    assert newest is not None, "CHANGELOG.md has no release entry"
+    assert newest.group(1) == version, (
+        f"CHANGELOG.md's newest entry is {newest.group(1)}, project is {version}"
+    )

@@ -20,6 +20,7 @@ from vvaharness.remediation_agent.policy.context import (  # noqa: F401
     _resolve_input,
     _sr,
     build_context,
+    policy_banner,
     policy_enabled,
 )
 from vvaharness.remediation_agent.policy.decide import (
@@ -56,6 +57,7 @@ __all__ = [
     "escaping_symlinks",
     "guidance_verdict",
     "introduced_unsafe_workflow_refs",
+    "policy_banner",
     "policy_enabled",
     "pre_decision",
     "revert_files",

@@ -37,6 +37,7 @@ from vvaharness.exploit_verification.executor import (ConcurrencyLimiter, OOBMan
                                                       execute_specs, make_handler,
                                                       resolve_oob, send)
 from vvaharness.exploit_verification.executor import oob as oob_mod
+from vvaharness.exploit_verification.executor.model import live_sends
 from vvaharness.exploit_verification.options import EVOptions
 
 
@@ -480,20 +481,80 @@ def test_reauths_and_retries_on_authed_401(monkeypatch, capsys):
     assert "re-minted the credential" in err and "got 401 mid-run" in err
 
 
-def test_reauth_retry_is_counted_against_the_request_budget(monkeypatch):
-    """The re-auth retry is a second live send, so it must consume the request budget.
-    Uncounted, one request that re-auths spends two sends unmetered and a finding can
-    exceed max_requests_per_finding. A cap of 2 leaves no room for a third send."""
-    responder, calls = _seq_responder(401, 200, 200)  # the 3rd fires only if unmetered
+def test_a_send_rejected_for_an_expired_credential_is_not_charged(monkeypatch):
+    """The 401 tested nothing, so its retry takes the one budget slot. A cap of 2 then
+    still allows a second probe, and the cap holds for the third."""
+    responder, calls = _seq_responder(401, 200, 200, 200)
     _install_httpx(monkeypatch, responder)
     tx: list = []
     budget: dict = {"n": 0}
     prov = _StubProvider()
     h = make_handler(_opts(), AuthConfig(), tx, max_requests=2, provider=prov, state=budget)
     assert h({"method": "GET", "path": "/a"}).startswith("HTTP 200")  # 401 → reauth → lands
-    assert budget["n"] == 2                           # BOTH the send and the retry counted
-    assert "budget exhausted" in h({"method": "GET", "path": "/b"})   # cap reached
-    assert calls["n"] == 2                            # the third live send never happened
+    assert budget["n"] == 1 and calls["n"] == 2       # one probe charged, two live sends
+    assert h({"method": "GET", "path": "/b"}).startswith("HTTP 200")  # the second probe
+    assert "budget exhausted" in h({"method": "GET", "path": "/c"})   # cap reached
+    assert calls["n"] == 3 and live_sends(tx) == 3    # the third probe never went out
+
+
+def test_a_401_on_the_last_slot_is_still_retried(monkeypatch, capsys):
+    """The last probe must not be wasted on a stale credential: it is re-minted and retried."""
+    responder, calls = _seq_responder(401, 200)
+    _install_httpx(monkeypatch, responder)
+    tx: list = []
+    budget: dict = {"n": 0}
+    prov = _StubProvider()
+    h = make_handler(_opts(), AuthConfig(), tx, max_requests=1, provider=prov, state=budget)
+    assert h({"method": "GET", "path": "/x"}).startswith("HTTP 200")  # the retry's answer
+    assert calls["n"] == 2 and budget["n"] == 1       # two live sends, one probe charged
+    assert prov.reauth_calls == 1 and tx[0].reauth_retried
+    assert "re-minted the credential" in capsys.readouterr().err   # the retry is visible
+    assert "budget exhausted" in h({"method": "GET", "path": "/y"})   # the cap still holds
+    assert calls["n"] == 2
+
+
+def test_reauth_retry_marks_the_record_as_two_live_sends(monkeypatch):
+    """One record, two sends: the transcript must still account for both."""
+    responder, calls = _seq_responder(401, 200, 200)
+    _install_httpx(monkeypatch, responder)
+    tx: list = []
+    budget: dict = {"n": 0}
+    h = make_handler(_opts(), AuthConfig(), tx, max_requests=5, provider=_StubProvider(),
+                     state=budget)
+    h({"method": "GET", "path": "/a"})                # 401 → re-mint → retry
+    h({"method": "GET", "path": "/b"})                # an ordinary send
+    assert [r.reauth_retried for r in tx] == [True, False]
+    assert live_sends(tx) == calls["n"] == 3          # the transcript agrees with the wire
+    assert budget["n"] == 2                           # the budget counts probes, not sends
+    assert [r.seq for r in tx] == [1, 2]              # seq stays a unique, gap-free identity
+
+
+def test_uncharged_retries_stop_once_max_reauth_is_spent(monkeypatch):
+    """A target that rejects every credential cannot turn free retries into a loop."""
+    class _OneReauth(_StubProvider):
+        def reauth(self, seen_version):           # max_reauth=1: one re-mint, then spent
+            self.reauth_calls += 1
+            return 1 if self.reauth_calls == 1 else None
+    responder, calls = _seq_responder(*([401] * 10))
+    _install_httpx(monkeypatch, responder)
+    tx: list = []
+    budget: dict = {"n": 0}
+    h = make_handler(_opts(), AuthConfig(), tx, max_requests=3, provider=_OneReauth(),
+                     state=budget)
+    for path in ("/a", "/b", "/c", "/d"):
+        h({"method": "GET", "path": path})
+    assert budget["n"] == 3                           # the cap still holds for probes
+    assert calls["n"] == 4                            # 3 probes + exactly 1 uncharged retry
+    assert live_sends(tx) == 4 and [r.reauth_retried for r in tx] == [True, False, False]
+
+
+def test_failed_reauth_does_not_mark_the_record(monkeypatch):
+    responder, _ = _seq_responder(401)
+    _install_httpx(monkeypatch, responder)
+    tx: list = []
+    make_handler(_opts(), AuthConfig(), tx, provider=_StubProvider(reauth_result=None))(
+        {"method": "GET", "path": "/x"})
+    assert tx[0].reauth_retried is False and live_sends(tx) == 1
 
 
 def test_unauthenticated_401_never_reauths(monkeypatch):

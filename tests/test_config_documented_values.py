@@ -120,6 +120,14 @@ _DOCUMENTED_EFFECTIVE = [
     ("sdk",     "step2", "max_threats", 50),
     ("taint",   "step2", "max_threats", 50),
     ("full",    "step2", "max_threats", 80),
+    # step2.max_model_calls: 12 on every profile; at 4 a model got three working calls, too few
+    # to read the repo before the forced final turn.
+    ("default", "step2", "max_model_calls", 12),
+    ("full",    "step2", "max_model_calls", 12),
+    ("sdk",     "step2", "max_model_calls", 12),
+    ("taint",   "step2", "max_model_calls", 12),
+    ("semgrep", "step2", "max_model_calls", 12),
+    ("sandbox", "step2", "max_model_calls", 12),
     # Deep-dive and verification batch, deadline and budget values: default and
     # semgrep ship the same raised set; full raises a smaller, separate set.
     ("default", "step4", "batch_size", 4),

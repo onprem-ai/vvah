@@ -165,6 +165,24 @@ def test_shipped_policy_forbids_repository_control_paths():
     assert gate.patch_touches_forbidden(["src/app.py"]) is None
 
 
+def test_shipped_default_policy_is_permissive_by_design():
+    """Pins the product's chosen default. The bundled policy ships
+    ``default_action: allow`` with empty ``deny``/``deny_paths`` — every CWE
+    and path is patch-eligible except ``forbid_patch_paths``. This is an
+    intentional, not accidental, default; a change to it must update this
+    test deliberately, not slip through unnoticed."""
+    gate = RemediationGate()
+    assert gate.is_permissive_default is True
+    assert gate.decide("CWE-20", "app/x.py").action is Action.PATCH
+    assert gate.forbid_patch_paths   # still protects CI/VCS/build files
+
+
+def test_example_policy_is_not_permissive_default(gate):
+    """Contrast fixture: the fully-populated example (default_action: deny,
+    non-empty deny/allow) is NOT flagged permissive."""
+    assert gate.is_permissive_default is False
+
+
 def test_forbidden_files_union(gate):
     bad = gate.forbidden_files(["app/db.py", "setup.py", "src/auth/x.py"])
     assert "setup.py" in bad and "src/auth/x.py" in bad
@@ -989,6 +1007,34 @@ def test_build_context_with_default_profile_does_not_fail_closed(tmp_path):
     assert d.reason != "policy_unavailable_fail_closed"
 
 
+def test_policy_banner_flags_the_permissive_default():
+    """'policy gate ENABLED' alone must not be mistaken for a
+    restrictive policy. With the shipped (allow-all) gate, the banner adds an
+    explicit second line naming the permissive state."""
+    ctx = _policy.PolicyContext(gate=RemediationGate(), playbook=Playbook(),
+                                frameworks=set(), enabled=True)
+    lines = _policy.policy_banner(ctx)
+    assert any("policy gate ENABLED" in line for line in lines)
+    assert any("PERMISSIVE" in line and "default_action=allow" in line
+               for line in lines)
+
+
+def test_policy_banner_silent_for_a_restrictive_policy():
+    """A policy with real deny/deny_paths rules gets no permissive warning."""
+    ctx = _policy.PolicyContext(gate=RemediationGate(EXAMPLE_POLICY),
+                                playbook=Playbook(), frameworks=set(),
+                                enabled=True)
+    lines = _policy.policy_banner(ctx)
+    assert any("policy gate ENABLED" in line for line in lines)
+    assert not any("PERMISSIVE" in line for line in lines)
+
+
+def test_policy_banner_empty_when_gate_disabled():
+    ctx = _policy.PolicyContext(gate=RemediationGate(), playbook=Playbook(),
+                                frameworks=set(), enabled=False)
+    assert _policy.policy_banner(ctx) == []
+
+
 def test_pregate_denied_cwe_skips_agent(tmp_path, monkeypatch):
     """A policy-denied CWE must short-circuit to a guidance verdict WITHOUT
     calling the model. We assert the backend seam is never invoked."""
@@ -1153,6 +1199,35 @@ def test_remediate_command_enforces_policy_when_enabled(tmp_path, monkeypatch):
         (repo / "security-remediation" / slug / "evidence" / "triage.json").read_text())
     assert triage["final_verdict"] == "REJECT"
     assert "descendant_of:CWE-284" in triage["policy_reason"]
+
+
+def test_remediate_command_warns_about_the_shipped_permissive_policy(
+        tmp_path, monkeypatch, capsys):
+    """End-to-end: a real `remediate` run under the UNMODIFIED
+    shipped policy (the common case — no step_remediate.policy_file override)
+    must print the explicit permissive-default warning on every run, not
+    just 'policy gate ENABLED'."""
+    from vvaharness import config as config_mod
+    from vvaharness.orchestrator import _default_config
+    from vvaharness.remediation_agent import plugin_runner, remediate
+
+    monkeypatch.setattr(
+        plugin_runner, "agentic",
+        lambda user, *, model, **kw: json.dumps(
+            {"finding_index": 1, "verdict": "Fixed", "changes": [], "summary": "ok"}))
+
+    cfg = config_mod.load(str(_default_config()))
+    cfg._data.setdefault("step_remediate", {})["enforce_policy"] = True
+    cfg._data["models"]["remediate"]["via"] = "cli"  # policy gate is backend-agnostic; stub the cli seam
+
+    repo = _make_scan(tmp_path, _REPORT)   # CWE-89 — allow-eligible under the shipped policy
+    rc = remediate(str(repo), [], cfg=cfg)
+    assert rc == 0
+
+    err = capsys.readouterr().err
+    assert "policy gate ENABLED" in err
+    assert "PERMISSIVE" in err
+    assert "default_action=allow" in err
 
 
 def test_fix_route_reverts_offbook_forbidden_edit_end_to_end(tmp_path, monkeypatch):

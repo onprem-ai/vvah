@@ -26,6 +26,7 @@ from vvaharness.remediation_agent.policy_gate.action import (
 from vvaharness.remediation_agent.policy_gate.loader import _norm_cwe, parse_policy
 from vvaharness.remediation_agent.policy_gate.matching import _first_match, _glob_match
 from vvaharness.remediation_agent.rule_paths import locate_rule
+from vvaharness.orchestrator.store import state_root
 from vvaharness.util import logs
 
 log = logs.get_logger(__name__)
@@ -41,12 +42,30 @@ RULES_DIR = DEFAULT_POLICY_PATH.parent
 _TRUE = ("1", "true", "yes", "on")
 
 
+def _kill_file_candidates(configured: Path | None, policy_dir: Path) -> tuple[Path, ...]:
+    """Where a relative kill-switch sentinel may live: two trusted dirs, never cwd.
+
+    cwd inside a sandbox is the scanned target, which could plant the sentinel and silently flip
+    every finding to guidance-only. The policy's own directory travels with the mounted config
+    dir, and the state dir is mounted writable, so an operator can still flip it mid-run.
+    """
+    if configured is None:
+        return ()
+    if configured.is_absolute():
+        return (configured,)
+    return (policy_dir / configured, state_root() / configured)
+
+
 class RemediationGate:
 
     def __init__(self, policy_path: Path | str | None = None):
-        data = parse_policy(Path(policy_path) if policy_path else DEFAULT_POLICY_PATH)
+        path = (Path(policy_path) if policy_path else DEFAULT_POLICY_PATH).resolve()
+        data = parse_policy(path)
         self._data = data
         self._loaded = data is not None
+        # Resolved once per gate; `decide` still re-checks existence on every call.
+        self._kill_files = _kill_file_candidates(
+            data.kill_file if data else None, path.parent)
 
     @property
     def deny_paths(self) -> list[str]:
@@ -55,6 +74,12 @@ class RemediationGate:
     @property
     def forbid_patch_paths(self) -> list[str]:
         return list(self._data.forbid_patch_paths) if self._data else []
+
+    @property
+    def is_permissive_default(self) -> bool:
+        """True when nothing but ``forbid_patch_paths`` restricts a fix: ``default_action: allow`` with both ``deny`` and ``deny_paths`` empty, the shipped default — the state an operator reading "policy enforcement on" most often mistakes for a CWE/path-restrictive one."""
+        d = self._data
+        return bool(d and d.default is Action.PATCH and not d.deny and not d.deny_paths)
 
     # ---------------------------------------------------------------- decide
     def decide(self, cwe_id: str | None, file_path: str) -> Decision:
@@ -67,7 +92,7 @@ class RemediationGate:
         # 0. kill-switch — checked on EVERY call.
         if d.kill_env and os.environ.get(d.kill_env, "").strip().lower() in _TRUE:
             return Decision(Action.GUIDANCE_ONLY, "kill_switch_env")
-        if d.kill_file and d.kill_file.exists():
+        if any(path.exists() for path in self._kill_files):
             return Decision(Action.GUIDANCE_ONLY, "kill_switch_file")
 
         cwe = _norm_cwe(cwe_id)

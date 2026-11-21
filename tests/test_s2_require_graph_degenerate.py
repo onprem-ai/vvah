@@ -219,7 +219,7 @@ def test_require_graph_off_never_builds_a_gate_at_all(monkeypatch):
 
 def test_handle_counts_come_from_the_snapshot_sidecar_not_a_query(tmp_path, monkeypatch):
     """build_graph takes node/edge counts from the published snapshot; no count query runs."""
-    from context_graph_sdk.models import SnapshotInfo
+    from vvaharness.context_graph_sdk.models import SnapshotInfo
 
     from vvaharness.codegraph import build
 

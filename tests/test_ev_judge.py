@@ -306,6 +306,15 @@ def test_no_credential_reaches_the_judge_view():
         assert "[REDACTED]" in field
 
 
+def test_a_reauth_retried_record_tells_the_judge_it_was_sent_twice():
+    plain = _rec("p1", resp=_resp(200, "ok"))
+    retried = _rec("p2", resp=_resp(200, "ok"))
+    retried.reauth_retried = True
+    view = J._transcript_view([plain, retried])
+    assert "note" not in view[0]                     # an ordinary record renders as before
+    assert "sent twice" in view[1]["note"] and "re-minted" in view[1]["note"]
+
+
 def test_a_target_minted_session_cookie_does_not_reach_the_judge_view():
     """The cookie EV never sent is the one that leaked.
 

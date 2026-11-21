@@ -34,6 +34,7 @@ from pathlib import Path
 import pytest
 
 from vvaharness.backends.llm import agent_sdk, sdk
+from vvaharness.util.counters import COUNTERS
 
 # _within_root — the write jail mirrors localtools._jail semantics.
 
@@ -405,8 +406,7 @@ def test_gate_denies_unknown_tool(monkeypatch, tmp_path):
 def test_gate_allows_readonly(monkeypatch, tmp_path):
     opts = _make_gate(monkeypatch, tmp_path)
     res = _run_gate(opts, "Read", {"path": "a.py"})
-    # No decision needed: falls through to the bare `allowed_tools` entry,
-    # which already allows it (see the hook's own docstring).
+    # An in-root read passes the path check; the bare `allowed_tools` entry then allows it.
     assert res == {}
 
 
@@ -416,6 +416,109 @@ def test_gate_allows_inroot_edit_denies_escape(monkeypatch, tmp_path):
     assert _decision(ok) == "allow"
     bad = _run_gate(opts, "Edit", {"file_path": "../escape.py"})
     assert _decision(bad) == "deny"
+
+
+def test_s10_read_gate_path_decisions(monkeypatch, tmp_path):
+    """S10 `via: sdk` refuses the deny set in any fold; only its own tool-results spill is exempt."""
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    opts = _make_gate(monkeypatch, repo, allowed_tools=("Read", "Grep", "Edit", "Write"))
+
+    assert _decision(_run_gate(opts, "Read", {"file_path": ".ſvn/entries"})) == "deny"
+    assert _decision(_run_gate(opts, "Grep", {"path": "security-scan"})) == "deny"
+    assert _decision(_run_gate(opts, "Glob", {"pattern": "security-remediation/**"})) == "deny"
+    assert _decision(_run_gate(opts, "Read", {"file_path": "/etc/hosts"})) == "deny"
+    assert _run_gate(opts, "Read", {"file_path": "scripts/security-scan"}) == {}
+
+    gate = opts.hooks["PreToolUse"][0].hooks[0]
+    own_result_path = str(repo.parent / "cfg" / "p" / "s1" / "tool-results" / "t.txt")
+    transcript_path = str(repo.parent / "cfg" / "p" / "s1.jsonl")
+    allowed = asyncio.run(gate(
+        {"tool_name": "Read", "tool_input": {"file_path": own_result_path},
+         "transcript_path": transcript_path, "session_id": "s1"}, "id", None))
+    assert allowed == {}
+    denied = asyncio.run(gate(
+        {"tool_name": "Read", "tool_input": {"file_path": own_result_path},
+         "transcript_path": transcript_path, "session_id": "other"}, "id", None))
+    assert _decision(denied) == "deny"
+
+    assert "Read(./security-remediation/**)" in opts.disallowed_tools
+
+
+def test_s10_result_filter_drops_deny_set_lines_and_fails_closed(monkeypatch, tmp_path):
+    """A refused Grep result is filtered, and a filter that raises denies every entry."""
+    (tmp_path / ".git").mkdir()
+    opts = _make_gate(monkeypatch, tmp_path, allowed_tools=("Read", "Grep"))
+    post_hook = opts.hooks["PostToolUse"][0].hooks[0]
+    response = {"mode": "content", "numFiles": 0, "filenames": [],
+                "content": ".git/config:1:x\nsrc/a.py:1:x", "numLines": 2, "totalLines": 2}
+    result = asyncio.run(post_hook({"tool_name": "Grep", "tool_response": response}, "id", None))
+    filtered = result["hookSpecificOutput"]["updatedToolOutput"]
+    assert filtered["content"] == "src/a.py:1:x"
+    assert filtered["numLines"] == 1
+    assert filtered["totalLines"] == 1
+
+    def _raise(*_a, **_kw):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(agent_sdk, "_drop_post_scan_entries", _raise)
+    raised = asyncio.run(post_hook({"tool_name": "Grep", "tool_response": response}, "id", None))
+    denied_fallback = raised["hookSpecificOutput"]["updatedToolOutput"]
+    assert denied_fallback["content"] == ""
+    assert denied_fallback["filenames"] == []
+
+
+@pytest.mark.parametrize("path,decision", [
+    ("~/.aws", "deny"), (" ~/.aws", "deny"), (" /etc", "deny"), ("\ufeff/etc", "deny"),
+    ("~backup", None)])
+def test_read_gate_judges_the_path_the_cli_opens(monkeypatch, tmp_path, path, decision):
+    """The CLI trims a path and expands only `~` and `~/`; the gate judges that path."""
+    opts = _make_gate(monkeypatch, tmp_path, allowed_tools=("Grep",))
+
+    assert _decision(_run_gate(opts, "Grep", {"pattern": "x", "path": path})) == decision
+
+
+@pytest.mark.parametrize("glob", ["!zzz security-scan/**", "src/**,security-scan/**"])
+def test_grep_glob_list_is_judged_per_pattern(monkeypatch, tmp_path, glob):
+    """A Grep `glob` is a list; one positive pattern in the deny set refuses the call, and
+    a leading `!` exempts only its own pattern."""
+    opts = _make_gate(monkeypatch, tmp_path, allowed_tools=("Grep",))
+
+    assert _decision(_run_gate(opts, "Grep", {"pattern": "x", "glob": glob})) == "deny"
+    assert _run_gate(opts, "Grep", {"pattern": "x", "glob": "!zzz !security-scan/**"}) == {}
+
+
+def test_s10_read_follows_an_in_repo_symlink_and_judges_its_target(monkeypatch, tmp_path):
+    """Source reachable through an in-repo link stays readable; a link into the deny set or out
+    of the repo does not."""
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / ".git").mkdir()
+    (repo / "src" / "prod.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / "settings.py").symlink_to(repo / "src" / "prod.py")
+    (repo / "cfg").symlink_to(repo / ".git" / "config")
+    (tmp_path / "outside.txt").write_text("secret\n", encoding="utf-8")
+    (repo / "out.txt").symlink_to(tmp_path / "outside.txt")
+    opts = _make_gate(monkeypatch, repo, allowed_tools=("Read",))
+
+    assert _run_gate(opts, "Read", {"file_path": "settings.py"}) == {}
+    assert _decision(_run_gate(opts, "Read", {"file_path": "cfg"})) == "deny"
+    assert _decision(_run_gate(opts, "Read", {"file_path": "out.txt"})) == "deny"
+
+
+def test_count_mode_total_is_zero_when_every_match_was_in_the_deny_set(monkeypatch, tmp_path):
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "security-scan").mkdir()
+    opts = _make_gate(monkeypatch, tmp_path, allowed_tools=("Grep",))
+    post_hook = opts.hooks["PostToolUse"][0].hooks[0]
+    response = {"mode": "count", "numFiles": 2, "filenames": [],
+                "content": ".git/config:4\nsecurity-scan/r.md:9", "numMatches": 13}
+
+    result = asyncio.run(post_hook({"tool_name": "Grep", "tool_response": response}, "id", None))
+
+    filtered = result["hookSpecificOutput"]["updatedToolOutput"]
+    assert filtered["numMatches"] == 0
+    assert filtered["numFiles"] == 0
 
 
 @pytest.mark.parametrize("tool", ["Edit", "Write"])

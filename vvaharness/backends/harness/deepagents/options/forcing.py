@@ -21,6 +21,7 @@ from typing import Any
 from langchain_anthropic import ChatAnthropic
 from langchain_core.runnables import Runnable
 
+from vvaharness.backends.harness.deepagents import tool_choice_rejection
 from vvaharness.util.counters import COUNTERS
 
 __all__ = ["ForcingChatAnthropic"]
@@ -43,13 +44,15 @@ def _forced_choice(tool_choice: Any) -> dict[str, Any] | None:
 class ForcingChatAnthropic(ChatAnthropic):
     """ChatAnthropic that keeps a forced tool_choice under ADAPTIVE thinking, which the API allows."""
 
-    #: False binds every tool_choice as auto, for ForceVerdictOnly's working calls.
+    #: False binds every tool_choice as auto, for ForceVerdictOnly's working calls. A model in
+    #: the rejecter set binds auto too, whatever this says.
     force_tool_choice: bool = True
 
     def bind_tools(self, tools: Any, *, tool_choice: Any = None,
                    **kwargs: Any) -> Runnable[Any, Any]:
         """Bind *tools*, then put back the forcing langchain_anthropic dropped for adaptive thinking."""
-        if not self.force_tool_choice:
+        # Read per bind (langchain binds every call): a rejection learned mid-run applies next call
+        if not self.force_tool_choice or self.model in tool_choice_rejection.UNSUPPORTED_MODELS:
             return super().bind_tools(tools, tool_choice=None, **kwargs)
         # langchain_anthropic drops tool_choice for thinking type `enabled` AND `adaptive`, but
         # only manual `enabled` is restricted to auto/none -- adaptive accepts tool/any

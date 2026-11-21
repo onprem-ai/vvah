@@ -113,6 +113,32 @@ def test_the_engine_stamp_distinguishes_a_programmatic_verdict() -> None:
     assert ENGINE == "vvaharness.sdk.validate"
 
 
+def test_provenance_carries_reported_tokens() -> None:
+    """prompt/completion/total tokens come from what the backend reported for THIS call."""
+    from datetime import UTC, datetime
+
+    from vvaharness.util.tokens import TOKENS
+    from vvaharness.validation.case_api import _provenance
+
+    spend_before = TOKENS.spend()
+    TOKENS.add({"input_tokens": 30, "output_tokens": 6})
+    stamp = _provenance(datetime.now(UTC), spend_before)
+    assert (stamp.prompt_tokens, stamp.completion_tokens, stamp.total_tokens) == (30, 6, 36)
+
+
+def test_provenance_leaves_tokens_absent_when_unreported() -> None:
+    """No call happened between spend_before and now, so tokens must not read as a fake zero."""
+    from datetime import UTC, datetime
+
+    from vvaharness.util.tokens import TOKENS
+    from vvaharness.validation.case_api import _provenance
+
+    stamp = _provenance(datetime.now(UTC), TOKENS.spend())
+    assert stamp.prompt_tokens is None
+    assert stamp.completion_tokens is None
+    assert stamp.total_tokens is None
+
+
 def test_validate_case_writes_nothing_into_the_repo(tmp_path: Path, monkeypatch) -> None:
     """The SDK contract is read-only on the caller's tree; the CLI is what writes verdicts back."""
     repo = tmp_path / "app"

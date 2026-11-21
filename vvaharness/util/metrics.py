@@ -67,6 +67,11 @@ _INT_COUNTER_NAMES = (
     "s2_surface_files_dropped",
     "s2_evidence_gate_rejected",
     "s2_evidence_gate_rejected_relented",
+    "s2_evidence_gate_rejected_relented_unsatisfiable",
+    "s2_evidence_gate_rejected_relented_missing_graph",
+    "s2_evidence_gate_rejected_relented_missing_plan",
+    "s2_evidence_gate_rejected_relented_missing_tool_call",
+    "s2_model_call_budget_final_turn", "s2_model_call_budget_evidence_turn",
     "s3_unknown_file_ids", "s3_dropped_paths", "s3_relocated_paths",
     # s3_unreachable_files NOT here: COUNTERS reads 0 on a --resume past s3; use the manifest
     "s4_findings_truncated",
@@ -77,6 +82,10 @@ _INT_COUNTER_NAMES = (
     "s4_batch_member_resubmitted", "s4_batch_member_recovered",
     # step4 EvidenceGate rejected a premature verdict; the pair counts refusals and relents
     "s4_evidence_gate_rejected", "s4_evidence_gate_rejected_relented",
+    "s4_evidence_gate_rejected_relented_unsatisfiable",
+    "s4_evidence_gate_rejected_relented_missing_graph",
+    "s4_evidence_gate_rejected_relented_missing_plan",
+    "s4_model_call_budget_final_turn", "s4_model_call_budget_evidence_turn",
     "deepagents_oversize_prompts",
     "deepagents_tool_state_not_roundtripped",
     "deepagents_path_jail_refused",
@@ -87,6 +96,9 @@ _INT_COUNTER_NAMES = (
     "evidence_gate_stood_down_degenerate_graph",
     "s6_evidence_gate_rejected",
     "s6_evidence_gate_rejected_relented",
+    "s6_evidence_gate_rejected_relented_unsatisfiable",
+    "s6_evidence_gate_rejected_relented_missing_graph",
+    "s6_model_call_budget_final_turn", "s6_model_call_budget_evidence_turn",
     "llm_turn_cap_exhausted",
     "s6_confirmed_without_vector",
     # TRUE_POSITIVE whose vector scored 0.0 impact; withheld so it does not rank last by that 0.0
@@ -105,8 +117,8 @@ _INT_COUNTER_NAMES = (
     "s1_autoexclude_language_veto",
     # via:sdk withholds the FORCING under manual (non-adaptive) thinking, or for a memoised model
     "sdk_tool_choice_dropped_for_thinking",
-    # via:deepagents: langchain-anthropic drops the FORCING under thinking on every effort-bearing
-    # Anthropic call; a submit instruction is appended to compensate (options/response_format.py)
+    # via:deepagents: langchain-anthropic drops the FORCING under manual thinking (adaptive is
+    # restored by ForcingChatAnthropic); a submit instruction compensates (options/response_format.py)
     "deepagents_tool_choice_dropped",
     # dispatch_or_retry_unforced on every stage it wraps (the s6 pairs are above): one whole
     # primary call re-dispatched without the tier, after a rejected structured reply or a clip

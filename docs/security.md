@@ -23,6 +23,35 @@ limitations under the License.
 > **Reporting a vulnerability in the harness itself?** See
 > [`SECURITY.md`](../SECURITY.md) at the repo root.
 
+## Security notice — CVE-2026-91403
+
+VVAH uses `arcadedb-embedded`, which includes a bundled Java runtime affected
+by CVE-2026-91403. This vulnerability concerns Java TLS certificate validation
+and may affect outbound TLS connections that accept the affected eMudhra
+intermediate CA certificates.
+
+A verified fixed dependency update is not yet available for VVAH. We will
+update the dependency once a remediated version is available and validated.
+
+Deployments should review the bundled Java runtime and apply the
+vendor-recommended remediation, including the certificate blocklist
+(`blocked.certs`). Updating system Java alone may leave the bundled runtime
+affected. Custom Java trust stores should also be reviewed.
+[Oracle advisory](https://www.oracle.com/security-alerts/alert-cve-2026-91403.html)
+
+## Hostile-target protections in 1.6.0
+
+Each row names what a hostile repository under scan could do in 1.5.1 and what
+1.6.0 does instead. The `sandbox` profile was not affected by the first three.
+
+| Protection | Attack | Fix |
+|---|---|---|
+| Code-graph worker path | Started from inside the target, a graph worker could import a planted `vvaharness/__init__.py` from the working directory and run it as you. | Workers start with `-P` and drop working-directory, empty and relative `PYTHONPATH` entries. See [Local code graph](#local-code-graph). |
+| Batch cleanup symlinks | A symlink in the workspace or the clone could make the post-batch purge delete or change the permissions of files outside the workspace. | The purge never follows a link and refuses a root that is a link. See [Repo isolation / sandboxing](#repo-isolation--sandboxing). |
+| S10 git hardening | The host-side git that S10 runs on the target could run `core.fsmonitor`, a hook or a filter named in the target's own git config. | S10's git calls disable all of them. See the "No target git callbacks" row in [Remediation (S10 fix mode) trust model](#remediation-s10-fix-mode-trust-model). |
+| S10 post-gate | A prompt-injected fixer could write a shell, a command execution or a secret read into a patch in a form the content check did not match. | The check now also rejects aliased `subprocess` imports, `os.exec*`/`os.spawn*`, `asyncio` subprocesses, `ctypes` and secret paths reached through the home directory. It accepts a `subprocess` call only in the narrow CWE-78 argv form. See [Remediation (S10 fix mode) trust model](#remediation-s10-fix-mode-trust-model). |
+| Permissive-policy warning | Not an attack: "policy gate ENABLED" could be read as a CWE- or path-restrictive policy. | Every S10 run under the bundled allow-all policy prints `⚠ effective policy is PERMISSIVE`. |
+
 ## Execution boundary
 
 Outside optional exploit verification, VVAH is a **static** analyzer: it reads
@@ -36,12 +65,12 @@ different tool surface:
 |---|---|---|---|
 | `cli` | Only when a stage's `allowed_tools` names `Bash`; a stage that runs over the MCP bridge also needs `step2.bash`/`step4.bash: true`. No shipped profile does either | Native `claude` tools. Plain subprocess sessions return results **raw** (no redaction hook); sessions that carry a stage's own tools run over the MCP bridge, whose hook masks native tool results (best effort) | Target directory when the installed CLI supports the configured confinement flags; see below |
 | `sdk` — detection | None | Read/Glob/Grep; Read and Grep results redacted (Glob returns paths only) | Scanned file inventory (jail, below) |
-| `sdk` — S10 fix mode | None (Bash denied) | Agent SDK Read/Grep plus Edit/Write; Read/Grep results redacted (best effort) | Edits: repository root, never `.git`. Reads: permission scope, not a resolved-path jail |
-| `sdk` / `cli` — S11 validation | None | Agent SDK Read/Grep/Glob, the five read-only fact tools and persona dispatch; results returned **raw** (no redaction hook) | Staged copy in a temporary directory outside the repository, as working directory; never modified. Reads: permission scope, not a resolved-path jail |
+| `sdk` — S10 fix mode | None (Bash denied) | Agent SDK Read/Grep plus Edit/Write; Read/Grep results redacted (best effort) | Edits: repository root, never `.git`. Reads: the repository root and the session's own saved tool output; a hook refuses `.git`, `.hg`, `.svn`, `security-scan`, `security-remediation` and `checkpoints`, and their entries are removed from Grep and Glob results |
+| `sdk` / `cli` — S11 validation | None | Agent SDK Read/Grep/Glob, the five read-only fact tools and persona dispatch; results returned **raw** (no redaction hook) | Staged copy in a temporary directory outside the repository, as working directory; never modified. Reads: the staged copy and the session's own saved tool output, enforced by a hook |
 | `openai` | None | Read/Glob/Grep; Read and Grep results redacted (Glob returns paths only) | Scanned file inventory (jail, below) |
 | `deepagents` — single-shot detection | None | **Zero tools** — every filesystem tool and the `task` sub-agent dispatch tool withheld from every model request | n/a — the packed prompt is the only egress |
 | `deepagents` — agentic detection (S2, S4, and the static S6 verifier) | None by default; S2/S4 add `execute` (not path-jailed) only when `step2.bash`/`step4.bash` is `true` — no shipped profile sets it | Read-only `read_file`/`grep`/`glob`; `read_file` and `grep` results redacted | Scanned file inventory (jail, below) |
-| `deepagents` — S10 fix mode | None | Read plus repo-confined writes (`write_file`/`edit_file`); orchestrator reads redacted, the `fixer` sub-agent's reads **not** — see below | Whole repo. Edits: never `.git` |
+| `deepagents` — S10 fix mode | None | Read plus repo-confined writes (`write_file`/`edit_file`); orchestrator reads redacted, the `fixer` sub-agent's reads **not** — see below | Whole repo except `.git`, `.hg`, `.svn`, `security-scan`, `security-remediation` and `checkpoints` directories, which it does not read. Edits: never `.git` |
 | `deepagents` — S11 validation | None | Read-only Read/Grep/Glob plus the five read-only fact tools; Read and Grep results redacted | Staged copy in a temporary directory outside the repository; never modified |
 
 ### Local code graph
@@ -55,12 +84,12 @@ query it through fixed, read-only tools; the bounded structural results —
 repository-relative paths, symbol names, and relationships — may then be sent
 to the configured model endpoint as tool output.
 
-The graph uses its own file walk. It applies built-in exclusions plus the
-repository's root `.gitignore` and `.contextgraphignore`, rejects symlinks, and
-skips oversized files, but does not inherit `step1.exclude_dirs`,
-`step1.exclude_exts`, or `step1.exclude_globs`. Use `.contextgraphignore` when a
-path must also be absent from graph indexing and graph-tool results, and review
-these repository-controlled ignore files when scanning less-trusted code.
+In a scan, the graph indexes exactly the files in the scan's scope (S0's walk, with every
+`step1` exclusion and git ignore rule), so graph-tool results never name a file outside it. It
+still rejects symlinks and skips oversized files. Run on its own (`scripts/context_graph.py`),
+the engine walks the repository itself, applying built-in exclusions plus the root
+`.gitignore` and `.contextgraphignore`; review these repository-controlled ignore files when
+scanning less-trusted code.
 
 Review graph-related warnings as coverage signals. When a graph is too small or
 has no edges, the S2, S4, and S6 graph-evidence requirements stand down and the
@@ -129,7 +158,10 @@ this collection to be called".
 Destinations are pinned in code to a loopback host — enforced in code rather than left to
 convention — which establishes **where EV sends, not what is listening there**, so confirming that
 the port `EV_TARGET_URL` names is the service you mean to test, and that you are authorized to test
-it, is the operator's responsibility. Two client-level controls back the URL check up, enforced by
+it, is the operator's responsibility. Under a `sandbox:` profile the container's loopback is not the
+host's, so a contained run also accepts the host-gateway address the Docker daemon reports, and
+nothing else ([SBX.md](SBX.md#exploit-verification-under-containment)). Two client-level
+controls back the URL check up, enforced by
 the one hardened HTTP client factory the EV package sends its requests through: **redirects are
 never followed** (a `30x` to a non-local host would otherwise carry a request past a check that
 already passed) and **the process's proxy
@@ -189,8 +221,9 @@ S10 fix-mode prompts as carrying unmasked repository content.
 > redacts only the representative *config-file* bodies it packs (capped by
 > `step2.max_config_rep_chars` / `max_config_rep_bodies`); the rest of the
 > packed evidence is raw repository content. Those packed config bodies
-> include any **`.env` files in the target** — `.env` is one of S2's config
-> extensions — and the packing is on by default in all five shipped profiles
+> include any **`.env` files in scope** (in a git repository, those git tracks or does not
+> ignore) — `.env` is one of S2's config
+> extensions — and the packing is on by default in all six shipped profiles
 > (`max_config_rep_chars: 2000`, `max_config_rep_bodies: 12`). Know what the
 > redaction does **not** catch: it masks known credential key names and value
 > shapes, so a high-entropy secret stored under a non-matching name — e.g.
@@ -237,6 +270,15 @@ only.
 
 ## Repo isolation / sandboxing
 
+The controls in this section are checks inside vvaharness's own process. For
+operating-system isolation, an opt-in `sandbox:` profile block (Beta) runs `scan`,
+`remediate`, `validate` and `ev-replay` inside a Docker container that sees only
+the directories the run needs, with a read-only root filesystem and no Linux
+capabilities; `doctor`, `setup`, `estimate` and `gc` stay on the host. The
+in-process jail then becomes defence in depth. A contained run can write the
+state directory, so the host treats what it reads back from there as untrusted.
+Setup, egress modes and limits: [SBX.md](SBX.md).
+
 For detection on the `sdk` and `openai` backends, the agentic Read/Glob/Grep tools are
 implemented in `vvaharness/backends/llm/tools.py` and **confined to the
 scanned file inventory, not just the repo root**. `_jail()` resolves every
@@ -269,11 +311,15 @@ refused unconditionally, with or without a registered inventory. The post-scan s
 deliberately keep a wider filesystem root: S10 works on the whole
 repository in both modes, and S11 validation works on a staged copy of it. Applying and
 validating remediations legitimately needs reach beyond the detection
-inventory.
+inventory. Both stages still refuse version-control metadata, the scanner's output, earlier
+remediation cases and `checkpoints` directories, at any depth and in any letter case, because
+neither stage reads them and they hold credentials or earlier verdicts.
 
 On `via: cli`, the plain subprocess route passes `--restricted` by default
 (`cli.restricted: true`) to confine file tools to the working directory, adds
-`Read` deny rules for the VCS and scan-output directories, and adds `Edit` and
+`Read` deny rules for the VCS and scan-output directories at any depth (for S10, also for
+earlier `security-remediation/` cases, and the non-ASCII folds its own rule matcher
+misses), and adds `Edit` and
 `Write` deny rules for `.git` in every letter case, because a write into
 `.git` can run commands on the host. These rules do not bind `Bash`, so keep
 `Bash` out of `allowed_tools`. The MCP bridge
@@ -287,9 +333,16 @@ Batch mode clones each repo under the `--workspace` directory and (unless
 `--keep-clones`) deletes the clone after scanning, preserving only the folders in
 `output.preserve_on_cleanup` (the shipped profiles and the built-in fallback
 when the key is omitted both keep `[security-scan, security-remediation]`).
+The cleanup never follows a link: a symlink inside a clone is removed itself, and a
+workspace entry that is a link where a clone or application directory belongs is refused
+(a `--group-by-app` group fails) rather than emptied. It does not make a workspace that
+other users can write to safe, because they can still replace an entry between steps;
+give the batch a workspace that only the scanning account can write.
 Pipeline checkpoints
 are stored outside the clone in the SQLite state DB at
-`$VVAHARNESS_STATE_DIR/vvaharness.db` (default `~/.vvaharness/state/…`).
+`$VVAHARNESS_STATE_DIR/vvaharness.db` (default `~/.vvaharness/state/…`). A run
+under a `sandbox:` profile also writes its reports in that root, under
+`contained/<run_id>/artifacts/<run_id>/<instance_id>/` ([SBX.md](SBX.md#output-locations)).
 Every directory the tool creates under that root is created owner-only (`0700`)
 through one helper, so the per-run checkpoint directory and batch mode's
 stage-marker directory carry the same mode as the DB's own — the latter matters
@@ -332,12 +385,25 @@ untrusted source while it edits. These controls limit what a
 prompt-injected fixer can change. They are narrow, so review every applied
 fix as a diff.
 
+The pre-gate (`step_remediate.enforce_policy`, true in every shipped
+profile) decides per finding, before any model call, whether a CWE is
+patch-eligible at all. The shipped `remediation_policy.yaml` ships
+`default_action: allow` with empty `deny` and `deny_paths` lists: outside of
+`forbid_patch_paths` (CI, VCS and build files, which are always blocked),
+**every CWE and every path is patch-eligible**. "Policy gate ENABLED" on its
+own does not mean CWE- or path-restrictive; every S10 run also prints an
+explicit `⚠ effective policy is PERMISSIVE` line whenever this bundled,
+wide-open default is in effect. Add entries to `deny`/`deny_paths`, or point
+`step_remediate.policy_file` at your own policy, to restrict what fix mode
+may touch.
+
 | Control | What it does | What you do |
 |---|---|---|
 | No writes into `.git` | On `sdk` and `deepagents`, refuses a write into any path with a `.git` component, in every letter case, including a worktree or submodule `.git` file, because a hook there runs commands on the host. On `via: cli`, deny rules do the same when the `claude` build supports `--disallowedTools`; an older build only warns. | Update an older `claude` CLI before you run fix mode on `via: cli`. |
 | Report-only on escaping symlinks | A symlink that points outside the target, dangles or loops makes S10 print `[remediate] REFUSING fix mode` and run report-only, because the post-gate cannot see a write through such a link. The check skips `.git`, `node_modules`, virtual-environment and Python cache directories, and reads at most 20,000 files. | On `via: cli`, list only `Read` and `Grep` in `step_remediate.allowed_tools`: report-only there keeps the listed tools. |
 | Patch content check | Reverts each file where a patch adds an authentication bypass, disabled TLS verification, dynamic code execution, network egress, a credential read or a reverse shell, and records the finding as `Not Fixed`. It reads only Python, Java, Kotlin, Scala, Groovy, JavaScript, TypeScript, C#, Go, Ruby, PHP, C, C++ and Rust files, and shell and PowerShell scripts. | Review the other files of that patch: they stay edited. |
 | Path gates | Revert each edit to a path that the remediation policy forbids. They check the changes that `git status` reports and the files that the fixer names, and they never revert a change inside `.git`. | None. |
+| No target git callbacks | The host-side git that S10 runs on the target (the pre-fix `git status`, the diff capture, and rollback) takes `core.fsmonitor`, hooks and every filter, textconv and external-diff command out of the target's own git config, and drops ambient `GIT_*` variables except `GIT_CONFIG_*` pins. It does not enter a submodule's worktree. If it cannot read the config, it does not run git there. Rollback of a tracked file writes the index's stored bytes through `git cat-file`, so no smudge filter or `post-checkout` hook runs; that content is raw, with no end-of-line or filter conversion. A symlink or submodule entry is left alone. | Nothing for a fresh clone, which carries no such config. Do not run S10 on a working tree whose `.git` came from someone you do not trust; use the `sandbox` profile. |
 | No repository settings | On `via: sdk`, the fix session loads only the operator's user-level settings and starts no MCP server from the target. On `via: cli`, S10 passes `--setting-sources user` and `--strict-mcp-config` when the build supports them. | None. |
 
 > [!WARNING]
@@ -364,7 +430,7 @@ produces is applied. For the panel and its verdicts, see
 |---|---|---|
 | Read-only sessions | Agents get Read, Grep and Glob, the five read-only fact tools and persona dispatch, but no Write, Edit or Bash. On `cli` and `sdk`, `step_validate.allowed_tools` narrows Read, Grep and Glob; it cannot remove the fact tools or add a tool. Host code alone writes the reports and updates the case, and no target build or test runs. | A panel that reads untrusted code must not change it. |
 | Only cases this machine remediated | A case qualifies only when the state store, outside the repository, holds its S10 record for the same case id and case directory. Other cases are skipped before the `max_findings` cap and before `--finding` selection. | `security-remediation/` is inside the repository, so a committed case file is untrusted input and must not take a real case's slot. |
-| Staged copy without agent instruction files | The copy sits in a temporary directory outside the repository. It leaves out `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `GEMINI.md`, `.cursorrules` and `.mcp.json` in every directory, and skips links that dangle or resolve outside the repository. `validate` refuses a `--workspace` inside the repository. | On `cli` and `sdk`, the session reads `CLAUDE.md` from its working directory and every parent directory. |
+| Staged copy without agent instruction files | The copy sits in a temporary directory outside the repository. It leaves out `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `GEMINI.md`, `.cursorrules` and `.mcp.json` in every directory, and skips links that dangle, resolve outside the repository or point into a left-out path. `validate` refuses a `--workspace` inside the repository. | On `cli` and `sdk`, the session reads `CLAUDE.md` from its working directory and every parent directory. |
 | Bounded sessions | `step_validate.timeout` ends each session on every route; see [VVAH-E008](errors.md#vvah-e008-call-timed-out). | A hung session must not hold the run. |
 | Closed cases stay closed | A `FIXED` verdict makes the case `validated`, and later runs skip it. A `failed` or `open` case stays re-validatable, and `--resume` reuses a checkpoint only for such a case. | A corrected patch is judged again without a manual edit. |
 
@@ -378,9 +444,10 @@ produces is applied. For the panel and its verdicts, see
 > prints the resolved backend.
 
 The panel's prompt also lists known bypasses for each finding's CWE, read
-from `inputs/validator_hints.yaml` in the current working directory. Run
-`validate` from a directory outside the target, so that the target cannot
-supply these hints.
+from `validator_hints.yaml` in the active profile's directory
+(`<config dir>/inputs/`, then `<config dir>/`), else from the shipped
+`inputs/` file. The working directory is never searched, so the target
+cannot supply these hints.
 
 ## Redaction (`vvaharness/report/redact.py`)
 
@@ -505,6 +572,13 @@ organization permits for the code in question — e.g. a private Anthropic gatew
 (`ANTHROPIC_SDK_BASE_URL` / `ANTHROPIC_BASE_URL`) rather than the public API —
 and for sensitive code prefer one with a no-/zero-retention data policy.
 
+In a git repository, the scan scope holds only files git tracks or would add, so a
+git-ignored file (a local `.env`, generated output) is never in scope and never sent. The
+scope walk runs git on the target with `core.fsmonitor` and hooks disabled and without the
+caller's `GIT_*` environment, so the repository's own git config cannot run a command on
+this machine. Where git is not installed or cannot list a repository, that repository is
+walked from disk and its ignore rules do not apply.
+
 The tool never prints credential *values* in `setup`/`doctor` output (only
 set/unset presence), and the redaction pass scrubs quoted source before it is
 written to disk or returned through the sandboxed tools. Packed source text is
@@ -549,7 +623,7 @@ name one either.
 ### Prompts are written to stderr under `llm_debug`
 
 `scan_progress.style: llm_debug` — an opt-in style; no shipped profile enables
-it (`default.yaml`, `full.yaml`, and `semgrep.yaml` ship `compact`, `taint.yaml`
+it (`default.yaml`, `full.yaml`, `semgrep.yaml`, and `sandbox.yaml` ship `compact`, `taint.yaml`
 ships `verbose`, and `sdk.yaml` ships progress off) —
 prints the system and user prompt of each single-turn model call to stderr, up
 to `VVAHARNESS_SCAN_PROGRESS_LLM_MAX_CHARS` characters per prompt (default
@@ -616,8 +690,11 @@ rather than repeat, the sections above; layer them.
   least-privileged user whose write access is confined to the workspace — so a
   pathological repository (e.g. a huge file inventory) can't exhaust the host,
   and any unexpected write or deletion lands on throwaway storage rather than
-  a sensitive host path. Host isolation matters most for the sessions that the
-  posture table lists with a permission scope rather than a resolved-path jail.
+  a sensitive host path. Host isolation matters most for plain `via: cli` sessions, whose
+  file confinement is the installed CLI's own.
+  The opt-in `sandbox:` profile block provides a container for one invocation,
+  with process, memory and CPU limits under `sandbox.docker:`; see
+  [SBX.md](SBX.md).
 - **Scan a copy, not a live working tree.** Point the tool at a fresh checkout or
   snapshot, and don't run a fix-mode scan while other processes are modifying the
   same files. Review applied fixes as a diff before merging — vvaharness does not
@@ -629,7 +706,9 @@ rather than repeat, the sections above; layer them.
   that endpoint and the git host(s) you intend to clone from, and use short-lived,
   minimally-scoped clone tokens — so a crafted repository reference or batch
   manifest can't redirect a credentialed clone, or finding data, to an
-  attacker-chosen host.
+  attacker-chosen host. Under a `sandbox:` profile, `sandbox.egress: mediated`
+  applies a host allowlist to the run itself; see
+  [SBX.md](SBX.md#what-the-proxy-allows) for what it always allows.
 - **Treat manifests and injected context as trusted configuration.** The
   `--repo-file` manifest and `batch.git_base_url` decide what gets cloned, and
   `batch.git_token` is added to the HTTP(S) clone URLs they produce, so they also

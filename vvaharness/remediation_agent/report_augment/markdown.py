@@ -19,9 +19,12 @@ import re
 from pathlib import Path
 
 from vvaharness.remediation_agent.report_augment.dto import (
+    ALREADY_RESOLVED_NOT_REVIEWED,
     CaseRecord,
     _files_touched,
     _finding_of,
+    _is_already_resolved,
+    _load_cases,
     _skipped_record,
     _summary_of,
 )
@@ -49,7 +52,10 @@ def _md_remediation_section(record: CaseRecord) -> str:
     summary = _summary_of(record) or record.reason.strip() or "n/a"
     files = _files_touched(record)
 
-    if status == "remediated":
+    if status == "remediated" and _is_already_resolved(record):
+        approach = ("No patch needed: the engine found the vulnerability already absent "
+                    f"({ALREADY_RESOLVED_NOT_REVIEWED}).")
+    elif status == "remediated":
         approach = ("Automated fix applied by the Remediation Agent and written as a "
                     "unified diff; awaiting validation.")
     elif status == "deny":
@@ -128,6 +134,21 @@ def _augment_md(path: Path, records: list[CaseRecord], *,
         rebuilt.append(text[seg_end:end])  # ``## `` material stays below the block
     rebuilt.append("\n" + _md_summary_section(records))
     path.write_text("".join(rebuilt), encoding="utf-8")
+
+
+def refresh_md_summary(md_path: Path) -> None:
+    """Re-render ``## Remediation Summary`` in *md_path* from the cases beside it.
+
+    S11 writes its verdicts after S10 rendered the summary, so without this the
+    S11 token line would stay "not run" in the report.
+    """
+    records = _load_cases(md_path.parent)
+    text = md_path.read_text(encoding="utf-8")
+    if not records or not _SUMMARY_RE.search(text):
+        return
+    md_path.write_text(
+        _SUMMARY_RE.sub(lambda _m: _md_summary_section(records), text, count=1),
+        encoding="utf-8")
 
 
 def _augment_segment(segment: str, record: CaseRecord) -> str:

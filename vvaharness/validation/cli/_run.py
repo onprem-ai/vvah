@@ -26,7 +26,16 @@ from typing import NamedTuple
 
 from pydantic import ValidationError
 
-from vvaharness.models import HARNESS_REGISTRY, Provenance, ScoringPolicy, Verdict
+from vvaharness.models import (
+    HARNESS_REGISTRY,
+    Attempt,
+    Decision,
+    Provenance,
+    ScoringPolicy,
+    Verdict,
+    is_already_closed_claim,
+    is_no_change_claim,
+)
 from vvaharness.orchestrator.artifacts import UnsafeArtifactDir
 from vvaharness.orchestrator.checkpoints import VALIDATE_PREFIX, step_key_for
 from vvaharness.report.redact import redact
@@ -36,7 +45,6 @@ from vvaharness.validation.cli._patterns import _UNSAFE
 from vvaharness.validation.config import Config
 from vvaharness.validation.constants.artifacts import (
     CMD_PREVIEW_LEN,
-    LOGGING_DIRNAME,
     ORCHESTRATOR_LOG_DIRNAME,
     SESSION_LOG_FILENAME,
     VALIDATABLE_STATES,
@@ -57,10 +65,11 @@ from vvaharness.validation.ingest.manifest_builder import build_manifest
 from vvaharness.validation.ingest.workspace import assert_remediation_applied, stage_workspace
 from vvaharness.validation.io.case_writeback import build_verdict, write_back_verdict
 from vvaharness.validation.io.result_collector import CollectedFinding
-from vvaharness.validation.models import RunMetadata, ValidationResult
+from vvaharness.validation.models import RunMetadata, ValidationResult, unverifiable_row
 from vvaharness.validation.models.plans import FixValidationPlan
 from vvaharness.validation.report import augment_reports
 from vvaharness.validation.report.models import ValidatedFinding
+from vvaharness.validation.session.setup import validation_log_dir
 
 __all__ = ["VALIDATION_ENGINE_ID", "Selection", "ValidationRunResult", "run_validation"]
 
@@ -112,7 +121,7 @@ def _step_key(case_id: str, *, model: str, backend: str) -> str:
 
 def _session_log_dest(workspace: Path, loaded: LoadedCase) -> SessionLogPaths | None:
     """Resolve the source and destination paths for the session log, or None if unavailable."""
-    src = workspace / LOGGING_DIRNAME / ORCHESTRATOR_LOG_DIRNAME / SESSION_LOG_FILENAME
+    src = validation_log_dir(workspace) / ORCHESTRATOR_LOG_DIRNAME / SESSION_LOG_FILENAME
     if not src.exists():
         return None
     fname = f"{VALIDATION_SESSION_LOG_PREFIX}{_safe(loaded.case_id)}.jsonl"
@@ -177,9 +186,13 @@ def _run_plan(loaded: LoadedCase, run: ValidationRun, workspace: Path) -> Valida
 
 def _measured(base: Provenance, started: datetime, spend_before: Spend) -> Provenance:
     """*base* with this case's session window and spend closed on (safe: cases run sequentially)."""
-    usd, turns = reported_between(spend_before, TOKENS.spend())
+    usd, turns, prompt_tokens, completion_tokens, total_tokens = reported_between(
+        spend_before, TOKENS.spend())
     return base.model_copy(update={"started": started, "ended": datetime.now(UTC),
-                                   "usd": usd, "turns": turns})
+                                   "usd": usd, "turns": turns,
+                                   "prompt_tokens": prompt_tokens,
+                                   "completion_tokens": completion_tokens,
+                                   "total_tokens": total_tokens})
 
 
 def _record(loaded: LoadedCase, verdict: Verdict, workspace: Path) -> None:
@@ -195,14 +208,73 @@ def _record(loaded: LoadedCase, verdict: Verdict, workspace: Path) -> None:
         )
 
 
+#: Carried on the verdict _and_ the row, so a no-change case is tellable from a genuine
+#: session failure (same text) and from a real review (never this text). Scoped to the
+#: declined/NOT_APPLICABLE claim only -- ALREADY_RESOLVED never reaches this path, see
+#: the ``is_already_closed_claim`` branch in ``_validate_one`` below.
+_NO_CHANGE_REASON = (
+    "S11 does not independently re-review a declined (no_action/not_applicable) "
+    "disposition -- there is no patch to validate; the engine's own claim is carried "
+    "forward, unverified, as an open finding"
+)
+
+
+def _unsupported_no_change(loaded: LoadedCase, run: ValidationRun) -> ValidatedCase:
+    """Persist an explicit INCONCLUSIVE verdict for a declined claim S11 cannot review.
+
+    Selection (``_is_validatable``) promises a review route for NOT_APPLICABLE; this is
+    that route. It never earns fix credit (INCONCLUSIVE, no disposition set — not a
+    FIXED/DECLINED close) and never calls the model, but it DOES write a verdict back, so
+    the case is never silently dropped from the attempted-work count.
+    """
+    console.write(f"  [{VALIDATE_ALIAS_S11}] {loaded.case_id}: no-change disposition — "
+                  "not independently reviewable by S11; recording INCONCLUSIVE")
+    now = datetime.now(UTC)
+    verdict = Verdict(
+        decision=Decision.INCONCLUSIVE,
+        rationale=_NO_CHANGE_REASON,
+        score=None,
+        recommendations=(f"Manual review required: {_NO_CHANGE_REASON}",),
+        produced_by=run.provenance.model_copy(update={"started": now, "ended": now}),
+    )
+    _record(loaded, verdict, run.workspace_root / _safe(loaded.case_id))
+    row = unverifiable_row(
+        tracking_id=loaded.case_id, title=loaded.case.finding.title, reason=_NO_CHANGE_REASON
+    )
+    return ValidatedCase(loaded, verdict, row, session_failed=True)
+
+
 def _validate_one(loaded: LoadedCase, run: ValidationRun) -> ValidatedCase | None:
     """Validate one case, or None when the pre-flight gate refuses it."""
     if not loaded.case.attempts:
         console.write(f"refusing {loaded.case_id}: no remediation attempt to validate")
         return None
+    return _validate_attempted_case(loaded, loaded.case.attempts[-1], run)
+
+
+def _validate_attempted_case(
+    loaded: LoadedCase, latest: Attempt, run: ValidationRun
+) -> ValidatedCase | None:
+    """Route a case with at least one attempt: skip, declined-review, or real patch."""
+    # Defense in depth: selection already excludes this, but a verdict here would
+    # silently un-complete a case S10 closed (see is_already_closed_claim).
+    if is_already_closed_claim(latest.remediation):
+        console.write(f"  [{VALIDATE_ALIAS_S11}] {loaded.case_id}: already_resolved — "
+                      "S10 already closed this case; skipping S11 so it is not downgraded "
+                      "out of the completed set")
+        return None
+    if is_no_change_claim(latest.remediation):
+        return _unsupported_no_change(loaded, run)
+    return _validate_applied_patch(loaded, latest, run)
+
+
+def _validate_applied_patch(
+    loaded: LoadedCase, latest: Attempt, run: ValidationRun
+) -> ValidatedCase | None:
+    """Stage and review a genuine applied-patch attempt; None when the evidence gate refuses it."""
     workspace = run.workspace_root / _safe(loaded.case_id)
     try:
-        assert_remediation_applied(run.repo, loaded.case.attempts[-1].remediation.files_touched)
+        assert_remediation_applied(run.repo, latest.remediation.files_touched)
     except IngestError as exc:
         console.write(f"refusing {loaded.case_id}: {exc}")
         return None
@@ -210,6 +282,9 @@ def _validate_one(loaded: LoadedCase, run: ValidationRun) -> ValidatedCase | Non
         return _run_plan(loaded, run, workspace)
     finally:
         shutil.rmtree(workspace, ignore_errors=True)
+        # The live log sits outside workspace (validation_log_dir), so workspace's own
+        # removal above does not reach it; _record() has already persisted the redacted copy.
+        shutil.rmtree(validation_log_dir(workspace), ignore_errors=True)
 
 
 def _resume_hit(run: ValidationRun, step: str) -> ValidationResult | None:
@@ -391,7 +466,7 @@ def run_validation(
     from vvaharness.remediation_agent.provenance import owned_cases
     run_id = run_id_for(repo)
     register_run(run_id, repo_root=str(repo.resolve()))
-    owned = owned_cases(run_id)
+    owned = owned_cases(run_id, repo)
     try:
         cases = select_cases(repo, selection.case_ids, selection.max_findings, owned=owned)
     except (IngestError, UnsafeArtifactDir) as exc:

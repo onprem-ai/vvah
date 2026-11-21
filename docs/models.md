@@ -37,10 +37,16 @@ The pipeline combines deterministic and LLM-backed stages. S0, S1, S3, S5 and
 S9 are deterministic. S7 calls `models.dedup` only when semantic dedup is
 enabled, but every profile must still set `models.dedup`, because the scan reads it.
 
+### Model refusals
+
+We have observed that some vanilla models may refuse certain cybersecurity-related tasks due to their built-in safety policies. **These refusals are model-level behavior and cannot be controlled or bypassed by VVAH.**
+
+For more consistent behavior and reduced refusal rates, we recommend using VVAH with models made available through cybersecurity-focused programs, such as **Anthropic Project Glasswing** or **OpenAI Daybreak**, where available and authorized for your use case.
+
 ### Default role → backend mapping
 
 The shipped `default.yaml` runs auto-step1 and S2/S4/S6/S8 through
-DeepAgents/Anthropic, normally on `claude-opus-4-7`. S10 and S11 are off in this
+DeepAgents/Anthropic, normally on `claude-opus-5-5`. S10 and S11 are off in this
 profile; `--remediate` turns S10 on. Detection uses the API route directly: one
 of `ANTHROPIC_SDK_API_KEY`, `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` covers
 it, and the `claude` CLI is optional. With this profile, in-scan S10 and S11
@@ -113,9 +119,9 @@ model unless its own `id` is set; all shipped profiles set the ids explicitly.
 models:
   validate:
     orchestrator:        {id: claude-opus-5, via: deepagents, provider: anthropic}
-    security_architect:  {id: claude-opus-4-8}
-    penetration_tester:  {id: claude-opus-4-8}
-    cross_repo_analyzer: {id: claude-opus-4-8}
+    security_architect:  {id: claude-opus-5-5}
+    penetration_tester:  {id: claude-opus-5-5}
+    cross_repo_analyzer: {id: claude-opus-5-5}
 ```
 
 The orchestrator selects the backend and provider for the whole panel. Persona
@@ -125,7 +131,7 @@ exits with code 2. For configuration compatibility, `via: openai` on the
 orchestrator resolves to `{via: deepagents, provider: openai}`. See
 [Validation](features.md#validate-review-fixes-independently) for the panel workflow.
 
-Five profiles ship in `vvaharness/config/profiles/`:
+Six profiles ship in `vvaharness/config/profiles/`:
 
 | Profile | Use it when | Main difference from `default.yaml` |
 |---|---|---|
@@ -134,8 +140,9 @@ Five profiles ship in `vvaharness/config/profiles/`:
 | `sdk.yaml` | You require Anthropic SDK routing without shell access | Every model role uses SDK; S10/S11 enabled. S11 needs Claude login/OAuth or standard Anthropic credentials. |
 | `semgrep.yaml` | S2/S4/S6 should consult Semgrep output | Adds `p/security-audit`, `p/python`, and `p/secrets`; four read-only graph tools expose matches, taint traces, sink callers and coverage. Needs `semgrep` on `PATH`. |
 | `taint.yaml` | You want source/sink-oriented investigation tuning | Same routes as `default.yaml`. Tuning only, with no separate taint engine: one S4 unit per batch, S2/S4 planning on, and unmetered S4/S6 model calls. S10/S11 off. |
+| `sandbox.yaml` | You want the scan contained in Docker (Beta) | Same routes as `default.yaml`, plus a `sandbox:` block that runs the whole invocation in a container with mediated egress. Needs Docker and two locally built images. S10/S11 off. See [docs/SBX.md](SBX.md). |
 
-All five enable auto-step1, use deterministic S7 dedup, and keep S2/S4 shell
+All six enable auto-step1, use deterministic S7 dedup, and keep S2/S4 shell
 access off.
 For exact values and credentials, use the
 [profile comparison](USER_GUIDE.md#shipped-profiles-and-switching-routes).
@@ -209,6 +216,7 @@ combinations below have specific routing guidance for reliable tool workflows.
 |---|---|---|
 | Models that return opaque per-call tool state via DeepAgents | On Chat Completions the route sends that state back on the same tool call. It does not send back state on the Responses API, or state that the endpoint puts outside the tool call's top-level fields. | Run `vvaharness doctor --config <profile>` before a scan. If a probe line reports VVAH-E006, follow [errors.md](errors.md#vvah-e006-tool-call-state-not-round-tripped). The probe covers the `preprocess`, `threatmodel` and `verify` roles only, so try S10 fix mode and S11 on a test target before you rely on them. |
 | Kimi K2.6, Kimi K2.7 Code or GLM 5.2 via the DeepAgents Responses API | In tested configurations, responses could end before emitting the required tool call. | Keep automatic transport selection: it uses Chat Completions for `kimi-k2.6`, `kimi-k2.7-code` and `glm-5.2`, also behind a `vendor/` gateway prefix. For another Kimi or GLM id, test both transports and pin `use_responses_api`. Pin `use_responses_api: true` for a listed id only after verifying that path on your endpoint. |
+| Grok 4.7 via DeepAgents (S10, S11) | On native structured output, Grok 4.7 sent its S10 verdict or S11 report as a status note on its first turn, without a tool call, so the session ended before it read or edited a file. | VVAH gives `grok-4.7` (also behind a `vendor/` gateway prefix) its outcome as a tool call, the way it does on the Anthropic route, so no configuration is needed. For another Grok id, run one S10 and one S11 case before you rely on it. |
 | OpenAI models on direct OpenAI versus DeepAgents/OpenAI routes | In our tested detection runs, OpenAI models performed better through direct `via: openai` than through `via: deepagents, provider: openai`. Route behavior can change scan results; this observation is specific to the models, endpoints and workloads tested. | Prefer `via: openai` for supported detection roles, then run `doctor` and compare representative scans on your endpoint. Use DeepAgents/OpenAI when S10 fix mode, S11 validation or mTLS needs that route. |
 
 See [errors.md](errors.md#vvah-e006-tool-call-state-not-round-tripped) for the

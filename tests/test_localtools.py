@@ -49,6 +49,25 @@ def repo(tmp_path):
     return root
 
 
+def test_post_scan_execute_refuses_earlier_remediation_cases(repo):
+    case = repo / "security-remediation" / "01_x"
+    case.mkdir(parents=True)
+    (case / "triage.json").write_text("needle prior-case-text\n", encoding="utf-8")
+    calls = (("Read", {"path": "security-remediation/01_x/triage.json"}),
+             ("Grep", {"pattern": "needle", "path": "security-remediation"}),
+             ("Grep", {"pattern": "prior-case-text"}))
+
+    for name, args in calls:
+        refused = lt.execute_post_scan(name, args, cwd=str(repo))
+        assert "prior-case-text" not in refused
+
+    globbed = lt.execute_post_scan(
+        "Glob", {"pattern": "security-remediation/**/*.json"}, cwd=str(repo))
+    assert "triage.json" not in globbed
+    assert "prior-case-text" in lt.execute("Read", calls[0][1], cwd=str(repo))
+    assert "needle here" in lt.execute_post_scan("Read", {"path": "a.txt"}, cwd=str(repo))
+
+
 # _jail
 
 def test_jail_accepts_in_root_relative(repo):
@@ -588,6 +607,11 @@ def test_git_config_refused_even_without_registered_scope(repo):
     assert "excluded from the scan scope" in out
     assert lt._grep(repo, "tok@host") == "No matches found"
     assert ".git" not in lt._glob(repo, "**/*")
+
+
+def test_hfs_ignorable_spelling_of_git_refused_without_registered_scope(repo):
+    """HFS+ drops U+200C from a name, so `.g<U+200C>it/config` opens `.git/config` there."""
+    assert "excluded from the scan scope" in lt._read(repo, ".g\u200cit/config")
 
 
 def test_scan_output_dir_refused_even_without_registered_scope(repo):

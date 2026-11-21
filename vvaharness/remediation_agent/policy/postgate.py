@@ -152,7 +152,9 @@ def enforce_post(ctx: PolicyContext, target: RemediationTarget,
 
     # The path gates above bound only WHERE the fixer wrote; _gates_ok below is
     # the agent's own self-report. Neither looks at the patch content.
-    unsafe_content = scan_added_lines(diff)
+    finding = target.finding
+    unsafe_content = scan_added_lines(
+        diff, sink=(finding.file, finding.line_start, finding.line_end))
     bad = list(dict.fromkeys([*forbidden, *unsafe_refs, *unsafe_content]))
 
     ceiling = pre.decision.action

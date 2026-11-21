@@ -52,5 +52,12 @@ class Provenance(BaseModel):
     # None, not 0: a zero could not be told from a policy-denied attempt's genuine zero.
     turns: int | None = Field(default=None, description="agent turns; None when unreported")
     usd: float | None = Field(default=None, description="spend in USD; None when unreported")
+    # Same None-vs-0 rule as turns/usd: absence means the backend reported no usage at all.
+    prompt_tokens: int | None = Field(
+        default=None, description="prompt/input tokens; None when unreported")
+    completion_tokens: int | None = Field(
+        default=None, description="completion/output tokens; None when unreported")
+    total_tokens: int | None = Field(
+        default=None, description="prompt_tokens + completion_tokens; None when unreported")
     started: datetime | None = Field(default=None, description="UTC start")
     ended: datetime | None = Field(default=None, description="UTC finish")

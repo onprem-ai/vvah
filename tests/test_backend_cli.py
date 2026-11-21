@@ -1184,6 +1184,11 @@ def test_find_claude_cmd_nt_rejects_cwd_planted_binary(monkeypatch, tmp_path):
     assert claude_cli._find_claude_cmd() == ["claude"]  # bare fallback, not the planted binary
 
 
+@pytest.mark.skipif(
+    os.name != "nt",
+    reason="the nt install branch resolves an absolute Windows path and then does WindowsPath "
+           "filesystem I/O (native.exists()/cli_js.exists()); a POSIX host both fails "
+           "WindowsPath.is_absolute() on its tmp paths and cannot instantiate WindowsPath for I/O")
 def test_find_claude_cmd_nt_accepts_real_path_install(monkeypatch, tmp_path):
     real = tmp_path / "claude.cmd"
     real.write_text("@echo off\n", encoding="utf-8")
@@ -1204,8 +1209,16 @@ def test_find_claude_cmd_nt_sets_no_default_curdir_in_exe_path(monkeypatch):
     assert os.environ["NoDefaultCurrentDirectoryInExePath"]
 
 
+def test_cli_binary_resolves_at_first_use_not_at_import(monkeypatch, tmp_path):
+    binary = tmp_path / "cli-stub"
+    binary.write_text("", encoding="utf-8")
+    monkeypatch.setenv("VVAHARNESS_CLAUDE_BINARY", str(binary))
+
+    assert claude_cli.claude_cmd() == [str(binary)]
+
+
 def test_conftest_points_the_cli_backend_at_a_fail_fast_binary():
-    assert claude_cli._CLAUDE_CMD == ["/usr/bin/false"]
+    assert claude_cli.claude_cmd() == ["/usr/bin/false"]
 
 
 # ─────────────────────────────────────────────────────────────────────────────

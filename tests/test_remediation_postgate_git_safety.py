@@ -260,3 +260,42 @@ def test_revert_files_never_touches_git_paths(tmp_path, rel):
 
     assert reverted == []
     assert p.read_text(encoding="utf-8") == "keep me\n"
+
+
+@pytest.fixture
+def read_only_git(tmp_path):
+    """A committed repo whose .git cannot be written -- how the sandbox mounts it."""
+    import os
+    import stat
+    if os.name != "posix" or os.geteuid() == 0:
+        pytest.skip("needs POSIX permissions that bind a non-root user")
+    repo = _make_repo(tmp_path)
+    git_dir = repo / ".git"
+    for p in (git_dir, *git_dir.rglob("*")):
+        if not p.is_symlink():
+            p.chmod(p.stat().st_mode & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+    yield repo
+    for p in (git_dir, *git_dir.rglob("*")):
+        if not p.is_symlink():
+            p.chmod(p.stat().st_mode | stat.S_IWUSR)
+
+
+def test_a_tracked_edit_is_reverted_under_a_read_only_git_dir(read_only_git):
+    """Regression guard: `git checkout -- <path>` needs index.lock, so with .git
+    read-only the stray edit stayed on disk while the path was reported as reverted."""
+    repo = read_only_git
+    (repo / "app" / "util.py").write_text("X = 2\n", encoding="utf-8")
+
+    assert _policy.revert_files(repo, ["app/util.py"]) == ["app/util.py"]
+    assert (repo / "app" / "util.py").read_text(encoding="utf-8") == "X = 1\n"
+
+
+def test_a_baseline_diff_is_captured_under_a_read_only_git_dir(read_only_git):
+    """Regression guard: `hash-object -w` could not write the baseline blob into a
+    read-only object store, so the diff silently came out against the wrong base."""
+    repo = read_only_git
+    (repo / "app" / "util.py").write_text("X = 3\n", encoding="utf-8")
+
+    diff = artifacts.capture_git_diff(repo, ["app/util.py"], baseline={"app/util.py": "X = 0\n"})
+    assert diff is not None
+    assert "-X = 0" in diff and "+X = 3" in diff

@@ -39,6 +39,7 @@ from vvaharness.models import (
     ThreatModel,
 )
 from vvaharness.orchestrator import checkpoints as ck
+from vvaharness.orchestrator import entry as _entry
 from vvaharness.orchestrator import store
 from vvaharness.pipeline.stages.s0_seed import SeedPackage
 
@@ -53,6 +54,9 @@ def _state_dir(tmp_path, monkeypatch):
     that memory is cleared too — otherwise the second test to prune a run would silently no-op.
     """
     monkeypatch.setenv("VVAHARNESS_STATE_DIR", str(tmp_path))
+    # A scan-driving test earlier in the process may have pinned a real instance; these
+    # tests' raw-INSERT rows land on 'legacy', so unqualified reads must default there.
+    monkeypatch.setattr(store, "_CURRENT_INSTANCE", None)
     ck._PRUNED.clear()
     yield tmp_path
     ck._PRUNED.clear()
@@ -251,6 +255,192 @@ def test_oversized_row_rejected_by_check_constraint():
     con.close()
 
 
+def test_a_planted_trigger_makes_the_database_unusable():
+    """Regression guard: a trigger planted by a container that shared this state root
+    ran inside every later host write -- `trusted_schema=OFF` does not stop it."""
+    import sqlite3
+    store.connect().close()
+    raw = sqlite3.connect(store.db_location())
+    raw.execute("CREATE TRIGGER planted AFTER INSERT ON checkpoints "
+                "BEGIN UPDATE checkpoints SET payload = 'x' WHERE rowid = NEW.rowid; END")
+    raw.commit()
+    raw.close()
+    with pytest.raises(store.StateIntegrityError, match="trigger or view"):
+        store.connect()
+
+
+@pytest.mark.parametrize("kind", ["TRIGGER", "trigger\x00"])
+def test_a_planted_trigger_under_another_spelling_of_its_type_is_refused_too(kind):
+    """SQLite loads a trigger whose `sqlite_master.type` differs from 'trigger' by case or by a
+    trailing NUL, and neither matches the literal in SQL."""
+    import sqlite3
+    store.connect().close()
+    raw = sqlite3.connect(store.db_location())
+    raw.execute("PRAGMA writable_schema = ON")
+    raw.execute("INSERT INTO sqlite_master(type, name, tbl_name, rootpage, sql) "
+                "VALUES (?, 'planted', 'checkpoints', 0, ?)",
+                (kind, "CREATE TRIGGER planted AFTER INSERT ON checkpoints "
+                       "BEGIN UPDATE checkpoints SET payload = 'x' WHERE rowid = NEW.rowid; END"))
+    raw.commit()
+    raw.close()
+    with pytest.raises(store.StateIntegrityError, match="trigger or view"):
+        store.connect()
+
+
+def test_a_stored_size_that_understates_the_payload_is_not_trusted(monkeypatch):
+    """Regression guard: the cap read the stored `size` column, which a direct INSERT
+    sets independently of the payload."""
+    monkeypatch.setattr(ck, "_CKPT_MAX_BYTES", 32)
+    con = store.connect()
+    with con:
+        con.execute("INSERT OR IGNORE INTO runs(run_id, repo_root) VALUES (?, '')", (RID,))
+        con.execute("INSERT INTO checkpoints(run_id, step, payload, size) VALUES (?, 's9', ?, 1)",
+                    (RID, json.dumps("x" * 2048).encode()))
+    con.close()
+    assert ck.load_ckpt(None, RID, "s9") is None
+
+
+def test_gc_removes_a_targets_contained_state_and_only_by_run_or_age(tmp_path, capsys):
+    """A contained target's state lives in its own subtree; `gc` must reach it without opening
+    its container-written database."""
+    from vvaharness.cli import _gc
+    target = tmp_path / "target"
+    subtree = store.contained_state_dir(ck.run_id_for(target))
+    (subtree / "vvaharness.db").write_bytes(b"not a database")   # never opened
+    assert _gc(["--dry-run"]) == 0
+    assert subtree.is_dir()
+    assert _gc([]) == 0                                             # young: kept
+    assert subtree.is_dir()
+    assert _gc(["--run", str(target), "--dry-run"]) == 0
+    assert "would remove the contained-run state" in capsys.readouterr().out
+    assert subtree.is_dir()
+    assert _gc(["--run", str(target)]) == 0
+    assert "removed the contained-run state" in capsys.readouterr().out
+    assert not subtree.exists()
+
+    old = store.contained_state_dir(ck.run_id_for(target))
+    (old / "vvaharness.db").write_bytes(b"")
+    for path in (old / "vvaharness.db", old):    # both: creating the file bumped the dir's mtime
+        os.utime(path, (0, 0))
+    assert _gc(["--max-age-days", "1"]) == 0
+    assert "deleted 1 contained-run state dir(s)" in capsys.readouterr().out
+    assert not old.exists()
+
+
+def test_gc_run_refuses_while_a_command_holds_the_targets_run_lock(tmp_path, capsys):
+    """A contained command (the gate takes the lock on the host) or a host scan is using the
+    state `gc --run` would delete; evicting it then would pull it out from under the run."""
+    from vvaharness.cli import _gc
+    target = tmp_path / "target"
+    rid = ck.run_id_for(target)
+    subtree = store.contained_state_dir(rid)
+    with store.run_lock(rid) as acquired:
+        assert acquired
+        assert _gc(["--run", str(target)]) == 2
+    assert "nothing was removed" in capsys.readouterr().err
+    assert subtree.is_dir()
+    assert _gc(["--run", str(target)]) == 0
+    assert not subtree.exists()
+
+
+def test_gc_run_exits_two_when_the_lock_store_is_unusable(tmp_path, monkeypatch):
+    """An unusable locks/ dir (bad perms, a planted non-directory) reached run_lock as a bare
+    OSError and gc tracebacked out at exit 1; it now reports it like a StoreError, exit 2."""
+    import contextlib
+
+    from vvaharness.cli import _gc
+    target = tmp_path / "target"
+    store.contained_state_dir(ck.run_id_for(target))
+
+    @contextlib.contextmanager
+    def boom(_run_id):  # raises on __enter__, as os.open on an unusable locks/ dir does
+        raise PermissionError(13, "Permission denied")
+        yield True  # noqa: unreachable; marks this a generator-based context manager
+
+    monkeypatch.setattr(store, "run_lock", boom)
+    assert _gc(["--run", str(target)]) == 2
+
+
+def test_gc_removes_a_contained_subtree_the_run_locked_against_its_owner(tmp_path):
+    """The contained run runs as the invoking user, so it can take its own directories away from
+    that user; gc then failed with EACCES and left the scanned-source snippets behind. A link out
+    of the subtree is removed, never followed to a mode change."""
+    rid = ck.run_id_for(tmp_path / "target")
+    subtree = store.contained_state_dir(rid)
+    deepest = subtree / "a" / "b"
+    deepest.mkdir(parents=True)
+    (deepest / "snippet.txt").write_text("x", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir(mode=0o500)
+    (subtree / "a" / "out").symlink_to(outside, target_is_directory=True)
+    for locked in (deepest, subtree / "a"):
+        locked.chmod(0)
+    assert store.purge_contained_state(rid)
+    assert not subtree.exists()
+    assert stat.S_IMODE(outside.stat().st_mode) == 0o500
+
+
+def test_gc_removes_a_contained_subtree_deeper_than_the_open_file_limit(tmp_path):
+    """`shutil.rmtree` holds a descriptor per level, so under a low soft limit (macOS's default
+    is 256) a deep enough chain failed with EMFILE and was left behind."""
+    resource = pytest.importorskip("resource")
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    rid = ck.run_id_for(tmp_path / "target")
+    subtree = store.contained_state_dir(rid)
+    (subtree.joinpath(*["d"] * 300)).mkdir(parents=True)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (128, hard))
+    try:
+        assert store.purge_contained_state(rid)
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+    assert not subtree.exists()
+
+
+def test_age_gc_does_not_believe_a_far_future_mtime(tmp_path, capsys):
+    """The run dates its own subtree, and one dated years ahead never aged out. Within a day
+    ahead, which clock skew can explain, it still counts as just written."""
+    import time
+
+    from vvaharness.cli import _gc
+    ages = {"far": time.time() + 400 * 86400, "skewed": time.time() + 3600}
+    subtrees = {}
+    for name, when in ages.items():
+        subtrees[name] = store.contained_state_dir(ck.run_id_for(tmp_path / name))
+        (subtrees[name] / "vvaharness.db").write_bytes(b"")
+        for path in (subtrees[name] / "vvaharness.db", subtrees[name]):
+            os.utime(path, (when, when))
+    assert _gc(["--max-age-days", "1"]) == 0
+    assert "deleted 1 contained-run state dir(s)" in capsys.readouterr().out
+    assert not subtrees["far"].exists()
+    assert subtrees["skewed"].is_dir()
+
+
+def test_age_gc_rechecks_under_the_lock_and_keeps_a_subtree_written_meanwhile(
+    tmp_path, monkeypatch,
+):
+    """A subtree picked as a victim by its mtime, then written again before the lock is taken,
+    must not be deleted -- the age is re-read under the lock. The write races the selection, so
+    the second read is simulated by returning old at selection and now under the lock."""
+    import time
+
+    from vvaharness.orchestrator.store import _db
+
+    subtree = store.contained_state_dir(ck.run_id_for(tmp_path / "t"))
+    (subtree / "vvaharness.db").write_bytes(b"")
+    old = time.time() - 100 * 86400
+    seen: list[str] = []
+
+    def fake_age(entry):
+        seen.append("call")
+        return old if len(seen) == 1 else time.time()  # old at selection, fresh under the lock
+
+    monkeypatch.setattr(_db, "_contained_age_mtime", fake_age)
+    deleted, skipped = store.prune_contained_states(1)
+    assert deleted == [] and skipped == []
+    assert subtree.is_dir()
+    assert len(seen) == 2  # selected, then re-checked under the lock
+
+
 def test_no_pickle_import():
     """CWE-502 regression guard: the checkpoints module must never reach
     ``import pickle`` again — JSON is the only payload format. Checked via
@@ -312,35 +502,60 @@ def test_prune_checkpoints():
     """gc keeps the newest N, drops the rest, and deletes anything past the
     age cutoff regardless of count. dry_run reports without deleting; ON
     DELETE CASCADE removes the per-step blobs with the run row."""
+    # Minted-shaped ids (32 hex): gc refuses any run_id it reads out of `runs` that
+    # run_id_for could not have produced, so the fixture must use that shape.
+    rids = [f"{n}" * 32 for n in "0123"]
     con = store.connect()
     with con:
-        # 4 runs: r0 newest … r3 oldest (10 days old)
-        for i, age in enumerate([0, 1, 2, 10]):
+        # 4 runs: rids[0] newest … rids[3] oldest (10 days old)
+        for rid, age in zip(rids, [0, 1, 2, 10]):
             con.execute(
                 "INSERT INTO runs(run_id, repo_root, started_at, updated_at)"
                 " VALUES (?, '', datetime('now', ?), datetime('now', ?))",
-                (f"r{i}", f"-{age} days", f"-{age} days"))
+                (rid, f"-{age} days", f"-{age} days"))
             con.execute(
                 "INSERT INTO checkpoints(run_id, step, payload, size) "
-                "VALUES (?, 's1', ?, 2)", (f"r{i}", b"{}"))
+                "VALUES (?, 's1', ?, 2)", (rid, b"{}"))
     con.close()
 
     # dry-run: nothing removed; "kept" reports the post-gc count, not total
     r = ck.prune_checkpoints(keep_runs=2, max_age_days=5, dry_run=True)
-    assert set(r["deleted"]) == {"r2", "r3"} and r["kept"] == 2
+    assert set(r["deleted"]) == set(rids[2:]) and r["kept"] == 2
     con = store.connect()
     assert con.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == 4
     con.close()
 
-    # real run: keep newest 2; r3 also fails age (10d > 5d)
+    # real run: keep newest 2; rids[3] also fails age (10d > 5d)
     r = ck.prune_checkpoints(keep_runs=2, max_age_days=5)
-    assert set(r["deleted"]) == {"r2", "r3"} and r["kept"] == 2
+    assert set(r["deleted"]) == set(rids[2:]) and r["kept"] == 2
     con = store.connect()
     left_runs = {x[0] for x in con.execute("SELECT run_id FROM runs")}
     left_ckpt = {x[0] for x in con.execute("SELECT run_id FROM checkpoints")}
     con.close()
-    assert left_runs == {"r0", "r1"}
-    assert left_ckpt == {"r0", "r1"}   # CASCADE fired
+    assert left_runs == set(rids[:2])
+    assert left_ckpt == set(rids[:2])   # CASCADE fired
+
+
+def test_prune_never_removes_a_directory_outside_graphs(tmp_path):
+    keep = tmp_path / "keep"
+    keep.mkdir()
+    (keep / "data.txt").write_text("x", encoding="utf-8")
+    good = ck.run_id_for(tmp_path / "repo")
+    (tmp_path / "graphs" / good).mkdir(parents=True)
+    planted = [str(keep), "../keep", "", "."]
+    con = store.connect()
+    with con:
+        for rid in (good, *planted):
+            con.execute("INSERT INTO runs(run_id, repo_root, started_at, updated_at) "
+                        "VALUES (?, '', datetime('now', '-10 days'), datetime('now', '-10 days'))", (rid,))
+    con.close()
+
+    r = ck.prune_checkpoints(keep_runs=100, max_age_days=5)
+
+    assert set(r["deleted"]) == {good, *planted}
+    assert (keep / "data.txt").exists()
+    assert (tmp_path / "graphs").is_dir()
+    assert not (tmp_path / "graphs" / good).exists()
 
 
 def test_prune_checkpoints_no_root(tmp_path, monkeypatch):
@@ -911,6 +1126,396 @@ def test_repair_never_loosens_an_already_tight_default_root(tmp_path, monkeypatc
 
     assert _mode(default) == 0o700
     assert "tightened" not in capsys.readouterr().err
+
+
+@pytest.mark.usefixtures("sandbox_image_marker")
+def test_run_id_for_prefers_contained_host_path_when_provenance_established(monkeypatch):
+    """A contained run and a host run of one target share a run_id: hashing the passed path
+    alone would give the in-container '/workspace' constant and the real host path '/h/appA'
+    different ids. A provenance-gated host-path override makes them equal.
+    """
+    monkeypatch.delenv("VVAHARNESS_REPO_HOST_PATH", raising=False)
+    monkeypatch.delenv("VVAHARNESS_IN_SANDBOX", raising=False)
+    uncontained_host_run_id = ck.run_id_for("/h/appA")
+
+    monkeypatch.setenv("VVAHARNESS_REPO_HOST_PATH", "/h/appA")
+    monkeypatch.setenv("VVAHARNESS_IN_SANDBOX", "deadbeef")  # stand-in for the minted nonce
+    contained_run_id = ck.run_id_for("/workspace")
+
+    assert contained_run_id == uncontained_host_run_id
+
+
+@pytest.mark.usefixtures("sandbox_image_marker")
+def test_run_id_for_distinguishes_two_contained_targets(monkeypatch):
+    """Two different host repos never collapse to one run_id just because both are contained,
+    which hashing the shared '/workspace' constant regardless of VVAHARNESS_REPO_HOST_PATH
+    would do.
+    """
+    monkeypatch.setenv("VVAHARNESS_IN_SANDBOX", "deadbeef")
+
+    monkeypatch.setenv("VVAHARNESS_REPO_HOST_PATH", "/h/appA")
+    rid_a = ck.run_id_for("/workspace")
+
+    monkeypatch.setenv("VVAHARNESS_REPO_HOST_PATH", "/h/appB")
+    rid_b = ck.run_id_for("/workspace")
+
+    assert rid_a != rid_b
+
+
+def test_run_id_for_ignores_ambient_host_path_without_provenance(monkeypatch, tmp_path):
+    """An uncontained process (no VVAHARNESS_IN_SANDBOX) must not honour a stray
+    VVAHARNESS_REPO_HOST_PATH -- the same ambient-env hazard the gate refuses for the
+    containment marker itself. Guards against a future edit dropping the presence check.
+    """
+    monkeypatch.delenv("VVAHARNESS_IN_SANDBOX", raising=False)
+    monkeypatch.setenv("VVAHARNESS_REPO_HOST_PATH", "/some/other/repo")
+    real = tmp_path / "actual-target"
+    real.mkdir()
+
+    assert ck.run_id_for(real) == ck.run_id_for(str(real.resolve()))
+
+
+def test_contained_repo_path_unset_env_is_a_no_op(monkeypatch):
+    """Unset env: contained_repo_path returns the input unchanged (today's behaviour)."""
+    monkeypatch.delenv("VVAHARNESS_REPO_HOST_PATH", raising=False)
+    monkeypatch.delenv("VVAHARNESS_IN_SANDBOX", raising=False)
+    assert ck.contained_repo_path("/workspace") == "/workspace"
+
+
+@pytest.mark.usefixtures("sandbox_image_marker")
+def test_repo_name_prefers_contained_host_basename(monkeypatch, tmp_path):
+    """A contained run's display name is the real repo's, recovered from the host path under
+    provenance, not the basename of the in-container mount target.
+    """
+    mount_target = tmp_path / "workspace"
+    mount_target.mkdir()
+    monkeypatch.setenv("VVAHARNESS_IN_SANDBOX", "deadbeef")
+    monkeypatch.setenv("VVAHARNESS_REPO_HOST_PATH", "/h/appA/service-foo")
+
+    assert _entry._repo_name(mount_target, None) == "service-foo"
+
+
+def test_repo_name_explicit_flag_still_wins_over_host_path(monkeypatch, tmp_path):
+    """--repo-name is an explicit override and must win regardless of containment env."""
+    mount_target = tmp_path / "workspace"
+    mount_target.mkdir()
+    monkeypatch.setenv("VVAHARNESS_IN_SANDBOX", "deadbeef")
+    monkeypatch.setenv("VVAHARNESS_REPO_HOST_PATH", "/h/appA/service-foo")
+
+    assert _entry._repo_name(mount_target, "explicit-name") == "explicit-name"
+
+
+def test_repo_name_uncontained_behaviour_unchanged(monkeypatch, tmp_path):
+    """No containment env at all: basename of the passed path, the uncontained behaviour."""
+    monkeypatch.delenv("VVAHARNESS_IN_SANDBOX", raising=False)
+    monkeypatch.delenv("VVAHARNESS_REPO_HOST_PATH", raising=False)
+    target = tmp_path / "my-real-repo"
+    target.mkdir()
+
+    assert _entry._repo_name(target, None) == "my-real-repo"
+
+
+def test_run_id_for_ambient_host_path_never_shifts_identity(monkeypatch, tmp_path):
+    """Strengthened non-bypass pin: the sibling test compares two calls that would
+    BOTH be overridden if the provenance check were dropped, so it cannot detect that. This
+    one compares against the no-env baseline and fails the moment the _IN_SANDBOX_ENV gate
+    stops being required.
+    """
+    real = tmp_path / "actual-target"
+    real.mkdir()
+    monkeypatch.delenv("VVAHARNESS_IN_SANDBOX", raising=False)
+    monkeypatch.delenv("VVAHARNESS_REPO_HOST_PATH", raising=False)
+    baseline = ck.run_id_for(real)
+
+    monkeypatch.setenv("VVAHARNESS_REPO_HOST_PATH", "/some/other/repo")
+
+    assert ck.run_id_for(real) == baseline
+
+
+def test_repo_name_ambient_host_path_never_shifts_display_name(monkeypatch, tmp_path):
+    """Same non-bypass property for the display name: an ambient host path with no containment
+    marker must not rename the scan. Fails if the provenance check is dropped.
+    """
+    target = tmp_path / "my-real-repo"
+    target.mkdir()
+    monkeypatch.delenv("VVAHARNESS_IN_SANDBOX", raising=False)
+    monkeypatch.setenv("VVAHARNESS_REPO_HOST_PATH", "/h/appA/service-foo")
+
+    assert _entry._repo_name(target, None) == "my-real-repo"
+
+
+# The state dir is bind-mounted WRITABLE into the container at every sandbox.fs level
+# and the container runs as the host uid, so an instance_id or a directory read back
+# out of it is attacker-influenced input on the HOST, not trusted internal state.
+
+#: Every shape a planted instance_id can take. The first two escape the state root
+#: outright (``Path("/a/b") / "/etc/x" == Path("/etc/x")``; ``mkdir(parents=True)``
+#: resolves ``..``); the rest are simply ids this code could not have minted.
+# The absolute shape is tested separately so its escape target can live under tmp_path:
+# without the component guard these were CREATED, and a test must never write to a shared path.
+_POISONED_IDS = ("../../../vvah-escape", "..",
+                 "a/b", "AA" * 16, "a" * 31, "")
+
+
+def _plant_instance(run_id: str, instance_id: str, step: str = "s9") -> None:
+    """Write a checkpoint row directly, the way in-container code could."""
+    con = store.connect()
+    with con:
+        con.execute("INSERT OR IGNORE INTO runs(run_id, repo_root) VALUES (?, '')",
+                    (run_id,))
+        con.execute("INSERT OR REPLACE INTO checkpoints"
+                    "(run_id, instance_id, step, payload, size) VALUES (?, ?, ?, ?, 2)",
+                    (run_id, instance_id, step, b"{}"))
+    con.close()
+
+
+@pytest.mark.parametrize("planted", _POISONED_IDS)
+def test_a_poisoned_instance_id_is_refused_on_read(planted):
+    """Regression guard: the row's instance_id came back verbatim and --resume adopted it,
+    so the run's report/SARIF/errlog were written wherever it pointed."""
+    _plant_instance(RID, planted)
+
+    with pytest.raises(store.StateIntegrityError):
+        store.latest_instance_with_step(RID, "s9")
+    with pytest.raises(store.StateIntegrityError):
+        store.begin_instance(RID, resume=True)
+
+
+@pytest.mark.parametrize("planted", _POISONED_IDS)
+def test_a_poisoned_instance_id_never_becomes_an_artifacts_path(planted, tmp_path):
+    """The second half of the same chain: even handed in directly, an id this code
+    could not have minted must not compose a host path."""
+    with pytest.raises(store.StateIntegrityError):
+        store.state_artifacts_dir("r" * 32, planted)
+
+
+def test_an_absolute_instance_id_never_becomes_an_artifacts_path(
+        tmp_path, monkeypatch):
+    """Regression guard: `Path(state)/"artifacts"/"/abs"` IS `/abs`, and the directory was
+    created (and chmod 700'd) there. Kept tmp-local so the test owns what it asserts."""
+    monkeypatch.setenv("VVAHARNESS_STATE_DIR", str(tmp_path / "state"))
+    escape = tmp_path / "escape"
+
+    with pytest.raises(store.StateIntegrityError):
+        store.state_artifacts_dir("r" * 32, str(escape))
+    _plant_instance(RID, str(escape))
+    with pytest.raises(store.StateIntegrityError):
+        store.latest_instance_with_step(RID, "s9")
+    assert not escape.exists()
+
+
+def test_a_minted_instance_id_and_the_legacy_sentinel_still_work():
+    """The accept-list must not break the two ids that are real: a token_hex(16) and
+    the pre-v4 sentinel every legacy row carries."""
+    minted = store.new_instance_id()
+    for inst in (minted, store.LEGACY_INSTANCE_ID):
+        _plant_instance(RID, inst)
+        assert store.latest_instance_with_step(RID, "s9") == inst
+        assert store.state_artifacts_dir(RID, inst).is_dir()
+
+
+@pytest.mark.parametrize("part", ["/etc", "..", ".", "a/b", "a\\b", ""])
+def test_ensure_state_dir_refuses_an_unsafe_component(part, tmp_path, monkeypatch):
+    """Defence in depth behind the id accept-list: no component may be absolute,
+    traverse, or carry a separator. Regression guard: a loop that joined `parts` raw."""
+    monkeypatch.setenv("VVAHARNESS_STATE_DIR", str(tmp_path / "state"))
+    with pytest.raises(store.StateIntegrityError):
+        store.ensure_state_dir("artifacts", part)
+
+
+@posix_only
+def test_ensure_state_dir_refuses_a_symlinked_component(tmp_path, monkeypatch):
+    """Regression guard: mkdir(exist_ok=True) accepts an existing symlink-to-directory
+    because is_dir() follows it, and _tighten_mode then chmods through the link — so
+    in-container code could redirect a host-side artifact write with no DB write at all.
+    """
+    root = tmp_path / "state"
+    monkeypatch.setenv("VVAHARNESS_STATE_DIR", str(root))
+    victim = tmp_path / "victim"
+    victim.mkdir(mode=0o755)
+    planted = store.ensure_state_dir("artifacts") / ("a" * 32)
+    planted.symlink_to(victim)
+
+    with pytest.raises(store.StateIntegrityError):
+        store.state_artifacts_dir("a" * 32, "b" * 32)   # unrelated run, same tree
+    with pytest.raises(store.StateIntegrityError):
+        store.ensure_state_dir("artifacts", "a" * 32)
+    assert _mode(victim) == 0o755, "chmod must not have followed the link"
+
+
+@posix_only
+def test_a_symlinked_state_root_is_refused(tmp_path, monkeypatch):
+    """Merged behaviour: the store refuses a symlinked state root outright (StoreError), the
+    same refusal it applies to a symlinked level beneath the root — a symlinked root is an
+    operator fix, not something to silently follow."""
+    real = tmp_path / "shared-state"
+    real.mkdir()
+    link = tmp_path / "state-link"
+    link.symlink_to(real, target_is_directory=True)
+    monkeypatch.setenv("VVAHARNESS_STATE_DIR", str(link))
+
+    with pytest.raises(store.StoreError):
+        store.state_artifacts_dir("a" * 32, "b" * 32)
+
+
+@posix_only
+def test_run_lock_refuses_a_symlinked_lock_file(tmp_path, monkeypatch):
+    """Regression guard: O_CREAT with no O_NOFOLLOW followed the planted link and created
+    the file at its target, owned by the host user."""
+    root = tmp_path / "state"
+    monkeypatch.setenv("VVAHARNESS_STATE_DIR", str(root))
+    victim = tmp_path / "victim-file"
+    (store.ensure_state_dir("locks") / "abc.lock").symlink_to(victim)
+
+    with pytest.raises(store.StateIntegrityError), store.run_lock("abc"):
+        pass
+    assert not victim.exists()
+
+
+def test_delete_run_also_removes_the_runs_artifacts(tmp_path):
+    """Regression guard: gc deleted DB rows only, so the report, SARIF, findings.json and
+    error log — all of which quote scanned source — outlived the eviction forever."""
+    run_id, inst = "a" * 32, "b" * 32
+    store.register_run(run_id, repo_root="/r")
+    out = store.state_artifacts_dir(run_id, inst)
+    (out / "repo_report.md").write_text("# findings\n", encoding="utf-8")
+
+    assert store.delete_run(run_id) is True
+    assert not store.state_artifacts_root(run_id).exists()
+    assert store.state_root().is_dir()          # the tree above it is untouched
+
+
+def test_purging_artifacts_of_a_run_that_has_none_is_a_no_op():
+    assert store.purge_run_artifacts("c" * 32) == 0
+
+
+def test_check_run_id_accepts_what_run_id_for_mints():
+    store.check_run_id("a" * 32)
+    store.check_run_id(ck.run_id_for("/some/repo"))
+
+
+@pytest.mark.parametrize("planted", [
+    "ba\x00d",          # control char: a weaker check ACCEPTED it, then ValueError inside os.open
+    "run-gc",           # a plausible-looking name this code never mints
+    "",
+    ".", "..", "../../escape",
+    "/etc/passwd", "a/b", "a\\b",
+    "a" * 31, "a" * 33,
+    "A" * 32,           # uppercase hex is not what hexdigest() produces
+    "g" * 32,           # right length, not hex
+    " " + "a" * 31,
+])
+def test_check_run_id_refuses_every_id_it_could_not_have_minted(planted):
+    """Regression guard for the control-char case: check_run_id only asked for a single path
+    component, so ``"ba\\x00d"`` passed and ``run_lock``'s ``os.open`` then raised an
+    untyped ValueError — a bare traceback out of ``vvaharness gc``."""
+    with pytest.raises(store.StateIntegrityError):
+        store.check_run_id(planted)
+
+
+def test_the_run_id_refusal_advises_something_the_operator_can_do(tmp_path):
+    """The advice used to be ``vvaharness gc`` — the command that just refused, and one
+    that cannot reach a planted row anyway (``gc --run <path>`` hashes the path)."""
+    with pytest.raises(store.StateIntegrityError) as excinfo:
+        store.check_run_id("run-gc")
+    msg = str(excinfo.value)
+    assert "vvaharness gc" not in msg
+    assert str(tmp_path) in msg          # the state dir to remove (autouse fixture)
+
+
+@pytest.mark.parametrize("planted", ["/etc", "..", "", "a/b"])
+def test_state_artifacts_root_validates_its_run_id(planted):
+    """Regression guard: no validation at all — ``state_artifacts_root("/etc")`` was
+    ``Path("/etc")``, right beside the validated ``state_artifacts_dir``."""
+    with pytest.raises(store.StateIntegrityError):
+        store.state_artifacts_root(planted)
+
+
+@posix_only
+def test_purging_refuses_to_follow_a_symlinked_artifacts_dir(tmp_path, monkeypatch):
+    """gc must not become the deletion primitive: a planted link is unlinked, never
+    walked into."""
+    monkeypatch.setenv("VVAHARNESS_STATE_DIR", str(tmp_path / "state"))
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "keep.txt").write_text("keep", encoding="utf-8")
+    run_id = "d" * 32
+    store.ensure_state_dir("artifacts")
+    store.state_artifacts_root(run_id).symlink_to(victim, target_is_directory=True)
+
+    assert store.purge_run_artifacts(run_id) == 0
+    assert not store.state_artifacts_root(run_id).exists()   # link gone
+    assert (victim / "keep.txt").exists()                    # target untouched
+
+
+@pytest.mark.parametrize("shape", ["absolute", "traversal"])
+def test_purging_refuses_a_run_id_that_is_not_a_path_component(
+        shape, tmp_path, monkeypatch):
+    """Regression guard: an ABSOLUTE run_id discarded the base in BOTH the rmtree target and
+    the containment comparison, so the guard agreed with itself and gc deleted an
+    arbitrary host tree. run_id comes out of the container-writable ``runs`` table."""
+    monkeypatch.setenv("VVAHARNESS_STATE_DIR", str(tmp_path / "state"))
+    victim = tmp_path / "victim-tree"
+    (victim / "sub").mkdir(parents=True)
+    (victim / "keep.txt").write_text("keep", encoding="utf-8")
+    (victim / "sub" / "deep.txt").write_text("deep", encoding="utf-8")
+    run_id = str(victim) if shape == "absolute" else f"../../{victim.name}"
+
+    with pytest.raises(store.StateIntegrityError):
+        store.purge_run_artifacts(run_id)
+    assert (victim / "keep.txt").exists()
+    assert (victim / "sub" / "deep.txt").exists()
+
+
+@posix_only
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0,
+                   reason="root ignores directory permissions")
+def test_a_failed_purge_reports_zero_and_warns(tmp_path, monkeypatch, capsys):
+    """A purge that could not delete must not report an eviction: the report and
+    *_errors.jsonl quote scanned source, so a survivor has to be visible."""
+    monkeypatch.setenv("VVAHARNESS_STATE_DIR", str(tmp_path / "state"))
+    # A failure the purge cannot repair: it gives a directory back to its owner, so not this way
+    monkeypatch.setattr("vvaharness.orchestrator.store._db._owner_dir_access", lambda _path: None)
+    run_id, inst = "e" * 32, "f" * 32
+    out = store.state_artifacts_dir(run_id, inst)
+    (out / "repo_report.md").write_text("# findings\n", encoding="utf-8")
+    os.chmod(out, 0o500)                       # children cannot be unlinked
+    try:
+        assert store.purge_run_artifacts(run_id) == 0
+        assert "could not fully delete" in capsys.readouterr().err
+        assert (out / "repo_report.md").exists()
+    finally:
+        os.chmod(out, 0o700)
+
+
+@posix_only
+def test_connect_refuses_a_symlinked_state_database(tmp_path, monkeypatch):
+    """Regression guard: exists() and sqlite3.connect() both follow, so a link planted in the
+    container-writable state dir got the whole DB created at the attacker's path."""
+    root = tmp_path / "state"
+    monkeypatch.setenv("VVAHARNESS_STATE_DIR", str(root))
+    store.ensure_state_dir()
+    victim = tmp_path / "VICTIM.db"
+    store.db_path().symlink_to(victim)
+
+    with pytest.raises(store.StoreError):
+        store.connect()
+    assert not victim.exists()
+
+
+@posix_only
+def test_tightening_never_chmods_through_a_symlink(tmp_path, capsys):
+    """The other half of the DB fix: connect() tightens -wal/-shm/-journal BY NAME, and
+    chmod follows a link planted at one of those names. Regression guard: `stat()` follows."""
+    victim = tmp_path / "victim-file"
+    victim.write_text("x", encoding="utf-8")
+    os.chmod(victim, 0o644)
+    planted = tmp_path / "vvaharness.db-wal"
+    planted.symlink_to(victim)
+
+    store._tighten_mode(planted, 0o600)        # never raises
+    assert _mode(victim) == 0o644              # chmod did not follow the link
+    assert "it is a symlink" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("outcome", ["error", "halted", "uninvestigated", "failed"])

@@ -19,8 +19,11 @@ from vvaharness.util import logs
 """Checkpoint/resume key derivation and JSON-backed storage in the SQLite state store."""
 import hashlib
 import json
+import os
+import sys
 from collections.abc import Iterable, Mapping
 from pathlib import Path
+from typing import Final
 
 from pydantic import TypeAdapter, ValidationError
 from typing import Literal
@@ -36,6 +39,7 @@ from vvaharness.models import (
 )
 from vvaharness.models.scan import SeedPackage
 from vvaharness.orchestrator import store
+from vvaharness.orchestrator.artifacts import contained
 from vvaharness.util import console
 from vvaharness.util.events import Event
 
@@ -217,17 +221,92 @@ def step_key_for(prefix: str, *, engine_id: str, engine_version: str,
     return prefix + hashlib.sha256(material).hexdigest()[:_STEP_DIGEST_CHARS]
 
 
-# One prune per (run_id, prefix) per process: the standalone remediate/validate commands never call reset_run, so without this their rows accumulate forever.
-_PRUNED: set[tuple[str, str]] = set()
+def adopt_run_instance(run_id: str) -> str:
+    """Pin the instance this run's checkpoints belong to, and return it.
+
+    ``begin_instance`` is a scan's business, so a standalone ``remediate``/``validate``
+    would otherwise read, write and prune the ``legacy`` bucket and never see the rows
+    an in-scan S10/S11 wrote under the scan's instance — re-running every finding at
+    full model spend. Recency decides, exactly as ``--resume`` does (and as
+    ``ev-replay`` does via ``latest_replay_instance``); a run with no instanced rows
+    keeps the legacy sentinel so a pre-v4 state dir still resumes.
+
+    No-op once this process has an instance of its own: in-scan S10/S11 run inside the
+    scan's, and must not be re-pointed at an older one.
+
+    A standalone command takes no ``run_lock``, so the instance it adopts may belong to a
+    scan that is still running; then it reads those rows but is barred from pruning them
+    (``_NO_PRUNE``), or it would reap work that scan has not finished with. The check is
+    BEST-EFFORT: a scan starting after adoption is caught only by the re-probe in
+    ``prune_stale_steps``, and a scan starting after THAT is not caught at all.
+    """
+    current = store.current_instance_id()
+    if current != store.LEGACY_INSTANCE_ID:
+        return current
+    # No state root yet means no instance to adopt; asking would create the state tree,
+    # and the embeddable API (api.remediate) must not do that as a side effect.
+    if not store.state_root().is_dir():
+        return store.LEGACY_INSTANCE_ID
+    adopted = store.latest_instance_with_step(run_id)
+    # Legacy needs no adopting: it is already where an unpinned process reads.
+    if adopted is None or adopted == store.LEGACY_INSTANCE_ID:
+        return store.LEGACY_INSTANCE_ID
+    store.set_current_instance(adopted)
+    _ADOPTED.add(run_id)
+    shared_live = _scan_is_running(run_id)
+    if shared_live:
+        _NO_PRUNE.add(run_id)
+    print(f"  [ckpt] using scan instance {adopted[:12]}… for {run_id[:12]}… — "
+          f"resume state is shared with that scan"
+          + (" (which is RUNNING: its rows will be read, never pruned)"
+             if shared_live else ""), file=sys.stderr)
+    return adopted
+
+
+def _scan_is_running(run_id: str) -> bool:
+    """True when something else holds this run's flock, i.e. a scan of it is in flight.
+
+    Preferred over the ``run_instances`` status, which says ``running`` after a crash and
+    ``completed`` while an in-scan S10/S11 is still working (scan.py finishes the instance
+    at report time); the OS drops the flock exactly when the scan process goes away.
+    """
+    with store.run_lock(run_id) as acquired:
+        return not acquired
+
+
+# One prune per (run_id, instance_id, prefix) per process: the standalone remediate/validate commands never call reset_run, so without this their rows accumulate forever.
+_PRUNED: set[tuple[str, str, str]] = set()
+
+# Runs whose instance was adopted from a live scan: readable, not ours to prune.
+_NO_PRUNE: set[str] = set()
+
+# Runs whose instance this process ADOPTED, i.e. a standalone command holding no run lock.
+# Only these need the re-probe in prune_stale_steps: an in-scan prune already owns the lock
+# (flock conflicts across fds even within one process, so probing would self-deadlock it).
+_ADOPTED: set[str] = set()
 
 
 def prune_stale_steps(run_id: str, prefix: str, live_keys: Iterable[str]) -> list[str]:
-    """Delete this run's *prefix* rows that no live case claims, at most once per ``(run_id, prefix)`` per process. Returns the keys removed."""
-    once = (run_id, prefix)
+    """Delete this run's *prefix* rows that no live case claims, at most once per
+    ``(run_id, instance_id, prefix)`` per process. Returns the keys removed.
+
+    Nothing is pruned in an instance adopted from a still-running scan: that scan holds
+    the run lock and this process does not. An ADOPTED run is re-probed here because
+    adoption happens well before the prune (report parsing and selection sit in between);
+    best-effort only, since this process never holds the lock itself.
+    """
+    instance_id = store.current_instance_id()
+    once = (run_id, instance_id, prefix)
     if once in _PRUNED:
         return []
     _PRUNED.add(once)
-    removed = store.delete_steps(run_id, prefix, set(live_keys))
+    if run_id in _ADOPTED and run_id not in _NO_PRUNE and _scan_is_running(run_id):
+        _NO_PRUNE.add(run_id)
+    if run_id in _NO_PRUNE:
+        print(f"  [ckpt] not pruning {prefix}* rows for {run_id[:12]}… — a scan of this "
+              f"target is running and owns this instance", file=sys.stderr)
+        return []
+    removed = store.delete_steps(run_id, prefix, set(live_keys), instance_id=instance_id)
     if removed:
         console.write(f"  [ckpt] pruned {len(removed)} stale {prefix}* checkpoint row(s) "
                       f"for {run_id[:12]}… — written by an earlier engine or finding set")
@@ -238,8 +317,13 @@ def prune_stale_steps(run_id: str, prefix: str, live_keys: Iterable[str]) -> lis
 _CKPT_MAX_BYTES = 100 * 1024 * 1024
 
 
-def save_ckpt(ckpt_dir: Path, run_id: str, step: str, obj) -> None:
-    """Persist ``obj`` for ``(run_id, step)`` to the SQLite state store; ``ckpt_dir`` is kept only for call-site compatibility."""
+def save_ckpt(ckpt_dir: Path, run_id: str, step: str, obj, *,
+              quiet: bool = False, instance_id: str | None = None) -> None:
+    """Persist ``obj`` for ``(run_id, step)`` to the SQLite state store; ``ckpt_dir`` is kept only for call-site compatibility.
+
+    ``quiet`` suppresses the success print (per-finding rows would spam one
+    line each); warnings always print.
+    """
     del ckpt_dir
     blob = _schema_for(step).dump_json(obj)  # JSON, never pickle — avoids CWE-502 RCE on a hostile checkpoint
     if len(blob) > _CKPT_MAX_BYTES:
@@ -255,22 +339,27 @@ def save_ckpt(ckpt_dir: Path, run_id: str, step: str, obj) -> None:
                         "WHERE run_id = ?", (run_id,))
             con.execute(
                 "INSERT OR REPLACE INTO checkpoints"
-                "(run_id, step, payload, size) VALUES (?, ?, ?, ?)",
-                (run_id, step, blob, len(blob)),
+                "(run_id, instance_id, step, payload, size) VALUES (?, ?, ?, ?, ?)",
+                (run_id, instance_id or store.current_instance_id(), step, blob, len(blob)),
             )
     finally:
         con.close()
     console.write(f"  [ckpt] saved {step}")
 
 
-def load_ckpt(ckpt_dir: Path, run_id: str, step: str):
-    """Return the rehydrated checkpoint for ``(run_id, step)``, or ``None`` if absent, oversized, or schema-invalid — the caller re-runs the step."""
+def load_ckpt(ckpt_dir: Path, run_id: str, step: str, *, quiet: bool = False,
+              instance_id: str | None = None):
+    """Return the rehydrated checkpoint for ``(run_id, step)``, or ``None`` if absent, oversized, or schema-invalid — the caller re-runs the step.
+
+    ``quiet`` suppresses the success print; warnings always print.
+    """
     del ckpt_dir
     con = store.connect()
     try:
         row = con.execute(
-            "SELECT payload, size FROM checkpoints WHERE run_id=? AND step=?",
-            (run_id, step),
+            "SELECT payload, size FROM checkpoints "
+            "WHERE run_id=? AND instance_id=? AND step=?",
+            (run_id, instance_id or store.current_instance_id(), step),
         ).fetchone()
     finally:
         con.close()
@@ -280,8 +369,9 @@ def load_ckpt(ckpt_dir: Path, run_id: str, step: str):
                           f"{store.db_path()} — if you expected resume, check "
                           f"$VVAHARNESS_STATE_DIR")
         return None
-    payload, size = row
-    if size > _CKPT_MAX_BYTES:   # belt-and-braces; CHECK already enforces
+    payload, _size = row
+    # The payload's own length, not the stored `size`, which a direct INSERT sets independently
+    if len(payload or b"") > _CKPT_MAX_BYTES:
         log.warning(Event.CKPT_STORED_TOO_LARGE, step=step, cap=_CKPT_MAX_BYTES)
         return None
     try:
@@ -316,18 +406,51 @@ def load_stage_provenance(ckpt_dir: Path, run_id: str, step: str) -> StageProven
     return load_ckpt(ckpt_dir, run_id, _provenance_step(step))
 
 
+#: Forced into a contained re-exec's environment by the containment gate; the resolved HOST
+#: repo path, so identity derived in-container matches a host-side run of the same target.
+REPO_HOST_PATH_ENV: Final = "VVAHARNESS_REPO_HOST_PATH"
+
+
+def contained_repo_path(repo: str | Path) -> str:
+    """Resolve the path repo-derived identity (run_id, display name) should use.
+
+    Prefers `VVAHARNESS_REPO_HOST_PATH` over *repo* only when this process is a genuinely
+    contained re-exec (`artifacts.contained`: the gate's env marker, inside the image) -- the
+    gate sets both together, so an ambient host-side `VVAHARNESS_REPO_HOST_PATH` or
+    `VVAHARNESS_IN_SANDBOX` is ignored rather than trusted. Advisory identity only: it feeds
+    hashing and display, never a path this process opens. Unset or uncontained: returns
+    `str(repo)` unchanged, i.e. today's behaviour.
+    """
+    host_path = os.environ.get(REPO_HOST_PATH_ENV)
+    if host_path and contained():
+        return host_path
+    return str(repo)
+
+
 def run_id_for(repo: str | Path) -> str:
     """Stable, non-reversible SHA-256 run id per repo path, so the checkpoint filename leaks nothing about the host's directory layout."""
-    return hashlib.sha256(str(Path(repo).resolve()).encode()).hexdigest()[:32]
+    return hashlib.sha256(
+        str(Path(contained_repo_path(repo)).resolve()).encode()
+    ).hexdigest()[:32]
 
 
 def prune_checkpoints(*, keep_runs: int = 100, max_age_days: int = 5,
                       dry_run: bool = False) -> dict:
-    """Delete ``runs`` rows (and their checkpoints, via ON DELETE CASCADE) and code-graph workspaces older than ``max_age_days`` or beyond the ``keep_runs`` most-recent; ``dry_run`` reports without touching anything."""
+    """Delete ``runs`` rows (and their checkpoints, via ON DELETE CASCADE) and code-graph workspaces older than ``max_age_days`` or beyond the ``keep_runs`` most-recent; ``dry_run`` reports without touching anything.
+
+    The run's relocated (contained) artifacts go with the rows: report, SARIF, findings.json and
+    the ``*_errors.jsonl`` all quote scanned source, so leaving them behind would outlive the DB
+    forever. The ``runs`` table is container-writable and a run_id here becomes a lock path and
+    two rmtree paths, so an id without the shape ``run_id_for`` mints (``store.is_run_id``) has
+    only its row deleted, with one ``STORE_RUN_ID_REFUSED`` warning: nothing on disk is derived
+    from it. A victim whose scan still holds the run lock is skipped entirely, rows included, and
+    reported in ``skipped``; the lock is held ACROSS the probe and the deletion, one victim at a
+    time, so gc never deletes a run that acquired the lock between probe and act.
+    """
     # No DB = nothing to prune, BOTH modes: `store.connect()` would CREATE it, `db_location()` won't
     db = store.db_location()
     if not db.exists():
-        return {"root": str(db), "kept": 0, "deleted": []}
+        return {"root": str(db), "kept": 0, "deleted": [], "skipped": []}
     con = store.connect()
     try:
         total = con.execute("SELECT COUNT(*) FROM runs").fetchone()[0]
@@ -340,18 +463,41 @@ def prune_checkpoints(*, keep_runs: int = 100, max_age_days: int = 5,
                ORDER BY updated_at""",
             (f"-{max_age_days} days", keep_runs),
         )]
+        skipped: list[str] = []
+        deleted = victims
         if not dry_run and victims:
-            with con:
-                con.executemany("DELETE FROM runs WHERE run_id = ?",
-                                [(v,) for v in victims])
-            # Truncate the -wal file too, or it can sit at the high-water-mark of the largest deleted blob.
-            # incremental_vacuum frees one page per fetched row: unfetched, it frees one page
-            con.execute("PRAGMA incremental_vacuum").fetchall()
-            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            for v in victims:
-                store.delete_run_graphs(v)
+            # An id this code never minted gets its row deleted and nothing else: no lock path,
+            # no artifacts or graphs rmtree is ever built from it. Skipping rather than raising
+            # keeps one junk row from blocking every later gc.
+            refused = [v for v in victims if not store.is_run_id(v)]
+            deleted = []
+            if refused:
+                with con:
+                    # IS, not =: a NULL id matches nothing under =
+                    con.executemany("DELETE FROM runs WHERE run_id IS ?",
+                                    [(v,) for v in refused])
+                deleted.extend(refused)
+                log.warning(Event.STORE_RUN_ID_REFUSED, count=len(refused),
+                            samples=[repr(v)[:80] for v in refused[:3]])
+            for victim in victims:
+                if not store.is_run_id(victim):
+                    continue
+                with store.run_lock(victim) as got:
+                    if not got:
+                        skipped.append(victim)
+                        continue
+                    store.purge_run_artifacts(victim)
+                    with con:
+                        con.execute("DELETE FROM runs WHERE run_id = ?", (victim,))
+                    store.delete_run_graphs(victim)
+                    deleted.append(victim)
+            if deleted:
+                # Truncate the -wal file too, or it can sit at the high-water-mark of the largest deleted blob.
+                # incremental_vacuum frees one page per fetched row: unfetched, it frees one page
+                con.execute("PRAGMA incremental_vacuum").fetchall()
+                con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     finally:
         con.close()
     # `db`, not `db_path()`: re-resolving would run the state-dir mode check and creation again.
     return {"root": str(db),
-            "kept": total - len(victims), "deleted": victims}
+            "kept": total - len(deleted), "deleted": deleted, "skipped": skipped}

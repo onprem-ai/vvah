@@ -41,21 +41,42 @@ DEFAULT_PHASE = "unscoped"
 
 
 class Spend(NamedTuple):
-    """A cumulative reading of REPORTED cost/turns, with per-axis report counts."""
+    """A cumulative reading of REPORTED cost/turns/tokens, with per-axis report counts."""
 
     usd: float = 0.0
     turns: int = 0
     usd_reports: int = 0
     turn_reports: int = 0
+    # Token totals ride on calls_with_usage: any backend that reports a usage dict at
+    # all reports tokens, unlike usd/turns which are per-backend optional channels.
+    prompt: int = 0
+    completion: int = 0
+    calls_with_usage: int = 0
 
 
-def reported_between(before: Spend, after: Spend) -> tuple[float | None, int | None]:
-    """The (usd, turns) reported between two readings, None where nothing was; assumes no overlap."""
+class ReportedSpend(NamedTuple):
+    """The (usd, turns, tokens) reported between two :class:`Spend` readings; None where nothing was."""
+
+    usd: float | None
+    turns: int | None
+    prompt_tokens: int | None
+    completion_tokens: int | None
+    total_tokens: int | None
+
+
+def reported_between(before: Spend, after: Spend) -> ReportedSpend:
+    """The (usd, turns, tokens) reported between two readings, None where nothing was; assumes no overlap."""
     usd = (after.usd - before.usd
            if after.usd_reports > before.usd_reports else None)
     turns = (after.turns - before.turns
              if after.turn_reports > before.turn_reports else None)
-    return usd, turns
+    if after.calls_with_usage > before.calls_with_usage:
+        prompt_tokens = after.prompt - before.prompt
+        completion_tokens = after.completion - before.completion
+        total_tokens = prompt_tokens + completion_tokens
+    else:
+        prompt_tokens = completion_tokens = total_tokens = None
+    return ReportedSpend(usd, turns, prompt_tokens, completion_tokens, total_tokens)
 
 
 # The ONE offline estimator; flat chars/4 under-counts dense source, so the ratio is content-aware
@@ -197,7 +218,9 @@ class _TokenCounter:
         """A point-in-time reading, for diffing across one engine call."""
         with self._lock:
             return Spend(usd=self.usd, turns=self.turns,
-                         usd_reports=self.usd_reports, turn_reports=self.turn_reports)
+                         usd_reports=self.usd_reports, turn_reports=self.turn_reports,
+                         prompt=self.prompt, completion=self.completion,
+                         calls_with_usage=self.calls_with_usage)
 
     def note_cache_unparsed(self, keys: tuple[str, ...], *,
                             via: str = "") -> bool:

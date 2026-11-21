@@ -110,14 +110,33 @@ committed profile. The CLI loads the first trusted `.env` it finds in the
 current directory, then your home directory, and prints the path as an
 `[env] loaded …` line; no manual `source` step is needed. It does not search
 parent directories. Exported shell variables take precedence. On POSIX, `.env`
-and its parent must be owned by you and not group/world-writable. A `.env`
-inside the scan target is ignored by default because the target is untrusted
-input.
+and its parent must be owned by you and not group/world-writable. Keep `.env`
+outside every repository you scan. A `.env` inside a scan target (the `--repo`
+path, a local `--repo-file` entry, or a directory staged under `--workspace`)
+is ignored by default, because the target is untrusted input.
+To change the output of top-level help (`vvaharness`, `help`, `-h`,
+`--help`), export `VVAHARNESS_NO_BANNER` or `NO_COLOR` in the shell.
+Top-level help prints before the CLI reads any `.env`, so a value in
+`.env` has no effect there. `<command> --help` loads `.env` like any other
+command.
 
 ```bash
 cp .env.example .env
 $EDITOR .env
 ```
+
+**Keep `.env` git-ignored.** A `.env` in the current directory that the
+enclosing git repository tracks is ignored (`~/.env` is not checked), because a
+cloned repository can commit one; so is a `.env` whose repository index is
+missing or cannot be read. The check reads the index in process, never through
+`git`. To load a file you own, untrack it and add it to `.gitignore`, or move
+it to `~/.env`. A new repository has no index until its first `git add`.
+
+> **Precondition.** The check covers only files that the index lists. A
+> directory without `.git` (an extracted archive, a plain copy, a
+> `--group-by-app` copy, or a container that mounts a subdirectory of a
+> clone) has no index to check, and a file that a script writes after the
+> clone is not in the index. Run every command from a directory you trust.
 
 The setup wizard is read-only by default. `--write-env` creates `.env` only
 when that file does not already exist, using `./.env.example` from the current
@@ -193,12 +212,12 @@ unset `EV_API_COLLECTION` and start a fresh scan without `--resume`, or set
 | `vvaharness scan …` | Run the full pipeline against one repo or a batch. |
 | `vvaharness remediate --repo <path>` | Walk a prior scan's findings and, in the default `fix` mode, apply a minimal fix per finding; `--mode report-only` only proposes. Writes DTOs under `<repo>/security-remediation/`. See [§2b](#2b-remediate--apply-or-propose-fixes). |
 | `vvaharness validate --repo <path>` | Run S11: deterministically discover validatable remediation DTOs, then verify them with an agentic adversarial panel through the configured Harness backend. CLI/SDK routes use Claude Agent SDK; the default uses DeepAgents/Anthropic. (Alias: `s11`.) |
-| `vvaharness ev-replay --repo <path> [--config <file>]` | Check that a fix holds: re-send the confirming requests a prior exploit-verified scan stored for this repo to a **redeployed** target, and report each finding as `REMEDIATED`, `STILL VULNERABLE`, or `NOT PROVEN FIXED`. This is live traffic. Needs `EV_TARGET_URL` and, for an authenticated API, fresh `EV_AUTH_*` credentials; it does not use `EV_API_COLLECTION`. Takes only `--repo` and `--config`, and edits no source. Writes a timestamped `*_ev-replay.md` plus a `.json` sidecar under `<repo>/security-scan/`. Exit `0` means no finding is still vulnerable, also when the repo has no stored replay records; for `1` and `2`, see [errors.md](errors.md#process-exit-codes). See [features.md](features.md#exploit-verification-add-live-api-evidence). |
-| `vvaharness setup [--install-agents] [--write-env]` | Readiness wizard; `--install-agents` writes AGENTS.md and .github/copilot-instructions.md unconditionally, plus CLAUDE.md + a Claude skill when the `claude` CLI is detected and GEMINI.md when `gemini` is detected, never overwriting an existing file; `--write-env` scaffolds `.env`. (Alias: `init`.) |
-| `vvaharness doctor [--config <file>]` | Report credential/backend readiness and send one short live request per model and route. The probe spends model tokens. For `via: sdk` S10/S11 roles it probes the model API only; it does not start the Claude Agent SDK session those stages use. `doctor` and `setup` do not check the EV collection or the target — run `vvaharness scan --stop-after ev` before an armed run; it sends live requests (see [Exploit verification readiness](#exploit-verification-readiness)). |
+| `vvaharness ev-replay --repo <path> [--config <file>]` | Check that a fix holds: re-send the confirming requests a prior exploit-verified scan stored for this repo to a **redeployed** target, and report each finding as `REMEDIATED`, `STILL VULNERABLE`, or `NOT PROVEN FIXED`. This is live traffic. Needs `EV_TARGET_URL` and, for an authenticated API, fresh `EV_AUTH_*` credentials; it does not use `EV_API_COLLECTION`. Takes only `--repo` and `--config`, and edits no source. Writes a timestamped `*_ev-replay.md` plus a `.json` sidecar under `<repo>/security-scan/`. Under a `sandbox:` profile it runs in the container and writes them into the state artifacts directory instead ([SBX.md](SBX.md#output-locations)); that profile needs `egress: scoped` with the `ev` grant, so the shipped `sandbox.yaml` (`egress: mediated`) refuses it. Exit `0` means no finding is still vulnerable, also when the repo has no stored replay records; for `1` and `2`, see [errors.md](errors.md#process-exit-codes). See [features.md](features.md#exploit-verification-add-live-api-evidence). |
+| `vvaharness setup [--install-agents] [--write-env]` | Readiness wizard; `--install-agents` writes AGENTS.md and .github/copilot-instructions.md unconditionally, plus CLAUDE.md + a Claude skill when the `claude` CLI is detected, GEMINI.md when `gemini` is detected, and a Bob skill in `~/.bob/skills/` when the `bob` CLI is detected; never overwriting an existing file; `--write-env` scaffolds `.env`. (Alias: `init`.) |
+| `vvaharness doctor [--config <file>]` | Report credential/backend readiness and send one short live request per model and route. The probe spends model tokens. For `via: sdk` S10/S11 roles it probes the model API only; it does not start the Claude Agent SDK session those stages use. `doctor` and `setup` do not check the EV collection or the target — run `vvaharness scan --stop-after ev` before an armed run; it sends live requests (see [Exploit verification readiness](#exploit-verification-readiness)). With a `sandbox:` profile, `doctor` also checks containment readiness ([SBX.md](SBX.md#check-readiness)). |
 | `vvaharness doctor --cache-probe` | Report, per model route, what happens to prompt caching as far as that route's usage accounting can show. Prints a cost estimate first, then a verdict per route. Opt-in and never run during a scan. `vvaharness setup` points you here when a `via: sdk` profile sets `cache_route: auto` and setup cannot classify the gateway host. See [Prompt caching](#prompt-caching) for the setting and probe limits. |
 | `vvaharness estimate --repo <path>` | Print a rough scope/cost preview (file count, bytes, ~input tokens). Spends nothing. |
-| `vvaharness gc [--keep-runs N] [--max-age-days N] [--run <path>] [--dry-run]` | Prune old runs from the SQLite state DB, with their code-graph workspaces under `graphs/`. It deletes every run older than `--max-age-days` (default 5) and every run beyond the `--keep-runs` most recent (default 100); run `--dry-run` first to see what it deletes. `--run <path>` instead fully evicts the single run for that repo path (its `run_id` derives from the resolved path). |
+| `vvaharness gc [--keep-runs N] [--max-age-days N] [--run <path>] [--dry-run]` | Prune old runs from the SQLite state DB, with their code-graph workspaces under `graphs/`. It deletes every run older than `--max-age-days` (default 5) and every run beyond the `--keep-runs` most recent (default 100); run `--dry-run` first to see what it deletes. `--run <path>` instead fully evicts the single run for that repo path (its `run_id` derives from the resolved path). It removes a code-graph workspace only for a run id of the shape the tool mints (32 lowercase hex characters). For any other stored id, it still deletes the database row, prints the id in quotes, and removes no directory. |
 
 Two flags are **global** and may precede any subcommand.
 `--log-level <level>` (`debug`/`info`/`warning`/`error`/`critical`, default
@@ -222,19 +241,21 @@ for the record layout, the JSON fields, and the embedder note.
 | `--config <file>` | Use a specific config YAML. Default: `./config.yaml` if present, else the packaged `default.yaml` profile. |
 | `--repo-name <slug>` | Module / `repositoryName` tag for report filenames and SARIF `run.properties` (single-repo mode; defaults to the directory name). |
 | `--application-id <id>` | Application / asset identifier — drives CMDB AppProfile lookup, VulContextSeverity environmental scoring, and SARIF `run.properties.applicationId`. |
-| `--workspace <dir>` | Where remote repos are cloned in batch mode. Default `./batch-workspace`. |
+| `--workspace <dir>` | Where remote repos are cloned in batch mode. Default `./batch-workspace`. Each existing directory staged under `--workspace` counts as a scan target. |
 | `--group-by-app` | Batch mode: clone every repo sharing an AppId under `<workspace>/<AppId>/` and run **one** scan over that directory (one report per application instead of one per repo). |
 | `--keep-clones` | Don't delete cloned repos after scanning (batch mode). |
 | `--resume` | Reuse the checkpoints of this path's last run instead of re-running completed stages. **Assumes the source is unchanged:** a moved git `HEAD` clears the checkpoints and re-runs every stage, but uncommitted edits and changes in a non-git target are not detected. After you edit the source, omit `--resume`. See [Checkpoints and resume](#checkpoints-and-resume). |
 | `--stop-after <step>` | Stop after `clone`/`ev`/`s0`/`s1`/…/`s11` (debugging). `clone` stops right after acquiring repos in batch mode and implies `--keep-clones`. `ev` runs the exploit-verification readiness check — it parses the collection and sends one live request per collection path (see [Exploit verification readiness](#exploit-verification-readiness)), then stops **before S0** — no call graph and no model spend. `s0` stops after the static seed / callgraph stage. |
-| `--remediate` | Run the Remediation Agent (s10) in fix mode after detection; successful sessions can edit target source and write DTOs under `<repo>/security-remediation/`. ORs with `step_remediate.enabled` (`false` in default/taint/semgrep; `true` in sdk/full). Enables S10 only, not S11; `--stop-after s9` skips both. See [§2b](#2b-remediate--apply-or-propose-fixes). |
+| `--remediate` | Run the Remediation Agent (s10) in fix mode after detection; successful sessions can edit target source and write DTOs under `<repo>/security-remediation/`. ORs with `step_remediate.enabled` (`false` in default/taint/semgrep/sandbox; `true` in sdk/full). Enables S10 only, not S11; `--stop-after s9` skips both. See [§2b](#2b-remediate--apply-or-propose-fixes). |
 | `--top <N\|all\|*>` | With remediation: select only the N highest-CVSS findings (overrides `step_remediate.top_n_findings`; `all`/`*` selects every finding). |
 | `--force` | Let in-scan S10 remediate when git `HEAD` moved since the scan report. Without it, S10 refuses, because the findings' line numbers may no longer match the code. |
 | `--skip-preflight` | Skip the startup credential/backend readiness probe. Does **not** bypass model/API authentication. |
 | `--step1-config <file>` | Apply an explicit Step-1 overlay YAML (exclude_dirs/exts/globs, max_file_kb, config_dedup). Lists **append** to the config's `step1`. Overrides `--auto-step1` when both are given: the auto-derivation is skipped with a notice (no error). A missing, malformed, non-UTF-8 or over-1 MiB overlay exits 2 with one `ERROR` line. |
-| `--auto-step1` | After clone, AI-survey each target to derive its Step-1 overlay; writes `$VVAHARNESS_STATE_DIR/checkpoints/<run_id>/step1.yaml` and applies it before s1. Ignored when `--step1-config` is given. Reused on `--resume`. **Also enabled via `step1.auto_exclude` in config** (flag and config OR together, like `--remediate`/`step_remediate.enabled`). All five shipped profiles set it to `true`, so it runs by default; pass `--no-auto-step1` to opt out. |
+| `--auto-step1` | After clone, AI-survey each target to derive its Step-1 overlay; writes `$VVAHARNESS_STATE_DIR/checkpoints/<run_id>/step1.yaml` and applies it before s1. Ignored when `--step1-config` is given. Reused on `--resume`. **Also enabled via `step1.auto_exclude` in config** (flag and config OR together, like `--remediate`/`step_remediate.enabled`). All six shipped profiles set it to `true`, so it runs by default; pass `--no-auto-step1` to opt out. |
+| `--semgrep-report <file>` | Verify an existing `semgrep --json` report instead of discovering findings: its findings stand in for S2–S4, and S5 onward verifies, dedupes and reports them. Single-repo only, and a fresh scan, so it refuses `--resume`. A missing, malformed or empty report exits 2 with one `ERROR` line before any model spend. Works in a contained run too. See [integrations.md](integrations.md#verify-findings-you-already-have-mode-b). |
 | `--no-auto-step1` | Hard-disable AI auto-exclude for this run, **irrespective of `step1.auto_exclude` in whichever profile is active**. Wins over `--auto-step1` and any config default (mutually exclusive with `--auto-step1`). Use this to say "no" from the command line without editing a profile. |
 | `--s6-progress-file` | Write `$VVAHARNESS_STATE_DIR/s6_progress/<run_id>/s6_progress.json` after each S6 verification. The file contains total, completed, remaining, status, outcome counts, and an update timestamp. The file lives under the run's own `<run_id>`, also when exploit verification is armed, so concurrent scans of different repositories write separate files. With exploit verification armed, `total` and `remaining` still count only the findings handled by the static verifier, not S6's whole finding set — read `run_manifest_*.json` for the whole-scan finding count. |
+| `--no-sandbox` | Run this invocation on the host even when the profile has a `sandbox:` block. `remediate`, `validate` and `ev-replay` accept it too. See [SBX.md](SBX.md). |
 
 ### Examples
 
@@ -345,6 +366,10 @@ profile** (`step_remediate.enabled: false`). Pass `--remediate` or set
 `step_remediate.enabled: true` to enable S10; neither enables S11.
 The standalone command remains available with `enabled: false`.
 
+When `<repo>/security-scan/` has no report, `remediate` uses the newest one a
+run under a `sandbox:` profile wrote to the state artifacts directory, and says
+so ([SBX.md](SBX.md#output-locations)).
+
 Run `remediate` on the same commit the scan reported on. If the source changed
 since the scan, scan again first, because the findings' line numbers may no
 longer match the code.
@@ -406,8 +431,8 @@ legacy model roles.
 | s7 dedup | — (deterministic; `dedup` runs only with `step7_dedup.semantic: true`, off in every shipped profile) | same-site and line-tolerance dedup → canonical findings |
 | s8 chain | `chain` | exploit-chain analysis + re-ranking → `FinalReport` |
 | s9 SARIF | — (deterministic) | emits SARIF 2.1.0 from the typed report (findings.json's `FinalReport`) |
-| s10 remediate *(off in default/taint/semgrep; on in sdk/full)* | `remediate` | candidate fix, source edits in fix mode, remediation DTO |
-| s11 validate *(off in default/taint/semgrep; on in sdk/full)* | `validate.orchestrator` + personas | read-only adversarial verdict written into the DTO |
+| s10 remediate *(off in default/taint/semgrep/sandbox; on in sdk/full)* | `remediate` | candidate fix, source edits in fix mode, remediation DTO |
+| s11 validate *(off in default/taint/semgrep/sandbox; on in sdk/full)* | `validate.orchestrator` + personas | read-only adversarial verdict written into the DTO |
 
 ### Checkpoints and resume
 
@@ -473,7 +498,7 @@ Agent SDK.
 
 ### Shipped profiles and switching routes
 
-Five ready profiles live in `vvaharness/config/profiles/`. Run
+Six ready profiles live in `vvaharness/config/profiles/`. Run
 `vvaharness setup`—its recommendation is a starting point based on detected
 credentials, not a guarantee that every post-scan role is ready. Re-run setup
 with the selected profile and resolve its warnings. Select a profile per run
@@ -482,11 +507,12 @@ in the working dir wins, else the packaged `default.yaml`.
 
 | Profile | Backend(s) | Use when… | Run |
 |---|---|---|---|
-| `default.yaml` | Deterministic S0; configured model roles use `via: deepagents` (Anthropic; detection on `claude-opus-4-7`, `preprocess` on `claude-sonnet-4-6`, S10 remediate on `claude-opus-4-8`, S11 validate on `claude-opus-5` with `claude-opus-4-8` personas; S10/S11 disabled by default) | You have `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` (covers every stage), or `ANTHROPIC_SDK_API_KEY` (covers static detection only). The built-in default. | *(no flag)* |
+| `default.yaml` | Deterministic S0; configured model roles use `via: deepagents` (Anthropic; detection on `claude-opus-5-5`, `preprocess` on `claude-sonnet-5-5`, S10 remediate on `claude-opus-5-5`, S11 validate on `claude-opus-5` with `claude-opus-5-5` personas; S10/S11 disabled by default) | You have `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` (covers every stage), or `ANTHROPIC_SDK_API_KEY` (covers static detection only). The built-in default. | *(no flag)* |
 | `sdk.yaml` | All model roles use `via: sdk`: Anthropic Python SDK for detection; Claude Agent SDK paths for S10 fix/S11; no Bash. S10 (fix mode, edits source) and S11 are on by default; add `--stop-after s9` for detection only | You want every model role on the SDK route with no Bash. `ANTHROPIC_SDK_API_KEY` covers S1–S10; S11 pins external `claude` and uses Claude login/OAuth or standard Anthropic auth. One standard credential can cover all stages via the sole-SDK fallback. | `--config vvaharness/config/profiles/sdk.yaml` |
 | `full.yaml` | Detection roles use `via: deepagents` with Anthropic; its EV `judge` uses the OpenAI provider. Commented `cli`/`sdk`/`openai` alternatives are available to copy and edit. The **max-recall** profile: `max_findings_per_run: 100`, `step2.max_threats: 80`, `step6_verify.min_confidence: 1`, `line_tolerance: 0` in s5/s7. S10 (fix mode, edits source) and S11 are on by default; add `--stop-after s9` for detection only | You want the widest net and accept more spend and more false positives — or you want a multi-backend template. For *fewer* false positives, raise `step6_verify.min_confidence`. One Anthropic credential covers a detection-only run. An EV-armed run also needs `OPENAI_API_KEY` for the shipped judge. Uncommenting a `via: cli` role adds a Claude-auth requirement; a `via: openai` role needs `OPENAI_API_KEY`. | `--config vvaharness/config/profiles/full.yaml` |
 | `taint.yaml` | Same routes and S0 seed as `default.yaml`, with different tuning: S2/S4 planning on, one unit per S4 session, unmetered S4/S6 model calls (deadlines still apply), unreachable-file appendix on, verbose progress; S10/S11 disabled | You want narrower, planned deep-dive sessions and the unreachable-file appendix. The profile adds no taint engine. One Anthropic credential covers it. | `--config vvaharness/config/profiles/taint.yaml` |
 | `semgrep.yaml` | Deterministic S0; same DeepAgents/Anthropic routes and S10/S11 defaults as `default.yaml`, plus Semgrep graph tools | You want Semgrep results available to investigation. Use an Anthropic credential and install `semgrep` on `PATH`; without it, the scan continues but Semgrep results are absent or incomplete. The shipped rulesets (`p/security-audit`, `p/python`, `p/secrets`) download from the Semgrep registry, so the scan needs network access to it; for an offline run, list local rule files in `sdk.plugins[].configs` and clear `rulesets`. | `--config vvaharness/config/profiles/semgrep.yaml` |
+| `sandbox.yaml` (Beta) | Same routes, S0 seed and S10/S11 defaults as `default.yaml`; the whole command runs inside a Docker container that reaches only its model endpoints (`egress: mediated`) | You want the scan contained by the operating system, not only by VVAH's own checks. It needs Docker, the `[sandbox]` extra and locally built images. Exploit verification needs a copy set to `egress: scoped` with the `ev` grant. See [SBX.md](SBX.md). | `--config vvaharness/config/profiles/sandbox.yaml` |
 
 To pin your own choice, copy a profile to `./config.yaml` and edit it:
 ```bash
@@ -576,17 +602,17 @@ The harness-specific `VVAHARNESS_*` knobs are:
 
 | Variable | Default | Effect |
 |---|---|---|
-| `VVAHARNESS_STATE_DIR` | `~/.vvaharness/state` | Root for the SQLite state DB (`vvaharness.db`), checkpoints, the S10 records that `validate` trusts, and the batch staging area. Reports under `<repo>/security-scan/` are unaffected. Run `remediate` and `validate` under the same value. |
+| `VVAHARNESS_STATE_DIR` | `~/.vvaharness/state` | Root for the SQLite state DB (`vvaharness.db`), checkpoints, the S10 records that `validate` trusts, and the batch staging area. Reports under `<repo>/security-scan/` are unaffected; only a run under a `sandbox:` profile writes its reports here, under `contained/<run_id>/artifacts/<run_id>/<instance_id>/` ([SBX.md](SBX.md#output-locations)). Run `remediate` and `validate` under the same value, and with the same `sandbox:` profile as the scan. |
 | `VVAHARNESS_DEBUG` | unset | For otherwise-unhandled fatal scan errors, print the Python traceback to stderr. Authentication, proxy, and empty-scope failures use dedicated messages instead; exception records in `*_errors.jsonl` include a redacted traceback. Set to any value. |
 | `VVAHARNESS_JSON_LOGS` | unset | Emit structured JSON stage events (`stage_start`/`stage_ok`/`stage_fail`) instead of the `▶`/`✓`/`⚠`/`✗` lines. Accepts `1`/`true`/`yes`. |
 | `VVAHARNESS_SCAN_PROGRESS_ENABLED` | unset | Force-enable scan observability (`scan_progress.enabled=true`) even if the active profile disables it. Accepts `1`/`true`/`yes`. |
 | `VVAHARNESS_CLAUDE_BINARY` | `claude` (on `PATH`) | Absolute path to the `claude` executable, bypassing `PATH` (see *Pinning the `claude` executable* above). |
-| `VVAHARNESS_ALLOW_CWD_CONFIG` | unset (gate active) | Opt out of the trust gate that refuses a `--config` / `.env` located **inside the scan target** (an explicitly-supplied `--config` there is a hard `ConfigPolicyError`/exit 2; an auto-detected `./config.yaml` or an in-target `.env` falls back / is ignored with a `WARN`). Covers `scan` (single-`--repo`), `remediate`, `ev-replay`, `estimate`, and `validate`/`s11`; a `--repo-file` batch run has no single target, so its `--config` is not checked. Does not bypass `.env` ownership or mode checks. Set only for a target you trust. |
-| `VVAHARNESS_NO_LOCAL_CONFIG` | unset (overlay applied) | Skip the `config.local.yaml` overlay for a reproducible run that honours **only** the selected config. |
-| `VVAHARNESS_REMEDIATE_DISABLE` | unset | Kill-switch for autonomous remediation: when truthy (`1`/`true`/`yes`/`on`), the remediation gate returns guidance-only for **every** finding (active when `step_remediate.enforce_policy: true`). A `.vvaharness-remediate-off` file in the directory you run the command from is an equivalent sentinel. Both names come from the policy file's `kill_switch` block, so a custom `policy_file` must keep that block for either switch to work. See [`features.md`](features.md#remediation-policy). |
-| `VVAHARNESS_INGEST_URL` | unset (upload skipped) | Step 9 ingest-hub upload destination for `report.md` + `report.sarif`. All five shipped profiles expand it into `output.ingest_url`. |
+| `VVAHARNESS_ALLOW_CWD_CONFIG` | unset (gate active) | Opt out of the trust gate that refuses a `--config` / `.env` located **inside the scan target** (an explicitly-supplied `--config` there is a hard `ConfigPolicyError`/exit 2; an auto-detected `./config.yaml` or an in-target `.env` falls back / is ignored with a `WARN`). Covers `scan` (`--repo`, every local `--repo-file` entry, and every directory staged under `--workspace`), `remediate`, `ev-replay`, `estimate`, and `validate`/`s11`. The containment gate applies the same check to the profile it reads, and this variable never crosses into a contained run. Any non-empty value, including `0`, turns the gate off. Does not bypass `.env` ownership or mode checks. Set only for a target you trust. Read from the process environment only; a value set in a `.env` is ignored with a warning, so a `.env` cannot switch the gate off. Also lifts the refusal of a `.env` or `config.yaml` that the enclosing git repository tracks or whose index is missing or cannot be read (every command). Because one switch lifts every refusal, prefer `~/.env` or an explicit `--config`. |
+| `VVAHARNESS_NO_LOCAL_CONFIG` | unset (overlay applied) | Skip the `config.local.yaml` overlay for a reproducible run that honours **only** the selected config. Read from the process environment only; a value set in a `.env` is ignored with a warning, so a `.env` cannot skip your overlay or its ownership check. |
+| `VVAHARNESS_REMEDIATE_DISABLE` | unset | Kill-switch for autonomous remediation: when truthy (`1`/`true`/`yes`/`on`), the remediation gate returns guidance-only for **every** finding (active when `step_remediate.enforce_policy: true`). A `.vvaharness-remediate-off` file in the policy file's directory or in `$VVAHARNESS_STATE_DIR` is an equivalent sentinel (for a contained run, in that target's state subtree, `$VVAHARNESS_STATE_DIR/contained/<run_id>`); a relative sentinel name is never resolved against the working directory. Both names come from the policy file's `kill_switch` block, so a custom `policy_file` must keep that block for either switch to work. See [`features.md`](features.md#remediation-policy). |
+| `VVAHARNESS_INGEST_URL` | unset (upload skipped) | Step 9 ingest-hub upload destination for `report.md` + `report.sarif`. All six shipped profiles expand it into `output.ingest_url`. |
 | `VVAHARNESS_INGEST_TOKEN` | unset (upload skipped) | Bearer token for the ingest upload (`output.ingest_token`). With no URL or token, the upload is skipped. |
-| `VVAHARNESS_INGEST_VERIFY` | `true` (all five shipped profiles) | TLS verification for the ingest upload (`output.ingest_verify`): `true` (system trust store), `false` (no verification), or a CA-bundle path for a private CA (relative paths resolve against the config file's directory). A configured path that does not exist **skips the upload** with an error — a missing bundle is never treated as consent to send the bearer token unverified. |
+| `VVAHARNESS_INGEST_VERIFY` | `true` (all six shipped profiles) | TLS verification for the ingest upload (`output.ingest_verify`): `true` (system trust store), `false` (no verification), or a CA-bundle path for a private CA (relative paths resolve against the config file's directory). A configured path that does not exist **skips the upload** with an error — a missing bundle is never treated as consent to send the bearer token unverified. |
 | `VVAHARNESS_PRICING_FILE` | unset (`cost_usd` reported as `null`) | Path to an operator-supplied model price table (US$ per million tokens) used to cost the run manifest's per-stage token counts. Overrides the `pricing.file` config key; with neither set every `cost_usd` is `null`. |
 | `VVAHARNESS_LOG_LEVEL` | unset = `warning` | Set the lowest diagnostic level recorded (`debug`/`info`/`warning`/`error`/`critical`); an unrecognised value prints one `WARN` line and falls back to `warning`. Also settable with the global `--log-level` flag. |
 | `VVAHARNESS_LOG_FILE` | unset (stderr only) | Destination for a JSON-lines tee of every record at `VVAHARNESS_LOG_LEVEL` and above; with a file set, stderr shows only `WARNING` and above. Also settable with the global `--log-file` flag. |
@@ -625,16 +651,37 @@ keeps defaults and model-role wiring intact.
 The effective configuration is selected in this order:
 
 1. `--config <path>`
-2. `./config.yaml` in the current directory
+2. `./config.yaml` in the current directory, unless the enclosing git
+   repository tracks it or its `config.local.yaml`, or that repository's
+   index is missing or cannot be read; then the packaged default applies and
+   a warning names the file. Pass `--config ./config.yaml` to use a tracked
+   profile on purpose; a `config.local.yaml` beside it is merged as well.
 3. The packaged `default.yaml`
 
 A `config.local.yaml` beside the selected YAML file is deep-merged on top for
 machine-specific settings. Keep it operator-owned and not group/world-writable;
 it can change model routes, endpoints, TLS, and tool permissions. Set
-`VVAHARNESS_NO_LOCAL_CONFIG=1` to ignore it for a reproducible run. The CLI
-refuses an explicitly selected config inside the scan target and ignores an
-auto-detected target config by default, because scanned repositories are
-untrusted input. Keep your config, overlay, and `.env` outside the target.
+`VVAHARNESS_NO_LOCAL_CONFIG=1` in the process environment to ignore it for a
+reproducible run. The CLI refuses an explicitly selected config inside a scan
+target and ignores an auto-detected target config by default, because scanned
+repositories are untrusted input. In a batch, every local manifest entry and
+every directory staged under `--workspace` is a target. Keep your config,
+overlay, and `.env` outside every target.
+
+The tracked rule refuses a `.env` or an auto-detected `config.yaml` in the
+current directory when the enclosing git repository tracks it (or the
+`config.local.yaml` beside it), or when that repository's index is missing
+or cannot be read. It needs no named target, so it also covers commands that
+name none. Each command checks these files:
+
+| Command | What is checked |
+|---|---|
+| `scan --repo` | The `--repo` path, and the tracked rule for `.env` and `config.yaml` |
+| `scan --repo-file` | Every local entry and every staged directory, then the tracked rule for `.env` and `config.yaml` |
+| `doctor`, `setup`, `estimate`, `remediate`, `ev-replay`, `validate` | The tracked rule for `.env` and `config.yaml`, plus the `--repo` path where the command takes one |
+| `gc` | The tracked rule for `.env` only |
+| `scan --help` | The tracked rule for `.env`, plus the `--repo` path when `--repo` is also given |
+| `vvaharness`, `help`, `-h`, `--help` | Nothing is read |
 
 Copy a shipped profile instead of writing a new config from scratch:
 
@@ -644,10 +691,11 @@ cp vvaharness/config/profiles/default.yaml ./config.yaml
 vvaharness doctor --config ./config.yaml
 ```
 
-Use `--config` to select another shipped profile. A local `config.yaml` takes
-precedence over the packaged default even when no flag is supplied. Relative
-paths in the YAML, including certificate and input paths, resolve from the
-selected config file's directory, not from `.env` or the scanned repository.
+Use `--config` to select another shipped profile. Without `--config`, a local
+`config.yaml` takes precedence over the packaged default, with the exceptions
+in the selection order above. Relative paths in the YAML, including
+certificate and input paths, resolve from the selected config file's
+directory, not from `.env` or the scanned repository.
 
 ### Tune for the result you need
 
@@ -833,6 +881,11 @@ Per target, under `<target>/security-scan/`:
 | `findings.json` | Typed `FinalReport` used by remediation and other machine consumers |
 | `<module>_<ts>_errors.jsonl` | Per-run diagnostics, including recovered/non-fatal and some fatal errors; absent when no records were logged |
 
+A run under a `sandbox:` profile writes these files, and its run manifest,
+under `$VVAHARNESS_STATE_DIR/contained/<run_id>/artifacts/<run_id>/<instance_id>/` instead, because
+the repository mount can be read-only. The scan prints that directory as
+`[out] artifacts dir <path>`. See [SBX.md](SBX.md#output-locations).
+
 The `validate` command writes per-DTO under
 `<repo>/security-remediation/<NN_slug>/`: the verdict goes into the latest
 attempt's `verdict` in `finding_case.json`, and the case `state` derives to
@@ -905,7 +958,7 @@ errors) instead, alongside the existing JSON artifacts (`run_manifest_*.json`,
 
 ### Observability
 `scan_progress` is the file/chunk-level observability stream. It is enabled in
-`compact` mode by `default.yaml`, `full.yaml` and `semgrep.yaml`, `verbose` by
+`compact` mode by `default.yaml`, `full.yaml`, `semgrep.yaml` and `sandbox.yaml`, `verbose` by
 `taint.yaml`, and disabled by `sdk.yaml` unless overridden. No shipped profile
 enables `llm_debug` — it is opt-in. It prints the full prompt, including scanned
 source code, of every single-turn model call (agentic sessions are not
@@ -934,7 +987,7 @@ VVAHARNESS_SCAN_PROGRESS_ENABLED=1 vvaharness scan --repo /path/to/target
 When observability is enabled, progress starts at the first detection stage and
 prints stage events for all scan stages (`s0`–`s11`):
 
-- All five shipped profiles run the deterministic S0 seed; a resumed S0 can
+- All six shipped profiles run the deterministic S0 seed; a resumed S0 can
   report `cached`. S10/S11 report `outcome=disabled` when remediation or
   validation is disabled or cannot run.
 
@@ -1044,7 +1097,6 @@ fully trust.
 |---|---|
 | `command not found: vvaharness` | use `uv run vvaharness …` or `pipx install .`, or run `python3 -m vvaharness …` |
 | `ANTHROPIC_SDK_API_KEY not set` | put it in `.env` (auto-loaded) or export it; re-run `vvaharness doctor` |
-| `SnapshotLifecycleError` / `QueryTimeoutError` at S0 or S1 | a separate `context-graph-sdk` install is shadowing the bundled one. `vvaharness doctor` reports this as a blocking `dep: context-graph-sdk` fault and prints the offending path; fix with `pip uninstall context-graph-sdk` |
 | `claude` CLI not found / not logged in | install the Claude Code CLI, then run `claude` and use `/login` (or `claude setup-token`) |
 | Scan stops with an authentication or proxy error | fix the credential or proxy setting, run `vvaharness doctor`, then run the scan again **without** `--resume`. A resumed run re-runs S4 when any deep-dive unit halted; when S4 is reused, it keeps the verification batches that the error stopped, so those findings stay unverified |
 | Scan too slow / costly on a huge repo | add exclusions in the config `step1` section, or a `--step1-config` overlay; AI auto-exclude (`--auto-step1`) already runs by default in all shipped profiles |

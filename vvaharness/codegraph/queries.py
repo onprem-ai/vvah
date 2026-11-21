@@ -15,7 +15,11 @@
 """Deterministic ContextPackage field producers over the built graph."""
 from __future__ import annotations
 
+from dataclasses import replace
+
 from vvaharness.codegraph.handle import GraphHandle
+from vvaharness.context_graph_sdk import FrozenMap, QueryLimits
+from vvaharness.context_graph_sdk.query.contracts import MAX_QUERY_BYTES
 from vvaharness.util import logs
 
 log = logs.get_logger(__name__)
@@ -23,8 +27,12 @@ log = logs.get_logger(__name__)
 _COMMUNITY_FILES_QUERY = """
 MATCH (fn)-[:MEMBER_OF]->(c:Community)
 MATCH (file:File)-[:DEFINES]->(fn)
-RETURN c.name AS community, file.filePath AS path
+RETURN DISTINCT c.name AS community, file.filePath AS path
+ORDER BY community, path
+SKIP $skip LIMIT $limit
 """
+#: Rows per page; a single query at the SDK's 1,000-row default would truncate a large graph's map
+_COMMUNITY_FILES_PAGE_ROWS = 10_000
 
 _LANGUAGE_COUNTS_QUERY = """
 MATCH (f:File)
@@ -40,18 +48,36 @@ _COUNT_QUERIES = {
 }
 
 
+def _community_files_page(handle: GraphHandle, limits: QueryLimits,
+                          skip: int) -> tuple[FrozenMap, ...]:
+    """One page of (community, path) rows; a page cut short by a query bound raises."""
+    params = {"skip": skip, "limit": _COMMUNITY_FILES_PAGE_ROWS}
+    result = handle.graph.cypher(_COMMUNITY_FILES_QUERY, params, limits)
+    # A page over the byte bound usually surfaces as the SDK's QueryResourceLimitError instead:
+    # the worker checks the encoded response against the same 16 MiB cap before this flag
+    if result.truncated:
+        raise RuntimeError(f"community/file page exceeded the {result.truncation_reason} "
+                           "query bound; scope the scan with --repo <subdir>")
+    return result.rows
+
+
 def communities_as_modules(handle: GraphHandle) -> dict[str, list[str]]:
     """Community name -> its member functions' file paths (graph-relative, deduped)."""
+    limits = replace(handle.workspace.default_query_limits,
+                     row_limit=_COMMUNITY_FILES_PAGE_ROWS, byte_limit=MAX_QUERY_BYTES)
     modules: dict[str, list[str]] = {}
-    for row in handle.graph.cypher(_COMMUNITY_FILES_QUERY).rows:
-        values = row.to_dict()
-        name, path = values.get("community"), values.get("path")
-        if not isinstance(name, str) or not isinstance(path, str):
-            continue
-        modules.setdefault(name, [])
-        if path not in modules[name]:
-            modules[name].append(path)
-    return modules
+    # No page cap: the walk ends at the graph's last pair, so its size never fails the scan
+    skip = 0
+    while True:
+        rows = _community_files_page(handle, limits, skip)
+        for row in rows:
+            values = row.to_dict()
+            name, path = values.get("community"), values.get("path")
+            if isinstance(name, str) and isinstance(path, str):
+                modules.setdefault(name, []).append(path)
+        if len(rows) < _COMMUNITY_FILES_PAGE_ROWS:
+            return modules
+        skip += _COMMUNITY_FILES_PAGE_ROWS
 
 
 def primary_language(handle: GraphHandle) -> str | None:

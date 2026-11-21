@@ -50,7 +50,6 @@ from vvaharness.backends.llm.cli.cancel import (
     reset_abort,
 )
 from vvaharness.backends.llm.cli.discovery import (
-    _CLAUDE_CMD,
     _caps_cache,
     _cli_capabilities,
     _extract_envelope_error,
@@ -60,6 +59,7 @@ from vvaharness.backends.llm.cli.discovery import (
     _short_cmd,
     _tail,
     _which_abs,
+    claude_cmd,
 )
 from vvaharness.backends.llm.cli.env import (
     _NO_REFUSAL_RESEND_ENV,
@@ -109,7 +109,9 @@ from vvaharness.backends.llm.cli.retry import (
 from vvaharness.backends.llm.cli.session import (
     _AGENTIC_TIMEOUT,
     _GIT_WRITE_DENY_RULES,
+    _POST_SCAN_EXTRA_READ_DENY_RULES,
     _READ_DENY_DIRS,
+    _READ_DENY_RULES,
     _WARNED_CAPS,
     _bare_tool_names,
     _finalize_via_resume,
@@ -117,6 +119,7 @@ from vvaharness.backends.llm.cli.session import (
     _TurnWatchdog,
     agentic,
     log,
+    post_scan_read_deny_rules,
     release_pinned_session,
     resume_agentic,
 )
@@ -176,14 +179,15 @@ __all__ = [
     "_ABORT_HOOKS",
     "_AGENTIC_TIMEOUT",
     "_AUTH_FAILURE",
-    "_CLAUDE_CMD",
     "_GIT_WRITE_DENY_RULES",
     "_NEW_GROUP_KW",
     "_NO_REFUSAL_RESEND_ENV",
     "_PARSED_USAGE_CACHE_KEYS",
     "_PENDING_MAX_RETRIES",
+    "_POST_SCAN_EXTRA_READ_DENY_RULES",
     "_PROXY_FAILURE",
     "_READ_DENY_DIRS",
+    "_READ_DENY_RULES",
     "_WARNED_CAPS",
     "_WATCHDOG_STOPPED",
     "AuthenticationError",
@@ -247,6 +251,7 @@ __all__ = [
     "call_timeout_error",
     "cast",
     "check_response_quality",
+    "claude_cmd",
     "coerce_verify",
     "configure",
     "effort_scaled_seconds",
@@ -258,6 +263,7 @@ __all__ = [
     "os",
     "output_tokens_for_gate",
     "parse_json_response",
+    "post_scan_read_deny_rules",
     "prompt",
     "re",
     "redact",

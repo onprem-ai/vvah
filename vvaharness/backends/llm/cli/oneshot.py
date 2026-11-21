@@ -68,7 +68,7 @@ def prompt(
         raise RuntimeError("aborted by user (Ctrl-C)")
     tier = _env._effective_effort(effort)
     wall = effort_scaled_seconds(timeout, tier, kind=ClockKind.REQUEST)
-    cmd = [*_discovery._CLAUDE_CMD, "-p", "--model", model, *_env._effort_argv(effort)]
+    cmd = [*_discovery.claude_cmd(), "-p", "--model", model, *_env._effort_argv(effort)]
 
     if system_prompt:
         cmd += ["--system-prompt", system_prompt]

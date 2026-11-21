@@ -121,6 +121,37 @@ def test_a_misspelled_policy_fails_instead_of_silently_defaulting():
         options.load_options(ev_config(on_auth_failure=v), _env("/c"))   # no raise
 
 
+_POSITIVE = [("max_requests_per_finding", {"max_requests_per_finding": {}}),
+             ("max_payloads_per_finding", {"max_payloads_per_finding": {}}),
+             ("timeout_s", {"timeout_s": {}}),
+             ("parallel", {"parallel": {}}),
+             ("attacker.max_turns", {"attacker": {"max_turns": {}}})]
+
+
+def _with(shape, value):
+    """Put ``value`` where the ``{}`` placeholder sits in ``shape``."""
+    return {k: (_with(v, value) if v else value) for k, v in shape.items()}
+
+
+@pytest.mark.parametrize("name, shape", _POSITIVE)
+@pytest.mark.parametrize("bad", [0, -1, "many"])
+def test_a_knob_with_no_meaningful_zero_is_refused(name, shape, bad):
+    """Read downstream as ``value or default``, a 0 here once ran silently on the default."""
+    with pytest.raises(EVInputError) as e:
+        options.load_options(ev_config(**_with(shape, bad)), _env("/c"))
+    assert name in str(e.value) and "greater than 0" in str(e.value)
+
+
+@pytest.mark.parametrize("name, shape", _POSITIVE)
+def test_a_positive_knob_loads(name, shape):
+    options.load_options(ev_config(**_with(shape, 3)), _env("/c"))      # no raise
+
+
+def test_a_zero_knob_never_blocks_a_run_without_ev():
+    # No collection → EV is off, so an EV setting must not stop the SAST scan
+    assert options.load_options(ev_config(parallel=0), _env()).enabled is False
+
+
 def test_the_concurrency_caps_default_to_the_safe_value():
     """The code default used to be 0 (unlimited) while every shipped profile chose 8/4 — so
     the only profile inheriting it ran uncapped at the target. The default is now the value

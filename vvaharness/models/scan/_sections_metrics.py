@@ -188,22 +188,52 @@ _RELENT_STAGES: tuple[tuple[str, str], ...] = (
 )
 
 
+#: (suffix of ``{prefix}_evidence_gate_rejected_relented_missing_*``, what the stage lacked)
+_RELENT_REASONS: tuple[tuple[str, str], ...] = (
+    ("graph", "graph-tool evidence"),
+    ("plan", "a finished plan"),
+    ("tool_call", "a tool call"),
+)
+
+
+def _relent_reason(m: ScanMetrics, prefix: str) -> str:
+    """What *prefix*'s relents shipped without, from the per-reason counters."""
+    base = f"{prefix}_evidence_gate_rejected_relented_missing_"
+    parts = [text for kind, text in _RELENT_REASONS if getattr(m, base + kind, 0)]
+    if not parts:
+        # Metrics from a run before the per-reason counters: the gate's evidence, unnamed
+        return "the evidence its gate requires"
+    return parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
+
+
+def _relent_line(m: ScanMetrics, prefix: str, label: str, relented: int) -> str:
+    """The ⚠️ bullet for one stage whose evidence gate relented *relented* time(s)."""
+    rejected = getattr(m, f"{prefix}_evidence_gate_rejected", 0)
+    after = f" after {rejected} rejected attempt(s)" if rejected else ""
+    line = (f"- ⚠️ {label} proceeded without {_relent_reason(m, prefix)}{after} "
+            f"(`{prefix}_evidence_gate_rejected_relented`={relented}).")
+    unsatisfiable = getattr(m, f"{prefix}_evidence_gate_rejected_relented_unsatisfiable", 0)
+    if unsatisfiable:
+        line += (f" {unsatisfiable} of those came on the model-call budget's final turn, "
+                 "with the tools that could supply it withdrawn "
+                 f"(`{prefix}_evidence_gate_rejected_relented_unsatisfiable`).")
+    final = getattr(m, f"{prefix}_model_call_budget_final_turn", 0)
+    if final:
+        evidence = getattr(m, f"{prefix}_model_call_budget_evidence_turn", 0)
+        line += (f" The model-call budget forced its final turn {final} time(s) "
+                 f"(`{prefix}_model_call_budget_final_turn`) and granted {evidence} "
+                 "evidence turn(s) for a graph call first "
+                 f"(`{prefix}_model_call_budget_evidence_turn`).")
+    return line
+
+
 def _relent_lines(m: ScanMetrics | None) -> list[str]:
     """One ⚠️ bullet per stage whose evidence gate relented without full evidence."""
     if m is None:
         return []
-    out: list[str] = []
-    for prefix, label in _RELENT_STAGES:
-        relented = getattr(m, f"{prefix}_evidence_gate_rejected_relented", 0)
-        if not relented:
-            continue
-        rejected = getattr(m, f"{prefix}_evidence_gate_rejected", 0)
-        out.append(
-            f"- ⚠️ {label} proceeded without graph-tool evidence after "
-            f"{rejected} rejected attempt(s) "
-            f"(`{prefix}_evidence_gate_rejected_relented`={relented})."
-        )
-    return out
+    return [_relent_line(m, prefix, label, relented)
+            for prefix, label in _RELENT_STAGES
+            if (relented := getattr(m, f"{prefix}_evidence_gate_rejected_relented", 0))]
 
 
 def _unranked_lines(report: FinalReport) -> list[str]:

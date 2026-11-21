@@ -17,22 +17,22 @@ limitations under the License.
 
 vvaharness is licensed under Apache-2.0 (see `LICENSE`). It depends on the
 third-party packages listed below. Most are installed from PyPI at install
-time (`pipx install .` / `pip install .`). The Apache-2.0 context-graph-sdk
-is vendored under `vendor/context_graph_sdk` and included in the project wheel;
-its license text is retained there. The arcadedb-embedded dependency bundles
-Java libraries and a runtime. This inventory is provided for transparency and
+time (`pipx install .` / `pip install .`). The arcadedb-embedded dependency
+bundles Java libraries and a runtime. This inventory is provided for transparency and
 compliance review.
 
-**Source:** the SPDX 2.3 SBOM generated on 2026-10-08 and the project's
+**Source:** the SPDX 2.3 SBOM generated on 2026-11-20 and the project's
 `[project].dependencies` declarations. The snapshot contains **166 unique
 third-party components**: 103 Python packages and 63 Maven components. The
-scanner application record is excluded. The table lists the 37 direct runtime
+scanner application record is excluded. The table lists the 38 direct runtime
 dependencies with project version constraints and the SBOM's `licenseConcluded`
 expressions; optional development and build dependencies are not included.
-The remaining 129 components are 66 transitive Python packages and 63 bundled
-Java components. This snapshot represents macOS/Python 3.14 artifacts, not
-every supported platform. The vendored SDK and bundled JRE are not separate
-package records in this SBOM and need separate notice review.
+The remaining 128 components are 65 transitive Python packages and 63 bundled
+Java components. The SBOM also records the `sandbox` extra's `docker` package
+(described below the table) and the development and build tools; they are not
+counted here. This snapshot represents macOS/Python 3.14 artifacts, not
+every supported platform. The bundled JRE is not a separate package record in
+this SBOM and needs separate notice review.
 
 ### Direct runtime dependencies
 
@@ -72,22 +72,38 @@ package records in this SBOM and need separate notice review.
 | tree-sitter-solidity       | ==1.2.13       | MIT          |
 | deepagents                | >=0.7.21,<0.8  | MIT          |
 | langchain                 | >=1.4.3,<2     | MIT          |
+| langchain-core            | >=1.7.5,<2     | MIT          |
 | langchain-anthropic       | >=1.7.5,<2     | MIT          |
 | langchain-openai          | >=1.6.7,<2     | MIT          |
 | langgraph                 | >=1.2.12,<2    | MIT          |
 
-The remaining 129 components include transitive Python and bundled Java dependencies
+**Docker sandbox (optional).** The `sandbox` extra adds `docker` (`>=7.2.0`,
+Apache-2.0), the Docker SDK for Python; its dependencies are already listed,
+plus `pywin32` (PSF-2.0) on Windows. Its two images are built locally from
+`docker/sandbox/` and never published or pulled by vvaharness; their base
+images and distribution packages keep their own licenses (`BASE_IMAGE` can
+change either base):
+
+- `vvaharness-sandbox:local`: `python:3.12-slim` (Debian; Python under
+  PSF-2.0), `git` (GPL-2.0), vvaharness with its runtime dependencies and,
+  with `INSTALL_SEMGREP=1`, `semgrep` 1.183.0 (LGPL-2.1-or-later) with its own
+  Python dependencies, all permissive apart from `certifi` (MPL-2.0).
+- `vvaharness-egress:local`: `ubuntu:24.04`, `squid` (GPL-2.0-or-later) and
+  `socat` (GPL-2.0, with an OpenSSL linking exception).
+
+The remaining 128 components include transitive Python and bundled Java dependencies
 (e.g. `anyio`, `annotated-types`, `h11`, `httpcore`, `idna`, `sniffio`,
 `distro`, `pydantic-core`, `packaging`, `requests`, `starlette`, and
 `websockets`). JPype1 1.7.1 (Apache-2.0) supplies the native JVM bridge.
 Bundled Java components include ArcadeDB 26.10.1, Micrometer
 core/commons/observation 1.17.1, Lucene 10.5.1, and GraalVM SDK artifacts
-25.2.4. Recorded expressions are mostly permissive: MIT, MIT-0, BSD,
-Apache-2.0, PSF-2.0, CNRI-Python, ISC, ICU, Python-2.0, 0BSD, and UPL-1.0.
-`certifi` and `orjson` include MPL-2.0 terms; JTS includes EPL/EDL terms.
+25.0.2. Recorded expressions are mostly permissive: MIT, MIT-0, BSD,
+Apache-2.0, PSF-2.0, CNRI-Python, ISC, ICU, Python-2.0, 0BSD, NCSA, CC0-1.0,
+and UPL-1.0. `certifi` and `orjson` include MPL-2.0 terms; JTS includes EPL/EDL terms.
 ArcadeDB Studio includes CC-BY-4.0 and OFL-1.1 alongside code licenses.
+`pyasn1-modules` is recorded as `LicenseRef-BSD-UNSPECIFIED`.
 `LicenseRef-*` identifiers require their associated extracted license text.
-Declared and concluded expressions differ for 108 package records; many
+Declared and concluded expressions differ for 107 package records; many
 declared expressions contain `LicenseRef-Not-Supported`. Scanner conclusions
 are evidence for review, not legal approval or proof that all notices are met.
 

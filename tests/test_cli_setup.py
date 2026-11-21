@@ -89,6 +89,34 @@ def test_symlinked_intermediate_dir_is_refused(_sandbox, monkeypatch, capsys):
 
 
 @posix_only
+def test_symlinked_bob_dir_is_refused(_sandbox, monkeypatch, capsys):
+    """Same guard as ~/.claude: a symlinked ~/.bob must not be written through."""
+    cwd, home = _sandbox
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/bob" if name == "bob" else None)
+    attacker_dir = home.parent / "attacker-controlled"
+    attacker_dir.mkdir()
+    (home / ".bob").symlink_to(attacker_dir)
+
+    assert _install_agents() == 0
+
+    assert list(attacker_dir.iterdir()) == []
+    assert "refusing to write" in capsys.readouterr().out
+    assert (cwd / "AGENTS.md").is_file()
+
+
+def test_bob_skill_written_only_when_bob_detected(_sandbox, monkeypatch):
+    _cwd, home = _sandbox
+    skill = home / ".bob" / "skills" / "vvaharness" / "SKILL.md"
+
+    assert _install_agents() == 0
+    assert not skill.exists()
+
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/bob" if name == "bob" else None)
+    assert _install_agents() == 0
+    assert skill.read_text().startswith("---\nname: vvaharness\n")
+
+
+@posix_only
 def test_anchor_itself_is_not_checked(_sandbox):
     """cwd/home are the accepted trust boundary (already user-controlled);
     _symlinked_ancestor must not refuse merely because the anchor itself is

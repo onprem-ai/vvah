@@ -15,26 +15,30 @@
 """Builds the one code graph a scan analyzes and queries."""
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 
-from context_graph_sdk.api import Workspace
-from context_graph_sdk.backends.arcadedb import ArcadeDBBackendFactory
-from context_graph_sdk.code_graph import CodeGraph
-from context_graph_sdk.plugins import GraphEnricher
-
 from vvaharness.codegraph.handle import GraphHandle
+from vvaharness.context_graph_sdk import QueryLimits
+from vvaharness.context_graph_sdk.api import Workspace
+from vvaharness.context_graph_sdk.backends.arcadedb import ArcadeDBBackendFactory
+from vvaharness.context_graph_sdk.code_graph import CodeGraph
+from vvaharness.context_graph_sdk.plugins import GraphEnricher
 from vvaharness.util.config import knob
 from vvaharness.util.counters import COUNTERS
 
 #: `step0.min_graph_nodes_for_gate`: below 10 nodes a graph cannot answer GraphContext usefully
 _MIN_GRAPH_NODES_FOR_GATE = 10
+#: Harness-owned query bounds. Memory is 5 GiB because the query worker's JVM may grow its heap to
+#: arcadedb_embedded's 4 GiB default and keeps it across queries, beyond the SDK's 1 GiB RSS default
+_QUERY_LIMITS = QueryLimits(timeout_seconds=30.0, memory_bytes=5 * 1024 * 1024 * 1024,
+                            row_limit=1_000, byte_limit=1024 * 1024)
 
 
 def _analyze(workspace: Workspace, repo_root: str, project_id: str,
-             enrichers: tuple[GraphEnricher, ...]) -> CodeGraph:
+             enrichers: tuple[GraphEnricher, ...], files: Sequence[str] | None) -> CodeGraph:
     try:
-        return workspace.analyze(repo_root, project_id, enrichers)
+        return workspace.analyze(repo_root, project_id, enrichers, files=files)
     except Exception:
         workspace.close()
         raise
@@ -49,14 +53,19 @@ def _enricher_names(plugins: tuple[object, ...]) -> tuple[str, ...]:
 
 
 def build_graph(repo_root: str, project_id: str, workspace_dir: Path,
-                enrichers: Iterable[GraphEnricher] = ()) -> GraphHandle:
-    """Analyze ``repo_root`` into a fresh workspace at ``workspace_dir``, running *enrichers*."""
+                enrichers: Iterable[GraphEnricher] = (),
+                files: Sequence[str] | None = None) -> GraphHandle:
+    """Analyze ``repo_root`` into a fresh workspace at ``workspace_dir``, running *enrichers*.
+
+    *files* is the scan's scope; without it the engine walks the repository itself.
+    """
     # Any backend or plugin failure propagates: S2/S4/S6 ground their verdicts in this graph, so a
     # scan without one is a different product, and the failure is cheapest before any model spend.
     plugins = tuple(enrichers)
     names = _enricher_names(plugins)
-    workspace = Workspace(workspace_dir, ArcadeDBBackendFactory())
-    graph = _analyze(workspace, repo_root, project_id, plugins)
+    workspace = Workspace(workspace_dir, ArcadeDBBackendFactory(),
+                          default_query_limits=_QUERY_LIMITS)
+    graph = _analyze(workspace, repo_root, project_id, plugins, files)
     for name in names:
         COUNTERS.bump(f"s0_graph_enricher_ran:{name}")
     info = graph.info()

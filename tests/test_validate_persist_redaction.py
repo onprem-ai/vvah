@@ -24,6 +24,7 @@ import yaml
 
 import vvaharness.config as harness_config
 from vvaharness.validation.cli._run import _persist_session_log
+from vvaharness.validation.session.setup import validation_log_dir
 
 _PROFILES = Path(__file__).resolve().parents[1] / "vvaharness" / "config" / "profiles"
 # Canonical AWS example key — AKIA + 16 chars, matched by the redact() AWS-KEY rule.
@@ -55,7 +56,7 @@ def test_default_profile_header_states_sdk_key_required() -> None:
 
 def _make_workspace(tmp_path: Path) -> Path:
     workspace = tmp_path / "ws"
-    log_dir = workspace / "logging" / "orchestrator"
+    log_dir = validation_log_dir(workspace) / "orchestrator"
     log_dir.mkdir(parents=True)
     (log_dir / "session.jsonl").write_text(
         '{"event": "bash", "secret": "' + _FAKE_AWS_KEY + '"}\n', encoding="utf-8"
@@ -86,7 +87,7 @@ def test_session_log_failure_leaves_no_unredacted_dest(tmp_path: Path) -> None:
     # If the source cannot be read/decoded, no destination file is left behind. The raw
     # transcript is never copied to disk first, so a failure can't strand an unredacted artifact.
     workspace = tmp_path / "ws"
-    log_dir = workspace / "logging" / "orchestrator"
+    log_dir = validation_log_dir(workspace) / "orchestrator"
     log_dir.mkdir(parents=True)
     # A directory in place of session.jsonl: exists() is True, but read_text() raises OSError.
     (log_dir / "session.jsonl").mkdir()

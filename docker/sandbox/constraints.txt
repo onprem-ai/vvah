@@ -1,0 +1,28 @@
+# Copyright 2026 Visa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Pins the model stack of the sandbox image to one tested set (linux/CPython3.12), so
+# every build of the image runs the same agent and provider versions. It is not a full
+# freeze: other packages resolve to the newest version pyproject.toml allows. The host is
+# not pinned, so a fresh host install can be newer than the image; re-pin to the set the
+# test suite passes on whenever a floor in pyproject.toml's `dependencies` moves, and
+# keep every pin at or above its floor (tests/test_packaging_rules.py checks this).
+deepagents==0.7.29
+langchain==1.4.6
+langchain-core==1.8.4
+langchain-anthropic==1.7.6
+langchain-openai==1.7.2
+langgraph==1.2.16
+anthropic==1.17.0
+openai==3.35.1

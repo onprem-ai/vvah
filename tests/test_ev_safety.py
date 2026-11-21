@@ -26,6 +26,7 @@ a record and returns text.
 from __future__ import annotations
 
 import ast
+import os
 from types import SimpleNamespace
 from urllib.parse import quote, quote_plus, urlencode
 
@@ -85,6 +86,13 @@ def test_check_allowed_passes_for_localhost(monkeypatch):
     safety.check_allowed("http://localhost:8000/p")   # no raise
     safety.check_allowed("http://127.0.0.1:5000/p")   # no raise
     safety.check_allowed("http://[::1]:8000/p")       # no raise
+
+
+def test_an_unparseable_url_is_a_clean_refusal():
+    """Regression guard: `urlparse` raised a bare ValueError for an unclosed IPv6
+    bracket, so callers that catch SafetyError saw a traceback instead of a refusal."""
+    with pytest.raises(safety.SafetyError, match="not a parseable URL"):
+        safety.check_allowed("http://[::1")
 
 
 # ── a name is not an address: `localhost` is resolved before it is trusted ──────
@@ -797,3 +805,249 @@ def test_is_maskable_is_the_gates_public_view_of_the_same_rule():
     assert safety.is_maskable("sess-9f2b1c7d4e8a0b3f6c2d") is True
     assert safety.is_maskable("admin") is False
     assert safety.is_maskable("  ") is False and safety.is_maskable(None) is False
+
+
+# ── containment: the daemon-reported host gateway is the local machine ──────────
+#
+# A contained run's 127.0.0.1 is the CONTAINER. The envelope therefore admits one extra address
+# — the one the docker daemon itself reports as this container's route back to the host — and
+# only while containment provenance holds. Everything else stays refused.
+
+_GW = "172.17.0.1"
+
+
+@pytest.fixture(autouse=True)
+def _image_marker(tmp_path, monkeypatch):
+    """Stand in for the sandbox image's baked marker file, so the contained tests below model a
+    real container. On its own it widens nothing: the env marker is still required."""
+    marker = tmp_path / "contained"
+    marker.touch()
+    monkeypatch.setattr(safety, "_CONTAINED_MARKER", marker)
+    return marker
+
+
+def _contained(monkeypatch, gateway=_GW):
+    """Make this process look like a contained re-exec with a gateway forced in."""
+    monkeypatch.setenv("VVAHARNESS_IN_SANDBOX", "a" * 32)
+    monkeypatch.setenv("VVAHARNESS_EV_HOST_GATEWAY", gateway)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="the image marker is a POSIX path")
+def test_a_forged_contained_marker_without_the_image_file_widens_nothing(monkeypatch, tmp_path):
+    """A host caller can pass `--_contained <hex>` and export a gateway, which sets both env
+    values a real contained run has. Without the image-baked marker file the gateway must stay
+    refused, so EV cannot be pointed at a private-network host from a plain machine."""
+    monkeypatch.setattr(safety, "_CONTAINED_MARKER", tmp_path / "absent")
+    _contained(monkeypatch, "192.168.1.20")
+    assert safety.host_gateways() == ()
+    with pytest.raises(safety.SafetyError, match="is not local"):
+        safety.check_allowed("http://192.168.1.20:8000/p")
+
+
+def test_a_contained_run_accepts_the_daemon_reported_host_gateway(monkeypatch):
+    """Regression guard: `check_allowed` was loopback-only, so a contained EV run could
+    not reach the host its own gateway points back to and every probe was refused."""
+    _contained(monkeypatch)
+    safety.check_allowed(f"http://{_GW}:8000/p")          # no raise, and no lookup
+    assert safety.host_gateways() == (_GW,)
+
+
+def test_the_gateway_is_ignored_without_containment_provenance(monkeypatch):
+    """An ambient host export must widen nothing — the extension is provenance-gated, so an
+    uncontained run keeps the loopback-only check byte for byte."""
+    monkeypatch.delenv("VVAHARNESS_IN_SANDBOX", raising=False)
+    monkeypatch.setenv("VVAHARNESS_EV_HOST_GATEWAY", _GW)
+    assert safety.host_gateways() == ()
+    with pytest.raises(safety.SafetyError, match="is not local"):
+        safety.check_allowed(f"http://{_GW}:8000/p")
+
+
+@pytest.mark.parametrize("value", [
+    "", "   ", "not-an-ip", "8.8.8.8", "0.0.0.0", "127.0.0.1",
+    "169.254.169.254", "host.docker.internal",
+    # `is_private` but no bridge's: 6to4, NAT64, benchmarking, reserved, and IPv4-mapped forms
+    "2002:ac11:1::", "64:ff9b::ac11:1", "198.18.0.1", "240.0.0.1", "::ffff:172.17.0.1",
+    "::1", "fe80::1",
+])
+def test_a_gateway_value_that_is_not_a_private_address_buys_nothing(monkeypatch, value):
+    """The forced value must look like a bridge gateway or the extension does not exist: a public
+    address, the cloud metadata link-local, a NAME, junk, or a reserved range `ipaddress` calls
+    private but no docker bridge draws from all degrade to a no-op."""
+    _contained(monkeypatch, value)
+    assert safety.host_gateways() == ()
+
+
+@pytest.mark.parametrize("value", ["172.17.0.1", "192.168.65.254", "10.88.0.1", "fdc4::1"])
+def test_a_bridge_gateway_value_is_accepted(monkeypatch, value):
+    _contained(monkeypatch, value)
+    assert safety.host_gateways() == (value,)
+
+
+def test_the_gateway_parse_is_memoised_on_the_value_not_on_the_process(monkeypatch):
+    """`check_allowed` runs on every probe, so the parse is memoised — but keyed on the VALUE.
+
+    A cache keyed on anything coarser (an argument-free ``lru_cache`` on ``host_gateways``)
+    would serve the first answer for the rest of the process: the provenance gate would stop
+    being consulted, and one test's monkeypatched gateway would leak into the next.
+    """
+    _contained(monkeypatch)
+    assert safety.host_gateways() == (_GW,)
+    monkeypatch.setenv("VVAHARNESS_EV_HOST_GATEWAY", "172.18.0.1")
+    assert safety.host_gateways() == ("172.18.0.1",)
+    monkeypatch.setenv("VVAHARNESS_EV_HOST_GATEWAY", "8.8.8.8")
+    assert safety.host_gateways() == ()
+    monkeypatch.setenv("VVAHARNESS_EV_HOST_GATEWAY", _GW)
+    monkeypatch.delenv("VVAHARNESS_IN_SANDBOX")
+    assert safety.host_gateways() == ()               # provenance is re-read, never cached
+
+
+def test_containment_widens_nothing_but_that_one_address(monkeypatch):
+    """Sibling containers, the LAN and the metadata address stay refused while contained."""
+    _contained(monkeypatch)
+    for host in ("172.17.0.2", "10.0.0.5", "192.168.1.10", "169.254.169.254"):
+        with pytest.raises(safety.SafetyError, match="is not local"):
+            safety.check_allowed(f"http://{host}:8000/p")
+
+
+def test_is_local_stays_the_spelled_loopback_rule_under_containment(monkeypatch):
+    """`executor.oob` derives a callback address from `_is_local`, and the container's own
+    loopback is not the host's — widening THAT helper would advertise a listener no host target
+    can reach. The extension belongs to `check_allowed` alone."""
+    _contained(monkeypatch)
+    assert safety._is_local(_GW) is False
+    assert safety._is_local("127.0.0.1") is True
+
+
+def test_the_gateway_name_is_accepted_only_through_its_address(monkeypatch):
+    """Regression guard. `host.docker.internal` is admitted as a SPELLING so its address
+    can be required to be the forced gateway; the name never carries the accept."""
+    _contained(monkeypatch)
+    _resolves_to(monkeypatch, _GW)
+    safety.check_allowed("http://host.docker.internal:8000/p")     # no raise
+
+
+def test_the_gateway_name_resolving_anywhere_else_is_refused(monkeypatch):
+    """Docker Desktop answers this name with its own host address, which is not the bridge
+    gateway. When the two disagree the refusal names both rather than trusting the name."""
+    _contained(monkeypatch)
+    _resolves_to(monkeypatch, "192.168.65.254")
+    with pytest.raises(safety.SafetyError) as e:
+        safety.check_allowed("http://host.docker.internal:8000/p")
+    assert "192.168.65.254" in str(e.value) and _GW in str(e.value)
+
+
+def test_the_gateway_name_is_refused_when_no_address_was_forced_in(monkeypatch):
+    """No forced gateway → the name is not spelled local, and resolution never widens."""
+    monkeypatch.delenv("VVAHARNESS_IN_SANDBOX", raising=False)
+    _resolves_to(monkeypatch, _GW)
+    with pytest.raises(safety.SafetyError, match="is not local"):
+        safety.check_allowed("http://host.docker.internal:8000/p")
+
+
+# ── the contained run's EV target and OOB addressing ─────────────────────────────
+
+def _opts(env):
+    from test_ev_config import ev_config
+
+    from vvaharness.exploit_verification import options
+    return options.load_options(ev_config(enabled="auto"), env)
+
+
+def _contained_env(target, **extra):
+    return {"EV_API_COLLECTION": "/c.json", "EV_TARGET_URL": target,
+            "VVAHARNESS_IN_SANDBOX": "a" * 32,
+            "VVAHARNESS_EV_HOST_GATEWAY": _GW, **extra}
+
+
+def test_a_contained_loopback_target_is_pointed_at_the_host():
+    """Regression guard: `EV_TARGET_URL` reached the container unchanged, so EV dialled
+    the CONTAINER's loopback and every probe failed to connect."""
+    assert _opts(_contained_env("http://localhost:8000/api")).target_url == \
+        f"http://{_GW}:8000/api"
+
+
+def test_an_uncontained_target_url_is_untouched():
+    env = {"EV_API_COLLECTION": "/c.json", "EV_TARGET_URL": "http://localhost:8000/api",
+           "VVAHARNESS_EV_HOST_GATEWAY": _GW}            # ambient, no provenance
+    assert _opts(env).target_url == "http://localhost:8000/api"
+
+
+def test_an_explicit_non_local_target_is_never_rewritten():
+    """The rewrite exists because the container's loopback is not the host's; a target that names
+    anywhere else is the operator's statement, and `check_allowed` still rules on it."""
+    assert _opts(_contained_env("https://api.example.com/v1")).target_url == \
+        "https://api.example.com/v1"
+
+
+def test_contained_loopback_auth_urls_are_pointed_at_the_host_as_the_target_is():
+    """A loopback login or token URL names the CONTAINER as the target does, so credential minting
+    failed and `on_auth_failure: degrade` probed authenticated endpoints unauthenticated."""
+    from vvaharness.exploit_verification.auth import load_auth_from_env
+
+    auth = load_auth_from_env(_contained_env(
+        "http://localhost:8000/api", EV_AUTH_LOGIN_URL="http://127.0.0.1:8001/login",
+        EV_AUTH_TOKEN_URL="https://auth.example/token"))
+    assert auth.login_url == f"http://{_GW}:8001/login"
+    assert auth.token_url == "https://auth.example/token"
+
+
+def test_uncontained_auth_urls_are_untouched():
+    from vvaharness.exploit_verification.auth import load_auth_from_env
+
+    env = {"EV_AUTH_LOGIN_URL": "http://127.0.0.1:8001/login",
+           "VVAHARNESS_EV_HOST_GATEWAY": _GW}                # ambient, no provenance
+    assert load_auth_from_env(env).login_url == "http://127.0.0.1:8001/login"
+    assert load_auth_from_env({}).token_url is None
+
+
+@pytest.mark.parametrize("name", ["EV_TARGET_URL", "EV_AUTH_LOGIN_URL", "EV_AUTH_TOKEN_URL"])
+@pytest.mark.parametrize("bad", ["http://user:placeholder-pass@127.0.0.1:99999/x",
+                                 "http://[::1/x"])
+def test_a_contained_loopback_url_that_is_malformed_is_an_input_error_naming_it(name, bad):
+    """A bad port raises a bare ValueError from `.port`, and an unclosed IPv6 bracket one from
+    `urlparse` itself; both ended the contained run with a traceback. Now one EVInputError that
+    names the setting, never the URL's userinfo."""
+    from vvaharness.exploit_verification.auth import load_auth_from_env
+    from vvaharness.exploit_verification.errors import EVInputError
+
+    env = _contained_env("http://localhost:8000/api", **{name: bad})
+    with pytest.raises(EVInputError, match=f"{name} is not a valid URL") as refusal:
+        _opts(env) if name == "EV_TARGET_URL" else load_auth_from_env(env)
+    assert "placeholder-pass" not in str(refusal.value)
+
+
+def test_the_published_oob_port_is_advertised_while_the_listener_binds_its_own():
+    """Regression guard: the bind port WAS the advertised port, so a contained run tried
+    to bind the host's published port inside the container."""
+    from vvaharness.exploit_verification.executor.oob import resolve_oob
+    from vvaharness.exploit_verification.options import EVOptions
+
+    m = resolve_oob(EVOptions(target_url=f"http://{_GW}:8000", oob_mode="auto",
+                              oob_url="http://127.0.0.1:8099", oob_bind="0.0.0.0",
+                              oob_port=9090))
+    assert m.enabled and m._adv_port == 8099 and m._bind == ("0.0.0.0", 9090)
+
+
+def test_a_published_listener_advertises_the_host_port_and_self_tests_its_own():
+    """Regression guard. The advertised URL is what the HOST-side target dials; the
+    self-test must probe the port this process actually bound, or a healthy contained listener
+    reports itself dead."""
+    from vvaharness.exploit_verification.executor.oob import OOBManager
+
+    m = OOBManager(enabled=True, advertised_host="127.0.0.1", advertised_port=8099,
+                   bind_host="127.0.0.1", bind_port=0)
+    with m:
+        assert m.advertised_url == "http://127.0.0.1:8099"
+        assert m._server.server_address[1] != 8099        # an auto-picked, different port
+        assert m.self_test() is True
+
+
+def test_an_unpublished_listener_still_advertises_what_it_bound():
+    """The uncontained shape is unchanged: advertised 0 means auto-pick, and the URL carries the
+    port the listener actually got."""
+    from vvaharness.exploit_verification.executor.oob import OOBManager
+
+    m = OOBManager(enabled=True, advertised_host="127.0.0.1", advertised_port=0)
+    with m:
+        assert m.advertised_url == f"http://127.0.0.1:{m._server.server_address[1]}"
+        assert m.self_test() is True

@@ -80,3 +80,57 @@ def test_parser_rejects_too_many_rows(tmp_path, monkeypatch, name, write, parse,
     with pytest.raises(ValueError) as ei:
         parse(lst)
     assert token in str(ei.value)
+
+
+# CWE-78: a ".git" suffix must not turn a remote-helper ref (ext::<cmd>) into a clone URL.
+_BAD_REFS = ["ext::sh -c id x.git", "EXT::sh -c id x.git", "fd::3/x.git",
+             "file:///tmp/x.git", "transport::https://h/x.git", "ftp://h/x.git",
+             "git://h/x.git", "/no/such/dir/x.git"]
+_GOOD_REFS = ["https://h/o/r.git", "https://h/o/r", "http://h/o/r.git",
+              "ssh://git@h/o/r.git", "git@h:o/r.git"]
+
+
+@pytest.mark.parametrize("ref", _BAD_REFS)
+@pytest.mark.parametrize("fmt", ["csv", "txt"])
+def test_parsers_reject_non_allowlisted_refs(tmp_path, ref, fmt):
+    lst = tmp_path / f"repos.{fmt}"
+    if fmt == "csv":
+        lst.write_text(f"AppID,RepoName,Path\na,r,{ref}\n", encoding="utf-8")
+        parse = lambda: batch._parse_repo_csv(lst, None)
+    else:
+        lst.write_text(f"a,r,{ref}\n", encoding="utf-8")
+        parse = lambda: batch._parse_repo_file(lst)
+    with pytest.raises(ValueError, match="neither a git URL"):
+        parse()
+
+
+@pytest.mark.parametrize("ref", _GOOD_REFS)
+def test_parsers_accept_allowlisted_refs(tmp_path, ref):
+    lst = tmp_path / "repos.txt"
+    lst.write_text(f"a,r,{ref}\n", encoding="utf-8")
+    assert batch._parse_repo_file(lst)[0]["ref"] == ref
+
+
+def test_csv_rejects_ext_git_base_url(tmp_path):
+    lst = tmp_path / "repos.csv"
+    lst.write_text("AppID,RepoName,Path\na,r,\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="neither a git URL"):
+        batch._parse_repo_csv(lst, "ext::sh -c id")
+
+
+def test_clone_refuses_ext_even_when_host_allows_it(tmp_path, monkeypatch):
+    import shutil
+    if not shutil.which("git"):
+        pytest.skip("git not installed")
+    gitconfig = tmp_path / "gitconfig"
+    gitconfig.write_text("[protocol]\n\tallow = always\n[protocol \"ext\"]\n\tallow = always\n",
+                         encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(gitconfig))
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "ext")
+    pwned = tmp_path / "pwned"
+    # Bypass the scheme allow-list: the env pin alone must stop git-remote-ext.
+    monkeypatch.setattr(batch, "_is_remote", lambda ref: True)
+    with pytest.raises(RuntimeError, match="not allowed"):
+        batch._acquire_repo(f"ext::sh -c touch% {pwned} x.git", tmp_path / "ws",
+                            None, dest_name="x")
+    assert not pwned.exists()

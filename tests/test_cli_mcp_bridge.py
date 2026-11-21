@@ -240,7 +240,7 @@ def test_options_strip_permission_rule_scoping_from_availability_names(monkeypat
 def test_options_pin_the_same_binary_cli_py_uses(monkeypatch):
     _install_fake_sdk(monkeypatch)
     _run_bridge(monkeypatch)
-    assert _FakeClient.captured_options.cli_path == claude_cli._CLAUDE_CMD[0]
+    assert _FakeClient.captured_options.cli_path == claude_cli.claude_cmd()[0]
 
 
 def test_bridge_forwards_max_tokens_via_env(monkeypatch, capsys):
@@ -455,10 +455,17 @@ def test_gate_denies_mixed_case_spelling_of_an_internal_dir(monkeypatch):
     assert _permission(denied) == "deny"
 
 
+def test_gate_denies_an_hfs_ignorable_spelling_of_an_internal_dir(monkeypatch):
+    """HFS+ drops U+200C from a name, so `./.g<U+200C>it/config` opens `.git/config`
+    there, and a casefolded compare of `parts[0]` keeps the code point and misses it."""
+    gate = _gate_of(monkeypatch)
+    denied = _decide(gate, "Read", {"file_path": "./.g\u200cit/config"})
+    assert _permission(denied) == "deny"
+
+
 def test_gate_allows_a_nested_same_named_directory(monkeypatch, tmp_path):
-    """Top-level only, mirroring the `./{d}/**` glob cli.py's own deny rules
-    use: a `.git` directory nested under a subdirectory is not this
-    exclusion's target."""
+    """Top-level only: the hook leaves a nested same-named directory to the session's
+    `./{d}/**` rules, which deny it at any depth."""
     (tmp_path / "sub" / ".git").mkdir(parents=True)
     (tmp_path / "sub" / ".git" / "x").write_text("v", encoding="utf-8")
     gate = _gate_of(monkeypatch, cwd=str(tmp_path))

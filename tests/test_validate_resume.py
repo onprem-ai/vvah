@@ -25,7 +25,9 @@ import pytest
 
 from vvaharness.backends.harness import HarnessSessionInit, HarnessToolUse
 from vvaharness.models import (
+    CaseState,
     Decision,
+    Disposition,
     Finding,
     FindingCase,
     Provenance,
@@ -46,7 +48,7 @@ from vvaharness.validation.cli._run import (
     run_validation,
 )
 from vvaharness.validation.config import load_config
-from vvaharness.validation.ingest.case_loader import LoadedCase
+from vvaharness.validation.ingest.case_loader import LoadedCase, load_case
 from vvaharness.validation.models import ValidationResult
 from vvaharness.validation.session import launcher as launcher_mod
 
@@ -95,6 +97,41 @@ def _write_case(repo: Path, fid: str, *, dirname: str | None = None, cvss: float
     d.mkdir(parents=True)
     _case(fid, cvss).write(d / "finding_case.json")
     _own(repo, fid, d)
+
+
+def _declined_not_applicable_case(case_id: str, cvss: float = 5.0) -> FindingCase:
+    """no_action + NOT_APPLICABLE, no files touched -> derived state DECLINED (re-checkable)."""
+    finding = Finding(
+        title="t", file="app/x.py", line_start=3, vuln_class="injection",
+        severity="high", case_id=case_id, cvss_score=cvss,
+    )
+    return FindingCase(case_id=case_id, finding=finding).with_attempt(
+        Remediation(
+            kind=RemediationKind.NO_ACTION, summary="model judged no fix was needed",
+            disposition=Disposition.NOT_APPLICABLE,
+        )
+    )
+
+
+def _already_resolved_case(case_id: str, cvss: float = 5.0) -> FindingCase:
+    """already_resolved, no files touched -> derived state REMEDIATED (validatable outright)."""
+    finding = Finding(
+        title="t", file="app/x.py", line_start=3, vuln_class="injection",
+        severity="high", case_id=case_id, cvss_score=cvss,
+    )
+    return FindingCase(case_id=case_id, finding=finding).with_attempt(
+        Remediation(kind=RemediationKind.ALREADY_RESOLVED, summary="vulnerability already absent"),
+    )
+
+
+def _write_custom_case(repo: Path, fid: str, case: FindingCase, *, dirname: str | None = None) -> Path:
+    """Like ``_write_case``, but for an arbitrary pre-built case rather than the default fixture."""
+    d = repo / "security-remediation" / (dirname or fid)
+    d.mkdir(parents=True)
+    path = d / "finding_case.json"
+    case.write(path)
+    _own(repo, fid, d)
+    return path
 
 
 def _own(repo: Path, fid: str, out_dir: Path) -> None:
@@ -489,6 +526,34 @@ def test_measured_stamp_is_per_case() -> None:
     assert a.ended is not None and a.ended >= a.started
 
 
+def test_measured_stamp_carries_reported_tokens() -> None:
+    """prompt/completion/total tokens come from what the backend reported for THIS case."""
+    from datetime import datetime, timezone
+
+    from vvaharness.util.tokens import TOKENS
+
+    base = _run._provenance_for(_config())
+    t0 = datetime(2026, 8, 18, 12, 0, tzinfo=timezone.utc)
+    spend_before = TOKENS.spend()
+    TOKENS.add({"input_tokens": 50, "output_tokens": 10})
+    stamp = _run._measured(base, t0, spend_before)
+    assert (stamp.prompt_tokens, stamp.completion_tokens, stamp.total_tokens) == (50, 10, 60)
+
+
+def test_measured_stamp_leaves_tokens_absent_when_unreported() -> None:
+    """No call happened between spend_before and now, so tokens must not read as a fake zero."""
+    from datetime import datetime, timezone
+
+    from vvaharness.util.tokens import TOKENS
+
+    base = _run._provenance_for(_config())
+    t0 = datetime(2026, 8, 18, 12, 0, tzinfo=timezone.utc)
+    stamp = _run._measured(base, t0, TOKENS.spend())
+    assert stamp.prompt_tokens is None
+    assert stamp.completion_tokens is None
+    assert stamp.total_tokens is None
+
+
 # A session that hangs past step_validate.timeout must not sink the whole run.
 
 
@@ -613,3 +678,131 @@ def test_run_aborts_a_non_converging_session_without_a_traceback(
     assert "Validation session failed" in caplog.text
     assert "Traceback" not in caplog.text
     assert "Traceback" not in console_err
+
+
+# ── Selection promises a review for NOT_APPLICABLE/ALREADY_RESOLVED; execution
+# must deliver a persisted outcome for them too, never a silent None. ──
+
+
+def test_declined_not_applicable_reaches_a_persisted_verdict_not_a_silent_drop(
+    tmp_path: Path,
+) -> None:
+    """A declined (no_action/NOT_APPLICABLE) case runs through the REAL _validate_one
+    (no monkeypatch) end to end via run_validation. Safe fully offline: a no-change claim
+    short-circuits in _unsupported_no_change before any workspace or model is invoked."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    case_id = "F-1"
+    path = _write_custom_case(repo, case_id, _declined_not_applicable_case(case_id))
+
+    result = run_validation(
+        repo=repo, selection=Selection(), workspace_root=repo / "ws", config=_config(),
+    )
+
+    # The attempted-work denominator must count it, not silently drop it.
+    assert result.metadata.total_findings == 1
+    assert result.metadata.findings_processed == 1
+    assert len(result.verdicts) == 1
+    # A lone unreviewable finding is a designed outcome, not a crash -- locking that in
+    # (previously unasserted) so a future change to the exit code is a deliberate choice.
+    assert result.exit_code == 1
+
+    verdict = result.verdicts[0]
+    assert verdict.decision is Decision.INCONCLUSIVE
+    assert verdict.disposition is None  # no unearned FIXED/DECLINED close, just carried forward
+    assert verdict.rationale == _run._NO_CHANGE_REASON
+
+    # Persisted back to the case file on disk, not just held in memory.
+    persisted = load_case(path).case.attempts[-1].verdict
+    assert persisted is not None
+    assert persisted.decision is Decision.INCONCLUSIVE
+
+
+def test_already_resolved_is_excluded_and_left_untouched_on_disk(tmp_path: Path) -> None:
+    """already_resolved must NOT reach _unsupported_no_change: S10 already counts it as
+    done (REMEDIATED, in discovery.completed_case_ids), and every verdict_state outcome
+    resolves out of REMEDIATED -- writing one would silently un-complete it and cost real
+    remediation tokens re-attempting it on the next scan. Exercises the REAL selection
+    (select_cases) through the REAL execution (run_validation), not just the predicate."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    case_id = "F-2"
+    case = _already_resolved_case(case_id)
+    path = _write_custom_case(repo, case_id, case)
+    before = path.read_text(encoding="utf-8")
+
+    result = run_validation(
+        repo=repo, selection=Selection(), workspace_root=repo / "ws", config=_config(),
+    )
+
+    # Excluded before it is ever "attempted" -- there is nothing to count as processed.
+    assert result.metadata.total_findings == 0
+    assert result.verdicts == ()
+    # A repo whose only case is already closed has nothing to validate: a clean exit,
+    # not the FAILED-exit-1 an unreviewable finding gets.
+    assert result.exit_code == 0
+
+    # The case file is byte-for-byte unchanged: no verdict, still REMEDIATED.
+    assert path.read_text(encoding="utf-8") == before
+    reloaded = load_case(path)
+    assert reloaded.case.state is CaseState.REMEDIATED
+    assert reloaded.case.attempts[-1].verdict is None
+
+
+def test_already_resolved_dispatch_returns_none_without_a_verdict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defense in depth at the _validate_one dispatch itself, independent of selection --
+    an already_resolved attempt that somehow still reaches it must be skipped by its own
+    branch, never routed into _unsupported_no_change or the applied-patch route.
+
+    The applied-patch evidence gate also returns None for this file-less case, so a
+    bare ``is None`` cannot tell the dedicated skip from a gate refusal; failing loudly
+    on every other route is what makes this test discriminate."""
+    def _must_not_reach(*_a: object, **_k: object) -> None:
+        raise AssertionError("already_resolved left the skip branch")
+
+    monkeypatch.setattr(_run, "assert_remediation_applied", _must_not_reach)
+    monkeypatch.setattr(_run, "_run_plan", _must_not_reach)
+    monkeypatch.setattr(_run, "_unsupported_no_change", _must_not_reach)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    case_id = "F-3"
+    case = _already_resolved_case(case_id)
+    path = _write_custom_case(repo, case_id, case)
+    loaded = LoadedCase(case=case, path=path)
+    run = ValidationRun(
+        repo=repo, workspace_root=repo / "ws", config=_config(), run_id="r",
+        provenance=Provenance(), policy=ScoringPolicy(),
+    )
+
+    assert _run._validate_one(loaded, run) is None
+    assert load_case(path).case.attempts[-1].verdict is None
+    assert f"{case_id}: already_resolved" in capsys.readouterr().err
+
+
+def test_genuine_patch_with_missing_touched_file_still_refused(tmp_path: Path) -> None:
+    """A real (non-no-change) attempt whose declared file never landed must still be
+    refused by the applied-patch evidence gate -- is_no_change_claim must not swallow a
+    genuine evidence gap the way the bug let a legitimate no-change claim fall into it."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    case_id = "F-missing"
+    finding = Finding(
+        title="t", file="app/x.py", line_start=3, vuln_class="injection",
+        severity="high", case_id=case_id, cvss_score=5.0,
+    )
+    case = FindingCase(case_id=case_id, finding=finding).with_attempt(
+        Remediation(
+            kind=RemediationKind.EDITS_APPLIED, summary="s",
+            files_touched=("does/not/exist.py",), diff="x",
+        )
+    )
+    path = _write_custom_case(repo, case_id, case)
+    loaded = LoadedCase(case=case, path=path)
+    run = ValidationRun(
+        repo=repo, workspace_root=repo / "ws", config=_config(), run_id="r",
+        provenance=Provenance(), policy=ScoringPolicy(),
+    )
+
+    assert _run._validate_one(loaded, run) is None

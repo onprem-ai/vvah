@@ -144,11 +144,62 @@ def test_async_matches_sync():
     assert sync.requests[1].tools == []
 
 
-def test_subagent_specs_get_the_middleware_only_when_the_session_opts_in():
+def test_subagent_specs_get_the_full_middleware_only_when_the_session_opts_in():
+    """Otherwise a spec with an outcome gets one that acts only for a forcing rejecter."""
     for opted_in in (False, True):
         options = SimpleNamespace(force_verdict_only=opted_in)
+        stack = _spec_middleware(("read_file",), [read_file], options, has_outcome=True)
+        [ours] = [m for m in stack if isinstance(m, ForceVerdictOnly)]
+        assert ours._unforceable_only is not opted_in
         stack = _spec_middleware(("read_file",), [read_file], options)
         assert any(isinstance(m, ForceVerdictOnly) for m in stack) is opted_in
+
+
+def test_unforceable_only_passes_a_forceable_model_straight_through(monkeypatch):
+    _learned_set(monkeypatch)
+    for request in (_request(), _request(tools=[])):
+        handler = _Recorder(AIMessage(content="x"))
+        ForceVerdictOnly(unforceable_only=True).wrap_model_call(request, handler)
+        assert handler.requests == [request]
+
+
+def test_unforceable_only_reasks_a_rejecter_that_stops_on_prose(monkeypatch):
+    _learned_set(monkeypatch).add("claude-test")
+    handler = _Recorder(AIMessage(content="done"), _tool_call("Verdict"))
+    out = ForceVerdictOnly(unforceable_only=True).wrap_model_call(_request(), handler)
+    assert [r.model.force_tool_choice for r in handler.requests] == [False, False]
+    assert handler.requests[1].tools == []
+    assert out.result[0].tool_calls[0]["name"] == "Verdict"
+
+
+def test_a_rejecter_outcome_only_call_is_reasked_up_to_the_cap_on_prose(monkeypatch):
+    """No regular tools (a one-shot, or the budget's final turn): auto cannot force, so ask again."""
+    _learned_set(monkeypatch).add("claude-test")
+    for prose_replies in (1, 2):
+        replies = [AIMessage(content="done")] * prose_replies + [_tool_call("Verdict")]
+        handler = _Recorder(*replies)
+        before = COUNTERS.get(force_verdict_only.DECLINED_AFTER_REASKS_COUNTER)
+        out = ForceVerdictOnly(unforceable_only=True).wrap_model_call(
+            _request(tools=[]), handler)
+        assert len(handler.requests) == 1 + prose_replies
+        assert all(r.model.force_tool_choice is False for r in handler.requests)
+        assert "`Verdict`" in handler.requests[-1].messages[-1].content
+        assert out.result[0].tool_calls[0]["name"] == "Verdict"
+        assert COUNTERS.get(force_verdict_only.DECLINED_AFTER_REASKS_COUNTER) == before
+
+
+def test_a_rejecter_still_ends_the_session_past_the_reask_cap_instead_of_looping(monkeypatch):
+    """Bounded: exhausting every re-ask ends the session rather than looping forever."""
+    _learned_set(monkeypatch).add("claude-test")
+    before = COUNTERS.get(force_verdict_only.DECLINED_AFTER_REASKS_COUNTER)
+    # One more prose reply than the cap tolerates; the trailing tool call is never reached
+    replies = [AIMessage(content="done")] * (force_verdict_only._MAX_OUTCOME_REASKS + 1)
+    handler = _Recorder(*replies, *[_tool_call("Verdict")])
+    out = ForceVerdictOnly(unforceable_only=True).wrap_model_call(_request(tools=[]), handler)
+    assert len(handler.requests) == force_verdict_only._MAX_OUTCOME_REASKS + 1
+    assert not out.result[0].tool_calls
+    assert "last chance" in handler.requests[-1].messages[-1].content
+    assert COUNTERS.get(force_verdict_only.DECLINED_AFTER_REASKS_COUNTER) == before + 1
 
 
 class _Rejection(Exception):

@@ -25,7 +25,7 @@ from pathlib import Path
 
 import pytest
 
-from context_graph_sdk.api import (
+from vvaharness.context_graph_sdk.api import (
     _PUBLISH_RETRY_TIMEOUT_SECONDS,
     _replace_with_windows_lock_retry,
 )
@@ -70,7 +70,7 @@ def test_transient_lock_retries_and_succeeds() -> None:
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows-specific lock-retry behavior")
 def test_lock_held_past_timeout_eventually_raises(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("context_graph_sdk.api._PUBLISH_RETRY_TIMEOUT_SECONDS", 0.15)
+    monkeypatch.setattr("vvaharness.context_graph_sdk.api._PUBLISH_RETRY_TIMEOUT_SECONDS", 0.15)
     candidate, final, locked_file = _make_candidate_with_locked_file()
     opened = threading.Event()
     release = threading.Event()
@@ -105,7 +105,7 @@ def test_non_lock_error_is_never_retried(monkeypatch: pytest.MonkeyPatch) -> Non
         raise error
 
     # Stub the module's own `os`: patching os.name globally makes every Path a WindowsPath on POSIX
-    monkeypatch.setattr("context_graph_sdk.api.os",
+    monkeypatch.setattr("vvaharness.context_graph_sdk.api.os",
                         types.SimpleNamespace(name="nt", replace=fake_replace))
 
     with pytest.raises(OSError):

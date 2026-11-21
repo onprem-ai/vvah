@@ -296,8 +296,7 @@ def _render_pipeline_diagnostics(report, *,
                f"({m.s2_empty_retry_recovered} recovered) (`s2_empty_retry_attempted` / "
                "`_recovered`)." if m.s2_empty_retry_attempted else "")
             + (f" {dropped} structured call(s) carried no forced `tool_choice` under thinking "
-               "(`via: deepagents`, where langchain-anthropic drops it on every effort-bearing "
-               "call; `via: sdk` only under manual thinking: "
+               "(only manual thinking drops it on `via: sdk` and `via: deepagents`: "
                "`sdk_tool_choice_dropped_for_thinking`, `deepagents_tool_choice_dropped`)."
                if dropped else "")
         )

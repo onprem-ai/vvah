@@ -1,3 +1,19 @@
+<!--
+Copyright 2026 Visa, Inc.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+
 # vvaharness SDK — writing a plugin
 
 A plugin adds evidence and tools to a vvaharness scan without changes to the pipeline. It can
@@ -35,7 +51,7 @@ class to inherit and nothing to register at import time.
 | agent tools | `graph_tools` | S2, S4 and S6 — advertised, permitted and budgeted together |
 | subagents | `subagents` | extension API; not yet consumed by detection stages |
 
-`enrichers` are `context_graph_sdk.plugins.GraphEnricher` — we re-export that Protocol
+`enrichers` are `vvaharness.context_graph_sdk.plugins.GraphEnricher` — we re-export that Protocol
 rather than defining a parallel one, because the SDK owns the graph and already bounds
 plugin execution (deadline, cancellation, `PluginRegistry` validation, and two enricher
 phases, `PRE_DERIVATION` and `POST_DERIVATION`; the registry rejects any other phase).
@@ -104,9 +120,10 @@ scan runs at all.
   prints `scan failed`, and exits 1. A plugin constructor or `contribute()` that raises stops the
   scan at the same point. Record a failure on the graph instead: return a node whose property
   says what went wrong.
-- **A hung `enrich()` hangs the analysis.** The SDK's deadline (300s, shared by every enricher and
-  by correlation in one analysis) is *cooperative*: it is checked before `enrich()` and after the
-  mutation applies, so the runner cannot interrupt a blocked callback. Bound your own I/O.
+- **A hung `enrich()` hangs the analysis.** The SDK's deadline (300s, shared by every enricher in
+  one analysis; derivation does not count against it) is *cooperative*: it is checked before
+  `enrich()` and after the mutation applies, so the runner cannot interrupt a blocked callback.
+  Bound your own I/O.
 - **SDK bounds apply per enricher and per analysis.** Each enricher may emit at most 10,000 nodes,
   20,000 edges and 20,000 removals. All enrichers in one analysis share 50,000 work units, and an
   analysis accepts at most 64 enrichers. A breach rejects the mutation, and the scan fails as above.
@@ -125,6 +142,15 @@ scan runs at all.
 
 - **`remediate()` runs no policy gate.** The path gates and the patch content check apply
   only to the `remediate` command and in-scan S10, so run fix mode on a copy of the target.
+- **`remediate()` and `validate()` are never contained.** They run in your process, so
+  `remediate()` refuses a profile with a `sandbox:` block. Use `vvaharness remediate` or
+  `vvaharness validate` with that profile for a contained run.
+- **`remediate()` refuses a profile read from inside `repo`,** as the `remediate` command
+  does, because the target's own files are untrusted. An explicit `config` inside `repo`
+  raises `vvaharness.config.ConfigPolicyError`, a `ValueError` subclass. With `config=None`,
+  a `./config.yaml` inside `repo` is ignored with a warning and the packaged default runs.
+  Pass a profile from outside the target. `VVAHARNESS_ALLOW_CWD_CONFIG` in the process
+  environment lifts both refusals, as for the CLI; set it only for a target you trust.
 - **`sdk.validate(finding, remediation, *, repo, config=None)` is implemented**
   and returns a `Verdict`. It copies `repo` as it is into a temporary workspace, writes
   `remediation.diff` there as `diff.patch` for review, runs S11 and cleans up without writing
@@ -220,8 +246,9 @@ print(result.exit_code, result.argv)
 ```
 
 `scan()` goes through `vvaharness scan`'s own entry point, so it inherits the config trust gate
-that rejects a profile read from inside the scanned repo. `ScanOptions.argv()` is public: print it
-to reproduce any programmatic run on the command line.
+that rejects a profile read from inside the scanned repo. It also passes the CLI's containment
+gate: a profile with a `sandbox:` block runs the scan in its container, as the CLI does.
+`ScanOptions.argv()` is public: print it to reproduce any programmatic run on the command line.
 
 ## Bringing your own findings
 
@@ -235,6 +262,8 @@ evidence.
 > **Run the handoff against a dedicated, empty state directory.** Set `VVAHARNESS_STATE_DIR`
 > before `inject_findings`. `inject_findings` writes only the s2–s4 checkpoints, so s5–s8
 > checkpoints from an earlier scan of the same path would be resumed in place of your findings.
+> Use a profile without a `sandbox:` block: a contained scan reads only its own state subtree,
+> so it would not see the injected checkpoints and would run a full scan instead.
 
 Convert the report, seed the S4 checkpoint, then resume:
 

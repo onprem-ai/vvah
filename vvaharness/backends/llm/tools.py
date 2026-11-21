@@ -18,12 +18,21 @@
 from __future__ import annotations
 
 import fnmatch
+import functools
 import os
 import re
 import threading
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 from vvaharness.report.redact import redact_counts
+from vvaharness.util import logs
+from vvaharness.util.counters import COUNTERS
+from vvaharness.util.events import Event
+from vvaharness.util.git_paths import first_folded_part
+from vvaharness.util.warn_once import warn_once
+
+log = logs.get_logger(__name__)
 
 _MAX_BYTES = 200_000
 _MAX_MATCHES = 200
@@ -35,6 +44,10 @@ _MAX_GREP_LINE = 50_000
 _ALWAYS_EXCLUDED_DIRS = frozenset({".git", ".hg", ".svn",
                                    "checkpoints", "security-scan"})
 
+#: S10/S11 read deny set: the scan set plus earlier remediation cases; checkpoints stays for
+#: 1.0.0 output and route parity (S11 staging and the cli rules drop it at any depth too)
+_POST_SCAN_EXCLUDED_DIRS = _ALWAYS_EXCLUDED_DIRS | frozenset({"security-remediation"})
+
 _ALWAYS_ALLOWED_PREFIXES: tuple[str, ...] = (".vvaharness/",)
 
 _SCOPE: dict[str, frozenset[str]] = {}
@@ -44,6 +57,13 @@ _SCOPE_LOCK = threading.Lock()
 def _always_allowed(rel: str) -> bool:
     """True when *rel* is harness-injected content exempt from inventory scoping."""
     return rel.startswith(_ALWAYS_ALLOWED_PREFIXES)
+
+
+def _under_excluded_dir(
+    parts: Iterable[str], *, dirs: frozenset[str] = _ALWAYS_EXCLUDED_DIRS,
+) -> bool:
+    """True when any of *parts* folds to a name in *dirs*."""
+    return first_folded_part(parts, dirs) is not None
 
 
 def set_scope(root: str | Path, files) -> None:
@@ -62,22 +82,26 @@ def _scope_for(root: Path) -> frozenset[str] | None:
     return _SCOPE.get(key)
 
 
-def _excluded_rel(rel: str, scope: frozenset[str] | None) -> bool:
+def _excluded_rel(
+    rel: str, scope: frozenset[str] | None, *, dirs: frozenset[str] = _ALWAYS_EXCLUDED_DIRS,
+) -> bool:
     """True when the repo-relative posix path is outside the tool read surface: under an always-excluded directo..."""
     if _always_allowed(rel):
         return False
     parts = rel.split("/")
-    if any(part.lower() in _ALWAYS_EXCLUDED_DIRS for part in parts[:-1]):
+    if _under_excluded_dir(parts[:-1], dirs=dirs):
         return True
     return scope is not None and rel not in scope
 
 
-def _excluded_target(rel: str, scope: frozenset[str] | None) -> bool:
+def _excluded_target(
+    rel: str, scope: frozenset[str] | None, *, dirs: frozenset[str] = _ALWAYS_EXCLUDED_DIRS,
+) -> bool:
     """_excluded_rel for an explicit Grep target, which unlike a Read target may name a directory."""
     if _always_allowed(rel):
         return False
     parts = rel.split("/")
-    if any(part.lower() in _ALWAYS_EXCLUDED_DIRS for part in parts):
+    if _under_excluded_dir(parts, dirs=dirs):
         return True
     if scope is None or rel in scope:
         return False
@@ -87,6 +111,42 @@ def _excluded_target(rel: str, scope: frozenset[str] | None) -> bool:
 
 _SCOPE_ERROR = ("ERROR: path '{path}' is excluded from the scan scope "
                 "(not in the scanned file inventory)")
+
+_WARNED_POST_SCAN_READ: set[str] = set()
+
+
+def _note_post_scan(counter: str, label: str, n: int, message: str) -> None:
+    """Count *n* post-scan events under *counter* and say so once; a no-op at zero.
+
+    A diagnostic must never change a gate decision, so a failure here is logged, not raised.
+    """
+    if n <= 0:
+        return
+    try:
+        COUNTERS.bump(counter, n)
+        warn_once(_WARNED_POST_SCAN_READ, counter, f"  [{label}] NOTE: {message} {counter}")
+    except Exception as exc:
+        failed_key = f"{counter}:failed"
+        if failed_key not in _WARNED_POST_SCAN_READ:
+            _WARNED_POST_SCAN_READ.add(failed_key)
+            log.warning(Event.POST_SCAN_COUNTER_FAILED, counter=counter, detail=str(exc))
+
+
+def note_post_scan_refusal(counter: str, label: str, n: int = 1) -> None:
+    """Count *n* explicitly refused post-scan reads under *counter*."""
+    _note_post_scan(
+        counter, label, n,
+        "an explicit read outside the session root or under version-control metadata or "
+        "harness output was refused; further refusals are counted in")
+
+
+def note_post_scan_filter(counter: str, label: str, n: int) -> None:
+    """Count *n* post-scan deny-set entries dropped from a listing or search result."""
+    _note_post_scan(
+        counter, label, n,
+        "a listing or search result omitted entries under version-control metadata or "
+        "harness output; further omissions are counted in")
+
 
 #: Agentic-loop reply to a tool the session never granted (never executed)
 UNGRANTED_TOOL_ERROR = "ERROR: tool '{name}' is not available in this session"
@@ -153,13 +213,14 @@ def _jail(root: Path, p: str) -> Path | None:
     return cand
 
 
-def _read(root: Path, path: str, offset: int = 0, limit: int = 2000) -> str:
+def _read(root: Path, path: str, offset: int = 0, limit: int = 2000, *,
+          dirs: frozenset[str] = _ALWAYS_EXCLUDED_DIRS) -> str:
     fp = _jail(root, path)
     if fp is None:
         return f"ERROR: path '{path}' is outside the repository root"
     # Scope check BEFORE the existence check, so an excluded path is not an existence oracle.
     rel = str(fp.relative_to(root)).replace("\\", "/")
-    if _excluded_rel(rel, _scope_for(root)):
+    if _excluded_rel(rel, _scope_for(root), dirs=dirs):
         return _SCOPE_ERROR.format(path=path)
     if not fp.is_file():
         return f"ERROR: file not found: {path}"
@@ -181,7 +242,7 @@ def _read(root: Path, path: str, offset: int = 0, limit: int = 2000) -> str:
     return body
 
 
-def _glob(root: Path, pattern: str) -> str:
+def _glob(root: Path, pattern: str, *, dirs: frozenset[str] = _ALWAYS_EXCLUDED_DIRS) -> str:
     pat = pattern.lstrip("/").lstrip("\\")
     scope = _scope_for(root)
     # Scope-check the RESOLVED target: an in-root symlink must not list an excluded file
@@ -193,7 +254,7 @@ def _glob(root: Path, pattern: str) -> str:
             and (fp := _jail(root, rel := str(p.relative_to(root)).replace("\\", "/")))
             is not None
             and not _excluded_rel(
-                str(fp.relative_to(root)).replace("\\", "/"), scope)
+                str(fp.relative_to(root)).replace("\\", "/"), scope, dirs=dirs)
         )
     except (OSError, ValueError) as e:
         return f"ERROR: invalid glob '{pattern}': {e}"
@@ -217,7 +278,7 @@ def _grep_skip_harness(rel: str, explicit_harness: bool) -> bool:
     return not explicit_harness and (rel == ".vvaharness" or _always_allowed(rel))
 
 
-def _grep_in_surface(root: Path, p: Path, scope: frozenset[str] | None,
+def _grep_in_surface(root: Path, p: Path, excluded: Callable[[str], bool],
                       glob: str | None, explicit_harness: bool) -> bool:
     # Resolved target, not the link path (see _glob).
     fp = _jail(root, str(p)) if p.is_file() else None
@@ -226,28 +287,29 @@ def _grep_in_surface(root: Path, p: Path, scope: frozenset[str] | None,
     rel = str(fp.relative_to(root)).replace("\\", "/")
     if _grep_skip_harness(rel, explicit_harness):
         return False
-    return _grep_wanted(rel, glob) and not _excluded_rel(rel, scope)
+    return _grep_wanted(rel, glob) and not excluded(rel)
 
 
 def _grep_files(root: Path, path: str | None, glob: str | None,
-                 scope: frozenset[str] | None) -> list[Path] | str:
+                 scope: frozenset[str] | None, dirs: frozenset[str]) -> list[Path] | str:
     """Resolve the Grep file list for *path*/*glob*, or an ERROR string on a bad/excluded path."""
+    excluded = functools.partial(_excluded_rel, scope=scope, dirs=dirs)
     if not path:
         # No explicit path: one recursive walk, glob (if any) filters it — never a no-op.
         return sorted(p for p in root.rglob("*")
-                      if _grep_in_surface(root, p, scope, glob, False))
+                      if _grep_in_surface(root, p, excluded, glob, False))
     target = _jail(root, path)
     if target is None:
         return f"ERROR: path '{path}' is outside the repository root"
     # Scope check BEFORE the is_file/is_dir split: no existence oracle; "." is the root, allowed
     rel = str(target.relative_to(root)).replace("\\", "/")
-    if rel != "." and _excluded_target(rel, scope):
+    if rel != "." and _excluded_target(rel, scope, dirs=dirs):
         return _SCOPE_ERROR.format(path=path)
     if not target.is_dir():
         return [target] if target.is_file() else []
     explicit_harness = rel == ".vvaharness" or _always_allowed(rel)
     return sorted(p for p in target.rglob("*")
-                  if _grep_in_surface(root, p, scope, glob, explicit_harness))
+                  if _grep_in_surface(root, p, excluded, glob, explicit_harness))
 
 
 def _clip_grep_line(s: str) -> str:
@@ -270,14 +332,14 @@ def _emit_grep_match(out: list[str], rel: str, i: int, lines: list[str], ctx: in
 
 def _grep(root: Path, pattern: str, path: str | None = None,
           glob: str | None = None, ignore_case: bool = False,
-          context: int = 0) -> str:
+          context: int = 0, *, dirs: frozenset[str] = _ALWAYS_EXCLUDED_DIRS) -> str:
     flags = re.IGNORECASE if ignore_case else 0
     try:
         rx = re.compile(pattern, flags)
     except re.error as e:
         return f"ERROR: invalid regex '{pattern}': {e}"
 
-    files = _grep_files(root, path, glob, _scope_for(root))
+    files = _grep_files(root, path, glob, _scope_for(root), dirs)
     if isinstance(files, str):
         return files
 
@@ -361,13 +423,13 @@ _SCHEMAS = {
 }
 
 _EXEC = {
-    "Read": lambda root, a: _read(root, a.get("path", ""),
-                                  a.get("offset", 0), a.get("limit", 2000)),
-    "Glob": lambda root, a: _glob(root, a.get("pattern", "")),
-    "Grep": lambda root, a: _grep(root, a.get("pattern", ""),
-                                  a.get("path"), a.get("glob"),
-                                  bool(a.get("ignore_case", False)),
-                                  a.get("context", 0)),
+    "Read": lambda root, a, dirs: _read(root, a.get("path", ""),
+                                        a.get("offset", 0), a.get("limit", 2000), dirs=dirs),
+    "Glob": lambda root, a, dirs: _glob(root, a.get("pattern", ""), dirs=dirs),
+    "Grep": lambda root, a, dirs: _grep(root, a.get("pattern", ""),
+                                        a.get("path"), a.get("glob"),
+                                        bool(a.get("ignore_case", False)),
+                                        a.get("context", 0), dirs=dirs),
 }
 
 
@@ -416,16 +478,22 @@ def summarize_args(args: dict | None) -> str:
     return ", ".join(parts) or "..."
 
 
-def execute(name: str, args: dict, *, cwd: str) -> str:
+def execute(name: str, args: dict, *, cwd: str,
+            dirs: frozenset[str] = _ALWAYS_EXCLUDED_DIRS) -> str:
     root = Path(cwd).resolve()
     fn = _EXEC.get(name)
     if fn is None:
         return f"ERROR: tool '{name}' is not available on this backend"
     try:
-        result = fn(root, args or {})
+        result = fn(root, args or {}, dirs)
     except Exception as e:
         return f"ERROR: {type(e).__name__}: {e}"
     # Read/Grep results carry file CONTENT and must not be egressed unredacted; Glob returns paths.
     if name in ("Read", "Grep") and not result.startswith("ERROR:"):
         result, _ = redact_counts(result)
     return result
+
+
+def execute_post_scan(name: str, args: dict, *, cwd: str) -> str:
+    """`execute` for S10, whose reads also refuse earlier remediation cases."""
+    return execute(name, args, cwd=cwd, dirs=_POST_SCAN_EXCLUDED_DIRS)

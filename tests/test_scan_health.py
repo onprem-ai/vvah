@@ -41,7 +41,8 @@ def _finding(title: str) -> Finding:
 
 def test_relent_alone_produces_a_scan_health_section(tmp_path):
     rep = _report(tmp_path, s2_evidence_gate_rejected=2,
-                  s2_evidence_gate_rejected_relented=1)
+                  s2_evidence_gate_rejected_relented=1,
+                  s2_evidence_gate_rejected_relented_missing_graph=1)
     md = rep.to_markdown()
     assert "## Scan Health" in md
     assert ("S2 threat model proceeded without graph-tool evidence after "
@@ -52,12 +53,55 @@ def test_relent_alone_produces_a_scan_health_section(tmp_path):
 def test_each_relented_stage_gets_its_own_bullet(tmp_path):
     rep = _report(tmp_path, s4_evidence_gate_rejected=3,
                   s4_evidence_gate_rejected_relented=1,
+                  s4_evidence_gate_rejected_relented_missing_graph=1,
                   s6_evidence_gate_rejected=1,
-                  s6_evidence_gate_rejected_relented=1)
+                  s6_evidence_gate_rejected_relented=1,
+                  s6_evidence_gate_rejected_relented_missing_graph=1)
     md = rep.to_markdown()
     assert "S4 deep-dive proceeded without graph-tool evidence after 3 rejected attempt(s)" in md
     assert "S6 verification proceeded without graph-tool evidence after 1 rejected attempt(s)" in md
     assert "S2 threat model" not in md
+
+
+def test_a_relent_names_the_unfinished_plan_not_graph_evidence(tmp_path):
+    """A gate that had its graph call but not a finished plan must not claim missing graph."""
+    rep = _report(tmp_path, s2_evidence_gate_rejected=2,
+                  s2_evidence_gate_rejected_relented=1,
+                  s2_evidence_gate_rejected_relented_missing_plan=1)
+    md = rep.to_markdown()
+    assert "S2 threat model proceeded without a finished plan after 2 rejected attempt(s)" in md
+    assert "graph-tool evidence" not in md
+
+
+def test_a_relent_lists_every_reason_it_shipped_without(tmp_path):
+    rep = _report(tmp_path, s2_evidence_gate_rejected=2,
+                  s2_evidence_gate_rejected_relented=1,
+                  s2_evidence_gate_rejected_relented_missing_graph=1,
+                  s2_evidence_gate_rejected_relented_missing_plan=1)
+    assert ("proceeded without graph-tool evidence and a finished plan after 2 rejected"
+            in rep.to_markdown())
+
+
+def test_a_relent_without_reason_counters_names_no_specific_evidence(tmp_path):
+    """Metrics from before the per-reason counters still render, without a guessed reason."""
+    rep = _report(tmp_path, s2_evidence_gate_rejected=2, s2_evidence_gate_rejected_relented=1)
+    md = rep.to_markdown()
+    assert "S2 threat model proceeded without the evidence its gate requires after 2" in md
+    assert "graph-tool evidence" not in md
+
+
+def test_a_final_turn_relent_says_the_tools_were_withdrawn_and_shows_the_budget(tmp_path):
+    rep = _report(tmp_path, s2_evidence_gate_rejected_relented=1,
+                  s2_evidence_gate_rejected_relented_unsatisfiable=1,
+                  s2_evidence_gate_rejected_relented_missing_plan=1,
+                  s2_model_call_budget_final_turn=1, s2_model_call_budget_evidence_turn=1)
+    md = rep.to_markdown()
+    assert "S2 threat model proceeded without a finished plan (`" in md
+    assert "rejected attempt" not in md
+    assert "1 of those came on the model-call budget's final turn" in md
+    assert "`s2_evidence_gate_rejected_relented_unsatisfiable`" in md
+    assert "forced its final turn 1 time(s) (`s2_model_call_budget_final_turn`)" in md
+    assert "granted 1 evidence turn(s)" in md
 
 
 def test_an_unranked_finding_alone_produces_a_scan_health_section(tmp_path):

@@ -119,7 +119,7 @@ to repositories your team is authorized to scan.
 
 ### Where it can send: loopback only, enforced in code
 
-The destination is pinned in code to a loopback host — enforced in code rather than left to convention, so a misconfigured profile cannot point it at a remote host. That control establishes *where* EV sends, not *what* is listening there: enable it only against a disposable local instance you are authorized to attack.
+The destination is pinned in code to a loopback host — enforced in code rather than left to convention, so a misconfigured profile cannot point it at a remote host. That control establishes *where* EV sends, not *what* is listening there: enable it only against a disposable local instance you are authorized to attack. Under the opt-in Docker sandbox, the container's loopback is not the host's, so a contained run also accepts the host-gateway address the Docker daemon reports, and nothing else ([`docs/SBX.md`](docs/SBX.md#exploit-verification-under-containment)).
 
 ### Arming it is already live traffic
 
@@ -211,7 +211,8 @@ and the scanner's own output directories refused unconditionally. DeepAgents
 detection sessions apply that same inventory restriction to their built-in
 filesystem tools. The post-scan remediation and validation stages
 deliberately keep wider read access, which applying and validating fixes
-requires; [`docs/security.md`](docs/security.md#execution-boundary) gives the
+requires, but still refuse VCS metadata and the scanner's own output;
+[`docs/security.md`](docs/security.md#execution-boundary) gives the
 read scope per route. On `via: cli`, the plain subprocess route uses
 `cli.restricted: true` by default to confine file tools to the working
 directory; the MCP bridge applies case-insensitive deny rules and a
@@ -305,7 +306,7 @@ mTLS, `verify_ssl`) are covered in
   the target, so control replay separately by not invoking it and by managing the
   stored payloads and target it would reuse. Overview:
   [exploit verification](docs/features.md#exploit-verification-add-live-api-evidence).
-- **Pin model versions in config.** All five shipped profiles already pin
+- **Pin model versions in config.** All six shipped profiles already pin
   explicit model ids; keep it that way rather than floating to a provider's
   newest, so model upgrades are tested before they roll out to CI.
 - **Rotate provider credentials on a regular cadence.** Treat the scanner's

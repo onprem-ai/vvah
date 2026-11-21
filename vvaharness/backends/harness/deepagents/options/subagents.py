@@ -128,7 +128,7 @@ def _subagent_budget(subagent: SubagentDefinition) -> ModelCallBudget | None:
 
 def _spec_middleware(
     tool_names: Sequence[str], tools: Sequence[BaseTool], options: object,
-    budget: ModelCallBudget | None = None,
+    budget: ModelCallBudget | None = None, *, has_outcome: bool = False,
 ) -> list[AgentMiddleware]:
     """Middleware for one sub-agent spec: redaction/exclusion, the executor gate, its budget."""
     # Redaction keyed per sub-agent, never on session allow_writes; PermitTools gates this tier too
@@ -141,7 +141,11 @@ def _spec_middleware(
         middleware.append(PermitTools(_permitted_for_spec(tool_names, tools)))
     # Budget outermost of the two, so its final turn reaches ForceVerdictOnly tools-withdrawn;
     # both sit outside the connection retry, so a retried call is not counted twice
-    verdict_only = ForceVerdictOnly() if getattr(options, "force_verdict_only", False) else None
+    verdict_only: ForceVerdictOnly | None = None
+    if getattr(options, "force_verdict_only", False):
+        verdict_only = ForceVerdictOnly()
+    elif has_outcome:
+        verdict_only = ForceVerdictOnly(unforceable_only=True)
     middleware.extend(m for m in (budget, verdict_only) if m is not None)
     # Per-spec middleware merges into each sub-agent's stack, so every persona gets the markers
     middleware.append(
@@ -183,7 +187,8 @@ def get_subagent_specs(
             "tools": tools,
         }
         spec["middleware"] = _spec_middleware(
-            tool_names, tools, options, budget=_subagent_budget(subagent)
+            tool_names, tools, options, budget=_subagent_budget(subagent),
+            has_outcome=subagent.response_model is not None,
         )
         sources = _skill_sources(getattr(options, "skill_root", None), options.cwd)
         if sources:

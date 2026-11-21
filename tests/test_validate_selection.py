@@ -248,6 +248,53 @@ def test_owned_filter_applies_before_the_cvss_cap(repo: Path) -> None:
     assert {c.case_id for c in got} == {"f-crit", "f-high"}
 
 
+def _own_at(repo: Path, case_id: str, recorded_dir: str) -> None:
+    """An S10 row whose artifact_dir is the path another side of the mount recorded."""
+    save_ckpt(repo / "checkpoints", run_id_for(repo), f"remediate_{case_id}",
+              {"finding_id": case_id, "artifact_dir": recorded_dir})
+
+
+def test_a_host_validate_owns_a_case_a_contained_s10_recorded(repo: Path) -> None:
+    """A contained S10 records the container mount; a host validate of the same repo must match it."""
+    from vvaharness.remediation_agent.provenance import owned_cases
+    _own_at(repo, "f-crit", "/workspace/security-remediation/f-crit")
+
+    got = select_cases(repo, None, max_findings=None,
+                       owned=owned_cases(run_id_for(repo), repo))
+
+    assert [c.case_id for c in got] == ["f-crit"]
+
+
+@pytest.mark.usefixtures("sandbox_image_marker")
+def test_a_contained_validate_owns_a_case_a_host_s10_recorded(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Inside the container the repo is /workspace; a host S10 recorded the host path."""
+    from vvaharness.remediation_agent.provenance import owned_cases
+    host = "/host/checkout/app"
+    monkeypatch.setenv("VVAHARNESS_IN_SANDBOX", "ab" * 16)
+    monkeypatch.setenv("VVAHARNESS_REPO_HOST_PATH", host)
+    _own_at(repo, "f-crit", f"{host}/security-remediation/f-crit")
+
+    got = select_cases(repo, None, max_findings=None,
+                       owned=owned_cases(run_id_for(repo), repo))
+
+    assert [c.case_id for c in got] == ["f-crit"]
+
+
+def test_a_rebased_record_still_refuses_an_id_reused_under_another_slug(repo: Path) -> None:
+    from vvaharness.remediation_agent.provenance import owned_cases
+    _own_at(repo, "f-crit", "/workspace/security-remediation/f-crit")
+    planted_dir = repo / "security-remediation" / "f-planted-reuse"
+    planted_dir.mkdir(parents=True)
+    _case("f-crit", 9.9).write(planted_dir / "finding_case.json")
+
+    got = select_cases(repo, None, max_findings=None,
+                       owned=owned_cases(run_id_for(repo), repo))
+
+    assert [c.path.parent for c in got] == [repo / "security-remediation" / "f-crit"]
+
+
 def test_owned_filter_none_disables_filtering(repo: Path) -> None:
     """owned=None (the default) keeps today's behaviour: no provenance filtering at all."""
     got = select_cases(repo, None, max_findings=None, owned=None)

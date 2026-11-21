@@ -37,7 +37,7 @@ from vvaharness.backends.harness.deepagents.limits import RECURSION_HEADROOM
 from vvaharness.backends.harness.deepagents.model_call_budget import ModelCallBudget
 from vvaharness.backends.harness.provider_routing import credential_env_overrides
 from vvaharness.backends.harness.repeat_guard import guard_repeats
-from vvaharness.backends.llm.cli import stream_trace
+from vvaharness.backends.llm.cli import post_scan_read_deny_rules, stream_trace
 from vvaharness.backends.llm.deepagents import markers_on, raise_if_refused
 from vvaharness.backends.llm.models import (
     ModelRefusal,
@@ -425,7 +425,7 @@ def _invoke_cli(user: str, *, cfg, repo: Path, mode: str, sr: Any,
         tag=tag,
         stream_cb=(stream_trace if verbose else None),
         json_schema=RemediationVerdict.model_json_schema(),
-        disallowed_tools=["Bash"],
+        disallowed_tools=["Bash", *post_scan_read_deny_rules()],
         # acceptEdits only where edits are wanted; report mode ships no writer at all.
         permission_mode="acceptEdits" if fix_mode else "default",
         permission_prompts="none",
@@ -498,6 +498,7 @@ def _invoke(target: RemediationTarget, cfg, repo: Path, mode: str,
                 timeout=_timeout_of(sr),
                 tag=f"Remediation Agent remediate #{target.index}",
                 stream_cb=(stream_trace if verbose else None),
+                post_scan=True,
             )
     if verbose:
         body = raw.model_dump_json() if isinstance(raw, RemediationVerdict) else str(raw)

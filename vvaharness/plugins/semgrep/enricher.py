@@ -21,17 +21,16 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from context_graph_sdk.identity import ProjectId, make_local_id
-from context_graph_sdk.models import (
+from vvaharness.context_graph_sdk.identity import ProjectId, make_local_id
+from vvaharness.context_graph_sdk.models import (
     GraphEdge,
     GraphMutation,
     GraphNode,
     GraphSnapshot,
     freeze_properties,
 )
-from context_graph_sdk.pipeline import PluginContext
-from context_graph_sdk.plugins import PluginMetadata, PluginPhase
-
+from vvaharness.context_graph_sdk.pipeline import PluginContext
+from vvaharness.context_graph_sdk.plugins import PluginMetadata, PluginPhase
 from vvaharness.plugins.semgrep.findings import read_semgrep_json, relative_path
 from vvaharness.util import logs
 from vvaharness.util.counters import COUNTERS
@@ -280,9 +279,26 @@ def _add_finding(builder: _Builder, symbols: _Symbols, result: dict, ordinal: in
     return True
 
 
+def _error_types(document: dict) -> str:
+    """The distinct error types a report lists, such as a rule error, for an operator to read."""
+    errors = document.get("errors")
+    types: list[str] = []
+    for error in errors if isinstance(errors, list) else ():
+        raw = error.get("type") if isinstance(error, dict) else None
+        # Semgrep writes some types as a [name, detail] pair rather than a bare name.
+        name = raw[0] if isinstance(raw, list) and raw else raw
+        if isinstance(name, str) and name:
+            types.append(name)
+    return ", ".join(list(dict.fromkeys(types))[:5]) or "no error detail"
+
+
 def _mutation(project_id: ProjectId, graph: GraphSnapshot, document: dict,
-              root: str = "") -> GraphMutation:
-    """The whole Semgrep subgraph for one report: scan, rules, findings, subjects and traces."""
+              root: str = "", *, failure: str = "") -> GraphMutation:
+    """The whole Semgrep subgraph for one report: scan, rules, findings, subjects and traces.
+
+    *failure* says why a report is incomplete although Semgrep wrote one, such as a non-zero
+    exit on a rule it could not load; it marks the scan incomplete and becomes its note.
+    """
     raw = document.get("results")
     results = _ranked(raw if isinstance(raw, list) else [])
     builder = _Builder(project_id)
@@ -292,10 +308,12 @@ def _mutation(project_id: ProjectId, graph: GraphSnapshot, document: dict,
     skipped = (document.get("paths") or {}).get("skipped")
     error_count = len(errors) if isinstance(errors, list) else 0
     dropped = len(raw) - len(results) if isinstance(raw, list) else 0
+    note = (f"{dropped} of {len(results) + dropped} results dropped at "
+            f"MAX_FINDING_NODES={MAX_FINDING_NODES}" if dropped else "ok")
     scan = _scan_node(project_id, _Coverage(
-        note=f"{dropped} of {len(results) + dropped} results dropped at "
-             f"MAX_FINDING_NODES={MAX_FINDING_NODES}" if dropped else "ok",
-        complete=not dropped and not error_count, findings=written, errors=error_count,
+        note=failure or note,
+        complete=not dropped and not error_count and not failure, findings=written,
+        errors=error_count,
         skipped=len(skipped) if isinstance(skipped, list) else 0,
         rules=sum(1 for n in builder.nodes.values() if RULE_LABEL in n.labels)))
     builder.nodes.setdefault(scan.id, scan)
@@ -329,7 +347,13 @@ class SemgrepEnricher:
         document, note = self._report(root, budget)
         if document is None:
             return self._degrade(project_id, note)
-        return _mutation(project_id, context.graph, document, root)
+        if note:
+            # A report that exists can still be the record of a failed run: a rule Semgrep could
+            # not load stops the whole scan, and the report then lists only the error.
+            COUNTERS.bump("semgrep_scan_incomplete")
+            log.warning(Event.SEMGREP_SCAN_INCOMPLETE, reason=note, executable=self.executable,
+                        remedy="check the configured rule files and rulesets for the error named")
+        return _mutation(project_id, context.graph, document, root, failure=note)
 
     def _degrade(self, project_id: ProjectId, note: str) -> GraphMutation:
         """Record the absence on the graph AND where an operator will see it."""
@@ -362,7 +386,14 @@ class SemgrepEnricher:
                 if not output.is_file():
                     detail = (done.stderr or done.stdout or "").strip()[:_MAX_MESSAGE_CHARS]
                     return None, f"semgrep exited {done.returncode} without a report: {detail}"
-                return read_semgrep_json(output), ""
+                document = read_semgrep_json(output)
+                # 0 is a clean run, and 1 means findings only under --error, which _argv never
+                # passes. Any other code is a scan that did not finish, whatever the file holds;
+                # per-file problems such as a parse error keep the exit code at 0.
+                if done.returncode in (0, 1):
+                    return document, ""
+                return document, (f"semgrep exited {done.returncode}: "
+                                  f"{_error_types(document)}")[:_MAX_MESSAGE_CHARS]
         except Exception as exc:
             return None, f"{type(exc).__name__}: {exc}"[:_MAX_MESSAGE_CHARS]
 

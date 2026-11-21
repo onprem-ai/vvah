@@ -16,11 +16,12 @@
 # Injected into the launch prompt so the agent focuses on realistic attacks for each class.
 # Keep each list short (<=6) — the agent is told to TRY these, not merely read them.
 #
-# This is the sole hints source. The s11 validator reads only this file
-# (./inputs/validator_hints.yaml, relative to where you run `vvaharness validate`);
-# there is no packaged fallback. If it is absent the validator simply runs without
-# per-CWE bypass hints. Edit freely to tune the hints for your environment; a
-# malformed file is ignored (with a warning) rather than aborting the run.
+# The s11 validator resolves `validator_hints.yaml` against the directory of the
+# active --config profile, never against your working directory: it takes the first
+# of <config dir>/inputs/validator_hints.yaml, <config dir>/validator_hints.yaml,
+# and this shipped inputs/ copy. Override it by dropping your own beside the profile.
+# If none exists the validator simply runs without per-CWE bypass hints; a malformed
+# file is ignored (with a warning) rather than aborting the run.
 
 CWE-89:    # SQL Injection
   - "stacked queries via ; if driver allows multi-statement"

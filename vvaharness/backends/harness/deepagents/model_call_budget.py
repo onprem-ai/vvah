@@ -22,6 +22,7 @@ from collections.abc import Awaitable, Callable
 from langchain.agents.middleware.types import AgentMiddleware, ModelRequest, ModelResponse
 from langchain_core.messages import HumanMessage
 
+from vvaharness.backends.harness.deepagents.evidence_gate import EvidenceGate
 from vvaharness.backends.harness.models import ModelCallBudgetExhaustedError
 from vvaharness.util.counters import COUNTERS
 
@@ -39,13 +40,33 @@ def _final_turn_notice(limit: int) -> HumanMessage:
     ))
 
 
+def _evidence_turn_notice(pending: frozenset[str]) -> HumanMessage:
+    """The turn appended when the budget defers its final turn for the evidence gate."""
+    return HumanMessage(content=(
+        "ONE CALL BEFORE YOUR FINAL TURN. Your model-call budget is spent, but your verdict "
+        "still needs call-graph evidence and you have not called any of "
+        + ", ".join(sorted(pending))
+        + ". Every other tool has been withdrawn. Call one of them now on the file or function "
+        "your verdict depends on most; the next call is your final turn, which keeps only the "
+        "outcome report."
+    ))
+
+
 class ModelCallBudget(AgentMiddleware):
-    """Cap model calls per session, reserving the last one for the verdict."""
+    """Cap model calls per session, reserving the last one for the verdict.
+
+    With an *evidence_gate* whose required tools are still uncalled, the call that would be the
+    final turn becomes an evidence turn instead -- only those tools and the outcome stay bound --
+    and the final turn follows it, so the gate can still be satisfied: one extra call, once.
+    """
     # KNOWN RESIDUAL: CapOutputTokens' doubled retry is one uncounted call; only S4 raises VVAH-E007
+    # The gate sits inside this budget, so its re-asks go uncounted too (max_rejections at most)
 
     def __init__(self, *, limit: int, outcome_tools: frozenset[str],
                  counter: str = "model_call_budget_final_turn",
-                 raise_when_exhausted: bool = False, stage: str = "") -> None:
+                 raise_when_exhausted: bool = False, stage: str = "",
+                 evidence_gate: EvidenceGate | None = None,
+                 evidence_counter: str = "model_call_budget_evidence_turn") -> None:
         """Allow *limit* model calls, keeping only *outcome_tools* bound on the last."""
         super().__init__()
         self._limit = max(1, int(limit))
@@ -56,6 +77,9 @@ class ModelCallBudget(AgentMiddleware):
         self._raise_when_exhausted = raise_when_exhausted
         self._stage = stage
         self._final_turn_issued = False
+        self._gate = evidence_gate
+        self._evidence_counter = evidence_counter
+        self._evidence_turn_issued = False
 
     @property
     def name(self) -> str:
@@ -83,6 +107,30 @@ class ModelCallBudget(AgentMiddleware):
         return request.override(tools=kept,
                                 messages=[*request.messages, _final_turn_notice(self._limit)])
 
+    def _evidence_turn(self, request: ModelRequest) -> ModelRequest | None:
+        """*request* narrowed to the gate's pending tools plus the outcome, once; else None."""
+        pending = self._gate.pending_tools() if self._gate is not None else frozenset()
+        keep = pending | self._outcome
+        kept = [t for t in (request.tools or []) if getattr(t, "name", None) in keep]
+        if self._evidence_turn_issued or not any(
+                getattr(t, "name", None) in pending for t in kept):
+            return None
+        self._evidence_turn_issued = True
+        COUNTERS.bump(self._evidence_counter)
+        return request.override(tools=kept,
+                                messages=[*request.messages, _evidence_turn_notice(pending)])
+
+    def _spend(self, request: ModelRequest) -> ModelRequest:
+        """Count one call; *request* as the evidence or final turn when it is the last."""
+        self._check_exhausted()
+        if not self._claim():
+            return request
+        evidence = self._evidence_turn(request)
+        if evidence is not None:
+            return evidence
+        self._final_turn_issued = True
+        return self._final(request)
+
     def _check_exhausted(self) -> None:
         """Raise VVAH-E007 once the forced final turn still didn't end the session."""
         # A caller that never opted in falls through as a no-op.
@@ -98,11 +146,7 @@ class ModelCallBudget(AgentMiddleware):
         handler: Callable[[ModelRequest], ModelResponse],
     ) -> ModelResponse:
         """Spend one call from the budget, demanding the verdict once it is the last."""
-        self._check_exhausted()
-        if self._claim():
-            self._final_turn_issued = True
-            request = self._final(request)
-        return handler(request)
+        return handler(self._spend(request))
 
     async def awrap_model_call(
         self,
@@ -110,8 +154,4 @@ class ModelCallBudget(AgentMiddleware):
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelResponse:
         """Async counterpart of :meth:`wrap_model_call`."""
-        self._check_exhausted()
-        if self._claim():
-            self._final_turn_issued = True
-            request = self._final(request)
-        return await handler(request)
+        return await handler(self._spend(request))

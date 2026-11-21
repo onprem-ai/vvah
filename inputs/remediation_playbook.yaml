@@ -183,10 +183,17 @@ cwe:
         default:
           name: subprocess-array-no-shell
           instruction: >
-            Replace `os.system` / `subprocess.*` with `shell=True` by a
-            `subprocess.run([...], shell=False)` call where the command
-            and each argument are separate list elements. User input must
-            be a single list element, never concatenated into a string.
+            Replace `os.system` / `os.popen` / `subprocess.*` with
+            `shell=True` by a `subprocess.run([...], shell=False)` call
+            written at the sink, where the program is a string literal and
+            each argument is a separate list element. User input must be a
+            single list element, never concatenated into a string. Write
+            the list literally inside the call: do not build it in a
+            variable or pass it through a helper or wrapper function. If
+            the sink calls a helper such as `run(cmd)`, replace that call
+            at the sink instead of rewriting the helper to call
+            `subprocess.run(args)`. The patch post-gate can verify only an
+            inline literal argv, and it reverts any other form.
           example_before: |
             os.system(f"ping {host}")
           example_after: |

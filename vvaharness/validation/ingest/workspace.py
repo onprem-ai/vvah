@@ -21,6 +21,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from vvaharness.util import console
+from vvaharness.util.git_paths import first_folded_part, fold_name
 from vvaharness.validation.constants.artifacts import (
     AGENT_INSTRUCTION_FILENAMES,
     APP_DIRNAME,
@@ -30,20 +31,25 @@ from vvaharness.validation.constants.artifacts import (
     SCAN_DIRNAME,
 )
 from vvaharness.validation.ingest.errors import IngestError
+from vvaharness.validation.session.setup import validation_log_dir
 
-_IGNORE = shutil.ignore_patterns(
+# fold_name: on a case-insensitive volume a copied `claude.md` opens as `CLAUDE.md`
+_IGNORE_NAMES = frozenset(fold_name(n) for n in (
     ".git",
+    ".hg",
+    ".svn",
+    ".vvaharness",
     "venv",
     ".venv",
     "checkpoints",
     SCAN_DIRNAME,
     REMEDIATION_DIRNAME,
     "__pycache__",
-    "*.pyc",
     "node_modules",
     MCP_CONFIG_FILENAME,
     *AGENT_INSTRUCTION_FILENAMES,
-)
+))
+_IGNORE_GLOBS = shutil.ignore_patterns("*.pyc")
 
 
 def _link_rel(repo: Path, candidate: Path) -> Path:
@@ -58,6 +64,9 @@ def _link_rel(repo: Path, candidate: Path) -> Path:
         return candidate
 
 
+_LEFT_OUT_REASON = "points into {part!r}, which the staged copy leaves out"
+
+
 def _link_escape_reason(candidate: Path, root: Path) -> str | None:
     """Why *candidate* (already known to be a symlink) must be skipped, or ``None``.
 
@@ -67,23 +76,28 @@ def _link_escape_reason(candidate: Path, root: Path) -> str | None:
         resolved = candidate.resolve(strict=True)
     except OSError:
         return "dangling (missing target)"
-    return None if resolved.is_relative_to(root) else "outside repository"
+    if not resolved.is_relative_to(root):
+        return "outside repository"
+    left_out = first_folded_part(resolved.relative_to(root).parts, _IGNORE_NAMES)
+    return None if left_out is None else _LEFT_OUT_REASON.format(part=left_out)
 
 
 def _ignore_escaping_links(repo: Path) -> Callable[[str, list[str]], set[str]]:
     """Build a ``copytree`` ``ignore`` callback.
 
-    Returns the static exclude list (``_IGNORE``) above, plus any symlink that is dangling
-    or resolves outside *repo*. ``shutil.copytree`` with ``symlinks=False`` (the default,
-    unchanged here) DEREFERENCES every symlink it copies, so without this a link pointing
-    outside the repo (or at nothing) either leaks foreign content into the staged workspace
-    or raises mid-copy. A link that resolves INSIDE the repo is left alone and copied by
-    value, same as before.
+    Returns the static exclude names (``_IGNORE_NAMES``, folded) and globs (``_IGNORE_GLOBS``)
+    above, plus any symlink that is dangling or resolves outside *repo*. ``shutil.copytree``
+    with ``symlinks=False`` (the default, unchanged here) DEREFERENCES every symlink it
+    copies, so without this a link pointing outside the repo (or at nothing) either leaks
+    foreign content into the staged workspace or raises mid-copy. A link that resolves inside
+    the repo is copied by value, unless its target lies under a name this copy leaves out:
+    copying it would stage that content under the link's name.
     """
     root = repo.resolve()
 
     def ignore(src_dir: str, names: list[str]) -> set[str]:
-        skip = set(_IGNORE(src_dir, names))
+        skip = set(_IGNORE_GLOBS(src_dir, names))
+        skip.update(n for n in names if fold_name(n) in _IGNORE_NAMES)
         candidates = (Path(src_dir) / name for name in names if name not in skip)
         links = [c for c in candidates if c.is_symlink()]
         for candidate in links:
@@ -101,6 +115,7 @@ def stage_workspace(repo: Path, workspace: Path, diff: str) -> None:
     """Copy the repo into the workspace by value (never hardlinks); drop the diff at its root."""
     if workspace.exists():
         shutil.rmtree(workspace)
+    shutil.rmtree(validation_log_dir(workspace), ignore_errors=True)
     shutil.copytree(repo, workspace, ignore=_ignore_escaping_links(repo))
     (workspace / DIFF_FILENAME).write_text(diff, encoding="utf-8", newline="")
 

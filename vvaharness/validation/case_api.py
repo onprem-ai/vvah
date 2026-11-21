@@ -83,9 +83,12 @@ def _already_running() -> bool:
 
 def _provenance(started: datetime, spend_before: object) -> Provenance:
     """The verdict's origin, with this call's own session window and spend closed on."""
-    usd, turns = reported_between(spend_before, TOKENS.spend())
+    usd, turns, prompt_tokens, completion_tokens, total_tokens = reported_between(
+        spend_before, TOKENS.spend())
     return Provenance(engine=ENGINE, started=started, ended=datetime.now(UTC),
-                      usd=usd, turns=turns)
+                      usd=usd, turns=turns,
+                      prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
+                      total_tokens=total_tokens)
 
 
 def _judge(case: FindingCase, repo: Path, workspace: Path, *, config: Config,

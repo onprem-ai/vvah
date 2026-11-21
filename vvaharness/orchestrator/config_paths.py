@@ -18,25 +18,39 @@ from __future__ import annotations
 from vvaharness.util import logs
 
 import os
+import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 from vvaharness.config import ConfigPolicyError, is_network_path
+from vvaharness.config.constants import ALLOW_CWD_CONFIG_ENV, LOCAL_OVERLAY_NAME
 
 # Safe at module scope: `exploit_verification/__init__` is empty, `settings` stdlib-only: no cycle
 from vvaharness.exploit_verification.settings import EV_MODULES as _EV_MODULES
 from vvaharness.util.events import Event
+from vvaharness.util.gitindex import tracked
 
 log = logs.get_logger(__name__)
+
+Boundary = str | os.PathLike[str] | Sequence[str | os.PathLike[str]] | None
 
 
 def _app_root() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
-def _default_config() -> Path:
-    cwd_cfg = Path.cwd() / "config.yaml"
-    if cwd_cfg.exists():
+def _default_config(*, quiet: bool = False) -> Path:
+    cwd = Path.cwd()
+    cwd_cfg = cwd / "config.yaml"
+    if not cwd_cfg.exists():
+        return _packaged_default()
+    if os.environ.get(ALLOW_CWD_CONFIG_ENV):
         return cwd_cfg
+    hit = tracked(cwd, ("config.yaml", LOCAL_OVERLAY_NAME))
+    if hit is False:
+        return cwd_cfg
+    if not quiet:
+        log.warning(Event.CONFIG_TRACKED if hit else Event.CONFIG_INDEX_UNREADABLE, path=cwd_cfg)
     return _packaged_default()
 
 
@@ -45,45 +59,157 @@ def _packaged_default() -> Path:
     return _app_root() / "config" / "profiles" / "default.yaml"
 
 
-def _path_within(candidate, root) -> bool:
-    """True if `candidate` resolves at or under `root` (both fully resolved)."""
+def _ancestor_ids(candidate: str | os.PathLike[str]) -> set[tuple[int, int]]:
+    """Device and inode of `candidate` and every ancestor, lexical and resolved; a zero inode carries no identity."""
+    lexical = Path(os.path.abspath(candidate))
     try:
-        cand, base = Path(candidate).resolve(), Path(root).resolve()
-    except (OSError, RuntimeError):
-        return False
-    if cand.is_relative_to(base):
-        return True
-    # resolve() does not case-normalise (APFS/NTFS): `--repo /x/REPO` must still contain /x/Repo/.env
-    try:
-        base_st = base.stat()
-    except OSError:
-        return False
-    for p in (cand, *cand.parents):
+        resolved = lexical.resolve()
+    except (OSError, RuntimeError, ValueError):
+        resolved = lexical
+    ids: set[tuple[int, int]] = set()
+    for p in {lexical, *lexical.parents, resolved, *resolved.parents}:
         try:
-            if os.path.samestat(p.stat(), base_st):
-                return True
-        except OSError:
+            st = p.stat()
+        except (OSError, ValueError):
             continue
+        if st.st_ino:
+            ids.add((st.st_dev, st.st_ino))
+    return ids
+
+
+def _boundary_paths(boundary: Boundary) -> tuple[str | os.PathLike[str], ...]:
+    """*boundary* as a tuple of paths: one path, a collection of paths, or None (no target)."""
+    return (boundary,) if isinstance(boundary, (str, os.PathLike)) else tuple(boundary or ())
+
+
+def _containing_boundary(candidate: str | os.PathLike[str], boundary: Boundary) -> Path | None:
+    """The first boundary that holds `candidate`, by resolved path and then by inode identity, else None."""
+    paths = _boundary_paths(boundary)
+    try:
+        cand = Path(candidate).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    ids: set[tuple[int, int]] | None = None
+    for b in map(Path, paths):
+        try:
+            base = b.resolve()
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if cand.is_relative_to(base):
+            return b
+        # resolve() does not case-normalise (APFS/NTFS): `--repo /x/REPO` must still contain /x/Repo/.env
+        try:
+            st = base.stat()
+        except (OSError, ValueError):
+            continue
+        if not st.st_ino:
+            continue
+        if ids is None:
+            ids = _ancestor_ids(candidate)
+        if (st.st_dev, st.st_ino) in ids:
+            return b
+    return None
+
+
+def _path_within(candidate, root: Boundary) -> bool:
+    """True if `candidate` resolves at or under `root` (one path or several); see `_containing_boundary`."""
+    return _containing_boundary(candidate, root) is not None
+
+
+def _through_target_symlink(written: Path, boundary: Boundary) -> bool:
+    """True if reaching *written* follows a symlink that sits inside *boundary*.
+
+    `<repo>/dirlink/p.yaml` with `dirlink -> outside/` reads a file outside the target, but the
+    target chose which. Climbing out with `..` (`<repo>/../ops/p.yaml`) follows nothing it planted.
+    """
+    step = Path(written.anchor)
+    for part in written.parts[1:]:
+        step = step / part
+        if os.path.islink(step) and _path_within(step.parent, boundary):
+            return True
     return False
 
 
-def trusted_config(config: str, boundary: str | Path | None, *,
-                    explicit: bool, quiet: bool = False) -> str:
-    """Refuse a ``--config`` that resolves at/under *boundary* — the untrusted scan target (the ``--repo`` path..."""
-    # Explicit -> refuse (exit 2); auto-detected -> warn+fallback; quiet=True -> manifest capture
-    if boundary is None or os.environ.get("VVAHARNESS_ALLOW_CWD_CONFIG"):
-        return config
-    if not _path_within(config, boundary):
-        return config
-    if explicit:
-        raise ConfigPolicyError(
-            f"--config {config} resolves inside the scan target ({boundary}) "
-            f"— attacker-influenced; refusing. Point --config outside the "
-            f"target, or set VVAHARNESS_ALLOW_CWD_CONFIG=1 to override.")
+def _refuse_config(candidate: str | Path, label: str, where: str, *,
+                   quiet: bool = False) -> str:
+    """Report the refusal and return the trusted fallback every caller degrades to."""
     if not quiet:
-        log.warning(Event.CONFIG_INSIDE_TARGET, path=config,
-                    override="VVAHARNESS_ALLOW_CWD_CONFIG=1")
+        print(f"  WARN: {label}: ignoring config {where} "
+              f"({candidate}) — attacker-influenced; using the packaged "
+              f"default. Set VVAHARNESS_ALLOW_CWD_CONFIG=1 in the process environment "
+              f"to override.",
+              file=sys.stderr)
     return str(_packaged_default())
+
+
+def trusted_config(config: str, boundary: Boundary, *,
+                   explicit: bool, quiet: bool = False, label: str = "config") -> str:
+    """Refuse an attacker-influenceable ``--config``, over two anchors, failing closed.
+
+    The scan target (``--repo``) is untrusted, so a config it can author must not steer the run.
+    This is the single gate every entry point shares (scan/remediate/validate/ev-replay/doctor
+    and the containment decision). *boundary* is one target or a collection of them (a
+    ``--repo-file`` batch); the checks below apply to each:
+
+    * **Inside the target** — a config resolving at/under *boundary*, OR whose own directory
+      (where its NAME sits, so a symlink planted in a hostile tree still anchors where it was
+      dropped) sits inside it, OR whose path follows a symlink inside it. When the operator
+      TYPED ``--config`` (*explicit*) this is a hard refusal (``ConfigPolicyError`` → exit 2): a
+      named config that still points into the target is a mistake worth stopping on. An auto-discovered one degrades to the packaged default
+      with a warning.
+    * **Above the target** — a config whose directory CONTAINS the target: one hostile clone
+      holding both the config and the code delivers that with no flag at all, so an
+      auto-discovered one is refused (fallback to default). An explicit one is kept with a
+      warning, since operator intent is the only thing that separates the two.
+
+    ``VVAHARNESS_ALLOW_CWD_CONFIG`` is the operator's HOST-side escape hatch; the containment
+    gate strips it from the env that crosses into a contained run, so it cannot re-open target
+    trust there. *quiet* suppresses the message only, never a refusal (a second reader of an
+    already-reported decision, e.g. manifest capture).
+    """
+    targets = tuple(map(Path, _boundary_paths(boundary)))
+    if not targets or os.environ.get(ALLOW_CWD_CONFIG_ENV):
+        return str(config)
+    # Where the config's NAME sits (final component NOT followed) and where its content lives.
+    written = Path(config).expanduser().absolute()
+    link_dir = written.parent
+    real_dir = Path(config).resolve().parent
+    matched = (_containing_boundary(config, targets) or _containing_boundary(link_dir, targets)
+               or next((t for t in targets if _through_target_symlink(written, t)), None))
+    if matched is not None:
+        if explicit:
+            raise ConfigPolicyError(
+                f"--config {config} resolves inside the scan target ({matched}), or is "
+                f"reached through it — attacker-influenced; refusing. Point --config outside "
+                f"the target, or set VVAHARNESS_ALLOW_CWD_CONFIG=1 in the process "
+                f"environment to override.")
+        if not quiet:
+            log.warning(Event.CONFIG_INSIDE_TARGET, path=config, target=matched,
+                        override="VVAHARNESS_ALLOW_CWD_CONFIG=1")
+        return str(_packaged_default())
+    above = next((t for t in targets
+                  if _path_within(t, link_dir) or _path_within(t, real_dir)), None)
+    if above is None:
+        return str(config)
+    if not explicit:
+        return _refuse_config(config, label,
+                              "whose directory holds the scan target", quiet=quiet)
+    if not quiet:
+        print(f"  WARN: {label}: --config {config} sits above the scan target "
+              f"({above}); whatever can write that directory steers this run.",
+              file=sys.stderr)
+    return str(config)
+
+
+def trusted_config_path(candidate: str | Path, repo: str | Path | None, *,
+                        label: str = "config", explicit: bool = False,
+                        quiet: bool = False) -> str:
+    """Alias of :func:`trusted_config` under the containment gate's parameter names.
+
+    Kept so the sandbox gate and the subcommands share one implementation; see
+    :func:`trusted_config` for the policy.
+    """
+    return trusted_config(candidate, repo, explicit=explicit, quiet=quiet, label=label)
 
 
 def _resolve_against(base: Path, p: str) -> str:
@@ -130,11 +256,22 @@ EV_MODEL_ROLES: tuple[str, ...] = tuple(
     f"exploit_verification.{s}" for s in _SUB_ROLES["exploit_verification"])
 
 def _iter_model_roles(cfg):
-    """Yield ``(role, model_cfg_node)`` for every configured, ACTIVE model role."""
+    """Yield ``(role, model_cfg_node)`` for every configured, ACTIVE model role.
+
+    Skips the S0 callgraph roles unless ``step0.callgraph_detection: llm``, so
+    preflight/doctor only ever probe models a scan under this config could
+    actually call: in rules mode those roles are dead config and probing them
+    would fail a profile that scans fine.
+    """
+    # A config with no `models:` block has no roles -- `Config.__getattr__` raises for it, and
+    # doctor must report that as a config problem, not traceback out of this loop.
+    models = getattr(cfg, "models", None)
+    if models is None:
+        return
     for r in _MODEL_ROLES:
         if r in _CALLGRAPH_ROLES and not _callgraph_llm_selected(cfg):
             continue
-        m = getattr(cfg.models, r, None)
+        m = getattr(models, r, None)
         if m is None:
             continue
         subs = _SUB_ROLES.get(r)

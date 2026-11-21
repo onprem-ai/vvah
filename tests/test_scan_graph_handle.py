@@ -63,6 +63,26 @@ def test_stage_exception_still_closes_graph_handle(handle, monkeypatch):
     h.close.assert_called_once_with()
 
 
+def test_graph_indexes_the_scan_scope(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "app.py").write_text("sink(value)\n", encoding="utf-8")
+    _stub_through_s9(monkeypatch, repo)
+    monkeypatch.setattr(scan.s0_seed, "run",
+                        lambda *a, **k: scan.s0_seed.SeedPackage(all_files=["app.py"]))
+    built: dict = {}
+
+    def _build(*args, **kwargs):
+        built.update(kwargs)
+        return MagicMock()
+
+    monkeypatch.setattr(scan, "build_graph", _build)
+    scan.scan_repo(repo, "repo", None, _args(_DEFAULT_PROFILE, stop_after="s0"),
+                   _load_cfg(_DEFAULT_PROFILE))
+
+    assert built["files"] == ["app.py"]
+
+
 @pytest.mark.parametrize("stop_after", ["s0", "s4", "s9", None])
 def test_every_return_closes_graph_handle_once(handle, stop_after):
     repo, h = handle

@@ -17,7 +17,13 @@
 
 from vvaharness.models.case import Attempt, FindingCase
 from vvaharness.models.context import ScoringPolicy
-from vvaharness.models.derive import merge_readiness_for, state_of, verdict_state
+from vvaharness.models.derive import (
+    is_already_closed_claim,
+    is_no_change_claim,
+    merge_readiness_for,
+    state_of,
+    verdict_state,
+)
 from vvaharness.models.gates import EvidenceAnchor, GateAssessment
 from vvaharness.models.provenance import (
     HARNESS_REGISTRY,
@@ -135,6 +141,8 @@ __all__ = [
     "Verdict",
     "VulnClass",
     "finalize",
+    "is_already_closed_claim",
+    "is_no_change_claim",
     "merge_readiness_for",
     "normalise_gate_name",
     "state_of",

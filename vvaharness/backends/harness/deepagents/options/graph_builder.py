@@ -43,6 +43,7 @@ from langgraph.graph.state import CompiledStateGraph
 from pydantic import BaseModel
 
 from vvaharness.backends.harness.deepagents.exclude_tools import ExcludeTools
+from vvaharness.backends.harness.deepagents.force_verdict_only import ForceVerdictOnly
 from vvaharness.backends.harness.deepagents.invalid_tool_args import RepairInvalidToolArgs
 from vvaharness.backends.harness.deepagents.limits import MODEL_MAX_OUTPUT_TOKENS
 from vvaharness.backends.harness.deepagents.models import DELETE_TOOL_NAME, SubagentSpec
@@ -355,6 +356,17 @@ def _reachable_serde_classes(root: type) -> list[tuple[str, str]]:
     return [(cls.__module__, cls.__name__) for cls in seen]
 
 
+def _with_outcome_reask(
+    parent_middleware: tuple[AgentMiddleware, ...], response_format: object,
+) -> tuple[AgentMiddleware, ...]:
+    """*parent_middleware* plus the rejecter-only outcome re-ask, unless it already re-asks."""
+    # One instance at most: langchain refuses two middleware of the same name in one stack
+    if (not isinstance(response_format, ToolStrategy)
+            or any(isinstance(m, ForceVerdictOnly) for m in parent_middleware)):
+        return parent_middleware
+    return (*parent_middleware, ForceVerdictOnly(unforceable_only=True))
+
+
 def _create_agent(
     model_id: str,
     env: dict[str, str],
@@ -418,6 +430,7 @@ def _create_agent(
         kwargs["skills"] = skills
     # A flat fix agent cannot redact: edit_file needs byte-exact old_string; ONE ExcludeTools only
     extra: frozenset[str] = extra_excluded_tools or frozenset()
+    parent_middleware = _with_outcome_reask(parent_middleware, response_format)
     middleware: list[AgentMiddleware]
     if redact_reads:
         middleware = [*read_only_middleware(extra), *parent_middleware]

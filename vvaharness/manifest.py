@@ -15,7 +15,8 @@
 """Run-level scan manifest (vvaharness).
 
 Captures tool version, active model roles, config hash, target git SHA, and
-timing for each run, written to ./run_manifest_YYYYMMDDTHHMMSSZ.json, plus the per-stage
+timing for each run, written to ./run_manifest_YYYYMMDDTHHMMSSZ.json (a contained run
+instead writes it in the run's artifacts directory, beside the report), plus the per-stage
 duration/token/dollar table composed from the pipeline's process-global
 recorders (util.stage_telemetry.STAGES, util.tokens.TOKENS, and — for a
 --resume'd stage whose checkpoint carries a provenance envelope —
@@ -34,20 +35,37 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
 import types
 from datetime import datetime
 from pathlib import Path
+from typing import Final
 
 from vvaharness.util import console
 
 # Flags whose VALUE is a secret: case-insensitive substring; bare "key" excluded (--keep-clones)
 _SECRET_FLAG_RX = re.compile(
     r"(?i)(token|password|passwd|pwd|secret|api[_-]?key|access[_-]?key"
-    r"|client[_-]?secret|auth|credential|bearer|private[_-]?key)")
+    r"|client[_-]?secret|auth|credential|bearer|private[_-]?key|_contained)")
 
 
 _RUN_MANIFEST_STEM = "run_manifest"
+
+#: The running scan's artifacts dir, published by orchestrator.scan so a default-dest
+#: manifest lands beside the report instead of in cwd — cwd is the read-only image dir
+#: under containment, where the write degrades to a warning and the cost record is lost.
+_run_artifacts_dir: Path | None = None
+
+
+def set_run_artifacts_dir(path: Path | None) -> None:
+    """Publish the run's artifacts dir as the default manifest destination.
+
+    A batch run publishes once per repo while the manifest is invocation-wide, so the
+    last repo's dir holds it; an explicit ``out=`` always wins.
+    """
+    global _run_artifacts_dir
+    _run_artifacts_dir = Path(path) if path is not None else None
 
 
 def _manifest_ts_from_started(started_iso: str) -> str:
@@ -60,8 +78,8 @@ def _manifest_ts_from_started(started_iso: str) -> str:
 
 
 def _default_manifest_dest(started_iso: str, cwd: Path | None = None) -> Path:
-    """Reserve a timestamped manifest path in cwd, so two scans racing on one timestamp never share a name."""
-    root = cwd or Path.cwd()
+    """Choose a timestamped manifest path without overwriting: the scan's artifacts dir when a contained run published one, else cwd."""
+    root = cwd or _run_artifacts_dir or Path.cwd()
     ts = _manifest_ts_from_started(started_iso)
     i = 0
     while True:
@@ -72,6 +90,18 @@ def _default_manifest_dest(started_iso: str, cwd: Path | None = None) -> Path:
             return candidate
         except FileExistsError:
             i += 1
+
+
+def _state_root_dest(started_iso: str, dest: Path) -> Path | None:
+    """A non-overwriting manifest path in the state root, or None when *dest* is already there."""
+    try:
+        from vvaharness.orchestrator.store import ensure_state_dir
+        root = ensure_state_dir()
+        if root == dest.parent:
+            return None
+        return _default_manifest_dest(started_iso, cwd=root)
+    except Exception:                       # noqa: BLE001 — last-resort path, never fatal
+        return None
 
 
 def _scrub_argv(argv: list[str]) -> list[str]:
@@ -109,12 +139,10 @@ def _metadata_failure(phase: str, error: Exception) -> None:
 
 
 def _git_sha(args: list[str]) -> str | None:
-    repo = None
-    for i, a in enumerate(args):
-        if a == "--repo" and i + 1 < len(args):
-            repo = args[i + 1]
-        elif a.startswith("--repo="):
-            repo = a.split("=", 1)[1]
+    # Same argv reader the containment gate mounts from, so the SHA describes the target
+    # that ran (vvaharness.backends.sandbox.remap.scan_flags).
+    from vvaharness.backends.sandbox.remap import scan_flags
+    repo = scan_flags(args, {"--repo"}).get("--repo")
     if not repo:
         return None
     # --repo is data: validated here pre-orchestrator, cwd= not -C; hardening, not a live exploit
@@ -539,6 +567,85 @@ def _refresh_resolved_transport(m: dict) -> None:
             role["via"], role["id"], role.get("provider"), node)
 
 
+#: Baked into the sandbox image by docker/sandbox/Dockerfile (same values as its
+#: org.vvaharness.image-* labels) so a contained run can record which image executed it;
+#: absent on the host and on a pre-handshake image.
+_IMAGE_VERSION_ENV: Final = "VVAHARNESS_IMAGE_VERSION"
+_IMAGE_GIT_SHA_ENV: Final = "VVAHARNESS_IMAGE_GIT_SHA"
+
+
+def _forwarded_config(argv: list[str]) -> str | None:
+    """The explicit ``--config`` value in *argv*, or ``None`` when there is none.
+
+    Reads ``--config`` with the same reader the gate consults at ``forwarded_argv``
+    (``remap.scan_flags``, last occurrence wins). The gate's forwarded VALUE comes from
+    ``cli._config_selection`` via ``trusted_config_path``; that reader re-examines the token
+    after a split flag rather than consuming it, so the two can still differ on argv argparse
+    rejects. ``cli._config_path_from`` collapses "absent" into the packaged default, and
+    absence is exactly what the assertion below has to see, so this reports it instead.
+    """
+    from vvaharness.backends.sandbox.remap import scan_flags
+    return scan_flags(argv, {"--config"}).get("--config")
+
+
+def _containment(argv: list[str]) -> tuple[bool, str | None]:
+    """Whether this process is the contained one, and how that was established.
+
+    Both answers are argv-derived: `cli._maybe_contain` consumes the gate's
+    ``--_contained <nonce>`` before this module sees the argv and hands it to
+    `record_provenance`, which sets ``VVAHARNESS_IN_SANDBOX`` to that nonce and CLEARS an
+    ambient host value — so ``"env-nonce"`` is the normal in-container answer, and
+    ``"argv-nonce"`` only shows up for a caller that captures before the strip.
+    """
+    from vvaharness.backends.sandbox.entry import strip_contained_flag
+    from vvaharness.backends.sandbox.models import IN_SANDBOX_ENV
+    # The gate's own splitter decides "flag present": a second scanner here could drift from it.
+    if strip_contained_flag(argv)[1] is not None:
+        return True, "argv-nonce"
+    if os.environ.get(IN_SANDBOX_ENV):
+        return True, "env-nonce"
+    return False, None
+
+
+def _sandbox_provenance(cfg_path: Path, argv: list[str]) -> dict:
+    """The containment record: whether this run was contained, in which image, on which config.
+
+    Asserts the forwarded-config contract — a contained run must carry an explicit
+    ``--config``, and it must hash to the profile this manifest loaded. Records the verdict
+    and WARNs rather than raising: capture() runs in a ``finally`` on the CLI exit path, and
+    a completed scan must not lose its cost record over an audit field.
+    """
+    sandboxed, provenance = _containment(argv)
+    forwarded = _forwarded_config(argv)
+    record: dict = {
+        "sandboxed": sandboxed,
+        "containment_provenance": provenance,
+        "image_version": os.environ.get(_IMAGE_VERSION_ENV),
+        "image_git_sha": os.environ.get(_IMAGE_GIT_SHA_ENV),
+        "forwarded_config": forwarded,
+        "forwarded_config_sha256": (_config_sha256(Path(forwarded))
+                                    if forwarded else None),
+        "config_forward_ok": True,
+        "config_forward_detail": None,
+    }
+    if not sandboxed:
+        return record
+    if forwarded is None:
+        record["config_forward_ok"] = False
+        record["config_forward_detail"] = (
+            "contained argv carries no explicit --config; the container resolved its own "
+            "profile and may have run different models/steps/limits")
+    elif record["forwarded_config_sha256"] != _config_sha256(cfg_path):
+        record["config_forward_ok"] = False
+        record["config_forward_detail"] = (
+            f"forwarded --config {forwarded} does not hash to the profile this run "
+            f"loaded ({cfg_path})")
+    if not record["config_forward_ok"]:
+        print("  [manifest] WARNING: containment config drift detected; "
+               "details recorded in manifest.", file=sys.stderr)
+    return record
+
+
 class _Terminated(SystemExit):
     """A SIGTERM, converted here by `cli._dispatch`'s handler so `capture()` can record cause and stage."""
 
@@ -546,6 +653,9 @@ class _Terminated(SystemExit):
 @contextlib.contextmanager
 def capture(cfg_path: Path, args: list[str], out: Path | None = None):
     cfg_path = Path(cfg_path)
+    # This capture brackets exactly one invocation, so a dir published by an earlier
+    # one in this process (an in-process caller, a test) must not claim its manifest.
+    set_run_artifacts_dir(None)
     from vvaharness import __version__
     ev_collection = _ev_collection()
     m: dict = {
@@ -557,6 +667,8 @@ def capture(cfg_path: Path, args: list[str], out: Path | None = None):
         "config_sha256": _config_sha256(cfg_path),
         # config.local.yaml silently overrides the profile, so hash it too (None when absent)
         "config_local_sha256": _config_sha256(cfg_path.with_name("config.local.yaml")),
+        # Reads the RAW argv, not m["argv"]: the scrubbed copy has already masked the nonce.
+        "sandbox": _sandbox_provenance(cfg_path, args),
         # From EV_API_COLLECTION, not argv; hashed (path ≠ contents); CONFIGURED, not whether EV ran
         "ev_api_collection": (str(ev_collection) if ev_collection else None),
         "ev_api_collection_sha256": (_config_sha256(ev_collection)
@@ -613,12 +725,34 @@ def capture(cfg_path: Path, args: list[str], out: Path | None = None):
                         {k: snap[k] for k in sorted(snap)})
             except Exception:
                 pass
-            dest = out or _default_manifest_dest(str(m.get("started") or ""))
+            started = str(m.get("started") or "")
+            dest: Path | None = out
             try:
+                # Resolve INSIDE the try: _default_manifest_dest reserves the path with O_EXCL,
+                # which itself raises (PermissionError/EROFS) on a read-only cwd — that failure
+                # must reach the state-root fallback below, not escape capture().
+                if dest is None:
+                    dest = _default_manifest_dest(started)
                 # default=str, and deliberately NOT a wide except: a stray Path would TypeError
                 dest.write_text(json.dumps(m, indent=2, default=str),
                                 encoding="utf-8")
                 console.write(f"  [manifest] wrote {dest}")
             except OSError as e:
-                console.write(f"  [manifest] WARNING: failed to write run manifest "
-                              f"{dest}: {e}")
+                # A run that failed before the artifacts dir existed still defaults to cwd,
+                # which is read-only under containment — retry in the state root rather than
+                # lose the only cost/provenance record. No `return` in this finally (see
+                # above): the retry has to fall through to the warning instead.
+                failed_dir = (dest.parent if dest is not None else Path.cwd())
+                alt = _state_root_dest(started, dest or (Path.cwd() / f"{_RUN_MANIFEST_STEM}.json"))
+                if alt is not None:
+                    try:
+                        alt.write_text(json.dumps(m, indent=2, default=str),
+                                       encoding="utf-8")
+                    except OSError:
+                        alt = None
+                if alt is not None:
+                    print(f"  [manifest] {failed_dir} unwritable ({e}); "
+                          f"wrote {alt}", file=sys.stderr)
+                else:
+                    print(f"  [manifest] WARNING: failed to write run manifest "
+                          f"in {failed_dir}: {e}", file=sys.stderr)
