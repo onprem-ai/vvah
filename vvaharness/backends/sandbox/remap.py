@@ -106,14 +106,12 @@ def remap_argv(argv: list[str], mounts: tuple[Mount, ...]) -> list[str]:
 
 
 def scan_flags(argv: Sequence[str], names: AbstractSet[str]) -> dict[str, str]:
-    """The value each flag in *names* carries in *argv*, `--f v` and `--f=v` alike, last wins.
-
-    The one argv value-reader: `path_flags` and the manifest's forwarded-config record both
-    build on it, so the mount/forward decision and the audit record read one argv one way.
-    A trailing flag with no value contributes nothing, matching argparse's refusal of it.
-    *names* is a set, not any Collection: `in` on a bare `str` is substring containment, so
-    `scan_flags(argv, "--config")` would answer for every flag whose name it contains.
-    """
+    """The value each flag in *names* carries in *argv*, `--f v` and `--f=v` alike, last wins."""
+    # The one argv value-reader: `path_flags` and the manifest's forwarded-config record both
+    # build on it, so the mount/forward decision and the audit record read one argv one way.
+    # A trailing flag with no value contributes nothing, matching argparse's refusal of it.
+    # *names* is a set, not any Collection: `in` on a bare `str` is substring containment, so
+    # `scan_flags(argv, "--config")` would answer for every flag whose name it contains.
     found: dict[str, str] = {}
     pending: str | None = None
     for token in argv:
@@ -130,21 +128,18 @@ def scan_flags(argv: Sequence[str], names: AbstractSet[str]) -> dict[str, str]:
 
 
 def path_flags(argv: list[str]) -> dict[str, Path]:
-    """The host path each `REMAPPED_FLAGS` entry in *argv* names, so each can be mounted.
-
-    Read back out of argv rather than threaded down from the parsers: argv is the one place
-    every value is guaranteed to be, and `Config` does not retain the path it was loaded from.
-    """
+    """The host path each `REMAPPED_FLAGS` entry in *argv* names, so each can be mounted."""
+    # Read back out of argv rather than threaded down from the parsers: argv is the one place
+    # every value is guaranteed to be, and `Config` does not retain the path it was loaded from.
     return {flag: Path(value) for flag, value in scan_flags(argv, REMAPPED_FLAGS).items()}
 
 
 def _crossable(value: str, mounts: tuple[Mount, ...]) -> str | None:
-    """*value* as the container should see it, or None when nothing mounts the host path it names.
-
-    Prefix allowlisting alone lets a host-path-valued var cross as a path that does not exist in
-    the container, overriding what the image configured. A value that is not an existing
-    absolute host path is not a path at all -- it crosses untouched.
-    """
+    """*value* as the container should see it."""
+    # None when nothing mounts the host path it names.
+    # Prefix allowlisting alone lets a host-path-valued var cross as a path that does not exist in
+    # the container, overriding what the image configured. A value that is not an existing
+    # absolute host path is not a path at all -- it crosses untouched.
     try:
         candidate = Path(value)
         if not candidate.is_absolute() or not candidate.exists():
@@ -182,14 +177,13 @@ def filter_env(
     forced: Mapping[str, str],
     mounts: tuple[Mount, ...],
 ) -> dict[str, str]:
-    """Keep only the *env* entries *policy* lets cross whose values mean something in the container.
-
-    Four rules beyond the policy: `_NEVER_CROSS` names are refused outright, a tracing namespace
-    crosses only when allowlisted by name, a host-path value is remapped through *mounts* or
-    dropped, and a stray v1 tracing var is sanitized. *forced* -- the state dir, the host repo
-    path, the containment nonce -- is applied last, so no host value can win over it and it is
-    never value-filtered.
-    """
+    """Keep only the *env* entries *policy* lets cross."""
+    # And only those whose values mean something in the container.
+    # Four rules beyond the policy: `_NEVER_CROSS` names are refused outright, a tracing namespace
+    # crosses only when allowlisted by name, a host-path value is remapped through *mounts* or
+    # dropped, and a stray v1 tracing var is sanitized. *forced* -- the state dir, the host repo
+    # path, the containment nonce -- is applied last, so no host value can win over it and it is
+    # never value-filtered.
     kept: dict[str, str] = {}
     for key, value in env.items():
         if key in _NEVER_CROSS or _telemetry_refused(key, policy.allowlist):
@@ -205,11 +199,9 @@ def filter_env(
 
 
 def _forwarded_log_flags(log_flags: Sequence[str], mounts: tuple[Mount, ...]) -> list[str]:
-    """The captured log flags as the container can honour them, in flag/value pairs.
-
-    An unmounted `--log-file` would write the log inside the container, where it dies with it;
-    dropping it leaves the relayed stderr as the run's log.
-    """
+    """The captured log flags as the container can honour them, in flag/value pairs."""
+    # An unmounted `--log-file` would write the log inside the container, where it dies with it;
+    # dropping it leaves the relayed stderr as the run's log.
     out: list[str] = []
     pending: str | None = None
     for token in log_flags:
@@ -232,14 +224,12 @@ def forwarded_argv(
     nonce: str,
     log_flags: Sequence[str] = (),
 ) -> list[str]:
-    """The contained argv: *argv* remapped, plus the flags the gate must state explicitly.
-
-    Order is pinned: subcommand, the provenance nonce, the original arguments, then
-    `--config <remapped>` and the log flags. In-container cwd is never the gate's, so an
-    implicit `--config` would resolve to the image's packaged default instead of the profile
-    that asked for containment; the log flags were consumed host-side before
-    the gate saw them, so they are re-stated here.
-    """
+    """The contained argv: *argv* remapped, plus the flags the gate must state explicitly."""
+    # Order is pinned: subcommand, the provenance nonce, the original arguments, then
+    # `--config <remapped>` and the log flags. In-container cwd is never the gate's, so an
+    # implicit `--config` would resolve to the image's packaged default instead of the profile
+    # that asked for containment; the log flags were consumed host-side before
+    # the gate saw them, so they are re-stated here.
     out = remap_argv(argv, mounts)
     # `containment_eligible` guarantees argv[0] is the subcommand, so index 1 is after it.
     out[1:1] = [CONTAINED_FLAG, nonce]

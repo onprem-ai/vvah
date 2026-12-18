@@ -28,13 +28,15 @@ from vvaharness.models.scan.work import InvestigationUnit, UnitSize
 from vvaharness.pipeline.stages.s4.prompts import (
     _BREADTH_CLAUSE,
     _CWE_CLAUSE,
+    _CWE_PAIRS,
+    _OUTPUT_EXAMPLE,
     build_batch_prompt,
     build_initial_prompt,
     build_plan_system_prompt,
     build_system_prompt,
 )
 
-# All six graph tools are bound (s4/session.py uses GRAPH_TOOL_NAMES); the
+# Every graph tool is bound (s4/session.py uses GRAPH_TOOL_NAMES); the
 # prompt must advertise every one — the same drift the S2 prompt guards against.
 _BUILT_TOOL_NAMES = {"CweGuidance", *GRAPH_TOOL_NAMES}
 _OTHER_DESIGN_TOOL_NAMES = (
@@ -84,16 +86,35 @@ def test_system_prompt_names_the_three_verdicts():
     assert "first-class" in p or "not a fallback" in p
 
 
+def test_output_example_carries_the_required_vuln_class_and_no_measurement():
+    assert '"vuln_class"' in _OUTPUT_EXAMPLE and "ms across" not in _OUTPUT_EXAMPLE
+
+
+def test_unit_block_promises_no_graph_calls_when_none_follow():
+    assert "graph calls below" not in build_initial_prompt(_full_unit(), code="pass", graph=False)
+
+
 def test_system_prompt_carries_breadth_and_cwe_clauses():
     p = build_system_prompt()
     assert _BREADTH_CLAUSE in p
     assert _CWE_CLAUSE in p
 
 
+def test_the_prompt_asks_for_alias_cwes_and_separate_entries_as_the_schema_does():
+    assert "`alias_cwes`" in _CWE_PAIRS and "`alias_cwes`" in _BREADTH_CLAUSE
+    assert "also_cwes" not in build_system_prompt()
+
+
+def test_cwe_pairs_give_the_downstream_reason_for_the_most_specific_id():
+    p = build_system_prompt()
+    assert "grader" not in p
+    assert "files the finding under a broader rule" in p
+
+
 def test_system_prompt_carries_the_cwe_tool_duty():
     p = build_system_prompt()
     assert "CweGuidance" in p
-    assert "FP CHECKS" in p
+    assert "attack-pattern" in p or "mitigations" in p
 
 
 def test_system_prompt_demonstrates_the_empty_findings_case():
@@ -112,27 +133,28 @@ def test_system_prompt_mentions_only_built_tools():
 
 def test_system_prompt_omits_graph_tool_duty_when_graph_is_absent():
     """No graph handle -> zero graph tools are registered (graph_tools.py's
-    `_graph_tools`), so the prompt must not claim the model has six of them."""
+    `_graph_tools`), so the prompt must not claim the model has four of them."""
     p = build_system_prompt(graph=False)
-    assert "You have six graph tools" not in p
+    assert "You have five graph tools" not in p
     _assert_names_no_graph_tool(p)
 
 
 def test_system_prompt_carries_graph_tool_duty_when_graph_is_present():
     p = build_system_prompt(graph=True)
-    assert "You have six graph tools" in p
-    assert "GraphImporters" in p
-    assert "GraphContext" in p
+    assert "You have five graph tools" in p
+    for name in GRAPH_TOOL_NAMES:
+        assert name in p
 
 
-def test_graph_tool_duty_does_not_misname_graphimporters_as_reachability():
-    """`GraphImporters(file)` returns the files that import *file* — a file-level
-    trust-boundary signal, not a function-reachability answer (codegraph/tools.py).
-    The duty must not tell the model to use it that way, and must point reachability
-    at the tool that actually answers it."""
+def test_system_prompt_tells_the_model_to_call_a_graph_tool_by_the_name_its_tool_list_shows():
+    assert "call each one by the name your tool list shows" in build_system_prompt(graph=True)
+    assert "call each one by the name your tool list shows" not in build_system_prompt(graph=False)
+
+
+def test_graph_tool_duty_points_reachability_at_trace_reach():
+    """The duty must send the reachability question to the tool that answers it."""
     p = build_system_prompt(graph=True)
-    assert "GraphImporters` to check whether a function is actually reachable" not in p
-    assert "GraphImpact` to check whether a function is actually reachable" in p
+    assert "Use `TraceReach` to check whether an entry point actually reaches a function" in p
 
 
 def test_shell_duty_hands_off_to_graph_tools_only_when_graph_is_present():
@@ -157,9 +179,9 @@ def test_system_prompt_points_exploit_scenario_at_its_schema_description():
 
 def test_plan_prompt_mandates_a_graph_reachability_step_only_when_graph_is_present():
     """`TodoListMiddleware` injects this whenever step4.planning is on, so its step 3
-    must not mandate a `GraphContext`/`GraphImpact` call the session cannot make."""
+    must not mandate a `TraceReach`/`InspectCode` call the session cannot make."""
     with_graph = build_plan_system_prompt(graph=True)
-    assert "GraphContext" in with_graph and "GraphImpact" in with_graph
+    assert "TraceReach" in with_graph and "InspectCode" in with_graph
     without = build_plan_system_prompt(graph=False)
     _assert_names_no_graph_tool(without)
     for text in (with_graph, without):
@@ -183,8 +205,8 @@ def test_initial_prompt_names_no_graph_tool_when_graph_is_absent(code, call_budg
 @pytest.mark.parametrize("code", ["pass", None])
 def test_initial_prompt_names_graph_tools_when_graph_is_present(code, call_budget):
     p = build_initial_prompt(_full_unit(), code=code, call_budget=call_budget, graph=True)
-    assert "GraphContext" in p
-    assert "GraphSinksInCommunity" in p and "GraphCommunityOf" in p
+    assert "TraceReach" in p
+    assert "FindSinks" in p
 
 
 @pytest.mark.parametrize("call_budget", [0, 3])
@@ -196,7 +218,7 @@ def test_batch_prompt_names_graph_tools_only_when_graph_is_present(code, call_bu
     assert "REACHABILITY" in without
     assert "CALL-GRAPH NEIGHBOURHOODS:\n  auth\n" in without
     with_graph = build_batch_prompt(units, code, 3, call_budget=call_budget, graph=True)
-    assert "GraphContext" in with_graph and "GraphSinksInCommunity" in with_graph
+    assert "TraceReach" in with_graph and "FindSinks" in with_graph
 
 def test_initial_prompt_renders_every_populated_field():
     p = build_initial_prompt(_full_unit(), code="def f(): pass")
@@ -207,28 +229,58 @@ def test_initial_prompt_renders_every_populated_field():
     assert "admin API tokens" in p
     assert "ALREADY IN PLACE: HTTPBearer scheme" in p
     assert "WHERE S2 SAW IT: core/config.py" in p
-    assert "KNOWN SINKS IN THESE FILES:" in p and "CWE-306" in p
+    assert "SITES TO ANSWER" in p and "CWE-306" in p
     assert "ENTRY POINTS:" in p and "[unauth]" in p and "list_tokens" in p
     assert "KNOWN CVEs" in p and "CVE-2024-0001" in p
     assert "SOURCE CODE:" in p and "def f(): pass" in p
     assert "CALL-GRAPH NEIGHBOURHOODS" in p and "auth" in p
-    assert "CWEs THE DETERMINISTIC SCANNER ALREADY MATCHED HERE" in p
+    assert "WEAKNESS CLASS FOR THIS UNIT" in p
     assert "RISK: critical/possible" in p
 
 
-def test_community_names_are_labelled_as_the_graph_tool_argument():
-    """Community names must be labelled as the literal argument the graph tools take."""
-    p = build_initial_prompt(_full_unit(), code="pass")
-    assert "GraphSinksInCommunity" in p
-    assert "GraphCommunityOf" in p
-    assert "verbatim" in p
+def test_chain_resolved_unit_gets_the_strong_lead_tier_line():
+    unit = _full_unit()
+    unit.chain_resolved = True
+    unit.reach_resolved = True
+    p = build_initial_prompt(unit, code="pass")
+    assert "a call path the graph traced" in p
 
 
-def test_detected_cwes_are_framed_as_a_floor_not_a_classification():
-    """Detected CWEs must read as a floor to check, not as this threat's classification."""
-    p = build_initial_prompt(_full_unit(), code="pass")
-    assert "not the classification of THIS threat" in p
-    assert "MISSING" in p
+def test_broad_fallback_unit_gets_the_unconfirmed_tier_line():
+    unit = _full_unit()
+    assert unit.reach_resolved is False and unit.chain_resolved is False
+    p = build_initial_prompt(unit, code="pass")
+    assert "not graph-confirmed" in p
+
+
+def test_narrow_reach_resolved_unit_gets_no_tier_line():
+    unit = _full_unit()
+    unit.reach_resolved = True
+    p = build_initial_prompt(unit, code="pass")
+    assert "TIER:" not in p
+
+
+def test_a_unit_with_several_ids_names_the_first_as_its_class():
+    unit = _full_unit()
+    unit.cwes = ["CWE-79", "CWE-1336"]
+    p = build_initial_prompt(unit, code="pass")
+    assert "WEAKNESS CLASSES FOR THIS UNIT: CWE-79, CWE-1336" in p
+    assert "The first is the class this unit asks about" in p
+    assert "missing control" in p
+
+
+def test_unit_prompt_inlines_the_lens_for_its_cwes():
+    unit = _full_unit()
+    unit.cwes = ["CWE-307"]
+    p = build_initial_prompt(unit, code="pass")
+    assert "### Lens: missing-controls" in p
+
+
+def test_system_prompt_carries_the_sibling_sweep_and_no_load_at_most_one_rule():
+    from vvaharness.pipeline.stages.s4.prompts import build_system_prompt
+    s = build_system_prompt()
+    assert "Sibling-Instance Sweep" in s
+    assert "AT MOST ONE" not in s
 
 
 def test_initial_prompt_omits_empty_optional_sections():
@@ -269,15 +321,18 @@ CLAIM: Login timing leaks account existence.
 SURFACE (prose, from the threat model): auth/login.py
 ASSET: user accounts
 
+TOOL CALLS FOR THIS UNIT:
+  FindSinks(path="auth")  — the other sites around these files
+
 SOURCE CODE:
 pass
 
 
 FOUR PASSES, in this order, before you report. You have no sub-agents: every pass is yours, and the todo list is what proves you made them.
   1. SURFACE — the source above already carries this unit's files. Work from it. Call Read only for a path that is NOT shown there, or for one the block marks as clipped. Re-reading a file you were already given spends a turn for bytes you hold, and the duplicate is re-sent on every later turn.
-  2. REACHABILITY — one `GraphContext` call on the implicated symbol returns its callers, callees, imports and call paths together. Prefer it over several Reads. An unreachable sink is not a finding; a caller you never looked for is how a real one is missed.
+  2. REACHABILITY — one `TraceReach` call on the implicated function returns the entry point and call path that reach it. Prefer it over several Reads. An unreachable sink is not a finding; a caller you never looked for is how a real one is missed.
   3. CO-LOCATED CLASSES — having settled the claim, walk the same location for everything ELSE wrong with it: injection, authorization, crypto and randomness, secrets, deserialization, sensitive data in responses and logs, request forgery, cookie and transport flags, resource exhaustion, logic flaws on amounts and identifiers. You are anchored on your claim and will not see these unless you look deliberately.
-  4. SIBLINGS — for anything you confirm, Grep the repo for two or three phrasings of the same pattern and judge each hit on its own evidence. A weak hash in one function is usually the same weak hash in three. Each site is its own finding with its own cwe, file and line_start.
+  4. SIBLINGS — for anything you confirm, issue one repo-wide Grep for each of two or three phrasings of the same pattern, all in one turn, and judge each hit on its own evidence. A weak hash in one function is usually the same weak hash in three. Each site is its own finding with its own cwe, file and line_start.
 A session that confirms one weakness and makes none of these passes has reported a fraction of what is there. Make them even when the claim looks narrow and obvious — that is exactly the case where the rest of the surface goes unexamined.
 
 Work your plan, make all four passes, then report the outcome object."""
@@ -321,3 +376,35 @@ def test_plugin_clause_is_absent_when_the_session_has_no_graph() -> None:
         assert "GraphPluginProbe" not in build_system_prompt(graph=False)
     finally:
         clear_plugin_graph_tools()
+
+
+def test_the_initial_prompt_names_calls_aimed_at_this_units_own_sinks():
+    """The system prompt says what each tool is for; the first turn says what to ask of it here."""
+    p = build_initial_prompt(_full_unit(), code="pass", graph=True)
+    block = p.split("TOOL CALLS FOR THIS UNIT:\n", 1)[1].split("\n\n", 1)[0]
+    unit = _full_unit()
+    for sink in unit.sinks[:3]:
+        assert f'TraceReach(file="{sink.file}", line={sink.line})' in block
+    assert "FindSinks(path=" in block
+
+
+def test_initial_prompt_names_one_class_and_its_graph_calls():
+    unit = _bare_unit()
+    unit.cwes = ["CWE-89"]
+
+    p = build_initial_prompt(unit, code="pass", graph=True)
+
+    assert "WEAKNESS CLASS FOR THIS UNIT: CWE-89" in p
+    assert "pattern hits" not in p
+    assert 'FindSinks(path="auth", kind="sql")' in p
+    assert 'FindSources(path="auth")' in p
+
+
+def test_no_tool_call_is_named_for_a_unit_with_no_graph() -> None:
+    assert "TOOL CALLS FOR THIS UNIT" not in build_initial_prompt(
+        _full_unit(), code="pass", graph=False)
+
+
+def test_each_unit_in_a_batch_gets_its_own_tool_calls():
+    p = build_batch_prompt([_full_unit(), _bare_unit()], "pass", 3, graph=True)
+    assert p.count("TOOL CALLS FOR THIS UNIT:") == 2

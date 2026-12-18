@@ -20,6 +20,8 @@ listener.
 """
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from vvaharness.exploit_verification.executor import EvResponse, RequestRecord
@@ -31,12 +33,18 @@ M = Markers(token="abcd1234", xss="<evxabcd1234>", ssti_expr="100*200",
 
 
 class _OOB:
-    """Fake listener: reports a callback only for the registered nonce."""
-    def __init__(self, hit_nonce=None):
-        self._n = hit_nonce
+    """Fake listener: reports a callback only for the registered nonce, at ``path``."""
+    def __init__(self, hit_nonce=None, path=""):
+        self._n, self._path = hit_nonce, path or f"/{hit_nonce}"
 
     def interactions_for(self, nonce):
-        return [object()] if nonce and nonce == self._n else []
+        return [SimpleNamespace(path=self._path)] if nonce and nonce == self._n else []
+
+
+#: The cmd shell-arithmetic proof for M (cmd_calc_expr 4920*5040)
+M_CMD = Markers(token="abcd1234", xss="<evxabcd1234>", ssti_expr="100*200",
+                ssti_expected="20000", redirect_host="evredir-abcd1234.invalid",
+                cmd_calc_expr="4920*5040", cmd_calc_expected="24796800")
 
 
 def _rec(status=200, text="", headers=None, params=None, body=None, authed=True,
@@ -91,24 +99,60 @@ def test_request_count_includes_reauth_retries():
     assert v.evidence.startswith("3 live request(s) were sent")
 
 
-def test_sqli_time_based_confirms_medium():
-    v = _c([_rec(label="time_based_mysql_5s", elapsed=5.0, params={"p": "' AND SLEEP(5)"})], "sqli")
-    assert v.status == "CONFIRMED" and v.confidence == "medium"
+def _sleeps(n=2, **kw):
+    """``n`` sends of the same time-based SQLi payload (the oracle needs every send slow)."""
+    kw.setdefault("label", "time_based_mysql_5s")
+    kw.setdefault("params", {"p": "' AND SLEEP(5)"})
+    return [_rec(**kw) for _ in range(n)]
+
+
+def test_sqli_time_based_needs_a_baseline():
+    # No baseline = no measure of the endpoint's own speed. An endpoint that always takes
+    # 5-6s would otherwise read as an injected 5s sleep, so no timing tell can fire.
+    assert _c(_sleeps(elapsed=5.5), "sqli").status != "CONFIRMED"
 
 
 def test_sqli_time_based_confirms_on_delta_over_a_fast_baseline():
     # Baseline-relative — a 5s payload over a fast baseline is a real delta.
-    tx = [_rec(label="__baseline__", elapsed=0.2),
-          _rec(label="time_based_mysql_5s", elapsed=5.1, params={"p": "' AND SLEEP(5)"})]
+    tx = [_rec(label="__baseline__", elapsed=0.2), *_sleeps(elapsed=5.1)]
     v = _c(tx, "sqli")
+    assert v.status == "CONFIRMED" and v.confidence == "medium"
+
+
+def test_sqli_time_based_needs_every_send_slow():
+    # One slow reply can be jitter: with one send fast, the payload does not count.
+    tx = [_rec(label="__baseline__", elapsed=0.2),
+          *_sleeps(1, elapsed=5.1), *_sleeps(1, elapsed=0.3)]
+    assert _c(tx, "sqli").status != "CONFIRMED"
+
+
+def test_sqli_time_based_needs_the_repeat():
+    # A single slow send is not enough at confirm time (ev-replay passes timing_repeats=1).
+    tx = [_rec(label="__baseline__", elapsed=0.2), *_sleeps(1, elapsed=5.1)]
+    assert _c(tx, "sqli").status != "CONFIRMED"
+    v = oracle.confirm(tx, subtype="sqli", markers=M, timing_repeats=1)
+    assert v.status == "CONFIRMED"
+
+
+def test_sqli_time_based_measures_against_the_slowest_baseline():
+    # A jittery endpoint (one baseline 0.2s, another 5.5s) is as slow as its slowest sample.
+    tx = [_rec(label="__baseline__", elapsed=0.2), _rec(label="__baseline__", elapsed=5.5),
+          *_sleeps(elapsed=6.0)]
+    assert _c(tx, "sqli").status != "CONFIRMED"
+
+
+def test_cmd_time_based_needs_a_baseline_and_every_send_slow():
+    sleeps = [_rec(label="time_based_sleep_5s", elapsed=5.5, body="x; sleep 5")
+              for _ in range(2)]
+    assert _c(sleeps, "cmd").status != "CONFIRMED"                 # no baseline
+    v = _c([_rec(label="__baseline__", elapsed=0.2), *sleeps], "cmd")
     assert v.status == "CONFIRMED" and v.confidence == "medium"
 
 
 def test_sqli_time_based_not_confirmed_when_baseline_is_equally_slow():
     # A naturally slow endpoint (heavy query / cold start) must not read as an injected
     # sleep. With an equally-slow baseline the payload adds no meaningful delta → no tell.
-    tx = [_rec(label="__baseline__", elapsed=5.0),
-          _rec(label="time_based_mysql_5s", elapsed=5.2, params={"p": "' AND SLEEP(5)"})]
+    tx = [_rec(label="__baseline__", elapsed=5.0), *_sleeps(elapsed=5.2)]
     assert _c(tx, "sqli").status != "CONFIRMED"
 
 
@@ -118,8 +162,7 @@ def test_sqli_time_based_ignores_a_timed_out_request():
     # sleep. It carries no evidence either way, so it must NOT confirm; the honest outcome
     # is INCONCLUSIVE, and the finding still reaches the static verifier.
     tx = [_rec(label="__baseline__", elapsed=0.2),
-          _rec(label="time_based_mysql_5s", status=None, elapsed=15.0,
-               error="ReadTimeout: timed out", params={"p": "' AND SLEEP(5)"})]
+          *_sleeps(status=None, elapsed=15.0, error="ReadTimeout: timed out")]
     assert _c(tx, "sqli").status != "CONFIRMED"
 
 
@@ -127,8 +170,8 @@ def test_cmd_time_based_ignores_a_timed_out_request():
     # Same guard on the command-injection timing branch: both tells share `_slow`, and a
     # timed-out probe must not fire either of them.
     tx = [_rec(label="__baseline__", elapsed=0.2),
-          _rec(label="time_based_sleep_5s", status=None, elapsed=15.0,
-               error="ReadTimeout: timed out", body="x; sleep 5")]
+          *[_rec(label="time_based_sleep_5s", status=None, elapsed=15.0,
+                 error="ReadTimeout: timed out", body="x; sleep 5") for _ in range(2)]]
     assert _c(tx, "cmd").status != "CONFIRMED"
 
 
@@ -136,31 +179,25 @@ def test_sqli_time_based_not_confirmed_on_slow_baseline_with_modest_spike():
     # A slow, jittery endpoint (baseline ~8s) with a modest +3s spike clears the flat
     # absolute margin but NOT the proportional one (0.5 × 8s = 4s), so it is not read as an
     # injected sleep — the case a fixed 3s delta would have false-confirmed.
-    tx = [_rec(label="__baseline__", elapsed=8.0),
-          _rec(label="time_based_mysql_5s", elapsed=11.0, params={"p": "' AND SLEEP(5)"})]
+    tx = [_rec(label="__baseline__", elapsed=8.0), *_sleeps(elapsed=11.0)]
     assert _c(tx, "sqli").status != "CONFIRMED"
 
 
 def test_sqli_time_based_confirms_real_sleep_over_a_slow_baseline():
     # The proportional margin does not swallow a genuine injected sleep: a full +5s over
     # the same slow baseline clears max(3s, 4s) and still confirms.
-    tx = [_rec(label="__baseline__", elapsed=8.0),
-          _rec(label="time_based_mysql_5s", elapsed=13.5, params={"p": "' AND SLEEP(5)"})]
+    tx = [_rec(label="__baseline__", elapsed=8.0), *_sleeps(elapsed=13.5)]
     v = _c(tx, "sqli")
     assert v.status == "CONFIRMED" and v.confidence == "medium"
 
 
-def test_sqli_time_based_confirms_when_the_BASELINE_timed_out():
-    # The mirror of the timed-out-payload guard, and it fails the opposite way. A baseline
-    # that timed out carries the full timeout in `elapsed`; feeding that in as the
-    # comparison raised the bar to max(3s, 0.5 x 15s) = 7.5s, which no 5s sleep can clear —
-    # so every real timing tell on that endpoint was suppressed rather than one invented.
-    # A dead baseline is no baseline: fall back to the absolute floor.
+def test_sqli_time_based_no_tell_when_the_BASELINE_timed_out():
+    # A baseline that timed out is no baseline, and its `elapsed` (the full timeout) is no
+    # measure either. Falling back to an absolute floor read a naturally slow endpoint as
+    # an injected sleep, so no timing tell fires: INCONCLUSIVE, and static still decides.
     tx = [_rec(label="__baseline__", status=None, elapsed=15.0,
-               error="ReadTimeout: timed out"),
-          _rec(label="time_based_mysql_5s", elapsed=5.2, params={"p": "' AND SLEEP(5)"})]
-    v = _c(tx, "sqli")
-    assert v.status == "CONFIRMED" and v.confidence == "medium"
+               error="ReadTimeout: timed out"), *_sleeps(elapsed=5.2)]
+    assert _c(tx, "sqli").status != "CONFIRMED"
 
 
 def test_sqli_time_based_confirms_when_the_payload_sleeps_then_errors():
@@ -168,9 +205,7 @@ def test_sqli_time_based_confirms_when_the_payload_sleeps_then_errors():
     # delay is the whole evidence for the subtype, so requiring a sub-500 status here threw
     # it away. "The target answered at all" is the right test for a timing tell; "answered
     # usefully" is the right one for a content tell.
-    tx = [_rec(label="__baseline__", elapsed=0.1),
-          _rec(label="time_based_mysql_5s", status=500, elapsed=5.2,
-               params={"p": "' AND SLEEP(5)"})]
+    tx = [_rec(label="__baseline__", elapsed=0.1), *_sleeps(status=500, elapsed=5.2)]
     v = _c(tx, "sqli")
     assert v.status == "CONFIRMED" and v.confidence == "medium"
 
@@ -179,8 +214,7 @@ def test_sqli_time_based_margin_never_exceeds_what_a_payload_injects():
     # Uncapped, the proportional margin grew past the payload's own 5s sleep once the
     # baseline passed ~10s, so on the endpoints most likely to be slow a real injected delay
     # became unreachable by construction. The cap keeps the tell attainable.
-    tx = [_rec(label="__baseline__", elapsed=14.0),
-          _rec(label="time_based_mysql_5s", elapsed=19.0, params={"p": "' AND SLEEP(5)"})]
+    tx = [_rec(label="__baseline__", elapsed=14.0), *_sleeps(elapsed=19.0)]
     v = _c(tx, "sqli")
     assert v.status == "CONFIRMED" and v.confidence == "medium"
 
@@ -248,15 +282,75 @@ def test_cmd_output_reflected_confirms():
     assert _c([_rec(text="uid=0(root) gid=0(root) groups=0(root)")], "cmd").status == "CONFIRMED"
 
 
-def test_cmd_oob_callback_confirms():
-    v = _c([_rec(oob_nonce="cmd0001x")], "cmd", oob=_OOB("cmd0001x"))
-    assert v.status == "CONFIRMED"
+def test_cmd_oob_callback_with_the_computed_value_is_proof():
+    # Only a shell turns $((4920*5040)) into 24796800 in the callback path
+    v = oracle.confirm([_rec(oob_nonce="cmd0001x")], subtype="cmd", markers=M_CMD,
+                       oob=_OOB("cmd0001x", path="/cmd0001x/24796800"))
+    assert v.status == "CONFIRMED" and v.confidence == "high"
+    assert oracle.is_oob_proof(v) and not oracle.is_hint(v)
+
+
+@pytest.mark.parametrize("path", [
+    "/cmd0001x",                                   # bare fetch, no arithmetic at all
+    "/cmd0001x/$((4920*5040))",                    # URL fetched verbatim (SSRF / scraper)
+    "/cmd0001x/%24%28%284920%2A5040%29%29",        # same, percent-encoded by the fetcher
+], ids=["bare", "verbatim", "encoded"])
+def test_cmd_oob_callback_without_the_computed_value_is_only_a_hint(path):
+    v = oracle.confirm([_rec(oob_nonce="cmd0001x")], subtype="cmd", markers=M_CMD,
+                       oob=_OOB("cmd0001x", path=path))
+    assert v.status == "CONFIRMED" and v.confidence == "low"
+    assert oracle.is_hint(v) and not oracle.is_oob_proof(v)
+
+
+def test_cmd_markers_without_the_computed_value_never_prove():
+    # Markers from before the field existed (empty expected) cannot produce a proof
+    v = _c([_rec(oob_nonce="cmd0001x")], "cmd", oob=_OOB("cmd0001x", path="/cmd0001x/"))
+    assert oracle.is_hint(v) and not oracle.is_oob_proof(v)
+
+
+def test_minted_cmd_expected_value_is_not_in_its_own_expression():
+    # The verbatim-fetch guard relies on the product never appearing in the expression text
+    from vvaharness.exploit_verification.payloads.markers import mint_markers
+    for i in range(200):
+        m = mint_markers(SimpleNamespace(file=f"f{i}.py", line_start=i, title="t"))
+        assert m.cmd_calc_expected and m.cmd_calc_expected not in m.cmd_calc_expr
+        assert m.cmd_calc_expected != m.ssti_expected
 
 
 # ── ssrf / xxe with reflection guard + OOB ────────────────────────────────────
 
 def test_ssrf_oob_confirms():
-    assert _c([_rec(oob_nonce="ssrf01x")], "ssrf", oob=_OOB("ssrf01x")).status == "CONFIRMED"
+    v = _c([_rec(oob_nonce="ssrf01x")], "ssrf", oob=_OOB("ssrf01x"))
+    assert v.status == "CONFIRMED" and v.confidence == "high" and oracle.is_oob_proof(v)
+
+
+def test_oob_proof_needs_the_exact_tell():
+    # Other high tells are not callback proofs, and neither is a non-CONFIRMED verdict
+    assert not oracle.is_oob_proof(_c([_rec(text="uid=0(root) gid=0(root)")], "cmd"))
+    xxe = _c([_rec(oob_nonce="xxe01x")], "xxe", oob=_OOB("xxe01x"))
+    assert xxe.status == "CONFIRMED" and not oracle.is_oob_proof(xxe)
+    assert not oracle.is_oob_proof(_c([_rec(oob_nonce="ssrf01x")], "ssrf", oob=_OOB("other")))
+
+
+def test_a_blind_xxe_callback_is_a_hint_not_proof():
+    """A scraper or a link-previewing XML parser fetches the SYSTEM URL as a plain link, so the
+    bare callback rated high made a hard proof that skipped static."""
+    xxe = _c([_rec(oob_nonce="xxe01x")], "xxe", oob=_OOB("xxe01x"))
+    assert xxe.status == "CONFIRMED" and oracle.is_hint(xxe) and not oracle.is_oob_proof(xxe)
+    # The in-band file read is unchanged
+    read = _c([_rec(text="root:x:0:0:root:/root:/bin/sh", body="<xml/>")], "xxe")
+    assert read.confidence == "high" and not oracle.is_hint(read)
+
+
+@pytest.mark.parametrize("order", ["callback-first", "read-first"])
+def test_a_callback_in_the_same_plan_never_hides_an_xxe_file_read(order):
+    """Regression guard: the xxe template sends its callback and file-read payloads together,
+    so reading the callback first downgraded a real external-entity read to a hint."""
+    cb = _rec(oob_nonce="xxe01x")
+    read = _rec(text="root:x:0:0:root:/root:/bin/sh", body="<xml/>")
+    tx = [cb, read] if order == "callback-first" else [read, cb]
+    v = _c(tx, "xxe", oob=_OOB("xxe01x"))
+    assert v.status == "CONFIRMED" and v.confidence == "high" and not oracle.is_hint(v)
 
 
 def test_ssrf_metadata_fetched_confirms():
@@ -647,8 +741,11 @@ def test_deser_without_oob_is_inconclusive():
     assert _c([_rec(status=200, text="ok")], "deser").status == "INCONCLUSIVE"
 
 
-def test_deser_with_oob_confirms():
-    assert _c([_rec(oob_nonce="deser1x")], "deser", oob=_OOB("deser1x")).status == "CONFIRMED"
+def test_deser_oob_callback_is_only_a_hint():
+    # An app that fetches URLs found in JSON calls back the same way: not deserialization proof
+    v = _c([_rec(oob_nonce="deser1x")], "deser", oob=_OOB("deser1x"))
+    assert v.status == "CONFIRMED" and v.confidence == "low"
+    assert oracle.is_hint(v) and not oracle.is_oob_proof(v)
 
 
 def test_empty_transcript_is_inconclusive():
@@ -657,3 +754,89 @@ def test_empty_transcript_is_inconclusive():
 
 def test_diagnostic_but_no_tell_is_not_confirmed():
     assert _c([_rec(status=200, text="ok", params={"p": "x"})], "sqli").status == "NOT_CONFIRMED"
+
+
+# ── a 401/403/404 never got past routing or access control ────────────────────
+
+def test_all_404_is_inconclusive_not_refuted():
+    tx = [_rec(status=404, text="nope", params={"p": "1'"}, seq=1),
+          _rec(status=404, text="nope", params={"p": "x"}, seq=2)]
+    v = _c(tx, "sqli")
+    assert v.status == "INCONCLUSIVE" and v.requests_made == 2
+    assert "none reached the code under test" in v.evidence and "404" in v.evidence
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_authenticated_401_403_is_inconclusive_not_refuted(status):
+    tx = [_rec(status=status, text="denied", params={"p": "1'"},
+               auth_applied={"header:authorization"})]
+    v = _c(tx, "sqli")
+    assert v.status == "INCONCLUSIVE" and str(status) in v.evidence
+
+
+@pytest.mark.parametrize("served", [200, 400, 405, 422])
+def test_a_response_that_reached_the_code_among_404s_still_refutes(served):
+    # 400/405/422 come from the app's own handler, so they answer the claim as a 200 does
+    tx = [_rec(status=404, text="nope", params={"p": "1'"}, seq=1),
+          _rec(status=served, text="answer", params={"p": "x"}, seq=2)]
+    assert _c(tx, "sqli").status == "NOT_CONFIRMED"
+
+
+def test_404_with_a_5xx_is_not_refuted():
+    tx = [_rec(status=404, text="nope", params={"p": "1'"}, seq=1),
+          _rec(status=500, text="boom", params={"p": "x"}, seq=2)]
+    v = _c(tx, "sqli")
+    assert v.status == "INCONCLUSIVE"
+    # Regression guard: the evidence said every response was a transport error or a 5xx
+    assert "transport error or a 5xx," not in v.evidence
+    assert "a 404 that stopped the request before the code" in v.evidence
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_authz_unauthenticated_refusal_alone_still_refutes(status):
+    tx = [_rec(authed=False, status=status, text="denied", label="no_credentials")]
+    assert _c(tx, "authz", credentialed=True).status == "NOT_CONFIRMED"
+
+
+def test_authz_unauthenticated_404_is_not_an_answer():
+    tx = [_rec(authed=False, status=404, text="nope", label="no_credentials")]
+    assert _c(tx, "authz", credentialed=True).status == "INCONCLUSIVE"
+
+
+def test_authz_refusal_refutes_when_the_credentialed_request_was_served():
+    tx = [_authed_rec(status=200),
+          _rec(authed=False, status=401, text="denied", label="no_credentials", seq=2)]
+    assert _c(tx, "authz").status == "NOT_CONFIRMED"
+
+
+def test_authz_refusal_does_not_refute_when_the_credentialed_request_was_refused():
+    # The comparison is unsound: the credentialed identity itself never got through
+    tx = [_authed_rec(status=403, text="Unauthorized"),
+          _rec(authed=False, status=401, text="Not authenticated", label="no_credentials", seq=2)]
+    assert _c(tx, "authz").status == "INCONCLUSIVE"
+
+
+def test_noauth_refusal_follows_the_same_rule():
+    f = _Finding(title="Missing authentication", cwe="CWE-306")
+    refused = _rec(authed=False, status=401, text="denied", label="no_credentials", seq=2)
+    assert _c([refused], "noauth", finding=f).status == "NOT_CONFIRMED"
+    assert _c([_authed_rec(status=403), refused], "noauth", finding=f).status == "INCONCLUSIVE"
+
+
+def test_an_idor_transcript_refused_at_every_step_is_inconclusive():
+    """Every credentialed request 403 and both unauthenticated probes 401, on
+    GET /invoice/{id}: the credentialed identity never got through, so nothing was compared."""
+    bearer = {"header:authorization"}
+    base = "http://127.0.0.1:5000/invoice/"
+    tx = [
+        _rec(status=403, text='{"error":"forbidden"}', url=base + "0", label="__baseline__",
+             seq=1, auth_applied=bearer),
+        _rec(authed=False, status=401, text='{"error":"login required"}', url=base + "0",
+             label="no_credentials", seq=2),
+        _rec(authed=False, status=401, text='{"error":"bad token"}',
+             url=base + "0", label="invalid_bearer_token", seq=3, auth_applied=bearer),
+    ] + [_rec(status=403, text='{"error":"forbidden"}', url=base + oid, label="",
+              seq=4 + i, auth_applied=bearer) for i, oid in enumerate(("1", "2", "3", "4"))]
+    v = _c(tx, "authz")
+    assert v.status == "INCONCLUSIVE" and v.requests_made == 7
+    assert "401/403" in v.evidence

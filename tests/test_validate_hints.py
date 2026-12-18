@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for per-CWE validator-hint loading and launch-prompt injection.
+"""Tests for per-CWE validator-hint loading and persona-prompt injection.
 
 Exercises the live hints loader (``vvaharness.validation.hints``) and the
 prompt renderer (``vvaharness.validation.session.launch_prompt``) directly --
@@ -22,7 +22,7 @@ no model/SDK call is made. The hints data ships at ``inputs/validator_hints.yaml
 from vvaharness.models import Finding
 from vvaharness.validation.hints import hints_for
 from vvaharness.validation.models import Manifest
-from vvaharness.validation.session.launch_prompt import build_launch_prompt
+from vvaharness.validation.session.launch_prompt import build_persona_prompt
 
 
 def test_hints_for_known_cwe() -> None:
@@ -54,13 +54,14 @@ def _manifest(category: str) -> Manifest:
     )
 
 
-def test_launch_prompt_renders_hints() -> None:
-    """The launch prompt injects bypass hints for a finding whose CWE is mapped."""
-    prompt = build_launch_prompt(_manifest("CWE-89"))
+def test_persona_prompt_renders_hints(tmp_path) -> None:
+    """Every persona's prompt carries the bypass hints for a finding whose CWE is mapped."""
+    prompt = build_persona_prompt("penetration-tester", _manifest("CWE-89"), tmp_path)
     assert "Known bypass patterns for CWE-89" in prompt
     assert "stacked queries" in prompt
 
 
-def test_launch_prompt_omits_section_without_hints() -> None:
+def test_persona_prompt_omits_section_without_hints(tmp_path) -> None:
     """No bypass section is rendered when the finding's CWE has no hints."""
-    assert "Known bypass patterns" not in build_launch_prompt(_manifest("CWE-9999"))
+    prompt = build_persona_prompt("penetration-tester", _manifest("CWE-9999"), tmp_path)
+    assert "Known bypass patterns" not in prompt

@@ -100,10 +100,10 @@ def contained() -> bool:
             and os.name == "posix" and _CONTAINED_MARKER.is_file())
 
 
-def scan_output_dir(repo: Path | str, run_id: str, instance_id: str) -> Path:
+def scan_output_dir(repo: Path | str, repo_id: str, scan_id: str) -> Path:
     """Where a scan's report and artifacts go: the state tree when contained, else ``<repo>/security-scan``."""
     # Contained: the repo mount may be read-only; uncontained keeps the in-checkout location (no mkdir)
     if contained():
         from vvaharness.orchestrator import store  # lazy: keeps this module dependency-free
-        return store.state_artifacts_dir(run_id, instance_id)
+        return store.state_artifacts_dir(repo_id, scan_id)
     return artifact_dir(repo, SCAN_DIR_NAME)

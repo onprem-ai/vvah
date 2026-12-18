@@ -15,10 +15,21 @@
 """Agentic s6 prompts: one scan-constant SYSTEM prompt, one per-batch VERIFY prompt."""
 from __future__ import annotations
 
-import fnmatch
+from collections.abc import Sequence
 
+from vvaharness.backends.harness.models import GRAPH_TOOL_NAME_NOTE
+from vvaharness.codegraph.security.categories import category_for_cwe, site_category
 from vvaharness.models import ContextPackage, Finding
 from vvaharness.models.scan._render import _one_line
+from vvaharness.pipeline.reconcile import entry_keys
+from vvaharness.pipeline.stages.file_tools import file_tool_facts
+from vvaharness.pipeline.stages.s6.batching import by_place
+from vvaharness.util.counters import COUNTERS
+from vvaharness.util.repo_text import REPO_TEXT_IS_DATA, quoted
+
+_FILE_TOOLS = file_tool_facts(("Read", "Grep"))
+
+_CONTROLS_HEADER = "DESIGN CONTROLS IN EFFECT ON THESE PATHS"
 
 _ROLE = (
     'You are the second-opinion reviewer in a security pipeline. A scanner has produced the '
@@ -82,19 +93,24 @@ F. INTENTIONALLY VULNERABLE TARGET (benchmark/training/CTF corpora)
      already-neutralized by a framework control)."""
 
 _VERDICT_CLAUSE = (
-    '## The three verdicts\n'
+    '## The two verdicts\n'
     '  TRUE_POSITIVE   you reached the code, an external or lower-privileged actor can reach '
     'the defect, and no control fully closes the path.\n'
     '  FALSE_POSITIVE  you read the code and the claim does not hold. Name the control, the '
-    'absent caller, or the misreading that refutes it. This is a real result and it is worth '
-    'as much as a confirmation.\n'
-    '  INCONCLUSIVE    you could not reach the evidence either way — a file you needed was '
-    'unavailable, or the path leaves the repository.\n\n'
+    'proof the code never runs in production, or the misreading that refutes it. This is a '
+    'real result and it is worth as much as a confirmation.\n'
+    '\n'
+    'What "can reach the defect" means depends on the finding\'s category, and each finding '
+    'carries its category with the criterion that decides it. Judge it on that criterion: a '
+    'missing control, an insecure setting, a secret or weak crypto is never refuted merely '
+    'because no tainted input reaches a dangerous call.\n\n'
     'These are not equally expensive when wrong. A FALSE_POSITIVE deletes the finding and no '
     'later stage looks at that code again, so a refutation you did not actually establish is '
-    'the one outcome that loses a real vulnerability silently. If you did not establish it, '
-    'return INCONCLUSIVE — that is recorded as undetermined and stays visible to a human. '
-    'Do not use INCONCLUSIVE to avoid committing to something you did establish.'
+    'the one outcome that loses a real vulnerability silently. There is no third verdict: if '
+    'you could not establish the refutation — a file was unavailable, the path leaves the '
+    'repository, or whether the code is reached stays open — the claim stands, so return '
+    'TRUE_POSITIVE with `confidence` at or below 4. A TRUE_POSITIVE under the floor is recorded '
+    'as unconfirmed and stays visible to a human; it is not shipped as a confirmation.'
 )
 
 _CONFIDENCE_CLAUSE = (
@@ -105,63 +121,66 @@ _CONFIDENCE_CLAUSE = (
     'away as surely as refuting it would.'
 )
 
-_METHOD = (
-    '## Method, per finding\n'
-    '  1. Open the cited file at the cited line and establish what the code really does.\n'
-    '  2. Walk outward to the callers, and keep going until you reach an external entry point '
-    'or run out of callers. No external entry point means not exploitable.\n'
-    '  3. Try to kill it. Look specifically for: validation or an allow-list earlier in the '
-    'flow; framework-level encoding or parameterisation; type and length constraints; an '
-    'auth or authz gate in front of the route; config or a feature flag that disables the path '
-    'in production; the code being test-only or never invoked.\n'
-    '  4. Probe whatever defence you found. Does it cover EVERY route into the sink, or only '
-    'the one you happened to read? Can encoded, null or oversized input slip past it? A '
-    'defence that covers one of three routes is not a refutation.\n\n'
-    'When you use Glob or Grep, scope every call to a narrow, repo-relative directory or file '
-    'pattern (e.g. `src/handlers/*.py`, not a bare/default pattern or `/`) — an unscoped call '
-    'against a large repo can time out and return nothing.'
+_CALLERS_BY_GRAPH = (
+    '  2. For an injection sink or unescaped output, settle reach with the graph, not by reading '
+    'caller files: `TraceReach` returns the entry point and call path that reach the function, '
+    'and `InspectCode` its callers and its dangerous calls with how each argument is built. A '
+    'status other than `reached` means the graph found no path, not that none exists: framework '
+    'routing, registration by name and dependency injection hide callers. Read the function\'s '
+    'own lines and Grep for its name to find the route, decorator or registration. Refute on reach only '
+    'when the code is test-only, not shipped, or disabled in the deployed config; a name with no '
+    'callers is not proof, because routes are often matched by convention. Otherwise the '
+    'refutation is not established: return TRUE_POSITIVE with confidence at or below 4. For any '
+    'other '
+    'category, answer its criterion instead: `InspectCode` on a handler gives its callers and '
+    'entry point; read the handler\'s own lines for the decorators a missing control would come '
+    'from.\n'
 )
+
+_CALLERS_BY_SEARCH = (
+    '  2. For an injection sink or unescaped output, walk outward to the callers: Grep for the '
+    'function\'s name, then follow each caller toward an external entry point. Refute on reach '
+    'only when the code is test-only, not shipped, or disabled in the deployed config; a name '
+    'with no callers is not proof, because routes are often matched by convention. Otherwise '
+    'the refutation is not established: return TRUE_POSITIVE with confidence at or below 4. '
+    'For any other '
+    'category, answer its criterion instead: Grep for where a missing control would be '
+    'registered, or where a setting is overridden.\n'
+)
+
+
+def _method(graph: bool) -> str:
+    """The per-finding method, walking callers through the graph when the session has it."""
+    return (
+        '## Method, per finding\n'
+        '  1. Find the cited line in the SOURCE CODE block of your first message — or, when no '
+        'source is inlined, Read the cited file — and establish what the code really does.\n'
+        + (_CALLERS_BY_GRAPH if graph else _CALLERS_BY_SEARCH)
+        + '  3. Try to kill it. Look specifically for: validation or an allow-list earlier in the '
+        'flow; framework-level encoding or parameterisation; type and length constraints; an '
+        'auth or authz gate in front of the route; config or a feature flag that disables the path '
+        'in production; the code being test-only or never invoked.\n'
+        '  4. Probe whatever defence you found. Does it cover EVERY route into the sink, or only '
+        'the one you happened to read? Can encoded, null or oversized input slip past it? A '
+        'defence that covers one of three routes is not a refutation.\n\n'
+        'When you use Grep, scope every call to a narrow, repo-relative directory or file '
+        'pattern (e.g. `src/handlers/*.py`, not a bare/default pattern or `/`) — an unscoped call '
+        'against a large repo can time out and return nothing.'
+    )
+
 
 _GRAPH_DUTY = (
-    'Reachability decides most of these verdicts and it is the one question reading the file '
-    'cannot answer. `GraphImpact` tells you what actually reaches a symbol — `GraphImporters` '
-    'only lists importing files. `GraphNeighbors` '
-    'and `GraphCommunityOf` give you the call context around it without reading every file that '
-    'might call it. A missing graph edge is NOT by itself a refutation — the graph is '
-    'incomplete in places, so confirm an absence in code before you rely on it.'
+    'Reachability decides most of these verdicts, and the graph answers it in one call where '
+    'reading callers takes many. `TraceReach` names the entry point and call path that reach a '
+    'function, or why none was found. `InspectCode` gives its callers, callees and dangerous '
+    'calls with how each argument is built. `TraceImpact` follows the calls downstream or '
+    'upstream. `FindSinks` and `FindSources` list the deterministic sites and untrusted inputs '
+    'under a path. `ReadFiles` reads multiple files in one call when neither flagged a file you '
+    'need. Use them for callers and reach instead of opening caller files. A missing '
+    'graph edge is never a refutation by itself, because dynamic dispatch and framework routing '
+    'hide edges. Refute on reach only with the evidence step 2 names. ' + GRAPH_TOOL_NAME_NOTE
 )
 
-#: s4 fans one finding out over co-located CWEs, so imprecise labels reach s6 routinely.
-_CORRECTION_DUTY = (
-    '## A wrong label is not a wrong finding\n'
-    'Two fields exist so that a real defect never dies over its coordinates:\n'
-    '  corrected_cwe         the defect is real, the CWE id is not. A finding filed as CWE-862 '
-    'whose actually-missing control is a CSRF token is CWE-352. Set this and keep the verdict '
-    'TRUE_POSITIVE.\n'
-    '  corrected_line_start  the line of the DANGEROUS STATEMENT ITSELF — never the enclosing '
-    'def/class/decorator header. Leave it 0 (unset) when the reported line already IS the '
-    'sink.\n'
-    'Refuting a weakness you can see in the code because its id or its line was imprecise '
-    'loses a genuine vulnerability and teaches nothing. Correct it instead. Leave both empty '
-    'when the finding is right as filed. Do NOT use them to rewrite a finding into a different '
-    'weakness — that case is a refutation plus an entry in `additional_findings`.'
-)
-
-#: Gated on step6_verify.reframe_enabled, which ships OFF.
-_REFRAME_DUTY = (
-    '## Refuting the framing is not refuting the exposure\n'
-    'When your evidence refutes only how the claim is FRAMED — the mechanism or category it '
-    'alleges — but confirms that the same code still exposes something real to the same actor, '
-    'do not return FALSE_POSITIVE: return TRUE_POSITIVE with `corrected_cwe` set to the id your '
-    'evidence actually supports, set `reframed` to true, and demote `confidence` below what a '
-    'cleanly confirmed finding would earn — the reframing is your reading, not the scanner\'s '
-    'claim. Example: the claim alleges log forging via injected newlines, the logger writes '
-    'structured records that neutralise them, but the very same statement records a plaintext '
-    'credential — the framing dies, the exposure stands: reframe it to the id for that '
-    'information leak. List no `confirmed_repeat_lines` for a reframed finding, and never use '
-    'this to rescue a claim whose underlying exposure you did not actually confirm — that is '
-    'still a FALSE_POSITIVE.'
-)
 
 #: Gated on step6_verify.trait_stamps (falls back to 'main'/False); criteria live in s6/outcomes.py
 _TRAIT_STAMP_DUTY = (
@@ -171,22 +190,11 @@ _TRAIT_STAMP_DUTY = (
     'change your verdict or confidence; when unsure, keep the defaults.'
 )
 
-_REPEAT_DUTY = (
-    '## You have the file open: say where else it holds\n'
-    '`confirmed_repeat_lines` takes the first line of every site in this same file where you '
-    'verified the IDENTICAL defect and which is not already one of the findings listed below. '
-    'The scanner usually filed the repeats it could see; you are reading the file properly, so '
-    'this is for the one it missed. Each becomes its own confirmed finding reusing your reason, '
-    'so a site costs you a single integer. List only sites you actually checked.'
-)
-
-_EXTRA_DUTY = (
-    '## Other defects in the same file\n'
-    '`additional_findings` is for DISTINCT weaknesses you noticed while verifying that none of '
-    'the findings below covers. You have already paid to read this file; reporting one costs a '
-    'few lines, and omitting it means no stage after this one ever looks at this code again. '
-    'Same evidence bar as your verdict — what you can point at, not what could conceivably be '
-    'wrong. Empty is fine and common.'
+_SCOPE_DUTY = (
+    '## Scope: verify, never discover\n'
+    'Your only job is to judge the findings listed below. Do not report any weakness that is '
+    'not one of them: the outcome schema has no place for one, and a defect you notice in '
+    'passing is out of scope for this stage.'
 )
 
 _CVSS_DUTY = (
@@ -197,52 +205,37 @@ _CVSS_DUTY = (
     '  UI  N none · R the victim must act\n'
     '  S   U same component · C crosses a security boundary\n'
     '  C/I/A  H full · L limited · N none\n'
-    'Score the vector against the claimed impact even when you return FALSE_POSITIVE — it '
-    'feeds severity calibration downstream. Leave `cvss_vector` empty rather than inventing '
-    'metrics you cannot justify.'
+    'Score the vector against the claimed impact on every TRUE_POSITIVE: it sets the CVSS score '
+    'and rating of the reported finding. A FALSE_POSITIVE needs no vector. '
+    'Leave `cvss_vector` empty rather than inventing metrics you cannot justify.'
 )
 
 _OUTPUT_EXAMPLE = (
-    'Example of the JSON shape, one confirmation with extra sites, one correction and one '
-    'refutation:\n'
+    'Example of the JSON shape, one confirmation and one refutation:\n'
     '{"outcomes": [\n'
     '  {"finding_id": "f7", "verdict": "TRUE_POSITIVE", "confidence": 9,\n'
     '   "reason": "login() interpolates request.form[\'username\'] straight into the SQL '
     'string; the route is unauthenticated and nothing validates the value first.",\n'
-    '   "corrected_cwe": "", "corrected_line_start": 0, "confirmed_repeat_lines": [58, 91],\n'
-    '   "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",\n'
-    '   "additional_findings": []},\n'
-    '  ^ the same interpolation is also at lines 58 and 91, which nobody filed: three '
-    'confirmed findings, and you wrote the reason once.\n'
-    '  {"finding_id": "f8", "verdict": "TRUE_POSITIVE", "confidence": 8,\n'
-    '   "reason": "The route genuinely lacks a protection, but the missing control is a CSRF '
-    'token, not an authorization check — the session user is checked two lines up.",\n'
-    '   "corrected_cwe": "CWE-352", "corrected_line_start": 0,\n'
-    '   "confirmed_repeat_lines": [], "cvss_vector": "...", "additional_findings": []},\n'
-    '  ^ real defect, wrong id. Corrected, not refuted.\n'
+    '   "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"},\n'
     '  {"finding_id": "f9", "verdict": "FALSE_POSITIVE", "confidence": 9,\n'
     '   "reason": "render_template autoescapes and autoescape is not disabled anywhere in the '
-    'app, so the value reaches the template already encoded.",\n'
-    '   "corrected_cwe": "", "corrected_line_start": 0, "confirmed_repeat_lines": [],\n'
-    '   "cvss_vector": "...", "additional_findings": []}\n'
+    'app, so the value reaches the template already encoded."}\n'
     ']}'
 )
 
 
-def build_system_prompt(graph: bool = False, trait_stamps: bool = True,
-                        reframe: bool = False) -> str:
+def build_system_prompt(graph: bool = False, trait_stamps: bool = True) -> str:
     """The scan-constant system prompt, identical for every s6 session, so it caches."""
     # graph must mirror the composed builder or the prompt names an absent tool; defaults=registry
     return "\n\n".join(c for c in (
         _ROLE,
+        REPO_TEXT_IS_DATA,
         _VERDICT_CLAUSE,
         _CONFIDENCE_CLAUSE,
-        _METHOD,
+        _method(graph),
         _GRAPH_DUTY if graph else "",
-        _CORRECTION_DUTY,
-        _REFRAME_DUTY if reframe else "",
-        _REPEAT_DUTY,
-        _EXTRA_DUTY,
+        _FILE_TOOLS,
+        _SCOPE_DUTY,
         _TRAIT_STAMP_DUTY if trait_stamps else "",
         EXCLUSION_RULES,
         _CVSS_DUTY,
@@ -275,7 +268,7 @@ def _controls_for(file: str, ctx: ContextPackage) -> list[str]:
     """Design controls declared as protecting *file*, as prompt lines."""
     out = []
     for c in ctx.design_controls:
-        if c.protects and not any(fnmatch.fnmatch(file, g) for g in c.protects):
+        if not c.covers(file):
             continue
         note = f" — {c.notes}" if c.notes else ""
         out.append(f"  - [{c.kind}] {c.name} protects this path{note}")
@@ -291,13 +284,58 @@ def _controls_block(files: list[str], ctx: ContextPackage) -> str:
                 lines.append(line)
     if not lines:
         return ""
-    return ("DESIGN CONTROLS IN EFFECT ON THESE PATHS:\n" + "\n".join(lines)
+    return (f"{_CONTROLS_HEADER}:\n" + "\n".join(lines)
             + "\nTo return TRUE_POSITIVE against one of these you must show how it is bypassed "
               "for that specific path. If a control fully mitigates a finding, refute it.")
 
 
-def _finding_block(fid: str, f: Finding) -> str:
-    """One finding's claim, as filed, with its id echoed back for the outcome key."""
+def _attack_pattern_block(cwe: str | None, controls: list[str]) -> str:
+    """The CAPEC pattern(s) MITRE relates to *cwe*, only where a declared control covers the file."""
+    from vvaharness.orchestrator.store.capec import (
+        MAX_ATTACK_PATTERNS,
+        attack_patterns_for,
+    )
+    from vvaharness.rules.cwe import norm_cwe
+    normalized = norm_cwe(cwe) if cwe and controls else None
+    ranked = attack_patterns_for(normalized, limit=MAX_ATTACK_PATTERNS) if normalized else []
+    patterns = [p for p in ranked if p["abstraction"] == ranked[0]["abstraction"]] if ranked else []
+    if not patterns:
+        return ""
+    lines = [("Attack pattern MITRE relates to this CWE. Design controls are declared on this "
+              f"path (listed under {_CONTROLS_HEADER}):")]
+    for p in patterns:
+        lines.append(f"  - {p['id']} {p['name']}")
+        for pre in p["prerequisites"][:3]:
+            lines.append(f"      precondition: {pre}")
+    lines.append("A declared control that removes one of these preconditions may ground a "
+                 "refutation: name the control and the precondition it removes. A precondition "
+                 "alone, with no declared control removing it, never refutes the finding.")
+    COUNTERS.bump("s6_capec_block_with_controls")
+    return "\n".join(lines) + "\n"
+
+
+def finding_category(f: Finding) -> str:
+    """*f*'s site category: the one s4 stamped, else the one its CWE resolves to."""
+    return f.category or category_for_cwe(f.cwe)
+
+
+def _tool_calls(f: Finding, graph: bool) -> str:
+    """The ready-to-make graph calls for this finding, chosen by its category."""
+    if not graph:
+        return ""
+    calls = []
+    if site_category(finding_category(f)).reach:
+        calls.append(f'TraceReach(file={quoted(f.file)}, line={f.line_start})  — does an entry point '
+                     'reach it?')
+    calls.append(f'InspectCode(file={quoted(f.file)}, line={f.line_start})  — its callers '
+                 'and how each of its dangerous calls is built')
+    return "First calls for this finding, before any file read:\n" + "".join(
+        f"  {c}\n" for c in calls)
+
+
+def _finding_block(fid: str, f: Finding, graph: bool = False,
+                   ctx: ContextPackage | None = None) -> str:
+    """One finding's claim, as filed, with its id echoed back for the outcome key; it holds no prior-scan data, which would anchor the verdict."""
     from vvaharness.pipeline.stages.s4_deepdive import _redact_source
     # Field lines fire at line start, so prose left unfolded could forge a header or a field.
     pre = ("\n".join(f"  - {_one_line(p)}" for p in f.preconditions)
@@ -308,17 +346,22 @@ def _finding_block(fid: str, f: Finding) -> str:
         snippet = _redact_source(snippet, f.file, stage="s6")
     snippet_block = (f"Snippet as reported by the scanner (verify it against the real file):\n"
                      f"{snippet}\n") if snippet else ""
+    attack_block = _attack_pattern_block(f.cwe, _controls_for(f.file, ctx) if ctx is not None else [])
+    category = site_category(finding_category(f))
     return (f"FINDING {fid}\n"
             f"  file: {f.file}\n"
             f"  lines: {f.line_start}-{f.line_end or f.line_start}\n"
             f"  cwe: {f.cwe or '(none given)'}\n"
+            f"  category: {category.name} — {category.question}\n"
+            f"  judge on: {category.verify}\n"
             f"  class: {f.vuln_class.value}\n"
             f"  title: {_one_line(f.title)}\n"
             f"  severity: {f.severity.value}\n"
             f"Claim:\n{_one_line(f.description) or '(none given)'}\n"
             f"Exploit scenario as filed:\n{_one_line(f.exploit_scenario) or '(not provided)'}\n"
             f"Preconditions:\n{pre}\n"
-            f"{snippet_block}")
+            f"{attack_block}"
+            f"{snippet_block}{_tool_calls(f, graph)}")
 
 
 #: "do not leave members empty" read as "spread evenly", so the clause asks for proportion
@@ -346,6 +389,43 @@ def _batch_duty(ids: list[str], files: list[str]) -> str:
     )
 
 
+def _same_control_duty(shared: Sequence[list[str]]) -> str:
+    """The question, asked after the verdicts, of which confirmed findings of one statement or route are one control."""
+    if not shared:
+        return ""
+    groups = "; ".join(", ".join(ids) for ids in shared)
+    scope = (f"These findings sit on one statement or route: {groups}." if len(shared) == 1 else
+             f"These groups of findings each sit on one statement or route: {groups}. "
+             "Answer for each group alone.")
+    # Last in the prompt and bound to confirmed findings: verification is the session's first job
+    return (
+        "After the verdicts: one more question, only for findings you confirmed.\n"
+        "Finish every verdict first. This question never changes a verdict.\n\n"
+        f"{scope}\n"
+        "Look at the ones you marked TRUE_POSITIVE. Are two or more of them one missing or broken "
+        "control, reported more than once? They are only when one fix closes all of them. To "
+        "check, name that one fix, then reason through each finding against it in the code you "
+        "already read: a finding that the fix does not close stays out.\n"
+        "- Yes: choose one of them. In each of the others, put the chosen finding's id in "
+        "`same_control_as`. Leave the chosen one empty.\n"
+        "- No, or not sure: leave `same_control_as` empty.\n"
+        "A finding that is not TRUE_POSITIVE is never named and names nothing. A finding that "
+        "needs its own fix stays out, even when the others belong together.\n\n"
+        "One control:\n"
+        "- Cookie set without HttpOnly (CWE-1004), without Secure (CWE-614) and without SameSite "
+        "(CWE-1275) in one call: one fix sets the flags. Two of the three name the third.\n"
+        "- Password hashed with a fast hash (CWE-916) and no salt (CWE-759) in one call: one fix "
+        "is a password-hashing function. One names the other.\n"
+        "Separate controls:\n"
+        "- The same cookie call has a fourth finding: the client chose the session id (CWE-384). "
+        "Setting the flags does not stop that. The fourth stays out; the three flag findings "
+        "still link.\n"
+        "- Upload route with no login check (CWE-306) that accepts any file type (CWE-434): a "
+        "login check does not restrict the file. Neither names the other.\n"
+        "- One route builds a SQL query from `name` (CWE-89) and writes `address` into the page "
+        "unescaped (CWE-79): each needs its own fix. Neither names the other.")
+
+
 def _source_section(code: str | None, n_files: int) -> str:
     """The session's file text, inlined once, or the instruction to read it."""
     if code is None:
@@ -360,15 +440,19 @@ def _source_section(code: str | None, n_files: int) -> str:
 
 
 def build_verify_prompt(items: list[tuple[str, Finding]], ctx: ContextPackage,
-                        code: str | None = None) -> str:
-    """The per-session user turn: the batch duty, one block per finding, then the source."""
+                        code: str | None = None, *, graph: bool = False,
+                        gate_rule: str = "") -> str:
+    """The per-session user turn: the batch duty, one block per finding, the source, then the same-control question."""
     ids = [fid for fid, _ in items]
     files = list(dict.fromkeys(f.file for _, f in items))
-    blocks = "\n\n".join(_finding_block(fid, f) for fid, f in items)
+    blocks = "\n\n".join(_finding_block(fid, f, graph, ctx) for fid, f in items)
     controls = _controls_block(files, ctx)
+    places = by_place(items, entry_keys(getattr(ctx, "entry_points", None) or ()))
+    shared = [[fid for fid, _ in group] for group in places.values() if len(group) > 1]
     parts = [_batch_duty(ids, files) if len(items) > 1 else "", blocks, controls,
-             _source_section(code, len(files)),
-             "Verify each finding, then report one outcome per finding id above."]
+             _source_section(code, len(files)), gate_rule,
+             "Verify each finding, then report one outcome per finding id above.",
+             _same_control_duty(shared)]
     return "\n\n---\n\n".join(p for p in parts if p)
 
 

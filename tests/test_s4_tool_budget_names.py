@@ -18,7 +18,6 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 from vvaharness.backends.harness.deepagents.tool_budget import ToolCallBudget
-from vvaharness.codegraph.tools import GRAPH_TOOL_NAMES
 from vvaharness.pipeline.stages.s4.session import _tool_setup
 from vvaharness.rules.kb_tools import KB_TOOL_NAMES
 from vvaharness.util.counters import COUNTERS
@@ -26,8 +25,7 @@ from vvaharness.util.counters import COUNTERS
 
 def _s4(**kw):
     """A step4 node with planning off, so these tests see only the budget middleware."""
-    return SimpleNamespace(**{"cwe_tools": True, "graph_tool_budget": 6,
-                              "cwe_tool_budget": 4, "planning": False, **kw})
+    return SimpleNamespace(step4=SimpleNamespace(**{"cwe_tools": True, "planning": False, **kw}))
 
 
 def test_two_budgets_have_distinct_names():
@@ -60,32 +58,10 @@ def test_cwe_pool_survives_graph_pool_exhaustion():
 
 def test_cwe_tools_off_drops_tool_and_its_budget():
     """`step4.cwe_tools: false` must actually remove CweGuidance, not just document it."""
-    _, names, budgets = _tool_setup(SimpleNamespace(graph_handle=None), _s4(cwe_tools=False))
+    _, names, middleware = _tool_setup(SimpleNamespace(graph_handle=None), _s4(cwe_tools=False))
     assert not (set(names) & set(KB_TOOL_NAMES))
-    assert len(budgets) == 1
-
-
-def test_zero_limit_means_unmetered_not_zero_calls():
-    """A 0 limit must DROP the budget, never install one that refuses every call.
-
-    `_cap_int` preserves 0 (only negatives fall back to the default), so 0 is the value an
-    operator reaches for to turn metering off — and a ToolCallBudget(limit=0) would refuse
-    the family's first call and strand the session instead. Both families must still keep
-    their tools: turning the meter off is not turning the tool off.
-    """
-    _, names, budgets = _tool_setup(
-        SimpleNamespace(graph_handle=None),
-        _s4(graph_tool_budget=0, cwe_tool_budget=0),
-    )
-    assert budgets == ()
-    assert set(KB_TOOL_NAMES) <= set(names)
-    assert set(GRAPH_TOOL_NAMES) <= set(names)
-
-
-def test_one_family_unmetered_leaves_the_other_metered():
-    """Turning one meter off must not silently drop the other family's budget."""
-    _, _, budgets = _tool_setup(SimpleNamespace(graph_handle=None), _s4(graph_tool_budget=0))
-    assert [b.name for b in budgets] == ["ToolCallBudget[s4_cwe_tool_budget_exhausted]"]
+    assert not [m for m in middleware
+                if isinstance(m, ToolCallBudget) and set(m._tool_names) & set(KB_TOOL_NAMES)]
 
 
 def test_a_call_that_runs_is_not_counted_as_an_exhaustion():

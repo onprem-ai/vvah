@@ -13,20 +13,18 @@
 # limitations under the License.
 
 
-from __future__ import annotations
-from vvaharness.util import logs
-
 """Checkpoint/resume key derivation and JSON-backed storage in the SQLite state store."""
+from __future__ import annotations
+
 import hashlib
 import json
 import os
-import sys
+import warnings
 from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import Final
+from typing import Final, Literal
 
 from pydantic import TypeAdapter, ValidationError
-from typing import Literal
 from typing_extensions import NotRequired, TypedDict
 
 from vvaharness.models import (
@@ -38,9 +36,10 @@ from vvaharness.models import (
     ThreatModel,
 )
 from vvaharness.models.scan import SeedPackage
+from vvaharness.models.scan.findings import CHECKPOINT_CONTEXT, ORIGIN_EXTERNAL
 from vvaharness.orchestrator import store
 from vvaharness.orchestrator.artifacts import contained
-from vvaharness.util import console
+from vvaharness.util import console, logs
 from vvaharness.util.events import Event
 
 log = logs.get_logger(__name__)
@@ -50,6 +49,8 @@ log = logs.get_logger(__name__)
 class _S4Ckpt(TypedDict):
     findings: list[Finding]
     outcomes: dict[str, str]
+    # Absent from a checkpoint written before S4 recorded its drops: it resumes with none
+    dropped: NotRequired[list[DroppedFinding]]
     input_kind: NotRequired[Literal["deepdive", "external"]]
 
 
@@ -97,26 +98,8 @@ _S7Ckpt = (
 )
 
 
-#: Step key holding the scanned tree's git HEAD at scan start; identifies the TARGET, not a stage.
-REPO_IDENTITY_STEP = "repo_identity"
-
-
 class StageProvenance(TypedDict):
-    """The model/via/config a detection stage's checkpoint was ACTUALLY produced
-    under, plus that stage's own token bucket.
-
-    Checkpoints are keyed ``(run_id, step)`` with no model/via/config column
-    (``store.py``'s ``checkpoints`` table), so resuming stage N under a
-    DIFFERENT ``--config`` than produced it left the manifest attributing N's
-    model/tokens to whatever the CURRENT config's role_models/TOKENS say —
-    misattributing route and dropping the original spend. Saved as a SECOND
-    checkpoint row per stage (``<step>_prov``, via ``save_ckpt``/``load_ckpt``
-    themselves — same pattern as :data:`REPO_IDENTITY_STEP`, no new storage
-    mechanism and no ``store.py`` schema change) so a cached stage's manifest
-    row can report the truth it was actually computed under. A stage with no
-    ``_prov`` row (written before this existed) has no envelope to read and
-    falls back to today's behaviour — see ``load_stage_provenance``.
-    """
+    """The model, via and config a stage's checkpoint was actually produced under, plus its token bucket, saved as a ``<step>_prov`` row."""
 
     model: str | None
     via: str | None
@@ -148,8 +131,6 @@ _STEP_SCHEMA: dict[str, TypeAdapter] = {
     "s9": TypeAdapter(str),
     # Not a pipeline stage: records that the S9 artifacts were uploaded, so --resume never re-uploads.
     "ingest": TypeAdapter(bool),
-    # Not a stage: git HEAD at start; run_id keys on PATH alone, so a re-clone publishes stale rows
-    REPO_IDENTITY_STEP: TypeAdapter(str),
 }
 
 # Step 10 checkpoints one dict per finding under a dynamic remediate_<digest> key, so it can't live in the fixed table above.
@@ -194,6 +175,27 @@ def _ev_collection_schema() -> TypeAdapter:
     return _EV_COLLECTION_SCHEMA
 
 
+#: Not a pipeline stage: the diff-scan scope decision. Checkpointed so a --resume
+#: re-registers the SAME scope rather than silently re-deriving (and potentially
+#: widening) it; see DiffPlan.identity and scan.py's resume-identity check.
+DIFF_PLAN_STEP = "diff_plan"
+
+_DIFF_PLAN_SCHEMA: TypeAdapter | None = None
+
+
+def _diff_plan_schema() -> TypeAdapter:
+    """Lazily build and cache the TypeAdapter for the ``diff_plan`` step."""
+    # Lazy for the same reason as ``_validate_schema``/``_ev_collection_schema``:
+    # ``diffscan.gitscope`` imports ``remediation_agent.artifacts.diff.paths``,
+    # and ``remediation_agent`` imports ``orchestrator.checkpoints`` at module
+    # load -- a module-level import here would cycle.
+    global _DIFF_PLAN_SCHEMA
+    if _DIFF_PLAN_SCHEMA is None:
+        from vvaharness.diffscan.plan import DiffPlan
+        _DIFF_PLAN_SCHEMA = TypeAdapter(DiffPlan)
+    return _DIFF_PLAN_SCHEMA
+
+
 def _schema_for(step: str) -> TypeAdapter:
     """Resolve the TypeAdapter for a checkpoint step, fixed or dynamic."""
     if step in _STEP_SCHEMA:
@@ -203,6 +205,8 @@ def _schema_for(step: str) -> TypeAdapter:
         return _PROVENANCE_SCHEMA
     if step == EV_COLLECTION_STEP:
         return _ev_collection_schema()
+    if step == DIFF_PLAN_STEP:
+        return _diff_plan_schema()
     if step.startswith(REMEDIATE_PREFIX):
         return _REMEDIATE_STEP_SCHEMA
     if step.startswith(VALIDATE_PREFIX):
@@ -221,95 +225,57 @@ def step_key_for(prefix: str, *, engine_id: str, engine_version: str,
     return prefix + hashlib.sha256(material).hexdigest()[:_STEP_DIGEST_CHARS]
 
 
-def adopt_run_instance(run_id: str) -> str:
-    """Pin the instance this run's checkpoints belong to, and return it.
-
-    ``begin_instance`` is a scan's business, so a standalone ``remediate``/``validate``
-    would otherwise read, write and prune the ``legacy`` bucket and never see the rows
-    an in-scan S10/S11 wrote under the scan's instance — re-running every finding at
-    full model spend. Recency decides, exactly as ``--resume`` does (and as
-    ``ev-replay`` does via ``latest_replay_instance``); a run with no instanced rows
-    keeps the legacy sentinel so a pre-v4 state dir still resumes.
-
-    No-op once this process has an instance of its own: in-scan S10/S11 run inside the
-    scan's, and must not be re-pointed at an older one.
-
-    A standalone command takes no ``run_lock``, so the instance it adopts may belong to a
-    scan that is still running; then it reads those rows but is barred from pruning them
-    (``_NO_PRUNE``), or it would reap work that scan has not finished with. The check is
-    BEST-EFFORT: a scan starting after adoption is caught only by the re-probe in
-    ``prune_stale_steps``, and a scan starting after THAT is not caught at all.
-    """
-    current = store.current_instance_id()
-    if current != store.LEGACY_INSTANCE_ID:
-        return current
-    # No state root yet means no instance to adopt; asking would create the state tree,
-    # and the embeddable API (api.remediate) must not do that as a side effect.
-    if not store.state_root().is_dir():
-        return store.LEGACY_INSTANCE_ID
-    adopted = store.latest_instance_with_step(run_id)
-    # Legacy needs no adopting: it is already where an unpinned process reads.
-    if adopted is None or adopted == store.LEGACY_INSTANCE_ID:
-        return store.LEGACY_INSTANCE_ID
-    store.set_current_instance(adopted)
-    _ADOPTED.add(run_id)
-    shared_live = _scan_is_running(run_id)
-    if shared_live:
-        _NO_PRUNE.add(run_id)
-    print(f"  [ckpt] using scan instance {adopted[:12]}… for {run_id[:12]}… — "
-          f"resume state is shared with that scan"
-          + (" (which is RUNNING: its rows will be read, never pruned)"
-             if shared_live else ""), file=sys.stderr)
-    return adopted
+# One prune per (scan_id, prefix) per process: the standalone remediate/validate commands attach to the repo's latest scan, so without this their rows accumulate forever.
+_PRUNED: set[tuple[str, str]] = set()
 
 
-def _scan_is_running(run_id: str) -> bool:
-    """True when something else holds this run's flock, i.e. a scan of it is in flight.
-
-    Preferred over the ``run_instances`` status, which says ``running`` after a crash and
-    ``completed`` while an in-scan S10/S11 is still working (scan.py finishes the instance
-    at report time); the OS drops the flock exactly when the scan process goes away.
-    """
-    with store.run_lock(run_id) as acquired:
-        return not acquired
+def checkpoint_case_id(record: object) -> str | None:
+    """The case id a ``remediate_``/``validate_`` row records itself as covering, or ``None``."""
+    if isinstance(record, dict):
+        case_id = record.get("finding_id")
+    else:
+        case_id = getattr(record, "tracking_id", None)
+    return case_id if isinstance(case_id, str) and case_id else None
 
 
-# One prune per (run_id, instance_id, prefix) per process: the standalone remediate/validate commands never call reset_run, so without this their rows accumulate forever.
-_PRUNED: set[tuple[str, str, str]] = set()
-
-# Runs whose instance was adopted from a live scan: readable, not ours to prune.
-_NO_PRUNE: set[str] = set()
-
-# Runs whose instance this process ADOPTED, i.e. a standalone command holding no run lock.
-# Only these need the re-probe in prune_stale_steps: an in-scan prune already owns the lock
-# (flock conflicts across fds even within one process, so probing would self-deadlock it).
-_ADOPTED: set[str] = set()
+def cases_with_steps(scan_id: str, prefix: str) -> dict[str, list[str]]:
+    """``{case id: [step key, ...]}`` for *scan_id*'s *prefix* rows, whichever engine wrote them."""
+    by_case: dict[str, list[str]] = {}
+    for step in store.steps_with_prefix(scan_id, prefix):
+        case_id = checkpoint_case_id(load_ckpt(Path(), scan_id, step))
+        if case_id is not None:
+            by_case.setdefault(case_id, []).append(step)
+    return by_case
 
 
-def prune_stale_steps(run_id: str, prefix: str, live_keys: Iterable[str]) -> list[str]:
-    """Delete this run's *prefix* rows that no live case claims, at most once per
-    ``(run_id, instance_id, prefix)`` per process. Returns the keys removed.
+def warn_other_engine_results(scan_id: str, prefix: str, current: dict[str, str],
+                              *, what: str) -> int:
+    """Say how many cases in *current* (``case id -> this engine's step key``) hold only another engine's result, so ``--resume`` re-runs them; returns that count."""
+    stale = [case_id for case_id, steps in cases_with_steps(scan_id, prefix).items()
+             if case_id in current and current[case_id] not in steps]
+    if stale:
+        console.write(f"  [resume] {len(stale)} {what} only from another vvaharness version "
+                      f"or model, so they run again: --resume reuses only results from this "
+                      f"release and model")
+    return len(stale)
 
-    Nothing is pruned in an instance adopted from a still-running scan: that scan holds
-    the run lock and this process does not. An ADOPTED run is re-probed here because
-    adoption happens well before the prune (report parsing and selection sit in between);
-    best-effort only, since this process never holds the lock itself.
-    """
-    instance_id = store.current_instance_id()
-    once = (run_id, instance_id, prefix)
+
+def prune_stale_steps(scan_id: str, prefix: str, live_cases: Iterable[str]) -> list[str]:
+    """Delete this scan's *prefix* rows whose case is not in *live_cases*, at most once per ``(scan_id, prefix)`` per process. Returns the keys removed."""
+    # By the case a row records, not by its key: the key hashes the engine version and model, so
+    # a row from an earlier release or another model is still this case's record. Resume never
+    # reuses it, but `validate` trusts a case only while its S10 row exists.
+    once = (scan_id, prefix)
     if once in _PRUNED:
         return []
     _PRUNED.add(once)
-    if run_id in _ADOPTED and run_id not in _NO_PRUNE and _scan_is_running(run_id):
-        _NO_PRUNE.add(run_id)
-    if run_id in _NO_PRUNE:
-        print(f"  [ckpt] not pruning {prefix}* rows for {run_id[:12]}… — a scan of this "
-              f"target is running and owns this instance", file=sys.stderr)
-        return []
-    removed = store.delete_steps(run_id, prefix, set(live_keys), instance_id=instance_id)
+    live = set(live_cases)
+    keep = {step for case_id, steps in cases_with_steps(scan_id, prefix).items()
+            if case_id in live for step in steps}
+    removed = store.prune_steps(scan_id, prefix, keep)
     if removed:
         console.write(f"  [ckpt] pruned {len(removed)} stale {prefix}* checkpoint row(s) "
-                      f"for {run_id[:12]}… — written by an earlier engine or finding set")
+                      f"for scan {scan_id[:12]}… — no current finding claims them")
     return removed
 
 
@@ -317,55 +283,45 @@ def prune_stale_steps(run_id: str, prefix: str, live_keys: Iterable[str]) -> lis
 _CKPT_MAX_BYTES = 100 * 1024 * 1024
 
 
-def save_ckpt(ckpt_dir: Path, run_id: str, step: str, obj, *,
-              quiet: bool = False, instance_id: str | None = None) -> None:
-    """Persist ``obj`` for ``(run_id, step)`` to the SQLite state store; ``ckpt_dir`` is kept only for call-site compatibility.
-
-    ``quiet`` suppresses the success print (per-finding rows would spam one
-    line each); warnings always print.
-    """
+def save_ckpt(ckpt_dir: Path, scan_id: str, step: str, obj) -> None:
+    """Persist ``obj`` as *scan_id*'s *step* checkpoint; ``ckpt_dir`` is kept only for call-site compatibility."""
     del ckpt_dir
-    blob = _schema_for(step).dump_json(obj)  # JSON, never pickle — avoids CWE-502 RCE on a hostile checkpoint
+    # JSON, never pickle — avoids CWE-502 RCE on a hostile checkpoint
+    blob = _schema_for(step).dump_json(obj, context=CHECKPOINT_CONTEXT)
     if len(blob) > _CKPT_MAX_BYTES:
         log.warning(Event.CKPT_TOO_LARGE, step=step, size=len(blob), cap=_CKPT_MAX_BYTES)
         return
     con = store.connect()
     try:
-        with con:   # one transaction == atomic
-            # Ensure a parent runs row exists even when register_run() was skipped (tests, ad-hoc callers), so the FK + ON DELETE CASCADE hold.
-            con.execute("INSERT OR IGNORE INTO runs(run_id, repo_root) "
-                        "VALUES (?, '')", (run_id,))
-            con.execute("UPDATE runs SET updated_at = datetime('now') "
-                        "WHERE run_id = ?", (run_id,))
+        with con:
+            store.ensure_scan(con, scan_id)
             con.execute(
-                "INSERT OR REPLACE INTO checkpoints"
-                "(run_id, instance_id, step, payload, size) VALUES (?, ?, ?, ?, ?)",
-                (run_id, instance_id or store.current_instance_id(), step, blob, len(blob)),
+                "INSERT OR REPLACE INTO checkpoints(scan_id, stage, payload, size) "
+                "VALUES (?, ?, ?, ?)",
+                (scan_id, step, blob, len(blob)),
             )
     finally:
         con.close()
     console.write(f"  [ckpt] saved {step}")
 
 
-def load_ckpt(ckpt_dir: Path, run_id: str, step: str, *, quiet: bool = False,
-              instance_id: str | None = None):
-    """Return the rehydrated checkpoint for ``(run_id, step)``, or ``None`` if absent, oversized, or schema-invalid — the caller re-runs the step.
+_CHAIN_LOOKUP = store.CHAIN_CTE + (
+    "SELECT k.payload, k.size FROM checkpoints k JOIN chain c ON k.scan_id = c.scan_id "
+    "WHERE k.stage = ? ORDER BY c.depth LIMIT 1"
+)
 
-    ``quiet`` suppresses the success print; warnings always print.
-    """
+
+def load_ckpt(ckpt_dir: Path, scan_id: str, step: str):
+    """Return *scan_id*'s *step* checkpoint, else the one from the scan it resumed from, or ``None`` if absent, oversized, or schema-invalid."""
     del ckpt_dir
     con = store.connect()
     try:
-        row = con.execute(
-            "SELECT payload, size FROM checkpoints "
-            "WHERE run_id=? AND instance_id=? AND step=?",
-            (run_id, instance_id or store.current_instance_id(), step),
-        ).fetchone()
+        row = con.execute(_CHAIN_LOOKUP, (scan_id, step)).fetchone()
     finally:
         con.close()
     if row is None:
         if step == "s1":
-            console.write(f"  [ckpt] no checkpoints for {run_id[:12]}… in "
+            console.write(f"  [ckpt] no checkpoints for scan {scan_id[:12]}… in "
                           f"{store.db_path()} — if you expected resume, check "
                           f"$VVAHARNESS_STATE_DIR")
         return None
@@ -391,19 +347,19 @@ def load_ckpt(ckpt_dir: Path, run_id: str, step: str, *, quiet: bool = False,
     return obj
 
 
-def save_stage_provenance(ckpt_dir: Path, run_id: str, step: str, *,
+def save_stage_provenance(ckpt_dir: Path, scan_id: str, step: str, *,
                           model: str | None, via: str | None,
                           config_sha256: str | None,
                           tokens: Mapping[str, object]) -> None:
-    """Save *step*'s :class:`StageProvenance` envelope alongside its normal checkpoint row — a second ``sav..."""
-    save_ckpt(ckpt_dir, run_id, _provenance_step(step), StageProvenance(
+    """Save *step*'s provenance as an extra ``<step>_prov`` row, for a later --resume to report."""
+    save_ckpt(ckpt_dir, scan_id, _provenance_step(step), StageProvenance(
         model=model, via=via, config_sha256=config_sha256,
         tokens=dict(tokens)))
 
 
-def load_stage_provenance(ckpt_dir: Path, run_id: str, step: str) -> StageProvenance | None:
-    """Load *step*'s provenance envelope, or ``None`` when absent — either it was never saved (a legacy checkpoi..."""
-    return load_ckpt(ckpt_dir, run_id, _provenance_step(step))
+def load_stage_provenance(ckpt_dir: Path, scan_id: str, step: str) -> StageProvenance | None:
+    """*step*'s provenance, or None (absent or unreadable row); callers fall back, never fail."""
+    return load_ckpt(ckpt_dir, scan_id, _provenance_step(step))
 
 
 #: Forced into a contained re-exec's environment by the containment gate; the resolved HOST
@@ -412,92 +368,152 @@ REPO_HOST_PATH_ENV: Final = "VVAHARNESS_REPO_HOST_PATH"
 
 
 def contained_repo_path(repo: str | Path) -> str:
-    """Resolve the path repo-derived identity (run_id, display name) should use.
-
-    Prefers `VVAHARNESS_REPO_HOST_PATH` over *repo* only when this process is a genuinely
-    contained re-exec (`artifacts.contained`: the gate's env marker, inside the image) -- the
-    gate sets both together, so an ambient host-side `VVAHARNESS_REPO_HOST_PATH` or
-    `VVAHARNESS_IN_SANDBOX` is ignored rather than trusted. Advisory identity only: it feeds
-    hashing and display, never a path this process opens. Unset or uncontained: returns
-    `str(repo)` unchanged, i.e. today's behaviour.
-    """
+    """Resolve the path repo-derived identity (repo_id, display name) should use."""
+    # Prefers VVAHARNESS_REPO_HOST_PATH only in a genuinely contained re-exec (artifacts.contained):
+    # the gate sets both together, so an ambient host-side value is ignored, not trusted. Advisory
+    # identity only: it feeds hashing and display, never a path this process opens
     host_path = os.environ.get(REPO_HOST_PATH_ENV)
     if host_path and contained():
         return host_path
     return str(repo)
 
 
+#: Stages whose checkpoint must also be seeded for a resumed run to skip discovery. `scan_repo`
+#: gates every stage on its OWN checkpoint, so seeding s4 alone still RUNS s2 -- which is agentic
+#: and costs a model call the caller explicitly did not ask for. s0/s1 are deliberately NOT seeded:
+#: they are deterministic and free, and s1 builds the graph S6 verification reads.
+DISCOVERY_STAGES: tuple[str, ...] = ("s2", "s3")
+
+
+def seed_external_findings(ckpt_dir: Path, scan_id: str, findings: Iterable[Finding], *,
+                           skip_discovery: bool = True) -> tuple[str, ...]:
+    """Checkpoint *findings* as *scan_id*'s S4 output, so S5 onward treats them as external input; returns the stages seeded empty."""
+    # With skip_discovery, S2 and S3 are seeded empty as well
+    # A finding with no origin of its own is stamped, so a later diff scan can tell it from
+    # an S4 finding (also ``""``) and never resolves it
+    findings = [f if f.origin else f.model_copy(update={"origin": ORIGIN_EXTERNAL})
+                for f in findings]
+    # No S4 reply minted these, so each gets the candidate id `<unit or external>#x<i>`
+    findings = [f if f.candidate_id else
+                f.model_copy(update={"candidate_id": f"{f.chunk_id or 'external'}#x{i}"})
+                for i, f in enumerate(findings)]
+    # An id brought in names the line it was minted for, and S5 may anchor the finding on
+    # another: S5 stamps every finding itself
+    findings = [f.model_copy(update={"content_id": "", "place_id": ""}) for f in findings]
+    # One outcome per distinct origin, so S4's coverage tally names who supplied the findings
+    origins = {f.origin for f in findings}
+    save_ckpt(ckpt_dir, scan_id, "s4",
+              {"findings": findings, "outcomes": dict.fromkeys(sorted(origins), "injected"),
+               "input_kind": "external"})
+    if not skip_discovery:
+        return ()
+    save_ckpt(ckpt_dir, scan_id, "s2", ThreatModel())
+    save_ckpt(ckpt_dir, scan_id, "s3", TaskManifest(units=[]))
+    return DISCOVERY_STAGES
+
+
+def repo_id_for(repo: str | Path) -> str:
+    """Stable, non-reversible SHA-256 repo id per repo path, so the checkpoint filename leaks nothing about the host's directory layout."""
+    return hashlib.sha256(str(Path(contained_repo_path(repo)).resolve()).encode()).hexdigest()[:32]
+
+
 def run_id_for(repo: str | Path) -> str:
-    """Stable, non-reversible SHA-256 run id per repo path, so the checkpoint filename leaks nothing about the host's directory layout."""
-    return hashlib.sha256(
-        str(Path(contained_repo_path(repo)).resolve()).encode()
-    ).hexdigest()[:32]
+    """Deprecated alias of :func:`repo_id_for`, kept for one release."""
+    warnings.warn("run_id_for is deprecated; use repo_id_for", DeprecationWarning, stacklevel=2)
+    return repo_id_for(repo)
+
+
+def scan_for(repo: str | Path) -> str:
+    """The repo's latest scan for a standalone command to attach its checkpoints to, opened first when the repo has none."""
+    repo_id = repo_id_for(repo)
+    return store.latest_scan(repo_id) or store.start_scan(repo_id, stop_after="standalone")
+
+
+#: Scans past the age or count cutoff, each with the rule that keeps it: "baseline" for its repo's newest
+#: recorded scan, "resumed" when a
+#: kept scan resumed from it
+_PRUNE_CANDIDATES = (
+    "WITH RECURSIVE aged(scan_id) AS ("
+    " SELECT scan_id FROM scans WHERE started_at < datetime('now', ?)"
+    " OR scan_id NOT IN (SELECT scan_id FROM scans ORDER BY started_at DESC, rowid DESC LIMIT ?)),"
+    " baseline(scan_id) AS (SELECT scan_id FROM ("
+    " SELECT (SELECT b.scan_id FROM scans b WHERE b.repo_id = r.repo_id"
+    " AND b.findings_recorded_at IS NOT NULL"
+    " ORDER BY b.started_at DESC, b.rowid DESC LIMIT 1) AS scan_id FROM repos r)"
+    " WHERE scan_id IS NOT NULL),"
+    " held(scan_id) AS ("
+    " SELECT scan_id FROM scans WHERE scan_id NOT IN (SELECT scan_id FROM aged)"
+    " OR scan_id IN (SELECT scan_id FROM baseline)"
+    " UNION SELECT s.resumed_from FROM scans s JOIN held h ON s.scan_id = h.scan_id"
+    " WHERE s.resumed_from IS NOT NULL) "
+    "SELECT scan_id, repo_id, CASE WHEN scan_id IN (SELECT scan_id FROM baseline) THEN 'baseline'"
+    " WHEN scan_id IN (SELECT scan_id FROM held) THEN 'resumed' END FROM scans"
+    " WHERE scan_id IN (SELECT scan_id FROM aged) ORDER BY started_at, rowid"
+)
+
+_EMPTY_REPOS = ("SELECT repo_id FROM repos r "
+                "WHERE NOT EXISTS (SELECT 1 FROM scans s WHERE s.repo_id = r.repo_id)")
+
+
+def _delete_empty_repos(con) -> tuple[list[str], list[str]]:
+    """Delete repos left with no scan, with their graphs, auto-step1 overlay and artifacts; returns (deleted, refused)."""
+    # An id without the minted shape loses only its row: no path is built from it. A directory
+    # that cannot be removed is named in a warning; its row still goes
+    repos = [repo_id for (repo_id,) in con.execute(_EMPTY_REPOS).fetchall()]
+    refused = [repo_id for repo_id in repos if not store.is_repo_id(repo_id)]
+    for repo_id in repos:
+        if repo_id not in refused:
+            store.purge_repo_artifacts(repo_id)
+            store.delete_repo_files(repo_id)
+    with con:
+        con.executemany("DELETE FROM repos WHERE repo_id IS ?", [(r,) for r in repos])
+    return repos, refused
 
 
 def prune_checkpoints(*, keep_runs: int = 100, max_age_days: int = 5,
                       dry_run: bool = False) -> dict:
-    """Delete ``runs`` rows (and their checkpoints, via ON DELETE CASCADE) and code-graph workspaces older than ``max_age_days`` or beyond the ``keep_runs`` most-recent; ``dry_run`` reports without touching anything.
-
-    The run's relocated (contained) artifacts go with the rows: report, SARIF, findings.json and
-    the ``*_errors.jsonl`` all quote scanned source, so leaving them behind would outlive the DB
-    forever. The ``runs`` table is container-writable and a run_id here becomes a lock path and
-    two rmtree paths, so an id without the shape ``run_id_for`` mints (``store.is_run_id``) has
-    only its row deleted, with one ``STORE_RUN_ID_REFUSED`` warning: nothing on disk is derived
-    from it. A victim whose scan still holds the run lock is skipped entirely, rows included, and
-    reported in ``skipped``; the lock is held ACROSS the probe and the deletion, one victim at a
-    time, so gc never deletes a run that acquired the lock between probe and act.
-    """
+    """Delete scans older than ``max_age_days`` or beyond the ``keep_runs`` most recent, with everything they hold, except each repo's newest recorded scan and every scan a kept scan resumed from; then repos left with no scan, with their graphs, auto-step1 overlay and relocated artifacts. ``dry_run`` reports without touching anything."""
+    # A repo id without the minted shape loses only its rows, with one STORE_RUN_ID_REFUSED
+    # warning: nothing on disk is derived from it
     # No DB = nothing to prune, BOTH modes: `store.connect()` would CREATE it, `db_location()` won't
     db = store.db_location()
     if not db.exists():
-        return {"root": str(db), "kept": 0, "deleted": [], "skipped": []}
+        return {"root": str(db), "kept": 0, "deleted": [], "deleted_repos": [],
+                "kept_baseline": [], "kept_resumed": []}
     con = store.connect()
     try:
-        total = con.execute("SELECT COUNT(*) FROM runs").fetchone()[0]
-        victims = [r[0] for r in con.execute(
-            """SELECT run_id FROM runs
-               WHERE updated_at < datetime('now', ?)
-                  OR run_id NOT IN (
-                       SELECT run_id FROM runs
-                       ORDER BY updated_at DESC LIMIT ?)
-               ORDER BY updated_at""",
-            (f"-{max_age_days} days", keep_runs),
-        )]
-        skipped: list[str] = []
-        deleted = victims
+        total = con.execute("SELECT COUNT(*) FROM scans").fetchone()[0]
+        rows = con.execute(_PRUNE_CANDIDATES, (f"-{max_age_days} days", keep_runs)).fetchall()
+        victims: dict[str, list[str]] = {}
+        for scan_id, repo_id, rule in rows:
+            if rule is None:
+                victims.setdefault(repo_id, []).append(scan_id)
+        baseline = [scan_id for scan_id, _, rule in rows if rule == "baseline"]
+        resumed = [scan_id for scan_id, _, rule in rows if rule == "resumed"]
+        deleted = [scan_id for scan_ids in victims.values() for scan_id in scan_ids]
+        repos: list[str] = []
+        refused: list[str] = []
         if not dry_run and victims:
-            # An id this code never minted gets its row deleted and nothing else: no lock path,
-            # no artifacts or graphs rmtree is ever built from it. Skipping rather than raising
-            # keeps one junk row from blocking every later gc.
-            refused = [v for v in victims if not store.is_run_id(v)]
-            deleted = []
-            if refused:
-                with con:
-                    # IS, not =: a NULL id matches nothing under =
-                    con.executemany("DELETE FROM runs WHERE run_id IS ?",
-                                    [(v,) for v in refused])
-                deleted.extend(refused)
-                log.warning(Event.STORE_RUN_ID_REFUSED, count=len(refused),
-                            samples=[repr(v)[:80] for v in refused[:3]])
-            for victim in victims:
-                if not store.is_run_id(victim):
+            # A relocated-artifacts dir that cannot be removed is named in a warning; its rows still go
+            for repo_id, scan_ids in victims.items():
+                if not store.is_repo_id(repo_id):
+                    refused.append(repo_id)
                     continue
-                with store.run_lock(victim) as got:
-                    if not got:
-                        skipped.append(victim)
-                        continue
-                    store.purge_run_artifacts(victim)
-                    with con:
-                        con.execute("DELETE FROM runs WHERE run_id = ?", (victim,))
-                    store.delete_run_graphs(victim)
-                    deleted.append(victim)
-            if deleted:
-                # Truncate the -wal file too, or it can sit at the high-water-mark of the largest deleted blob.
-                # incremental_vacuum frees one page per fetched row: unfetched, it frees one page
-                con.execute("PRAGMA incremental_vacuum").fetchall()
-                con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                for scan_id in scan_ids:
+                    store.purge_scan_artifacts(repo_id, scan_id)
+            with con:
+                con.executemany("DELETE FROM scans WHERE scan_id IS ?", [(s,) for s in deleted])
+            repos, refused_repos = _delete_empty_repos(con)
+            refused = list(dict.fromkeys(refused + refused_repos))
+            # Truncate the -wal file too, or it can sit at the high-water-mark of the largest deleted blob.
+            # executescript steps the pragma to completion; a bare execute() frees one page on 3.11
+            con.executescript("PRAGMA incremental_vacuum;")
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            if refused:
+                log.warning(Event.STORE_RUN_ID_REFUSED, count=len(refused),
+                            samples=[repr(r)[:80] for r in refused[:3]])
     finally:
         con.close()
     # `db`, not `db_path()`: re-resolving would run the state-dir mode check and creation again.
-    return {"root": str(db),
-            "kept": total - len(deleted), "deleted": deleted, "skipped": skipped}
+    return {"root": str(db), "kept": total - len(deleted), "deleted": deleted,
+            "deleted_repos": repos, "kept_baseline": baseline, "kept_resumed": resumed}

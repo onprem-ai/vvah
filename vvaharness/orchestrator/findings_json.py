@@ -30,7 +30,11 @@ from vvaharness.orchestrator.artifacts import (
     SCAN_DIR_NAME,
     artifact_dir,
 )
-from vvaharness.orchestrator.store import _O_NOFOLLOW, _SYMLINK_ERRNOS, StateIntegrityError
+from vvaharness.orchestrator.store import (
+    _O_NOFOLLOW,
+    _SYMLINK_ERRNOS,
+    StateIntegrityError,
+)
 from vvaharness.report.redact import redact_tree
 
 #: 0 where absent (Windows, which the README lists as supported), so the flag is a no-op there
@@ -65,7 +69,8 @@ def write_findings_json(report: FinalReport, repo: Path | str, *,
     else:
         path = findings_json_path(repo, out_dir=out_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(redact_tree(report.model_dump(mode="json")), indent=2) + "\n"
+    payload = json.dumps(redact_tree(report.model_dump(mode="json")),
+                         indent=2) + "\n"
     tmp = path.with_suffix(f"{path.suffix}.tmp")
     with os.fdopen(_open_new_tmp(tmp), "w", encoding="utf-8") as fh:
         fh.write(payload)
@@ -74,15 +79,13 @@ def write_findings_json(report: FinalReport, repo: Path | str, *,
 
 
 def _open_new_tmp(tmp: Path) -> int:
-    """A write fd at *tmp*, refusing to follow anything already planted at that fixed name.
-
-    The artifacts directory is writable by the contained scan, so a symlink dropped at this
-    predictable name would redirect the host-side write to wherever it points.
-
-    Raises:
-        StateIntegrityError: If *tmp* exists as anything but a regular file, cannot be cleared,
-            or reappears between the cleanup and the create.
-    """
+    """A write fd at *tmp*, refusing to follow anything already planted at that fixed name."""
+    # The artifacts directory is writable by the contained scan, so a symlink dropped at this
+    # predictable name would redirect the host-side write to wherever it points.
+    #
+    # Raises:
+    #     StateIntegrityError: If *tmp* exists as anything but a regular file, cannot be cleared,
+    #         or reappears between the cleanup and the create.
     try:
         mode: int | None = os.lstat(tmp).st_mode
     except OSError:
@@ -125,19 +128,17 @@ def read_findings_json(repo: Path | str, *,
 
 
 def _read_regular(path: Path) -> bytes | None:
-    """*path*'s bytes through an ``O_NOFOLLOW`` fd that must be a regular file; None when absent.
-
-    The directory holding this is writable by a contained scan and the name is fixed, so a plain
-    ``read_text`` would follow a symlink swapped in at it. Read like the report beside it
-    (``discovery._read_vetted_report``): name and bytes match. Bytes, not text, so bad UTF-8
-    becomes a `ValidationError` the caller turns into `InvalidFindingsJSON`, not a raw
-    `UnicodeDecodeError`. ``O_NONBLOCK`` so a FIFO planted at the name does not block the open;
-    the regular-file check then refuses it. The flag is a no-op on the regular file it must be,
-    and `_O_NONBLOCK` is 0 on Windows, where the constant is absent.
-
-    Raises:
-        StateIntegrityError: If the path exists as anything but a regular file.
-    """
+    """*path*'s bytes through an ``O_NOFOLLOW`` fd that must be a regular file; None when absent."""
+    # The directory holding this is writable by a contained scan and the name is fixed, so a plain
+    # ``read_text`` would follow a symlink swapped in at it. Read like the report beside it
+    # (``discovery._read_vetted_report``): name and bytes match. Bytes, not text, so bad UTF-8
+    # becomes a `ValidationError` the caller turns into `InvalidFindingsJSON`, not a raw
+    # `UnicodeDecodeError`. ``O_NONBLOCK`` so a FIFO planted at the name does not block the open;
+    # the regular-file check then refuses it. The flag is a no-op on the regular file it must be,
+    # and `_O_NONBLOCK` is 0 on Windows, where the constant is absent.
+    #
+    # Raises:
+    #     StateIntegrityError: If the path exists as anything but a regular file.
     try:
         fd = os.open(path, os.O_RDONLY | _O_NONBLOCK | _O_NOFOLLOW)
     except OSError as exc:

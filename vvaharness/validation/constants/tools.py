@@ -16,18 +16,16 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Final
 
 from vvaharness.backends.harness import READ_TOOLS
+from vvaharness.validation.tools.fact_specs import build_validation_fact_specs
 
-#: Deterministic fact tools implemented in ``validation/tools/``.
-FACT_TOOLS: Final[tuple[str, ...]] = (
-    "DiffTouched",
-    "ChangedLines",
-    "DiffImpactMap",
-    "PatternScan",
-    "TestInventory",
-)
+#: Deterministic fact tools implemented in ``validation/tools/``; names only depend on the
+#: declaration in ``fact_specs.py``, not on the workspace, so a placeholder path is fine here.
+FACT_TOOLS: Final[tuple[str, ...]] = tuple(
+    spec.name for spec in build_validation_fact_specs(Path()))
 
 #: DeepAgents grant; Claude harness uses native readers + fact_specs.py MCP (mcp__facts__ prefix)
 DEFAULT_FACT_TOOLS: Final[tuple[str, ...]] = (*sorted(READ_TOOLS), *FACT_TOOLS)

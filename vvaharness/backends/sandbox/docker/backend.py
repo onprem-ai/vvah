@@ -88,11 +88,9 @@ def _run_error(
 
 
 def _read_timed_out(exc: BaseException) -> bool:
-    """Whether *exc* is an expired read, in either form requests raises it.
-
-    A read that times out while the response streams (docker-py's wait, over the unix socket)
-    comes back as requests' ConnectionError wrapping urllib3's ReadTimeoutError, not ReadTimeout.
-    """
+    """Whether *exc* is an expired read, in either form requests raises it."""
+    # A read that times out while the response streams (docker-py's wait, over the unix socket)
+    # comes back as requests' ConnectionError wrapping urllib3's ReadTimeoutError, not ReadTimeout.
     if isinstance(exc, ReadTimeout):
         return True
     return isinstance(exc, DaemonConnectionError) and any(
@@ -118,11 +116,9 @@ class DockerSandbox:
         return _CAPABILITIES
 
     def preflight(self, spec: SandboxSpec) -> None:
-        """Validate *spec*, connect to Docker, ensure the images are present, derive the plan.
-
-        Raises:
-            SandboxUnavailableError: If the spec, this machine, or the daemon cannot satisfy it.
-        """
+        """Validate *spec*, connect to Docker, ensure the images are present, derive the plan."""
+        # Raises:
+        #     SandboxUnavailableError: If the spec, this machine, or the daemon cannot satisfy it.
         limits = preflight.check(spec)
         network = spec.network or network_for_level(spec.level)
         # Held from the moment it connects, so a refusal below still releases it: the gate
@@ -140,6 +136,8 @@ class DockerSandbox:
             pinned = replace(spec, image=resolved)
             if egress.mediated(network):
                 self._proxy_image = daemon.require_local_image(client, egress.PROXY_IMAGE)
+                if network.upstream is not None and network.upstream.docker_desktop:
+                    daemon.require_docker_desktop(client)
             # The image must already be present: the gateway probe runs it, labelled so a
             # leaked probe is swept like the scan container.
             ev = (evnet.plan(client, pinned.image, policy.owner_labels(spec.level))
@@ -150,11 +148,9 @@ class DockerSandbox:
             raise
 
     def run(self, argv: Sequence[str], env: Mapping[str, str], timeout: float | None) -> int:
-        """Create the container, stream its output live, and return its exit code.
-
-        Raises:
-            SandboxError: If the container cannot be created, times out, or cannot be waited on.
-        """
+        """Create the container, stream its output live, and return its exit code."""
+        # Raises:
+        #     SandboxError: If the container cannot be created, times out, or cannot be waited on.
         client, plan = self._resolve()
         network = egress.with_env_hosts(egress.bound(plan.network), env)
         socket_volume = self._start_egress(client, plan, network)
@@ -199,12 +195,12 @@ class DockerSandbox:
     def _start_egress(
         self, client: docker.DockerClient, plan: RunPlan, network: SandboxNetwork
     ) -> str | None:
-        """Bring up the sidecar for a mediated run and return the socket volume to mount, else None.
-
-        Raises:
-            SandboxUnavailableError: If the sidecar image was never resolved by `preflight`;
-                creating it from the mutable tag here would resolve the tag a second time.
-        """
+        """Bring up the sidecar for a mediated run and return the socket volume to mount."""
+        # None when the run is not mediated.
+        #
+        # Raises:
+        #     SandboxUnavailableError: If the sidecar image was never resolved by `preflight`;
+        #         creating it from the mutable tag here would resolve the tag a second time.
         if not egress.mediated(network):
             return None
         if self._proxy_image is None:
@@ -228,11 +224,13 @@ class DockerSandbox:
             policy.derive_sidecar(
                 conf_dir=self._conf_dir, socket_volume=volume_name, labels=plan.labels,
                 image=self._proxy_image, forwards=network.forwards,
-                callback_port=self._callback_port,
+                callback_port=self._callback_port, upstream=network.upstream,
             ),
             volume_name=volume_name,
             proxy_name=proxy_name,
-            bridges=1 + len(network.forwards) + int(network.callback),
+            bridges=(1 + len(network.forwards) + int(network.callback)
+                     + int(network.upstream is not None)),
+            upstream=network.upstream,
         )
         if self._callback_port is not None:
             daemon.check_callback(self._egress, self._callback_port)
@@ -259,11 +257,9 @@ class DockerSandbox:
             self._client = None
 
     def _resolve(self) -> tuple[docker.DockerClient, RunPlan]:
-        """Return the client and plan that `preflight` established.
-
-        Raises:
-            SandboxUnavailableError: If `run` was reached without a successful `preflight`.
-        """
+        """Return the client and plan that `preflight` established."""
+        # Raises:
+        #     SandboxUnavailableError: If `run` was reached without a successful `preflight`.
         if self._client is None or self._plan is None:
             msg = "docker sandbox run() called before a successful preflight()"
             raise SandboxUnavailableError(msg)

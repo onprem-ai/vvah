@@ -18,7 +18,7 @@ The Claude Agent SDK (`claude_agent_sdk`) is an OPTIONAL dependency, so these
 tests never import or require it. They cover the pure-Python pieces that make
 fix-mode remediation safe and routable:
 
-  * the cwd write-jail predicate (`_within_root`),
+  * the cwd write-jail predicate (`_resolve_within_root`),
   * the credential/endpoint env forwarding (`_sdk_env`),
   * the agentic() preflight that raises a clear install hint when the SDK is
     absent,
@@ -34,9 +34,12 @@ from pathlib import Path
 import pytest
 
 from vvaharness.backends.llm import agent_sdk, sdk
-from vvaharness.util.counters import COUNTERS
 
-# _within_root — the write jail mirrors localtools._jail semantics.
+# _resolve_within_root — util.paths.within_repo, plus a refused symlinked final component.
+
+def _inside(root, raw):
+    return agent_sdk._resolve_within_root(root, raw) is not None
+
 
 @pytest.fixture
 def root(tmp_path):
@@ -46,30 +49,37 @@ def root(tmp_path):
 
 
 def test_within_root_accepts_relative(root):
-    assert agent_sdk._within_root(root, "sub/file.py") is True
+    assert _inside(root, "sub/file.py") is True
 
 
 def test_within_root_accepts_absolute_inside(root):
-    assert agent_sdk._within_root(root, str(root / "a.py")) is True
+    assert _inside(root, str(root / "a.py")) is True
 
 
 def test_within_root_rejects_dotdot_escape(root):
-    assert agent_sdk._within_root(root, "../secret.txt") is False
+    assert _inside(root, "../secret.txt") is False
 
 
 def test_within_root_rejects_absolute_outside(root):
     outside = root.parent / "secret.txt"
-    assert agent_sdk._within_root(root, str(outside)) is False
+    assert _inside(root, str(outside)) is False
 
 
 def test_within_root_rejects_blank_or_nonstring(root):
-    assert agent_sdk._within_root(root, "") is False
-    assert agent_sdk._within_root(root, None) is False
-    assert agent_sdk._within_root(root, 123) is False
+    assert _inside(root, "") is False
+    assert _inside(root, None) is False
+    assert _inside(root, 123) is False
 
 
 def test_within_root_accepts_root_itself(root):
-    assert agent_sdk._within_root(root, str(root)) is True
+    assert _inside(root, str(root)) is True
+
+
+def test_within_root_refuses_a_symlink_even_to_an_inside_target(root):
+    (root / "real.py").write_text("x = 1\n", encoding="utf-8")
+    (root / "alias.py").symlink_to(root / "real.py")
+    assert _inside(root, "real.py") is True
+    assert _inside(root, "alias.py") is False
 
 
 # _sdk_env — forward the SDK-specific key/base-url to the standard vars so the

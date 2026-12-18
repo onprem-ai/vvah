@@ -12,17 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Which on-disk finding cases this machine's S10 remediation actually produced.
-
-``security-remediation/`` lives INSIDE the scanned repository, which is untrusted
-input: a committed ``finding_case.json`` (or a committed directory that symlinks
-one in) can plant a case that S11 would otherwise treat as real. The state store
-(``~/.vvaharness/state``, mode 0600) lives OUTSIDE the repo, so a checkout cannot
-forge a row in it. :func:`owned_cases` is the read side of that trust boundary:
-every S10 ``remediate_<digest>`` checkpoint row this run wrote names the finding
-id and the artifact directory it wrote, and only a case matching BOTH is treated
-as this run's own.
-"""
+"""Which on-disk finding cases this machine's S10 remediation actually produced — ``owned_cases`` is the read side of the trust boundary between the untrusted in-repo ``security-remediation/`` and the state store's own checkpoint rows, matching on both finding id and artifact directory."""
 
 from __future__ import annotations
 
@@ -42,22 +32,15 @@ __all__ = ["owned_cases"]
 _CONTAINED_REPO = Path("/workspace")
 
 
-def owned_cases(run_id: str, repo: Path | str | None = None) -> set[tuple[str, Path]]:
-    """Return ``{(finding_id, artifact_dir.resolve()), ...}`` for every S10 record *run_id* holds.
-
-    Matching on both the finding id AND the resolved artifact directory (not
-    either alone) stops a planted case that reuses a real case id under a
-    different slug directory, or that reuses a real slug with a different id.
-
-    With *repo*, a directory recorded under the other side's name for the repository (the
-    container's mount, or the host path from inside one) is re-rooted onto *repo*, so a host
-    run and a contained run of the same target recognise each other's cases. Only the root
-    changes; the slug directory must still match exactly.
-    """
+def owned_cases(scan_id: str, repo: Path | str | None = None) -> set[tuple[str, Path]]:
+    """Return ``{(finding_id, artifact_dir.resolve()), ...}`` for every S10 record *scan_id* holds; matching both (not either alone) stops a planted case reusing a real id under a different slug, or vice versa."""
+    # With *repo*, a directory recorded under the container's mount name, or the host path from
+    # inside one, is re-rooted onto *repo* so host and contained runs see each other's cases;
+    # only the root changes, the slug directory must still match exactly
     roots = _repo_roots(repo) if repo is not None else ()
     owned: set[tuple[str, Path]] = set()
-    for step in store.steps_with_prefix(run_id, REMEDIATE_PREFIX):
-        record = load_ckpt(Path(), run_id, step)
+    for step in store.steps_with_prefix(scan_id, REMEDIATE_PREFIX):
+        record = load_ckpt(Path(), scan_id, step)
         if not isinstance(record, dict):
             continue
         finding_id = record.get("finding_id")

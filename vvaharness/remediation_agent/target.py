@@ -18,8 +18,10 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass
+from pathlib import Path
 
 from vvaharness.models import Finding
+from vvaharness.orchestrator.case_ids import case_id_for
 
 __all__ = ["RemediationTarget"]
 
@@ -31,11 +33,55 @@ class RemediationTarget:
     finding: Finding
     index: int
     done: bool = False
+    # A batch scan puts the module name in front of every finding path so reports from several repos
+    # stay apart (``mod/app/main.py``). ``finding.file`` keeps that spelling for labels and reports;
+    # ``module_prefix`` is it with a trailing slash when the scan knows it, and ``repo_file`` is the
+    # path inside the repo that S10 compares against and reads, set by ``bind_repo``.
+    module_prefix: str = ""
+    repo_file: str = ""
+
+    def bind_repo(self, repo: Path) -> None:
+        """Set ``repo_file`` from *repo*: the known prefix taken off, else the longest tail of the finding's path that is a file there."""
+        from vvaharness.remediation_agent.artifacts.diff.paths import split_repo_prefix
+
+        shown = self.finding.file
+        if self.module_prefix and shown.startswith(self.module_prefix):
+            self.repo_file = shown[len(self.module_prefix):]
+            return
+        prefix, self.repo_file = split_repo_prefix(Path(repo), shown)
+        self.module_prefix = prefix or self.module_prefix
+
+    def repo_ref(self, ref: str) -> str:
+        """*ref* with this target's module prefix taken off, for a path a model wrote the way the finding showed it."""
+        return ref[len(self.module_prefix):] if self.module_prefix and ref.startswith(self.module_prefix) else ref
+
+    @property
+    def repo_finding(self) -> Finding:
+        """The finding as the repo spells its paths, for what a model reads; ``finding`` itself stays as reported."""
+        if not self.module_prefix:
+            return self.finding
+
+        def strip(ref: str | None) -> str | None:
+            return None if ref is None else self.repo_ref(ref)
+
+        return self.finding.model_copy(update={
+            "file": self.repo_file or self.finding.file,
+            "source_ref": strip(self.finding.source_ref),
+            "sink_ref": strip(self.finding.sink_ref),
+            "duplicates": [d.model_copy(update={"file": self.repo_ref(d.file),
+                                                "source_ref": strip(d.source_ref),
+                                                "sink_ref": strip(d.sink_ref)})
+                           for d in self.finding.duplicates],
+        })
 
     @property
     def case_id(self) -> str:
-        """Stable identity across attempts: deferred to the finding when minted, else derived from its location."""
-        return self.finding.case_id or _derive_case_id(self.finding)
+        """Stable identity across attempts: the finding's minted id, else the one the scan would mint."""
+        return self.finding.case_id or case_id_for("", self.finding)
+
+    def is_done(self, done: set[str]) -> bool:
+        """Whether *done* holds this target, by its id or by the location id older runs wrote."""
+        return self.case_id in done or legacy_case_id(self.finding) in done
 
     @property
     def severity(self) -> str:
@@ -50,7 +96,7 @@ class RemediationTarget:
     @property
     def file(self) -> str:
         """The clean repo-relative path, with no line suffix."""
-        return self.finding.file
+        return self.repo_file or self.finding.file
 
     @property
     def label(self) -> str:
@@ -66,8 +112,8 @@ class RemediationTarget:
         return f"{self.index:02d}_{base}"
 
 
-def _derive_case_id(finding: Finding) -> str:
-    """Mint a stable ``<hash6>-<class>-<file>-<line>`` id for a finding that has none, seeded only on title and location so it stays reproducible."""
+def legacy_case_id(finding: Finding) -> str:
+    """The ``<hash6>-<class>-<file>-<line>`` id remediation minted before case ids, still read from old case files."""
     seed = f"{finding.title}|{finding.file}|{finding.line_start}".encode()
     digest = hashlib.sha1(seed).hexdigest()[:6]
     return f"{digest}-{finding.vuln_class.value}-{finding.file or 'unknown'}-{finding.line_start}"

@@ -37,16 +37,15 @@ def _write(tmp_path, text):
 def test_partial_config_fills_step_defaults(tmp_path):
     cfg = config_mod.load(_write(tmp_path, "models:\n  deepdive: {id: x, via: cli}\n"))
     # Keys the deep-dive stage reads directly must resolve, not raise.
-    assert cfg.step4.line_bucket == 10
-    assert cfg.step4.max_findings_per_run == 10
-    assert cfg.step6_verify.min_confidence == 7
+    assert cfg.step4.line_bucket == 5
+    assert cfg.step6_verify.parallel == 7
 
 
 def test_user_values_win_over_defaults(tmp_path):
-    cfg = config_mod.load(_write(tmp_path, "step4:\n  parallel: 9\n  max_turns: 22\n"))
+    cfg = config_mod.load(_write(tmp_path, "step4:\n  parallel: 9\n  split_retry: false\n"))
     assert cfg.step4.parallel == 9          # explicit user value
-    assert cfg.step4.max_turns == 22        # explicit user value (differs from default)
-    assert cfg.step4.line_bucket == 10      # gap filled from defaults
+    assert cfg.step4.split_retry is False   # explicit user value (differs from default)
+    assert cfg.step4.line_bucket == 5       # gap filled from defaults
 
 
 def test_empty_config_still_has_all_steps(tmp_path):
@@ -160,7 +159,7 @@ def test_scan_help_includes_subcommand_no_manifest(monkeypatch, tmp_path, capsys
     out = capsys.readouterr().out
     assert out.startswith("usage: vvaharness scan ")
     normalized = " ".join(out.split())
-    assert "enabled by default in all shipped profiles" in normalized
+    assert "off by default in every shipped profile" in normalized
     assert "irrespective of step1.auto_exclude in the active profile" in normalized
     assert not (tmp_path / "run_manifest.json").exists()
 
@@ -715,7 +714,7 @@ def test_a_corrupt_context_store_is_a_refusal_not_a_traceback(tmp_path, monkeypa
 
 # ── `gc --run` says what it deleted, artifacts included ──────────────────────
 def test_gc_run_reports_how_many_artifact_trees_it_deleted(monkeypatch, capsys):
-    """`purge_run_artifacts`' count was thrown away, so an operator evicting a run could not
+    """`purge_repo_artifacts`' count was thrown away, so an operator evicting a repo could not
     see whether the artifact trees — which quote scanned source — went with the DB rows."""
     from vvaharness import cli as _cli
     from vvaharness.orchestrator import checkpoints, store
@@ -730,11 +729,11 @@ def test_gc_run_reports_how_many_artifact_trees_it_deleted(monkeypatch, capsys):
         calls.append("delete")
         return True
 
-    monkeypatch.setattr(checkpoints, "run_id_for", lambda path: "a" * 32)
-    monkeypatch.setattr(store, "purge_run_artifacts", fake_purge)
-    monkeypatch.setattr(store, "delete_run", fake_delete)
+    monkeypatch.setattr(checkpoints, "repo_id_for", lambda path: "a" * 32)
+    monkeypatch.setattr(store, "purge_repo_artifacts", fake_purge)
+    monkeypatch.setattr(store, "delete_repo", fake_delete)
 
-    assert _cli._gc(["--run", "/tmp/target"]) == 0
+    assert _cli._gc(["--repo", "/tmp/target"]) == 0
     out = capsys.readouterr().out
     assert "evicted" in out and "3 artifact dir(s)" in out, out
     assert calls == ["purge", "delete"]   # purged first, so the count is the real one

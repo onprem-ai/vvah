@@ -29,8 +29,6 @@ log = logging.getLogger(__name__)
 class ContextPackage(BaseModel):
     repo_root: str
     language: str                    # primary language detected
-    # s0 semgrep codeFlows, source->...->sink; s3._reachable_files never drops these files
-    seed_taint_paths: list[list[str]] = []
     entry_points: list[EntryPoint] = []
     unsafe_sinks: list[Sink] = []
     modules: list[ModuleInfo] = []
@@ -47,8 +45,7 @@ class ContextPackage(BaseModel):
     graph_handle: Any = Field(default=None, exclude=True)
 
     def ast_context_view(self, *, max_files: int = 250, max_entry_points: int = 120,
-                         max_sinks: int = 160, max_modules: int = 40,
-                         max_edges: int = 120) -> ContextPackage:
+                         max_sinks: int = 160, max_modules: int = 40) -> ContextPackage:
         seed_files: list[str] = []
         _seen: set[str] = set()
 
@@ -64,9 +61,6 @@ class ContextPackage(BaseModel):
             _add_file(entry.file)
         for sink in self.unsafe_sinks[:max_sinks]:
             _add_file(sink.file)
-        for path in self.seed_taint_paths:
-            for node in path:
-                _add_file(node.split(":", 1)[0])
         for module in self.modules[:max_modules]:
             for path in module.files[:5]:
                 _add_file(path)
@@ -100,18 +94,11 @@ class ContextPackage(BaseModel):
             if len(modules) >= max_modules:
                 break
 
-        trimmed_paths = []
-        for path in self.seed_taint_paths:
-            kept = [node for node in path if node.split(":", 1)[0] in allowed_files]
-            if kept:
-                trimmed_paths.append(kept[:8])
-
         return self.model_copy(update={
             "all_files": all_files,
             "entry_points": entry_points,
             "unsafe_sinks": unsafe_sinks,
             "modules": modules,
-            "seed_taint_paths": trimmed_paths,
         })
 
 

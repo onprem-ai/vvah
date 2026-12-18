@@ -13,15 +13,12 @@
 # limitations under the License.
 
 
-"""Step 8 — deterministic ranking floor plus model-optional chain/narrative enrichment; any enrichment failure still ships the ranked report."""
+"""Step 8 — ranking plus attack chains: rule chains, then a chain review checked in code."""
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Mapping
 
-from vvaharness.util import logs
-
-from vvaharness.backends.harness.models import TruncatedResponseError, is_halt_error
-from vvaharness.backends.llm.models import ModelRefusal
+from vvaharness.backends.harness.models import is_halt_error
 from vvaharness.models import (
     ContextPackage,
     DroppedFinding,
@@ -29,247 +26,175 @@ from vvaharness.models import (
     Finding,
     ScanMetrics,
 )
+from vvaharness.models.scan.findings import (
+    CHAIN_PROVEN,
+    CHAIN_REJECTED,
+    CHAIN_UNPROVEN,
+    chain_partition,
+)
+from vvaharness.pipeline.stages.s8.judged import PROPOSED_NOTE, Judged, apply, check, members
+from vvaharness.pipeline.stages.s8.links import chain_of, chain_paths, path_steps
 from vvaharness.pipeline.stages.s8.outcomes import (
-    ChainReport,
     deterministic_report,
-    hydrate_report,
-    parse_chain_reply,
+    finish_chains,
+    rank,
     templated_summary,
 )
-from vvaharness.pipeline.stages.s8.session import (
-    chain_call,
-    repair_call,
-    repair_fits,
-    repairable,
-)
-from vvaharness.pipeline.stages.s8.window import half_window, select_window
+from vvaharness.pipeline.stages.s8.session import WindowResult, judge_windows
+from vvaharness.pipeline.stages.s8.windows import Window, build_windows
 from vvaharness.report.redact import redact
-from vvaharness.util import console
+from vvaharness.util import console, logs
 from vvaharness.util import errlog as _errlog
 from vvaharness.util.counters import COUNTERS
 from vvaharness.util.events import Event
-from vvaharness.util.response_quality import is_truncated_without_retry
 
 log = logs.get_logger(__name__)
 
-_RANKED_INVALID = "s8_ranked_findings_entry_invalid"
+
+def _empty_report(ctx: ContextPackage, dropped: list[DroppedFinding], raw_findings_count: int,
+                  metrics: ScanMetrics | None) -> FinalReport:
+    """The report for a scan with nothing verified, telling "read nothing" from "found nothing"."""
+    empty = metrics is not None and not metrics.total_files_in_scope
+    return FinalReport(
+        repo_root=ctx.repo_root,
+        findings=[],
+        chains=[],
+        dropped=dropped,
+        raw_findings_count=raw_findings_count,
+        metrics=metrics,
+        summary=("0 files analysed — no conclusion can be drawn about "
+                 "this repository; check the S1 file inventory and "
+                 "exclusions." if empty else
+                 "No findings survived adversarial verification."),
+        degraded=empty,
+        enrichment_unavailable=empty,
+        degraded_reason=("scope was empty: 0 files reached analysis"
+                         if empty else ""),
+    )
 
 
-def _redacted_err(e: BaseException, cap: int = 400) -> str:
-    """Returns exception text for the delivered report, redacting the full text before capping so the cut cannot bisect a secret."""
-    return redact(str(e))[:cap]
+def _partition_counts(report: FinalReport) -> tuple[int, int, int]:
+    """``(proven, unproven, rejected)`` chain counts."""
+    parts = [chain_partition(c) for c in report.chains]
+    return (parts.count(CHAIN_PROVEN), parts.count(CHAIN_UNPROVEN), parts.count(CHAIN_REJECTED))
 
 
-def _enrichment_failure_text(e: BaseException) -> str:
-    """The ``degraded_reason`` clause for a chain call that never returned: a plain sentence for
-    a refusal (its exception text already names route/category/stage, which otherwise leaks
-    into the shipped report verbatim), the redacted exception text for every other failure."""
-    if isinstance(e, ModelRefusal):
-        return "no chain analysis: the chain model refused the request"
-    return f"chain call failed ({_redacted_err(e)})"
+def _coverage(windows: list[Window], results: list[WindowResult], findings: list[Finding]) -> str:
+    """One sentence on how much of the scan the chain review read; empty when it did not run."""
+    if not results:
+        return ""
+    judged = [r for r in results if r.judgements is not None]
+    read = sum(len(r.window.members) for r in judged)
+    return (f"The chain review covered {len(judged)} of {len(windows)} window(s) of related "
+            f"findings ({read} of {len(findings)} finding(s)).")
 
 
-def _chain_call_with_half_window_retry(
-        sub: list[Finding], labels: list[str], window: list[int],
-        findings: list[Finding], ctx: ContextPackage,
-        cfg) -> tuple[str, list[int], list[str], int]:
-    """One ``chain_call``; on an at-cap clip (``TruncatedResponseError``, ``retried=0``) halves
-    the rank-prefix *window* and resends ONCE with ``allow_resend=False`` -- the resend changes
-    the input size, not the effort tier, and vetoes its own drop-tier resend so the stage still
-    makes at most one resend of its own. Returns ``(raw, window, labels, invalid0)`` for
-    whichever call succeeded, *invalid0* being the salvage counter just before that call;
-    re-raises any other failure, including a second clip the halving cannot shrink."""
-    # Before each call, not the parse: sdk/deepagents validate the reply inside the backend
-    invalid0 = COUNTERS.get(_RANKED_INVALID)
-    try:
-        return chain_call(sub, ctx, cfg, labels=labels), window, labels, invalid0
-    except TruncatedResponseError as e:
-        if not is_truncated_without_retry(e):
-            raise
-        half = half_window(findings, window)
-        if half == window:
-            # Already down to the smallest window a resend could try: nothing left to shrink.
-            raise
-        console.write(f"  [s8] clipped at the output cap; retrying once over half the "
-                      f"window ({len(half)} of {len(window)} findings)")
-        half_sub = [findings[i] for i in half]
-        half_labels = [f"f{i}" for i in half]
-        invalid0 = COUNTERS.get(_RANKED_INVALID)
-        raw = chain_call(half_sub, ctx, cfg, labels=half_labels, allow_resend=False)
-        return raw, half, half_labels, invalid0
+def _chain_summary(report: FinalReport, coverage: str = "") -> str:
+    """The templated severity summary, the chains built, and the chain review's coverage."""
+    proven, unproven, rejected = _partition_counts(report)
+    parts = [templated_summary(report.findings)]
+    if proven:
+        parts.append(f"{proven} attack chain(s) link findings into a multi-step path.")
+    if unproven:
+        parts.append(f"{unproven} chain(s) rest on a link the scan could not check.")
+    if rejected:
+        parts.append(f"{rejected} rule chain(s) were judged infeasible.")
+    if coverage:
+        parts.append(coverage)
+    return " ".join(parts)
 
 
-def _persist_raw(text: str, suffix: str) -> None:
-    """Writes *text*, redacted, beside the errlog as ``<stem><suffix>``; a write failure only warns."""
-    try:
-        errp = _errlog.current_path()
-        stem = (errp.name[:-len("_errors.jsonl")]
-                if errp.name.endswith("_errors.jsonl") else errp.stem)
-        raw_path = errp.parent / f"{stem}{suffix}"
-        raw_path.parent.mkdir(parents=True, exist_ok=True)
-        raw_path.write_text(redact(text), encoding="utf-8")
-    except OSError as e:
-        log.warning(Event.S8_RAW_PERSIST_FAILED, detail=redact(str(e)))
+def _review_failed(e: Exception) -> None:
+    """One record for a failed check of the review's judgements; the rule chains ship."""
+    COUNTERS.bump("s8_agent_failed")
+    log.warning(Event.S8_AGENT_FAILED, stage="s8", window=0, error=type(e).__name__,
+                detail=redact(str(e))[:400])
+    _errlog.log("s8", "chain-check", e, recovered=True)
 
 
-def _json_repair(raw: object, err: Exception, ctx: ContextPackage,
-                 cfg) -> tuple[ChainReport | None, str | None, dict[str, Any]]:
-    """One json-repair re-ask for a reply the gate admits: ``(report, repaired_raw, {})`` on
-    success, else ``(None, None, extra)`` where *extra* carries the repair's own failure for the
-    ONE errlog row the caller writes about the original error; halt errors re-raise."""
-    if not repairable(raw):
-        return None, None, {}
-    text = str(raw)
-    if not repair_fits(text, cfg):
-        console.write("  [s8] reply did not parse and is too large to restate under the "
-                      "replay cap; no json-repair re-ask")
-        COUNTERS.bump("s8_parse_repair_skipped_oversize")
-        return None, None, {}
-    console.write("  [s8] reply did not parse; one json-repair re-ask")
-    COUNTERS.bump("s8_parse_repair_attempted")
-    repaired: str | None = None
-    try:
-        repaired = repair_call(text, err, ctx, cfg)
-        data = parse_chain_reply(repaired)
-    except Exception as e2:  # provider errors are heterogeneous
-        if is_halt_error(e2):
-            raise
-        extra: dict[str, Any] = {"repair_error": redact(str(e2))[:400]}
-        if isinstance(repaired, str):
-            # Escaped like raw_head, after redact() and the slice
-            extra["repair_head"] = redact(repaired)[:500].replace("\n", "\\n")
-        return None, None, extra
-    COUNTERS.bump("s8_parse_repair_recovered")
-    _persist_raw(repaired, "_s8_raw_repaired.txt")
-    return data, repaired, {}
+def _count_agent_chains(chains) -> None:
+    """The review's chain outcomes, counted once the report holds them."""
+    for counter, n in (("s8_agent_chains_proven",
+                        sum(1 for c in chains if PROPOSED_NOTE in c.disclosures
+                            and chain_partition(c) == CHAIN_PROVEN)),
+                       ("s8_agent_chains_unproven",
+                        sum(1 for c in chains if chain_partition(c) == CHAIN_UNPROVEN)),
+                       ("s8_agent_chains_rejected",
+                        sum(1 for c in chains if chain_partition(c) == CHAIN_REJECTED))):
+        if n:
+            COUNTERS.bump(counter, n)
+
+
+def build_report(findings: list[Finding], ctx: ContextPackage, cfg,
+                 dropped: list[DroppedFinding], raw_findings_count: int,
+                 metrics: ScanMetrics | None,
+                 unit_threats: Mapping[str, tuple[str, ...]] | None = None
+                 ) -> tuple[FinalReport, str]:
+    """The ranked report and its gated chains, and the chain review's coverage sentence."""
+    reach, paths = chain_paths(findings, ctx)
+    windows = build_windows(findings, reach, paths, cfg)
+    results = judge_windows(windows, findings, reach, paths, ctx, cfg, unit_threats)
+    judged: Judged | None = None
+    if any(r.judgements is not None for r in results):
+        try:
+            judged = check(results, findings, reach, paths, ctx, cfg)
+            ranked, number, dropped_out = rank(findings, members(judged, paths), dropped)
+            chains = finish_chains(apply(judged, paths, findings, reach, number, cfg), ranked,
+                                   ctx.repo_root, cfg)
+        except Exception as e:
+            if is_halt_error(e):
+                raise
+            _review_failed(e)
+            judged = None
+    if judged is None:
+        ranked, number, dropped_out = rank(findings, {s for p in paths for s in path_steps(p)},
+                                           dropped)
+        chains = finish_chains([chain_of(p, findings, reach, number) for p in paths], ranked,
+                               ctx.repo_root, cfg)
+    else:
+        _count_agent_chains(chains)
+    report = FinalReport(
+        repo_root=ctx.repo_root,
+        findings=ranked,
+        chains=chains,
+        chains_invalid=judged.invalid if judged else 0,
+        chains_dropped=judged.dropped if judged else 0,
+        chains_deduped=judged.deduped if judged else 0,
+        dropped=dropped_out,
+        raw_findings_count=raw_findings_count,
+        metrics=metrics,
+        summary="",
+    )
+    return report, _coverage(windows, results, findings)
 
 
 def run(findings: list[Finding], ctx: ContextPackage, cfg, *,
         dropped: list[DroppedFinding] | None = None,
         raw_findings_count: int = 0,
-        metrics: ScanMetrics | None = None) -> FinalReport:
+        metrics: ScanMetrics | None = None,
+        unit_threats: Mapping[str, tuple[str, ...]] | None = None) -> FinalReport:
     dropped = dropped or []
     if not findings:
-        # "read nothing" and "found nothing" must not share a summary.
-        empty = metrics is not None and not metrics.total_files_in_scope
-        return FinalReport(
-            repo_root=ctx.repo_root,
-            findings=[],
-            chains=[],
-            dropped=dropped,
-            raw_findings_count=raw_findings_count,
-            metrics=metrics,
-            summary=("0 files analysed — no conclusion can be drawn about "
-                     "this repository; check the S1 file inventory and "
-                     "exclusions." if empty else
-                     "No findings survived adversarial verification."),
-            degraded=empty,
-            enrichment_unavailable=empty,
-            degraded_reason=("scope was empty: 0 files reached analysis"
-                             if empty else ""),
-        )
-
-    # Windowing is a guard rail: at default budgets it seldom triggers.
-    try:
-        window = select_window(findings, ctx, cfg)
-    except Exception as e:
-        # Must never fail the stage: a garbage overlay ("64k") falls back to the un-windowed call
-        log.warning(Event.S8_WINDOW_SELECTION_FAILED, detail=redact(str(e)))
-        # recovered: nothing is lost, the un-windowed call still proceeds.
-        _errlog.log("s8", "chain-window", e, recovered=True)
-        window = list(range(len(findings)))
-    if not window:
-        # A model that saw zero findings must not author the report.
-        return deterministic_report(
-            ctx, findings, dropped, raw_findings_count, metrics,
-            enrichment_failure=("prompt_token_budget admits no findings "
-                                "into the enrichment window"),
-        )
-    sub = [findings[i] for i in window]
-    labels = [f"f{i}" for i in window]
-
-    try:
-        raw, window, labels, invalid0 = _chain_call_with_half_window_retry(
-            sub, labels, window, findings, ctx, cfg)
-    except Exception as e:  # provider errors are heterogeneous
-        if is_halt_error(e):
-            raise
-        log.warning(Event.S8_CALL_FAILED, detail=redact(str(e)))
-        _errlog.log("s8", "chain", e)
-        return deterministic_report(
-            ctx, findings, dropped, raw_findings_count, metrics,
-            enrichment_failure=_enrichment_failure_text(e),
-        )
-    windowed = len(window) < len(findings)
-
-    # Persist the raw BEFORE parsing, so a parse failure is salvageable without re-spending the call
-    _persist_raw(raw or "", "_s8_raw.txt")
-
-    # ValueError covers no-JSON and off-schema (both subclass it); TypeError is a None/bytes backend
-    try:
-        data = parse_chain_reply(raw)
-    except (ValueError, TypeError) as e:
-        # The discarded reply's validation must not count against the repaired one
-        invalid0 = COUNTERS.get(_RANKED_INVALID)
-        repaired, repaired_raw, repair_extra = _json_repair(raw, e, ctx, cfg)
-        if repaired is None:
-            # redact() BEFORE the slice: slicing first could bisect a secret past matching.
-            safe_raw = redact(raw) if isinstance(raw, str) else ""
-            head = safe_raw[:500].replace("\n", "\\n")
-            tail = safe_raw[-200:].replace("\n", "\\n")
-            log.warning(Event.S8_RESPONSE_UNPARSEABLE, detail=redact(str(e)))
-            # ONE row, about the ORIGINAL reply (what _s8_raw.txt holds); a repair annotates it
-            _errlog.log("s8", "chain", e, raw_head=head, raw_tail=tail, **repair_extra)
-            console.write(f"  [s8] raw[:500]  = {head!r}")
-            console.write(f"  [s8] raw[-200:] = {tail!r}")
-            return deterministic_report(
-                ctx, findings, dropped, raw_findings_count, metrics,
-                enrichment_failure=f"reply unparseable ({_redacted_err(e)})",
-            )
-        data = repaired
-        # Later rows quote the reply that shipped, not the one the repair replaced
-        raw = repaired_raw
-
-    # ranked_finding stamps severity in place, so restore before the floor; id()-keyed: value __eq__
+        return _empty_report(ctx, dropped, raw_findings_count, metrics)
     original_severity = {id(f): f.severity for f in findings}
     try:
-        report, covered = hydrate_report(
-            data, ctx, findings, dropped, raw_findings_count, metrics,
-            window=set(window) if windowed else None, cfg=cfg)
-    except Exception as e:  # hydration touches model-chosen ids
+        report, coverage = build_report(findings, ctx, cfg, dropped, raw_findings_count,
+                                        metrics, unit_threats)
+    except Exception as e:
+        # An authentication or proxy failure in the chain review stops the scan, as in S4/S6
+        if is_halt_error(e):
+            raise
         for f in findings:
             f.severity = original_severity[id(f)]
         log.warning(Event.S8_HYDRATION_FAILED, detail=redact(str(e)))
-        _errlog.log("s8", "chain-hydrate", e)
+        _errlog.log("s8", "chain-build", e)
         return deterministic_report(
             ctx, findings, dropped, raw_findings_count, metrics,
-            enrichment_failure=f"hydration failed ({_redacted_err(e)})",
+            failure=f"chain building failed ({redact(str(e))[:400]})",
         )
-
-    if windowed:
-        # A windowed model saw part of the report, so its prose is not executive over all of it
-        report.summary = f"{report.summary}\n\n{templated_summary(report.findings)}"
-
-    # degraded stays False here, so only the line or row below shows it; counted against SHOWN
-    if len(covered) < len(window):
-        head = redact(raw)[:500].replace("\n", "\\n") if isinstance(raw, str) else ""
-        missing = len(window) - len(covered)
-        msg = (f"chain reply ranked {len(covered)}/{len(window)} "
-              f"findings it was shown; {missing} ship unranked")
-        # The id filters dropped nothing and no entry was unreadable: the reply follows the
-        # schema whatever its length; errlog only when data is lost
-        nothing_dropped = (len(data.ranked_findings) == len(covered)
-                           and COUNTERS.get(_RANKED_INVALID) == invalid0)
-        if nothing_dropped:
-            console.counts("s8", "sparse ranking (by design); shipping unranked",
-                           ranked=len(covered), shown=len(window), unranked=missing)
-            COUNTERS.bump("s8_sparse_ranking_recovered")
-        else:
-            log.warning(Event.S8_NO_RANKED_FINDINGS, ranked=len(covered), shown=len(window),
-                        unranked=missing, raw_head=head)
-            _errlog.log("s8", "chain", msg, raw_head=head)
-
+    report.summary = _chain_summary(report, coverage)
+    proven, unproven, rejected = _partition_counts(report)
     console.write(f"  [s8] done: {len(report.findings)} ranked findings, "
-                  f"{len(report.chains)} chains, "
-                  f"{report.chains_dropped} chains_dropped")
+                  f"{len(report.chains)} chains ({proven} proven, {unproven} unproven, "
+                  f"{rejected} rejected)")
     return report

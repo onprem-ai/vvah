@@ -19,16 +19,11 @@ import json
 import os
 import stat
 from pathlib import Path
-
-import pytest
 from types import SimpleNamespace
 
+import pytest
+
 from vvaharness.util.scan_progress import ScanProgress
-
-
-def _scan_body(scan):
-    """The scanning body to read source from: it sits behind a locking wrapper."""
-    return getattr(scan, "_scan_repo_locked", scan.scan_repo)
 
 
 def test_from_cfg_accepts_llm_debug_style():
@@ -80,6 +75,29 @@ def test_llm_payload_emits_when_llm_debug(capsys):
     assert "model=claude-opus-4-6" in err
     assert "[progress] llm-system-prompt" in err
     assert "[progress] llm-user-prompt" in err
+
+
+def test_llm_payload_withholds_prompt_when_redaction_fails(monkeypatch, capsys):
+    def fail_redaction(_payload):
+        raise RuntimeError("redaction failure")
+
+    monkeypatch.setattr("vvaharness.report.redact.redact", fail_redaction)
+    monkeypatch.setattr("vvaharness.util.console.redact", fail_redaction)
+    monkeypatch.setattr(
+        "vvaharness.util.scan_progress._WARNED_LLM_REDACTION_FAILURE", set())
+    tracker = ScanProgress(enabled=True, style="llm_debug", repo_name="demo")
+    raw_prompt = "raw-prompt-with-credential=secret-42"
+
+    for _ in range(2):
+        tracker.llm_payload(
+            phase="s4-deepdive", backend="sdk", model_id="test-model",
+            user_prompt=raw_prompt,
+        )
+
+    err = capsys.readouterr().err
+    assert raw_prompt not in err
+    assert err.count("[prompt withheld: redaction failed]") == 2
+    assert err.count("WARN [progress]: prompt withheld because redaction failed") == 1
 
 
 def test_llm_payload_silent_for_other_styles(capsys):
@@ -158,11 +176,11 @@ def test_scan_orchestrator_closes_s10_and_s11_progress_records():
     """Regression pin: post-scan stages must call the tracker, not only STAGES."""
     from vvaharness.orchestrator import scan
 
-    src = inspect.getsource(_scan_body(scan))
-    assert src.count('_sp_start("s10"') == 1
-    assert src.count('_sp_done("s10"') == 3  # completed + two disabled paths
-    assert src.count('_sp_start("s11"') == 1
-    assert src.count('_sp_done("s11"') == 3  # completed + two disabled paths
+    src = inspect.getsource(scan.scan_repo)
+    assert src.count('_sp_start(state, "s10"') == 1
+    assert src.count('_sp_done(state, "s10"') == 3  # completed + two disabled paths
+    assert src.count('_sp_start(state, "s11"') == 1
+    assert src.count('_sp_done(state, "s11"') == 3  # completed + two disabled paths
 
 
 def _mk_unit(unit_id: str, files: list[str]):
@@ -338,7 +356,7 @@ def test_scan_output_no_longer_lands_inside_the_target():
     read-only repo mount kill the run after the full model spend."""
     from vvaharness.orchestrator import scan
 
-    src = inspect.getsource(_scan_body(scan))
+    src = inspect.getsource(scan.scan_repo)
     assert "repo / SCAN_DIR_NAME" not in src
     assert "scan_output_dir(" in src
     assert "out_dir=out_dir" in src          # findings.json travels with the report
@@ -679,7 +697,7 @@ def test_scan_publishes_its_artifacts_dir_for_the_manifest():
     run_id/instance_id exists) where this run's artifacts landed."""
     from vvaharness.orchestrator import scan
 
-    src = inspect.getsource(_scan_body(scan))
+    src = inspect.getsource(scan.scan_repo)
     assert "set_run_artifacts_dir(out_dir)" in src
 
 

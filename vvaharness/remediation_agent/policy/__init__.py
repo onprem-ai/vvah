@@ -18,7 +18,6 @@ from __future__ import annotations
 from vvaharness.remediation_agent.policy.context import (  # noqa: F401
     PolicyContext,
     _resolve_input,
-    _sr,
     build_context,
     policy_banner,
     policy_enabled,
@@ -29,6 +28,7 @@ from vvaharness.remediation_agent.policy.decide import (
     pre_decision,
 )
 from vvaharness.remediation_agent.policy.patch_content import (
+    removed_security_controls,
     scan_added_lines,
     undeclared_edited_files,
 )
@@ -37,10 +37,11 @@ from vvaharness.remediation_agent.policy.postgate import (
     enforce_post,
     worktree_forbidden_matches,
 )
-from vvaharness.remediation_agent.policy.revert import revert_files
+from vvaharness.remediation_agent.policy.revert import is_git_worktree, revert_files
 from vvaharness.remediation_agent.policy.symlink_jail import (
+    SymlinkScan,
     describe_escapes,
-    escaping_symlinks,
+    scan_symlinks,
 )
 from vvaharness.remediation_agent.policy.workflow_refs import (
     introduced_unsafe_workflow_refs,
@@ -51,17 +52,20 @@ __all__ = [
     "PolicyContext",
     "PostResult",
     "PreResult",
+    "SymlinkScan",
     "build_context",
     "describe_escapes",
     "enforce_post",
-    "escaping_symlinks",
     "guidance_verdict",
     "introduced_unsafe_workflow_refs",
+    "is_git_worktree",
     "policy_banner",
     "policy_enabled",
     "pre_decision",
+    "removed_security_controls",
     "revert_files",
     "scan_added_lines",
+    "scan_symlinks",
     "undeclared_edited_files",
     "workflow_snapshot_paths",
     "worktree_forbidden_matches",

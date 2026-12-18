@@ -81,15 +81,8 @@ def _reply(result: ModelCallResult) -> AIMessage | None:
 
 
 class ForceVerdictOnly(AgentMiddleware):
-    """Leave tool_choice on auto while the session works; force the outcome tool only to end it.
-
-    A model that rejects the forcing with a 400 is learned and its outcome call re-issued on
-    auto in the same session, with only the outcome tool offered, instead of the client
-    re-running the whole session.
-
-    *unforceable_only* limits it to models in the rejecter set, the only ones that can end a
-    session on prose without it; every other model's calls pass through untouched.
-    """
+    """Force tool_choice to the outcome tool only at session end; a rejection retries on auto."""
+    # unforceable_only limits it to models in the rejecter set; other models pass through
     # The forced outcome call is one extra model call an outer ModelCallBudget does not count
 
     def __init__(self, *, unforceable_only: bool = False) -> None:

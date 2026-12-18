@@ -19,13 +19,16 @@ from __future__ import annotations
 
 import os
 import ssl
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from typing import TypeVar
 
 from vvaharness.util import logs
 from vvaharness.util.events import Event
 
 log = logs.get_logger(__name__)
+
+_ClientT = TypeVar("_ClientT")
 
 _TRUE = {"true", "1", "yes", "on"}
 _FALSE = {"false", "0", "no", "off"}
@@ -110,15 +113,13 @@ def warn_verify_disabled(base: str | None, *, label: str,
                 base_url=base or default_endpoint, ca_hint=ca_hint)
 
 
-def http_client_kwargs(verify, proxy_env: str,
+def http_client_kwargs(verify: bool | str | ssl.SSLContext, proxy_env: str,
                        env: dict[str, str] | None = None) -> dict | None:
-    """Vendor httpx-client kwargs for this TLS/proxy pair, or None to build no client.
-
-    *proxy_env* names the vendor's first-class proxy hook (``ANTHROPIC_PROXY`` /
-    ``OPENAI_PROXY``), which the mediated sandbox forces in and neither vendor SDK reads
-    on its own. ``verify is True`` with no proxy needs no client at all, which leaves an
-    unconfigured run's requests exactly as the vendor SDK builds them.
-    """
+    """Vendor httpx-client kwargs for this TLS/proxy pair, or None to build no client."""
+    # *proxy_env* names the vendor's first-class proxy hook (``ANTHROPIC_PROXY`` /
+    # ``OPENAI_PROXY``), which the mediated sandbox forces in and neither vendor SDK reads
+    # on its own. ``verify is True`` with no proxy needs no client at all, which leaves an
+    # unconfigured run's requests exactly as the vendor SDK builds them.
     e = os.environ if env is None else env
     proxy = (e.get(proxy_env) or "").strip() or None
     if verify is True and not proxy:
@@ -139,10 +140,23 @@ def _restore_env_value(key: str, value: str | None) -> None:
         os.environ[key] = value
 
 
+def _behind_sandbox_relay() -> bool:
+    """Whether this process runs in a mediated or scoped sandbox, whose only way out is a relay."""
+    # The sandbox backend forces this variable into such a container and drops any value the host
+    # passes in, so an `egress: open` run never sees it. A value left in the host's own shell
+    # names no socket there, so the socket must also exist.
+    # Lazy, so this module stays stdlib-only at import.
+    from vvaharness.backends.sandbox.models import EGRESS_SOCKET_ENV  # noqa: PLC0415
+    path = os.environ.get(EGRESS_SOCKET_ENV)
+    return bool(path) and os.path.exists(path)  # noqa: PTH110 — Path.exists raises on 3.11
+
+
 @contextmanager
 def scoped_no_proxy_env(no_proxy: str | None) -> Iterator[None]:
     """Set NO_PROXY/no_proxy only for httpx's one-time env read at client construction."""
-    if not no_proxy:
+    # Not behind the sandbox relay: a host the list covers would be dialled directly from a
+    # container with no other route, and fail. The egress sidecar applies the list instead.
+    if not no_proxy or _behind_sandbox_relay():
         yield
         return
     prior = {key: os.environ.get(key) for key in _NO_PROXY_KEYS}
@@ -152,3 +166,32 @@ def scoped_no_proxy_env(no_proxy: str | None) -> Iterator[None]:
     finally:
         for key, value in prior.items():
             _restore_env_value(key, value)
+
+
+def configured_verify(cfg: dict, *, label: str, base_url: str | None,
+                      default_endpoint: str = "<default endpoint>",
+                      ca_hint: str = "ca_cert") -> bool | str:
+    """The httpx ``verify=`` for *cfg*: a readable ca_cert, else verify_ssl; warns if TLS is off."""
+    ca = cfg.get("ca_cert")
+    if ca and not os.path.exists(ca):  # noqa: PTH110 — Path.exists raises PermissionError on 3.11
+        log.warning(Event.TLS_CA_FALLBACK, path=ca, verify_ssl=cfg.get("verify_ssl"))
+        ca = None
+    verify = ca or cfg.get("verify_ssl")
+    if verify is False:
+        warn_verify_disabled(base_url, label=label, default_endpoint=default_endpoint,
+                             ca_hint=ca_hint)
+    return verify
+
+
+def build_sdk_client(
+    client_cls: Callable[..., _ClientT],
+    httpx_cls: Callable[..., object],
+    kw: dict,
+    http_kwargs: dict | None,
+    no_proxy: str | None,
+) -> _ClientT:
+    """``client_cls(**kw)`` with an httpx client from *http_kwargs*, in the no_proxy scope."""
+    with scoped_no_proxy_env(no_proxy):
+        if http_kwargs is not None:
+            kw["http_client"] = httpx_cls(**http_kwargs)
+        return client_cls(**kw)

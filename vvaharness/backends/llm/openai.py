@@ -32,7 +32,6 @@
 # with reasoning_effort='none' on tool turns, same as before this transport existed.
 from __future__ import annotations
 
-import functools
 import hashlib
 import json
 import os
@@ -60,18 +59,19 @@ from vvaharness.backends.harness.models import (
 from vvaharness.backends.llm import cache as _cache
 from vvaharness.backends.llm import tools as _localtools
 from vvaharness.backends.llm.models import (
+    AGENTIC_DEFAULT_MAX_TURNS,
     AGENTIC_MAX_TOKENS,
+    AGENTIC_TRANSIENT_RETRIES,
+    AUTH_MAX_RETRIES,
     DEFAULT_READ_TOOLS,
     DEFAULT_REQUEST_TIMEOUT_SECONDS,
     EFFORT_REJECTIONS,
     LLM_TRUNCATED_BELOW_BUDGET_COUNTER,
     OPENAI_FINISH_LENGTH,
-    RATE_LIMIT_TRANSIENT_RX,
     REASONING_OFF,
     RESPONSE_MODEL_TOOL_NAME,
-    RETRYABLE_STATUS,
+    SDK_MAX_RETRIES,
     SERVER_ERROR_STATUS,
-    SERVER_ERROR_TRANSIENT_RX,
     STRUCTURED_PROSE_REASK,
     STRUCTURED_REASK_MAX,
     TRANSPORT_CHAT,
@@ -83,24 +83,37 @@ from vvaharness.backends.llm.models import (
     ClockKind,
     OpenAiConfig,
     _tiers_key,
+    agentic_backoff_seconds,
+    auth_failure,
+    auth_retry_wait,
     call_timeout_error,
+    check_session_clock,
     classify_effort_rejection,
     effort_after_rejections,
     effort_scaled_seconds,
     is_param_rejection,
     is_responses_shape_rejection,
     jittered_delay,
+    message_calls,
     model_refusal,
     model_refusal_from,
     next_effort_tier,
     note_budget_use,
+    note_structured_reask,
+    prose_reask,
     proxy_error,
+    rejected_submit_hold,
     rejection_text,
     response_model_tool,
     step_down,
+    transient_status,
     truncation_retry_max,
+    turn_cap_spent,
     turn_options,
     wait_overrun,
+    warn_max_budget_unenforced,
+    withdraw_exhausted,
+    within_deadline,
 )
 from vvaharness.backends.llm.openai_responses import (
     REASONING_ITEMS_KEY,
@@ -109,10 +122,10 @@ from vvaharness.backends.llm.openai_responses import (
     to_responses_request,
 )
 from vvaharness.backends.llm.tls import (
+    build_sdk_client,
     coerce_verify,
+    configured_verify,
     http_client_kwargs,
-    scoped_no_proxy_env,
-    warn_verify_disabled,
 )
 from vvaharness.report.redact import redact
 from vvaharness.util import console
@@ -125,9 +138,9 @@ from vvaharness.util.response_quality import (
     output_tokens_for_gate,
     structured_failure_detail,
 )
-from vvaharness.util.scan_progress import get_active_tracker, is_stage_only
+from vvaharness.util.scan_progress import get_active_tracker
 from vvaharness.util.tokens import TOKENS, TokenUsage, estimate_tokens
-from vvaharness.util.warn_once import warn_once
+from vvaharness.util.warn_once import tag_stage, warn_once
 
 log = logs.get_logger(__name__)
 
@@ -137,19 +150,6 @@ log = logs.get_logger(__name__)
 # What that makes load-bearing: the APIConnectionError arm must NOT read an already-streaming
 # failure as a terminal VVAH-E002, so `streamed_any` gates the ProxyError classification.
 
-_AUTH_STATUS_RX_OAI = re.compile(
-    r"unauthorized|invalid[_ ]api[_ ]key"
-    # Bounded, not `.*`: an unanchored wildcard let a 400 reading
-    # "invalid_request_error ... prompt is too long: 300000 tokens" match, so an
-    # oversized chunk was logged three times as an authentication error and the
-    # operator had no way to see the real cause.
-    # \btoken\b: `max_tokens`/`completion tokens` cap rejections must not read as auth.
-    r"|invalid[^\n]{0,24}\btoken\b|\btoken\b[^\n]{0,24}(?:expired|invalid|revoked)"
-    r"|authentication[_ ]failed|incorrect[_ ]api[_ ]key",
-    re.IGNORECASE,
-)
-_AUTH_MAX_RETRIES_OAI = 3
-_AUTH_BACKOFF_OAI = (2, 4, 8)
 
 _REDACT_RX = re.compile(r"(sk-[A-Za-z0-9_-]{6})[A-Za-z0-9_-]+")
 # Match a human-readable block reason in a corp-proxy/DLP page: `reason=` param, or rsn span.
@@ -285,12 +285,9 @@ def _get_client():
         return _client
     with _client_lock:
         if _client is None:
-            # Two retry layers, deliberately (same call as sdk.py's). `max_retries` stays at the
-            # library default (2) so the worst case is 3x3=9 sends per call.
-            # The wrapper ladder is NOT redundant: it is the only layer that can see a transient a
-            # gateway reports INSIDE an HTTP 200 body, which the SDK reads as success. Its flat 60s
-            # stays flat because those bodies carry no retry-after to read.
-            kw: dict = {"max_retries": 2}
+            # Two retry layers: the SDK's own retries, and the wrapper ladder that alone sees a
+            # transient a gateway reports inside an HTTP 200 body.
+            kw: dict = {"max_retries": SDK_MAX_RETRIES}
             key = _cfg["api_key"] or os.environ.get("OPENAI_API_KEY")
             if key:
                 # Env vars from files often carry a trailing newline; httpx rejects Authorization.
@@ -301,28 +298,11 @@ def _get_client():
                               or "https://api.openai.com/v1")
             if _cfg["organization"]:
                 kw["organization"] = _cfg["organization"]
-            ca = _cfg["ca_cert"]
-            if ca and not os.path.exists(ca):
-                log.warning(Event.TLS_CA_FALLBACK, path=ca, verify_ssl=_cfg['verify_ssl'])
-                ca = None
-            verify = ca or _cfg["verify_ssl"]
-            if verify is False:
-                warn_verify_disabled(kw.get("base_url"), label="openai",
-                                     ca_hint="openai.ca_cert")
-            # BOTH constructions must stay inside the no_proxy scope: DefaultHttpxClient reads
-            # the proxy environment in its OWN __init__ and builds its mounts there, so
-            # constructing it outside meant `no_proxy` + `ca_cert`/`verify_ssl: false` got no
-            # bypass at all — the case that needs it most.
-            with scoped_no_proxy_env(_cfg.get("no_proxy")):
-                # http_client_kwargs carries the mediated-sandbox proxy (OPENAI_PROXY, which the
-                # SDK does not read on its own) plus TLS material; None leaves the SDK default
-                # (verify True, no proxy). Built inside the no_proxy scope: DefaultHttpxClient
-                # reads the proxy env in its own __init__, so constructing it outside would give
-                # no_proxy + ca_cert/verify=false no bypass — the case that needs it most.
-                http_kwargs = http_client_kwargs(verify, "OPENAI_PROXY")
-                if http_kwargs is not None:
-                    kw["http_client"] = openai.DefaultHttpxClient(**http_kwargs)
-                _client = openai.OpenAI(**kw)
+            verify = configured_verify(_cfg, label="openai", base_url=kw.get("base_url"),
+                                       ca_hint="openai.ca_cert")
+            _client = build_sdk_client(openai.OpenAI, openai.DefaultHttpxClient, kw,
+                                       http_client_kwargs(verify, "OPENAI_PROXY"),
+                                       _cfg.get("no_proxy"))
     return _client
 
 
@@ -396,7 +376,6 @@ _MAX_OUTPUT_TOKENS_KEY: Final = "max_output_tokens"
 #: Ceiling on total attempts after bounded extra-send grants (param-drop / truncation retry).
 _ATTEMPTS_CEILING: Final = 6
 #: Per-turn (and forced-final) transient/connection retries in agentic(); 10/20/30/40s waits.
-_AGENTIC_TRANSIENT_RETRIES: Final = 4
 
 _NO_TEMP_MODELS: set[str] = set()
 _USE_LEGACY_MAXTOK: set[str] = set()
@@ -437,12 +416,7 @@ _NO_REASONING_EFFORT_MODELS: set[str] = EFFORT_REJECTIONS.field
 
 def _reasoning_effort_kw(model: str, effort: str | None, transport: str = TRANSPORT_CHAT, *,
                          with_tools: bool = False) -> dict:
-    """``{"reasoning_effort": <tier>}`` for *effort* on *model*, walked past any rejection.
-
-    The tools-off forced-'none' remedy applies on Chat only: a model whose tool turns run on
-    Responses never needs it (Responses never conflicts tools with effort), and 'none' must
-    never be sent there -- the measured reasoning loss is the whole reason this leg exists.
-    """
+    """``{"reasoning_effort": <tier>}`` for *effort* on *model*, walked past rejections."""
     # Tools-off wins even over "no effort configured": the preflight probe sends no effort, and
     # a prompt() tier rejection may already have put the model in .field before an agentic call
     # ever sees it. ``None`` yields ``{}`` without importing the mapping, so an effort-less call
@@ -484,22 +458,6 @@ def _raise_if_refusal_rejection(e: openai.APIError, *, tag: str | None) -> None:
 _WARNED_DROPS: set[str] = set()
 
 
-def _warn_max_budget_unenforced(fn: str, max_budget_usd: float | None) -> None:
-    """One-time WARN that `max_budget_usd` is accepted but never enforced here."""
-    # Same "name the drop" idiom as this module's other param-drop WARNs (reusing their
-    # `_WARNED_DROPS` registry): OpenAI's Chat Completions API has no spend-cap parameter, so this
-    # route silently ignores it -- only the Claude-side transports (`via: cli`, the Agent SDK,
-    # `cli_mcp`) actually enforce it.
-    if max_budget_usd is None:
-        return
-    warn_once(
-        _WARNED_DROPS, f"max_budget_usd:{fn}",
-        f"WARN [openai]: max_budget_usd={max_budget_usd} is accepted by "
-        f"{fn}() but not enforced on this route -- no spend cap is applied "
-        f"here; max_turns is the bound that applies instead. Route this "
-        f"role via: cli for an enforced budget.")
-
-
 #: `json_schema.name` must be `[a-zA-Z0-9_-]{1,64}` (openai 3.19.2's JSONSchema TypedDict).
 _SCHEMA_NAME_RX = re.compile(r"[^A-Za-z0-9_-]+")
 
@@ -533,9 +491,10 @@ def _response_format_for(json_schema: dict | None, *, model: str,
     name = _SCHEMA_NAME_RX.sub("_", (tag or "vvaharness").strip()) or "vvaharness"
     strict = _strict_ready(json_schema)
     if not strict:
+        stage = tag_stage(tag) or "stage"
         warn_once(
-            _WARNED_DROPS, f"non_strict_schema:{name}",
-            f"WARN [openai]: {tag or 'this stage'}'s response schema does not meet "
+            _WARNED_DROPS, f"non_strict_schema:{stage}",
+            f"WARN [openai]: {stage}'s response schema does not meet "
             f"OpenAI strict Structured Outputs requirements (every object needs "
             f"`additionalProperties: false` and every property in `required`), so it "
             f"is sent with strict: false — the model receives the schema but the "
@@ -551,46 +510,12 @@ def _response_format_for(json_schema: dict | None, *, model: str,
 
 def _is_transient_oai(error: openai.APIStatusError) -> bool:
     """True for a retryable status, or a transient a gateway reported in the message instead."""
-    if error.status_code in RETRYABLE_STATUS:
-        return True
-    # Prose may not PROMOTE an explicit auth status — see sdk._is_transient_sdk for the rule.
-    # It bites harder here: _AUTH_STATUS_RX_OAI matches neither "not authorized" nor "forbidden",
-    # so a proxy/DLP 403 block page (the shape _summarise_status_error exists to collapse) would
-    # otherwise be read as transient off its own "Service Unavailable" text.
-    if error.status_code in (401, 403):
-        return False
-    # `.message` already IS the body ("Error code: {status} - {body}"), so this reads it without
-    # the second, guarded `response.text` access that can raise. RATE_LIMIT_TRANSIENT_RX therefore
-    # carries no bare `\b429\b`: it would promote any terminal error mentioning `req-429-...`.
-    # rejection_text() drops a pydantic echo of the request: a PROMPT naming "rate limit" or
-    # "Internal Server Error" (routine in security prompts) must not make a permanent 422 transient.
-    body = rejection_text(error)
-    return bool(RATE_LIMIT_TRANSIENT_RX.search(body)
-                or SERVER_ERROR_TRANSIENT_RX.search(body))
+    return transient_status(error.status_code, rejection_text(error))
 
 
 def _auth_failure_oai(error: openai.APIStatusError) -> bool:
     """Whether *error* is an unhealable credential failure (VVAH-E001); echoed request stripped."""
-    return bool(error.status_code == 401
-                or (_AUTH_STATUS_RX_OAI.search(rejection_text(error))
-                    and error.status_code not in RETRYABLE_STATUS))
-
-
-def _stream_within_deadline(stream: Any, *, deadline: float, stage: str | None,
-                            effort: str | None, budget_s: float | None) -> Any:
-    """Yield *stream*'s chunks, closing it and raising once the wall-clock *deadline* passes.
-
-    A per-request SDK timeout bounds each individual read, so a trickle of small chunks (each
-    arriving well inside that window) can otherwise run past the stage's own wall-clock budget
-    forever. This checks the clock between chunks instead of trusting the transport layer to.
-    """
-    for ev in stream:
-        if time.monotonic() >= deadline:
-            stream.close()
-            raise call_timeout_error(
-                stage=stage or "", route="openai", budget_s=budget_s, effort=effort,
-                cause_text=f"openai stream exceeded its {budget_s:g}s wall-clock budget")
-        yield ev
+    return auth_failure(error.status_code, rejection_text(error))
 
 
 def prompt(
@@ -618,7 +543,8 @@ def prompt(
     # Reasoning-effort tier, same effort mapping as agentic(); None keeps the request as before.
     effort: str | None = None,
 ) -> str:
-    _warn_max_budget_unenforced("prompt", max_budget_usd)
+    warn_max_budget_unenforced(_WARNED_DROPS, route="openai", fn="prompt",
+                               max_budget_usd=max_budget_usd)
     client = _get_client()
     max_tok = max_tokens or 16000
     if output_cap is not None:
@@ -722,9 +648,9 @@ def prompt(
             usage = None
             finish: str | None = None
             refusal: str | None = None
-            for ev in _stream_within_deadline(
-                    stream, deadline=_t0 + send["timeout"], stage=tag, effort=effort,
-                    budget_s=request_timeout):
+            for ev in within_deadline(
+                    stream, deadline=_t0 + send["timeout"],
+                    route="openai", stage=tag, effort=effort, budget_s=request_timeout):
                 streamed_any = True
                 if ev.choices:
                     choice = ev.choices[0]
@@ -987,15 +913,14 @@ def prompt(
                 # raise below could not be reached: a wrong key exhausted the loop and
                 # surfaced as the post-loop parameter-drop RuntimeError, with no
                 # AuthenticationError and no VVAH-E001 error_code.
-                if auth_attempt < _AUTH_MAX_RETRIES_OAI and attempt < attempts:
-                    wait = _AUTH_BACKOFF_OAI[min(auth_attempt,
-                                                 len(_AUTH_BACKOFF_OAI) - 1)]
+                if auth_attempt < AUTH_MAX_RETRIES and attempt < attempts:
+                    wait = auth_retry_wait(auth_attempt)
                     if overrun := wait_overrun(wait, session_t0, session_budget,
                                                stage=tag or "", route="openai", effort=effort):
                         raise overrun from e
                     console.write(f"    [openai] authentication error "
                                   f"(status={e.status_code}, attempt "
-                                  f"{auth_attempt + 1}/{_AUTH_MAX_RETRIES_OAI}); "
+                                  f"{auth_attempt + 1}/{AUTH_MAX_RETRIES}); "
                                   f"retrying in {wait}s")
                     time.sleep(wait)
                     auth_attempt += 1
@@ -1112,7 +1037,6 @@ def prompt(
 
 # agentic(): function-calling loop over local Read/Glob/Grep (cwd-jailed); Bash is unsupported.
 
-_MAX_TURNS = 25  # default tool-loop cap; override per-role via the step's `max_turns` config.
 _AGENTIC_MAX_TOK = AGENTIC_MAX_TOKENS
 
 
@@ -1186,24 +1110,6 @@ def _bank_attempt_usage(usage) -> TokenUsage | None:
     return norm
 
 
-def _record_usage(usage) -> None:
-    if usage is None:
-        TOKENS.add(None)
-        return
-    u = usage.model_dump() if hasattr(usage, "model_dump") else dict(usage)
-    _note_unparsed_cache_keys(u)   # raw dict, before normalisation
-    TOKENS.add(_normalise_usage(u))
-
-
-# Per-tool-result cap in agentic history, so one large Read can't blow the limit. Defined
-# once in tools.py now that sdk.agentic and the in-process tool_adapter share it; the
-# module-level aliases keep this backend's own references (and its tests) at one name.
-_TOOL_RESULT_CAP = _localtools.TOOL_RESULT_CAP
-_cap_tool_result = _localtools.cap_tool_result
-_CTX_OVERFLOW_RX = re.compile(
-    r"context.?length|context length|exceed.*(?:token|limit)|too long", re.I)
-
-
 def _anthropic_tool_to_openai(t: dict) -> dict:
     """Convert one Anthropic Messages tool schema ({name, description, input_schema}) to the OpenAI function-too..."""
     return {"type": "function",
@@ -1212,18 +1118,9 @@ def _anthropic_tool_to_openai(t: dict) -> dict:
                          "parameters": t.get("input_schema") or {"type": "object"}}}
 
 
-_EVICTED_MARK = "[evicted to fit context]"
-
-
 def _shrink_history(messages: list[dict]) -> bool:
     """Evict the oldest not-yet-evicted oversized tool result (short stub) to claw back context."""
-    for m in messages:
-        c = m.get("content")
-        if (m.get("role") == "tool" and isinstance(c, str) and len(c) > 1200
-                and not c.endswith(_EVICTED_MARK)):
-            m["content"] = c[:800] + "\n…" + _EVICTED_MARK
-            return True
-    return False
+    return any(m.get("role") == "tool" and _localtools.evict_oversized(m) for m in messages)
 
 
 def _first_choice(resp, *, model: str, tag: str | None, turn: int):
@@ -1325,7 +1222,7 @@ def _check_terminal_finish(choice, msg, *, send: Callable[[dict], Any], messages
                 f"OpenAI agentic truncation-retry connection error "
                 f"(model={model}): {e}\n  cause: {_cause_chain(e)}"
             ) from e
-        _record_usage(getattr(resp, "usage", None))
+        _bank_attempt_usage(getattr(resp, "usage", None))
         retried_choice = _first_choice(resp, model=model, tag=tag, turn=-1)
         retried_msg = retried_choice.message
         retried_calls = getattr(retried_msg, "tool_calls", None) or []
@@ -1376,12 +1273,7 @@ def _check_terminal_finish(choice, msg, *, send: Callable[[dict], Any], messages
 
 
 def _responses_allowed(model: str, override: bool | None) -> bool:
-    """Whether *model*'s tool turns may use the Responses API this process.
-
-    A learned Chat-only failure (this call, or an earlier one) vetoes it outright, even under
-    an explicit ``use_responses_api: true`` pin: the pin states intent, this is proof it does
-    not work, and honouring the pin anyway would let the transport flip back and forth forever.
-    """
+    """Whether *model* may use the Responses API for tools; Chat-only failure wins over a pin."""
     if model in TRANSPORT_MEMORY.chat_only:
         return False
     from vvaharness.backends.harness.deepagents.options.model_building import (  # noqa: PLC0415 — lazy: keeps langchain out of a plain Chat-only leg
@@ -1406,11 +1298,7 @@ def _turn_client(client: openai.OpenAI, session_t0: float, session_budget: float
 
 
 def _send_turn(client: openai.OpenAI, transport: str, messages: list[dict], kw: dict) -> Any:
-    """One send on *transport*; both legs return a reply shaped like a Chat Completions message.
-
-    A completed Responses send marks its model proven and counts the call here, the one place
-    every call site sends through, instead of each of them repeating the same two statements.
-    """
+    """One send on *transport*; a completed Responses send marks the model proven."""
     if transport == TRANSPORT_CHAT:
         return client.chat.completions.create(messages=to_chat_messages(messages), **kw)
     request = to_responses_request(
@@ -1439,13 +1327,7 @@ def _fall_back_to_chat(model: str, base_kw: dict) -> None:
 
 
 def _responses_failure_falls_back(model: str, e: BaseException) -> bool:
-    """Whether a non-effort Responses-leg 400/422 should learn Chat-only and fall back now.
-
-    An unproven model falls back on any 400/422 reaching here, having already been filtered
-    past the effort and `include` arms: an endpoint that has never completed a Responses turn
-    gets no benefit of the doubt. A proven one only on an outright shape rejection, so a one-off
-    opaque 400 on an already-working transport does not retire it.
-    """
+    """Whether a non-effort Responses 400/422 learns Chat-only: any if unproven, else shape only."""
     return is_responses_shape_rejection(e) or model not in TRANSPORT_MEMORY.responses_proven
 
 
@@ -1510,11 +1392,7 @@ def _handle_tier_rejection(
 
 
 def _tools_off_exhausted(model: str, effort_cls: str, sent: str | None, transport: str) -> bool:
-    """True once a Chat-side model already forced to 'none' is rejected again.
-
-    Gated on Chat: Responses never conflicts tools with effort, so a model forced to 'none'
-    there in the past does not exhaust a later, unrelated Responses-leg rejection.
-    """
+    """True once a Chat-side model already forced to 'none' is rejected again."""
     return (transport == TRANSPORT_CHAT and model in EFFORT_REJECTIONS.tools_off
             and (effort_cls == "tools_conflict" or sent == REASONING_OFF))
 
@@ -1534,12 +1412,7 @@ def _handle_field_rejection(model: str, base_kw: dict, transport: str) -> _Effor
 def _handle_tier_or_noop(
     model: str, base_kw: dict, e: BaseException, sent: str | None, transport: str,
 ) -> _EffortOutcome | None:
-    """The tier ladder, or None when the call never sent an effort to step down.
-
-    None here means "not actionable": the caller falls through to its other checks (context
-    overflow, auth, transient retry) and its own generic fail-fast, exactly as it did before
-    this classifier existed -- a tier rejection with nothing sent is not this route's to fix.
-    """
+    """The tier ladder, or None when no effort was sent, so the caller tries its other checks."""
     if sent is None:
         return None
     return _handle_tier_rejection(model, base_kw, e, transport)
@@ -1563,14 +1436,7 @@ def _dispatch_effort_class(
 def _handle_effort_rejection(
     model: str, base_kw: dict, e: BaseException, *, transport: str, override: bool | None,
 ) -> _EffortOutcome | None:
-    """Decide the next transport/``base_kw["reasoning_effort"]`` for an effort rejection.
-
-    Mutates *base_kw* for the caller's resend; returns None when *e* is not an effort rejection
-    at all, or when it is one this route cannot act on (the caller then falls through to its
-    other checks and its own fail-fast). ``fail=True`` means the caller raises its existing
-    fail-fast directly: the forced 'none' remedy, or every tier, is already exhausted and no
-    further resend can help.
-    """
+    """Set the next transport/effort in *base_kw*; None if no action, fail=True if exhausted."""
     effort_cls = classify_effort_rejection(e)
     if effort_cls is None:
         return None
@@ -1579,19 +1445,6 @@ def _handle_effort_rejection(
         EFFORT_REJECTIONS.tiers.add(_tiers_key(model, REASONING_OFF, transport))
         return _EffortOutcome(transport, fail=True)
     return _dispatch_effort_class(model, base_kw, e, transport, override)
-
-
-def _run_localtool(name: str, args: dict, *, ok_tools: list[str],
-                   run: Callable[[str, dict], str], tag: str | None) -> str:
-    """Execute, cap and log one localtool call, or refuse a name the session never granted."""
-    if name not in ok_tools:
-        # Same ungranted-tool gate as sdk.agentic
-        return _localtools.UNGRANTED_TOOL_ERROR.format(name=name)
-    result = _cap_tool_result(run(name, args))
-    if not is_stage_only():
-        console.write(f"      [openai] tool {name}({_localtools.summarize_args(args)}) -> "
-                      f"{len(result)} chars{f' [{tag}]' if tag else ''}")
-    return result
 
 
 def agentic(
@@ -1613,6 +1466,8 @@ def agentic(
     # log and size-cap in its own dispatch; this loop only caps and logs the localtools IT runs.
     extra_tools: list[dict] | None = None,
     extra_dispatch=None,
+    # Called as `(name, args, text)` after each tool that ran, with the text the model sees.
+    on_tool_result: Callable[[str, dict, str], None] | None = None,
     # Per-turn output ceiling, defaulting to AGENTIC_MAX_TOKENS (16k). `via: cli`'s agentic leg
     # accepts no such parameter in either shape, so it stays on its own default and the dispatcher
     # warns once instead of silently dropping a configured ceiling.
@@ -1629,7 +1484,7 @@ def agentic(
     # Out-of-loop EvidenceGate enforcement: called right after a structured submit VALIDATES,
     # before it is accepted as the final answer. Bounded by the gate's own `max_rejections`, NOT
     # by `STRUCTURED_REASK_MAX`, which bounds schema malformation — a different failure.
-    submit_guard: Callable[[], str | None] | None = None,
+    submit_guard: Callable[[Any], str | None] | None = None,
     # Out-of-loop tool WITHDRAWAL: called at the top of every turn; a returned name
     # is dropped from `base_kw["tools"]` for the remaining turns instead of staying bound
     # so the model can keep spending turns on calls the adapter's budget only refuses.
@@ -1648,17 +1503,17 @@ def agentic(
     # S10 only: the read tools also refuse earlier remediation cases.
     post_scan: bool = False,
 ) -> str:
-    _warn_max_budget_unenforced("agentic", max_budget_usd)
+    warn_max_budget_unenforced(_WARNED_DROPS, route="openai", fn="agentic",
+                               max_budget_usd=max_budget_usd)
     client = _get_client()
     # Two clocks compose: request_timeout bounds a call already in flight; the session clock
     # below (derived from `timeout`) stops the loop from STARTING a turn past its budget.
     request_timeout = effort_scaled_seconds(
         DEFAULT_REQUEST_TIMEOUT_SECONDS, effort, kind=ClockKind.REQUEST)
-    session_budget = (effort_scaled_seconds(timeout, effort, kind=ClockKind.SESSION)
-                      if timeout else None)
+    session_budget = effort_scaled_seconds(timeout, effort, kind=ClockKind.SESSION)
     session_t0 = time.monotonic()
     transport = _initial_transport(model, use_responses_api)
-    turns_cap = int(max_turns) if max_turns else _MAX_TURNS
+    turns_cap = int(max_turns) if max_turns else AGENTIC_DEFAULT_MAX_TURNS
     out_cap = int(max_output_tokens) if max_output_tokens else _AGENTIC_MAX_TOK
     if output_cap is not None:
         out_cap = min(out_cap, output_cap)
@@ -1688,7 +1543,8 @@ def agentic(
         messages.append({"role": "system", "content": system_prompt})
     messages.append({"role": "user", "content": user_prompt})
 
-    console.write(f"    [openai] agentic -> {model}{f' [{tag}]' if tag else ''} "
+    tag_sfx = f" [{tag}]" if tag else ""
+    console.write(f"    [openai] agentic -> {model}{tag_sfx} "
                   f"(tools={advertised}, cwd={cwd})")
 
     base_kw: dict = {"model": model, "tools": tools}
@@ -1719,21 +1575,11 @@ def agentic(
     # rebuilds the list (and prints) the turn a name is newly exhausted, not every turn.
     withdrawn: frozenset[str] = frozenset()
     for turn in range(1, turns_cap + 1):
-        if session_budget and time.monotonic() - session_t0 >= session_budget:
-            # The orphaned turn is discarded today anyway: stopping here just stops its billing.
-            raise call_timeout_error(
-                stage=tag or "", route="openai", budget_s=session_budget, effort=effort,
-                cause_text=f"session clock exceeded {session_budget:g}s before turn {turn}")
-        if exhausted_tools is not None:
-            newly_exhausted = exhausted_tools() - withdrawn
-            if newly_exhausted:
-                withdrawn |= newly_exhausted
-                base_kw["tools"] = [
-                    t for t in base_kw["tools"]
-                    if t.get("function", {}).get("name") not in withdrawn]
-                console.write(f"    [openai] withdrawing exhausted tool(s) "
-                              f"{sorted(newly_exhausted)} for the remaining turns"
-                              f"{f' [{tag}]' if tag else ''}")
+        check_session_clock(session_t0, session_budget, route="openai", stage=tag,
+                            effort=effort, turn=turn)
+        withdrawn = withdraw_exhausted(base_kw, withdrawn, exhausted_tools,
+                                       name_of=lambda t: t.get("function", {}).get("name"),
+                                       route="openai", tag_sfx=tag_sfx)
         resp = None
         shrinks = 0
         transients = 0
@@ -1779,7 +1625,7 @@ def agentic(
                     _NO_CACHE_KEY_MODELS.add(model)
                     base_kw.pop("prompt_cache_key", None)
                     console.write(f"    [openai] {model} rejected `prompt_cache_key` — "
-                                  f"retrying without it")
+                                  f"retrying without it{tag_sfx}")
                     continue
                 # The shared classifier sorts the rejection into tools-conflict, field or tier;
                 # the memory and the ladder are shared with the deepagents client. tools_conflict
@@ -1810,25 +1656,25 @@ def agentic(
                     transport = TRANSPORT_CHAT
                     continue
                 # Context-window overflow: evict the oldest oversized tool result and retry.
-                if (_CTX_OVERFLOW_RX.search(low) and shrinks < 16
+                if (_localtools.CTX_OVERFLOW_RX.search(low) and shrinks < 16
                         and _shrink_history(messages)):
                     shrinks += 1
                     console.write(f"      [openai] context overflow (turn {turn}); "
-                                  f"evicted oldest tool output [{shrinks}], retrying")
+                                  f"evicted oldest tool output [{shrinks}], retrying{tag_sfx}")
                     continue
                 if _auth_failure_oai(e):  # credential prose under 400/422, as the status arm
                     raise AuthenticationError(redact(str(e))[:400],
                                               status_code=e.status_code, backend="openai") from e
                 # 400/422 are non-retryable per the docs; this is the bounded gateway heuristic
-                if _is_transient_oai(e) and transients < _AGENTIC_TRANSIENT_RETRIES:
+                if _is_transient_oai(e) and transients < AGENTIC_TRANSIENT_RETRIES:
                     transients += 1
-                    wait = jittered_delay(min(60, 10 * transients))
+                    wait = jittered_delay(agentic_backoff_seconds(transients))
                     if overrun := wait_overrun(wait, session_t0, session_budget,
                                                stage=tag or "", route="openai", effort=effort):
                         raise overrun from e
                     console.write(f"      [openai] transient {e.status_code} (turn "
-                                  f"{turn}, retry {transients}/{_AGENTIC_TRANSIENT_RETRIES}); "
-                                  f"waiting {wait:.1f}s")
+                                  f"{turn}, retry {transients}/{AGENTIC_TRANSIENT_RETRIES}); "
+                                  f"waiting {wait:.1f}s{tag_sfx}")
                     time.sleep(wait)
                     continue
                 raise RuntimeError(
@@ -1845,15 +1691,15 @@ def agentic(
                     raise AuthenticationError(redact(str(e))[:400],
                                               status_code=e.status_code,
                                               backend="openai") from e
-                if _is_transient_oai(e) and transients < _AGENTIC_TRANSIENT_RETRIES:
+                if _is_transient_oai(e) and transients < AGENTIC_TRANSIENT_RETRIES:
                     transients += 1
-                    wait = jittered_delay(min(60, 10 * transients))
+                    wait = jittered_delay(agentic_backoff_seconds(transients))
                     if overrun := wait_overrun(wait, session_t0, session_budget,
                                                stage=tag or "", route="openai", effort=effort):
                         raise overrun from e
                     console.write(f"      [openai] transient {e.status_code} (turn "
-                                  f"{turn}, retry {transients}/{_AGENTIC_TRANSIENT_RETRIES}); "
-                                  f"waiting {wait:.1f}s")
+                                  f"{turn}, retry {transients}/{AGENTIC_TRANSIENT_RETRIES}); "
+                                  f"waiting {wait:.1f}s{tag_sfx}")
                     time.sleep(wait)
                     continue
                 if (transport == TRANSPORT_RESPONSES
@@ -1894,15 +1740,15 @@ def agentic(
                                    f"{request_timeout:g}s (turn={turn})") from e
                 if proxy := proxy_error(e, backend="openai"):
                     raise proxy from e
-                if transients < _AGENTIC_TRANSIENT_RETRIES:
+                if transients < AGENTIC_TRANSIENT_RETRIES:
                     transients += 1
-                    wait = jittered_delay(min(60, 10 * transients))
+                    wait = jittered_delay(agentic_backoff_seconds(transients))
                     if overrun := wait_overrun(wait, session_t0, session_budget,
                                                stage=tag or "", route="openai", effort=effort):
                         raise overrun from e
                     console.write(f"      [openai] agentic connection error (turn {turn}, "
-                                  f"retry {transients}/{_AGENTIC_TRANSIENT_RETRIES}); "
-                                  f"waiting {wait:.1f}s")
+                                  f"retry {transients}/{AGENTIC_TRANSIENT_RETRIES}); "
+                                  f"waiting {wait:.1f}s{tag_sfx}")
                     time.sleep(wait)
                     continue
                 raise RuntimeError(
@@ -1921,7 +1767,7 @@ def agentic(
                 f"reasoning_effort={probed_sent!r} and succeeded at "
                 f"{base_kw.get('reasoning_effort')!r}; using {base_kw.get('reasoning_effort')!r} "
                 f"{'for the rest of this run' if learned else 'for this session'}.")
-        _record_usage(getattr(resp, "usage", None))
+        _bank_attempt_usage(getattr(resp, "usage", None))
         choice = _first_choice(resp, model=model, tag=tag, turn=turn)
         msg = choice.message
         calls = getattr(msg, "tool_calls", None) or []
@@ -1955,7 +1801,7 @@ def agentic(
                 output_cap=output_cap, effort=effort, request_timeout=request_timeout)
             if override is not None:
                 console.write(f"    [openai] agentic done in {turn} turn(s), "
-                              f"{tool_calls_total} tool call(s), structured reply")
+                              f"{tool_calls_total} tool call(s), structured reply{tag_sfx}")
                 return override
             # A doubled-budget retry may have landed on a tool call (the
             # clipped attempt was mid-way through one) — recompute `calls`
@@ -1967,19 +1813,22 @@ def agentic(
                 # A schema was forced but the model replied in prose. Ask once, by
                 # name, before giving up: returning the prose is what used to lose the
                 # unit downstream. If it still will not call the tool we return the
-                # text anyway, so this is never worse than the old behaviour.
-                if response_model is not None and not schema_nudged:
-                    schema_nudged = True
-                    COUNTERS.bump("llm_structured_prose_reask")
-                    log.warning(Event.STRUCTURED_PROSE_REASK, route="openai", model=model,
-                                tool=RESPONSE_MODEL_TOOL_NAME)
-                    messages.append({"role": "user", "content": STRUCTURED_PROSE_REASK})
+                # text anyway, so this is never worse than the old behaviour. A gate with
+                # files left holds the reply instead, as often as it takes.
+                if (reask := prose_reask(
+                        submit_guard, can_continue=turn < turns_cap,
+                        nudge=response_model is not None and not schema_nudged)) is not None:
+                    schema_nudged = reask == STRUCTURED_PROSE_REASK
+                    note_structured_reask(route="openai", model=model,
+                                          tool=RESPONSE_MODEL_TOOL_NAME, tag=tag)
+                    messages.append({"role": "user", "content": reask})
                     continue
                 console.write(f"    [openai] agentic done in {turn} turn(s), "
-                              f"{tool_calls_total} tool call(s)")
+                              f"{tool_calls_total} tool call(s){tag_sfx}")
                 return final_text
 
-        for i, tc in enumerate(calls):
+        # A submit is judged on what earlier turns showed, never on its own message's other calls
+        for i, tc in message_calls(on_tool_result, calls, "function.name"):
             tool_calls_total += 1
             name = tc.function.name
             try:
@@ -2004,8 +1853,10 @@ def agentic(
                     # one malformed submit that keeps failing the same way cannot spend the whole
                     # ladder — losing the unit to it is the failure this seam exists to stop.
                     submit_rejects += 1
-                    COUNTERS.bump("llm_structured_submit_rejected")
-                    if submit_rejects >= STRUCTURED_REASK_MAX:
+                    # A gate with files left holds the submit in place of giving up on it
+                    held = rejected_submit_hold(submit_guard, submit_rejects,
+                                                can_continue=turn < turns_cap)
+                    if held is None and submit_rejects >= STRUCTURED_REASK_MAX:
                         log.warning(Event.STRUCTURED_SUBMIT_REJECTED, route="openai",
                                     tool=RESPONSE_MODEL_TOOL_NAME, error=type(exc).__name__,
                                     rejects=submit_rejects)
@@ -2018,19 +1869,19 @@ def agentic(
                             detail=detail, reason="llm_structured_reask_gave_up", recovered=True)
                         return json.dumps(args)
                     console.write(f"    [openai] {RESPONSE_MODEL_TOOL_NAME} rejected "
-                                  f"({type(exc).__name__}) — re-asking")
+                                  f"({type(exc).__name__}) — re-asking{tag_sfx}")
                     messages.append({
                         "role": "tool",
                         "tool_call_id": tc.id,
-                        "content": (f"Rejected: {str(exc)[:600]}. Fix the named "
-                                    f"fields and call the tool again."),
+                        "content": held or (f"Rejected: {str(exc)[:600]}. Fix the named "
+                                            f"fields and call the tool again."),
                     })
                     continue
                 if submit_guard is not None:
-                    hold_text = submit_guard()
+                    hold_text = submit_guard(validated)
                     if hold_text is not None:
                         console.write(f"    [openai] {RESPONSE_MODEL_TOOL_NAME} accepted but "
-                                      f"evidence-gated — re-asking")
+                                      f"evidence-gated — re-asking{tag_sfx}")
                         messages.append({
                             "role": "tool",
                             "tool_call_id": tc.id,
@@ -2038,18 +1889,24 @@ def agentic(
                         })
                         continue
                 console.write(f"    [openai] agentic done in {turn} turn(s), "
-                              f"{tool_calls_total} tool call(s), structured reply")
+                              f"{tool_calls_total} tool call(s), structured reply{tag_sfx}")
                 return validated.model_dump_json()
             # A caller-supplied tool goes to extra_dispatch (the caller logs + caps it); a
             # localtools name returns None and is executed, capped, and logged by
-            # _run_localtool — logging/capping follow whichever layer actually ran the tool.
+            # _localtools.run_granted — logging/capping follow whichever layer actually ran it.
             # Unparseable arguments run nothing; the error turn lets the model re-issue the call.
             if args_valid:
                 result = extra_dispatch(name, args) if extra_dispatch is not None else None
+                ran = result is not None
                 if result is None:
-                    run = _localtools.execute_post_scan if post_scan else _localtools.execute
-                    result = _run_localtool(name, args, ok_tools=ok_tools, tag=tag,
-                                            run=functools.partial(run, cwd=cwd))
+                    dirs = (_localtools._POST_SCAN_EXCLUDED_DIRS if post_scan
+                            else _localtools._ALWAYS_EXCLUDED_DIRS)
+                    ran = name in ok_tools
+                    result = _localtools.run_granted(
+                        name, args, ok_tools=ok_tools, cwd=cwd, route="openai",
+                        tag_sfx=tag_sfx, dirs=dirs)
+                if ran and on_tool_result is not None:
+                    on_tool_result(name, args, result)
             else:
                 COUNTERS.bump("openai_tool_args_invalid_json")
                 # Model-emitted and ungated (any string): redact() BEFORE the cut
@@ -2063,7 +1920,8 @@ def agentic(
             })
 
     log.warning(Event.LLM_TURN_CAP_EXHAUSTED, turns_cap=turns_cap, model=model, tag=tag)
-    COUNTERS.bump("llm_turn_cap_exhausted")
+    # The forced final answer below skips submit_guard; a gate that must not let it ship raises
+    turn_cap_spent(submit_guard)
     # The forced-final call drops `tools` so a tool-happy model cannot spend
     # another turn -- but when a schema is being forced, the submit tool is the
     # ONLY way to answer, so it is kept (alone) and required. Dropping it here
@@ -2102,21 +1960,21 @@ def agentic(
                 _NO_TOOL_CHOICE_MODELS.add(model)
                 forced_kw.pop("tool_choice", None)
                 console.write(f"    [openai] {model} rejected `tool_choice` on the "
-                              f"forced-final call — retrying without it")
+                              f"forced-final call — retrying without it{tag_sfx}")
                 continue
             if _auth_failure_oai(e):  # credential prose under 400/422: same rule as the status arm
                 raise AuthenticationError(redact(str(e))[:400],
                                           status_code=e.status_code, backend="openai") from e
             # 400/422 are non-retryable per the docs; this is the bounded gateway heuristic
-            if _is_transient_oai(e) and final_transients < _AGENTIC_TRANSIENT_RETRIES:
+            if _is_transient_oai(e) and final_transients < AGENTIC_TRANSIENT_RETRIES:
                 final_transients += 1
-                wait = jittered_delay(min(60, 10 * final_transients))
+                wait = jittered_delay(agentic_backoff_seconds(final_transients))
                 if overrun := wait_overrun(wait, session_t0, session_budget,
                                            stage=tag or "", route="openai", effort=effort):
                     raise overrun from e
                 console.write(f"      [openai] forced-final transient {e.status_code} "
-                              f"(retry {final_transients}/{_AGENTIC_TRANSIENT_RETRIES}); "
-                              f"waiting {wait:.1f}s")
+                              f"(retry {final_transients}/{AGENTIC_TRANSIENT_RETRIES}); "
+                              f"waiting {wait:.1f}s{tag_sfx}")
                 time.sleep(wait)
                 continue
             raise RuntimeError(
@@ -2129,15 +1987,15 @@ def agentic(
                 raise AuthenticationError(redact(str(e))[:400],
                                           status_code=e.status_code,
                                           backend="openai") from e
-            if _is_transient_oai(e) and final_transients < _AGENTIC_TRANSIENT_RETRIES:
+            if _is_transient_oai(e) and final_transients < AGENTIC_TRANSIENT_RETRIES:
                 final_transients += 1
-                wait = jittered_delay(min(60, 10 * final_transients))
+                wait = jittered_delay(agentic_backoff_seconds(final_transients))
                 if overrun := wait_overrun(wait, session_t0, session_budget,
                                            stage=tag or "", route="openai", effort=effort):
                     raise overrun from e
                 console.write(f"      [openai] forced-final transient {e.status_code} "
-                              f"(retry {final_transients}/{_AGENTIC_TRANSIENT_RETRIES}); "
-                              f"waiting {wait:.1f}s")
+                              f"(retry {final_transients}/{AGENTIC_TRANSIENT_RETRIES}); "
+                              f"waiting {wait:.1f}s{tag_sfx}")
                 time.sleep(wait)
                 continue
             raise RuntimeError(
@@ -2152,22 +2010,22 @@ def agentic(
                                f"{request_timeout:g}s") from e
             if proxy := proxy_error(e, backend="openai"):
                 raise proxy from e
-            if final_transients < _AGENTIC_TRANSIENT_RETRIES:
+            if final_transients < AGENTIC_TRANSIENT_RETRIES:
                 final_transients += 1
-                wait = jittered_delay(min(60, 10 * final_transients))
+                wait = jittered_delay(agentic_backoff_seconds(final_transients))
                 if overrun := wait_overrun(wait, session_t0, session_budget,
                                            stage=tag or "", route="openai", effort=effort):
                     raise overrun from e
                 console.write(f"      [openai] forced-final connection error "
-                              f"(retry {final_transients}/{_AGENTIC_TRANSIENT_RETRIES}); "
-                              f"waiting {wait:.1f}s")
+                              f"(retry {final_transients}/{AGENTIC_TRANSIENT_RETRIES}); "
+                              f"waiting {wait:.1f}s{tag_sfx}")
                 time.sleep(wait)
                 continue
             raise RuntimeError(
                 f"OpenAI agentic forced-final connection error (model={model}): "
                 f"{e}\n  cause: {_cause_chain(e)}"
             ) from e
-    _record_usage(getattr(resp, "usage", None))
+    _bank_attempt_usage(getattr(resp, "usage", None))
     final_choice = _first_choice(resp, model=model, tag=tag, turn=turns_cap)
 
     def _final_retry_send(kw: dict, *, _tc: openai.OpenAI = final_client,

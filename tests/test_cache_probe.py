@@ -330,13 +330,13 @@ def _sdk_gate_defaults(monkeypatch):
                         lambda: SimpleNamespace(base_url="https://api.anthropic.com/"))
 
 
-def test_gate_helper_false_for_deepdive_prompt_on_a_4096_floor_model(monkeypatch):
-    # The misdirection case: the deep-dive system prompt estimates well under
-    # a 4096-token floor, so sdk._build_system_content sends a plain string
-    # with no marker at all — the gate withheld it, provably.
+def test_gate_helper_false_for_a_short_prompt_on_a_4096_floor_model(monkeypatch):
+    # The misdirection case: a system prompt that estimates under a 4096-token
+    # floor is sent as a plain string with no marker at all — the gate
+    # withheld it, provably. A short stand-in keeps the test independent of the
+    # real deep-dive prompt's length.
     _sdk_gate_defaults(monkeypatch)
-    assert pf._marker_would_be_placed(
-        "sdk", pf._deepdive_system_prompt(), "claude-opus-4-6") is False
+    assert pf._marker_would_be_placed("sdk", "a short system prompt", "claude-opus-4-6") is False
 
 
 def test_gate_helper_true_when_the_prompt_clears_the_gate(monkeypatch):
@@ -704,12 +704,13 @@ def _result_rows(err: str) -> list[str]:
 
 
 def test_probe_blames_the_gate_not_the_gateway_on_a_withheld_row(monkeypatch, capsys):
-    # claude-opus-4-6 has a 4096-token floor the deep-dive shape does not
-    # clear, so sdk's own gate sends no marker — its 0/0 rows must report
-    # "withheld by gate", not "not honoured". The synthetic shape DOES clear
-    # the gate, so its 0/0 rows must keep blaming the gateway: the override
-    # cannot fire indiscriminately.
+    # claude-opus-4-6 has a 4096-token floor the deep-dive shape (a short
+    # stand-in here) does not clear, so sdk's own gate sends no marker — its 0/0
+    # rows must report "withheld by gate", not "not honoured". The synthetic
+    # shape DOES clear the gate, so its 0/0 rows must keep blaming the gateway:
+    # the override cannot fire indiscriminately.
     _sdk_gate_defaults(monkeypatch)
+    monkeypatch.setattr(pf, "_deepdive_system_prompt", lambda: "a short deep-dive stand-in")
     monkeypatch.setattr(pf, "_iter_model_roles", lambda cfg: [
         ("deepdive", SimpleNamespace(id="claude-opus-4-6", via="sdk")),
     ])
@@ -812,7 +813,7 @@ def _stub_common_doctor_deps(monkeypatch, *, probe_ok=True):
     fake_cfg = object()
     monkeypatch.setattr("vvaharness.config.load", lambda path: fake_cfg)
     monkeypatch.setattr("vvaharness.orchestrator.configure_backends", lambda cfg, d: None)
-    monkeypatch.setattr("vvaharness.orchestrator.probe_backends", lambda cfg: probe_ok)
+    monkeypatch.setattr("vvaharness.orchestrator.probe_backends", lambda cfg, **kw: probe_ok)
     monkeypatch.setattr(env, "run_checks", lambda cfg_path: [])
     monkeypatch.setattr(env, "summarize", lambda checks: (0, 0, 0))
     return fake_cfg

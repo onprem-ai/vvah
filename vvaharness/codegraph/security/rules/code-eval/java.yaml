@@ -1,0 +1,44 @@
+# Copyright 2026 Visa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+rules:
+- id: java.code.script-engine
+  kind: sink
+  family: code-eval
+  file_requires: javax\.script|ScriptEngine
+  query: |
+    (method_invocation
+      object: (_) @recv
+      name: (identifier) @m (#eq? @m "eval")
+      arguments: (argument_list . (_) @arg)) @call
+  confirm:
+    receiver: (?i)engine$
+  classify: expression
+  skip_fixed: true
+  says: evaluates its argument as script
+  cite: https://docs.oracle.com/en/java/javase/21/docs/api/java.scripting/javax/script/ScriptEngine.html
+  cwe: CWE-94
+- id: java.code.spel
+  kind: sink
+  family: code-eval
+  file_requires: org\.springframework\.expression
+  query: |
+    (method_invocation
+      name: (identifier) @m (#eq? @m "parseExpression")
+      arguments: (argument_list . (_) @arg)) @call
+  classify: expression
+  skip_fixed: true
+  says: parses its argument as a SpEL expression
+  cite: https://docs.spring.io/spring-framework/reference/core/expressions.html
+  cwe: CWE-94

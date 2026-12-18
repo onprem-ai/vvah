@@ -60,10 +60,7 @@ def git_dir_spellings() -> tuple[str, ...]:
 
 @cache
 def _non_ascii_letter_folds() -> dict[str, tuple[str, ...]]:
-    """Every non-ASCII character whose ``fold_name()`` is one ASCII letter, keyed by that letter.
-
-    A one-time scan of ``U+0080``-``U+10FFFF``, not a hand-typed table.
-    """
+    """Every non-ASCII character whose ``fold_name()`` is one ASCII letter, keyed by that letter — a one-time scan of ``U+0080``-``U+10FFFF``, not a hand-typed table."""
     folds: dict[str, list[str]] = {}
     for codepoint in range(0x80, 0x110000):
         char = chr(codepoint)
@@ -75,11 +72,7 @@ def _non_ascii_letter_folds() -> dict[str, tuple[str, ...]]:
 
 @cache
 def non_ascii_fold_spellings(name: str) -> tuple[str, ...]:
-    """Every spelling of *name* with at least one ASCII letter swapped for a non-ASCII code point whose ``fold_name()`` is that letter.
-
-    Empty when *name* has no such letter. For matchers that cannot fold a non-ASCII
-    code point to the ASCII letter a case-insensitive volume folds it to.
-    """
+    """Every spelling of *name* with at least one ASCII letter swapped for a non-ASCII code point whose ``fold_name()`` is that letter; empty when *name* has no such letter."""
     folds = _non_ascii_letter_folds()
     choices = [(char, *folds.get(char.lower(), ())) for char in name]
     if all(len(choice) == 1 for choice in choices):

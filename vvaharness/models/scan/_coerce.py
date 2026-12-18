@@ -49,6 +49,13 @@ def _coerce_int(v, default: int = 0) -> int:
         return default
 
 
+def _coerce_decimal(text: str) -> int | None:
+    """*text* as an int when it holds decimal digits only, else None."""
+    # isdigit() passes superscripts that int() refuses, and int() raises past 4,300 digits
+    n = _coerce_int(text, -1) if text.isdecimal() else -1
+    return n if n >= 0 else None
+
+
 def flag(v: object) -> bool:
     """Coerce a model-emitted flag to a bool, falling back to False rather than raising."""
     if isinstance(v, bool):
@@ -58,34 +65,6 @@ def flag(v: object) -> bool:
     if isinstance(v, (int, float)):
         return bool(v)
     return False
-
-
-def text(v: object) -> str:
-    """Coerce any value to a str, mapping None to the empty string."""
-    return v if isinstance(v, str) else ("" if v is None else str(v))
-
-
-def _coerce_scalar_str(v, default, label: str):
-    """Normalise an off-schema scalar-string LLM field; unrecognised shapes pass to Pydantic."""
-    if isinstance(v, str):
-        return v
-    # Tail list elements are lost, including their file<->threat association.
-    if isinstance(v, (list, tuple)):
-        first = next((x for x in v if x not in (None, "")), None)
-        log.warning("LLM output coercion: %s was a %d-element list; "
-                    "keeping the first element %r", label, len(v), first)
-        return _coerce_scalar_str(first, default, label)
-    if v is None:
-        if default is None:
-            return None                       # valid for Optional fields
-        log.warning("LLM output coercion: %s was null; using default %r",
-                    label, default)
-        return default
-    if isinstance(v, (int, float)) and not isinstance(v, bool):
-        log.warning("LLM output coercion: %s was a bare %s (%r); using its "
-                    "string form", label, type(v).__name__, v)
-        return str(v)
-    return v                                  # unrecognisable — let Pydantic reject
 
 
 def _coerce_str_list(v, label: str):

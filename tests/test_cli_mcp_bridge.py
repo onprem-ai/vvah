@@ -43,11 +43,20 @@ import pytest
 from langchain_core.tools import tool
 from pydantic import BaseModel
 
+from vvaharness.backends.harness import middleware_hooks
+from vvaharness.backends.harness.models import CoverageUnmetError
 from vvaharness.backends.harness.deepagents.evidence_gate import EvidenceGate
+from vvaharness.backends.harness.deepagents.file_coverage_gate import (
+    NO_PROGRESS_HOLDS,
+    FileCoverageGate,
+)
 from vvaharness.backends.harness.deepagents.tool_budget import ToolCallBudget
 from vvaharness.backends.llm import cli as claude_cli
 from vvaharness.backends.llm import cli_mcp
+from vvaharness.backends.llm.models import plain_json_schema
+from vvaharness.backends.llm.tools import _ALWAYS_EXCLUDED_DIRS
 from vvaharness.util.counters import COUNTERS
+from vvaharness.util.tokens import TOKENS
 
 pytestmark = pytest.mark.skipif(
     not cli_mcp.available(),
@@ -150,7 +159,7 @@ def _run_bridge(monkeypatch, **over):
 # ── tool materialisation and schema conversion ───────────────────────────────
 
 def test_materialize_keeps_only_requested_fact_tools():
-    built = cli_mcp._materialize(
+    built = cli_mcp.materialize(
         _builder(GraphContext, CweGuidance), model="m", cwd=".",
         fact_tools=("CweGuidance",))
     assert [t.name for t in built] == ["CweGuidance"]
@@ -161,14 +170,25 @@ def test_materialize_returns_nothing_without_fact_tools():
     def _explode(*a, **kw):
         raise AssertionError("builder must not run with no fact_tools")
 
-    assert cli_mcp._materialize(_explode, model="m", cwd=".", fact_tools=()) == []
+    assert cli_mcp.materialize(_explode, model="m", cwd=".", fact_tools=()) == []
 
 
 def test_tool_schema_is_an_object_schema_with_required_args():
-    schema = cli_mcp._tool_schema(GraphContext)
+    schema = cli_mcp.tool_schema(GraphContext)
     assert schema["type"] == "object"
     assert set(schema["properties"]) == {"file", "symbol"}
     assert sorted(schema["required"]) == ["file", "symbol"]
+
+
+def test_cli_mcp_shares_tool_wire_functions_with_tool_adapter():
+    """cli_mcp and tool_adapter must use the SAME functions, not two copies that happen to agree."""
+    from vvaharness.backends.llm import tool_adapter
+
+    assert cli_mcp.materialize is tool_adapter.materialize
+    assert cli_mcp.tool_schema is tool_adapter.tool_schema
+    assert cli_mcp.precheck is tool_adapter.precheck
+    assert cli_mcp.record_call is tool_adapter.record_call
+    assert cli_mcp.report_evidence_degradation is middleware_hooks.report_evidence_degradation
 
 
 def test_mcp_names_carry_the_permission_admitted_prefix():
@@ -226,7 +246,7 @@ def test_options_strip_bash_unless_allow_shell(monkeypatch):
     # Bash itself is no longer force-denied, but the internal-dir read jail
     # (unrelated to allow_shell) still applies.
     assert "Bash" not in opts.disallowed_tools
-    assert f"Read(./{claude_cli._READ_DENY_DIRS[0]}/**)" in opts.disallowed_tools
+    assert f"Read(./{min(_ALWAYS_EXCLUDED_DIRS)}/**)" in opts.disallowed_tools
 
 
 def test_options_strip_permission_rule_scoping_from_availability_names(monkeypatch):
@@ -291,7 +311,8 @@ def test_bridge_env_carries_this_routes_tls_settings(monkeypatch):
 # test below while never actually running in production.
 
 def _gate_of(monkeypatch, **over):
-    _install_fake_sdk(monkeypatch)
+    # A submitted session: one ending unsubmitted fails an open coverage gate before the hook is read
+    _install_fake_sdk(monkeypatch, structured_output={"verdict": "ok"})
     _run_bridge(monkeypatch, **over)
     return _FakeClient.captured_options.hooks["PreToolUse"][0].hooks[0]
 
@@ -390,7 +411,7 @@ def test_gate_denies_structured_output_when_evidence_gate_holds(monkeypatch):
     denied = _decide(gate_fn, cli_mcp.CLI_STRUCTURED_OUTPUT_TOOL)
     assert _permission(denied) == "deny"
     reason = denied["hookSpecificOutput"]["permissionDecisionReason"]
-    assert "GraphImporters" in reason
+    assert "TraceReach(file, symbol)" in reason
     # Spent its one rejection -- a second attempt must relent, not hold forever.
     assert _decide(gate_fn, cli_mcp.CLI_STRUCTURED_OUTPUT_TOOL) == {}
 
@@ -401,6 +422,20 @@ def test_gate_allows_structured_output_once_the_required_tool_was_called(monkeyp
     gate_fn = _gate_of(monkeypatch, response_model=_Reply, parent_middleware=(gate,))
     gate.note_call("GraphContext")
     assert _decide(gate_fn, cli_mcp.CLI_STRUCTURED_OUTPUT_TOOL) == {}
+
+
+def test_structured_output_tool_input_reaches_hold_for_verdict(monkeypatch):
+    """A content-inspecting gate (unlike EvidenceGate) must see the raw submitted args,
+    since this hook fires pre-validation -- there is no parsed response object yet."""
+    seen = []
+
+    class _ContentGate:
+        def hold_for_verdict(self, response=None, available=None):
+            seen.append(response)
+
+    gate_fn = _gate_of(monkeypatch, response_model=_Reply, parent_middleware=(_ContentGate(),))
+    assert _decide(gate_fn, cli_mcp.CLI_STRUCTURED_OUTPUT_TOOL, {"text": "hi"}) == {}
+    assert seen == [{"text": "hi"}]
 
 
 @pytest.mark.parametrize("tool_name", ["Edit", "Write", "NotebookEdit", "Bash",
@@ -443,13 +478,13 @@ def test_options_deny_read_of_internal_dirs_via_disallowed_tools(monkeypatch):
     _install_fake_sdk(monkeypatch)
     _run_bridge(monkeypatch)
     deny = _FakeClient.captured_options.disallowed_tools
-    assert all(f"Read(./{d}/**)" in deny for d in claude_cli._READ_DENY_DIRS)
+    assert all(f"Read(./{d}/**)" in deny for d in _ALWAYS_EXCLUDED_DIRS)
 
 
 def test_gate_denies_mixed_case_spelling_of_an_internal_dir(monkeypatch):
     """`Path.resolve()` does not case-normalise on a case-insensitive
     filesystem (the default on macOS/Windows) -- a bare string compare of
-    `parts[0]` against `_READ_DENY_DIRS` would miss `.GIT/config`."""
+    `parts[0]` against `_ALWAYS_EXCLUDED_DIRS` would miss `.GIT/config`."""
     gate = _gate_of(monkeypatch)
     denied = _decide(gate, "Read", {"file_path": ".GIT/config"})
     assert _permission(denied) == "deny"
@@ -503,7 +538,7 @@ def test_gate_denies_a_glob_pattern_reaching_an_internal_dir(monkeypatch):
     even_when_read_is_granted` drives `Read` -- confirms the module header's claim
     that Glob's `pattern` is checked "the same way" as a raw path argument."""
     gate = _gate_of(monkeypatch)
-    denied = _decide(gate, "Glob", {"pattern": f"{claude_cli._READ_DENY_DIRS[-1]}/**"})
+    denied = _decide(gate, "Glob", {"pattern": f"{max(_ALWAYS_EXCLUDED_DIRS)}/**"})
     assert _permission(denied) == "deny"
 
 
@@ -516,7 +551,7 @@ def test_gate_denies_a_greps_glob_filter_reaching_an_internal_dir(monkeypatch):
     `pattern` was added to the resolved-argument keys, not Grep's `glob`."""
     gate = _gate_of(monkeypatch)
     denied = _decide(gate, "Grep",
-                     {"glob": f"{claude_cli._READ_DENY_DIRS[-1]}/**"})
+                     {"glob": f"{max(_ALWAYS_EXCLUDED_DIRS)}/**"})
     assert _permission(denied) == "deny"
 
 
@@ -553,20 +588,20 @@ def test_budget_refusal_uses_the_callers_instance_and_counters():
     budget = ToolCallBudget(frozenset({"GraphContext"}), limit=2,
                             counter="s2_graph_tool_budget_exhausted")
     mws = (budget,)
-    assert cli_mcp._budget_refusal(mws, "GraphContext") is None
-    assert cli_mcp._budget_refusal(mws, "GraphContext") is None
-    refusal = cli_mcp._budget_refusal(mws, "GraphContext")
+    assert middleware_hooks.refusal_for(mws, "GraphContext") is None
+    assert middleware_hooks.refusal_for(mws, "GraphContext") is None
+    refusal = middleware_hooks.refusal_for(mws, "GraphContext")
     assert refusal is not None
     assert "budget" in refusal.lower()
     # A name this budget does not meter is always waved through.
-    assert cli_mcp._budget_refusal(mws, "CweGuidance") is None
+    assert middleware_hooks.refusal_for(mws, "CweGuidance") is None
 
 
 def test_budget_spend_is_shared_with_the_in_loop_path():
     """The relocated meter must draw on the SAME allowance, not a parallel one."""
     budget = ToolCallBudget(frozenset({"GraphContext"}), limit=1,
                             counter="shared_budget_probe")
-    assert cli_mcp._budget_refusal((budget,), "GraphContext") is None
+    assert middleware_hooks.refusal_for((budget,), "GraphContext") is None
     # In-loop call on the same instance now finds the allowance already spent.
     refusal = budget._gate({"name": "GraphContext", "id": "x", "args": {}})
     assert refusal is not None
@@ -629,7 +664,7 @@ def test_tool_fault_becomes_an_error_payload_not_a_dead_session():
 def test_unused_required_tools_bump_a_counter_and_warn(monkeypatch, capsys):
     gate = EvidenceGate(required_tools=frozenset({"GraphContext"}),
                         counter="s2_evidence_gate_rejected")
-    cli_mcp._WARNED.clear()
+    middleware_hooks._WARNED.clear()
     before = COUNTERS.snapshot().get(cli_mcp.EVIDENCE_UNENFORCED_COUNTER, 0)
 
     cli_mcp._report_evidence_degradation((gate,), set(), tag="s2 threatmodel")
@@ -638,19 +673,19 @@ def test_unused_required_tools_bump_a_counter_and_warn(monkeypatch, capsys):
     assert after == before + 1
     err = capsys.readouterr().err
     assert "GraphContext" in err
-    assert "already denied and re-asked" in err
+    assert "already rejected" in err
 
 
 def test_a_session_that_used_a_required_tool_is_silent(capsys):
     gate = EvidenceGate(required_tools=frozenset({"GraphContext"}),
                         counter="s2_evidence_gate_rejected")
-    cli_mcp._WARNED.clear()
+    middleware_hooks._WARNED.clear()
     cli_mcp._report_evidence_degradation((gate,), {"GraphContext"}, tag="s2")
     assert capsys.readouterr().err == ""
 
 
 def test_no_evidence_gate_means_nothing_to_report(capsys):
-    cli_mcp._WARNED.clear()
+    middleware_hooks._WARNED.clear()
     cli_mcp._report_evidence_degradation((), set(), tag="s2")
     assert capsys.readouterr().err == ""
 
@@ -728,7 +763,7 @@ def test_bridge_refusal_stop_raises_model_refusal_after_banking(monkeypatch):
     from vvaharness.backends.llm.models import ModelRefusal
 
     banked = []
-    monkeypatch.setattr(type(cli_mcp.TOKENS), "add", lambda _self, usage, **kw: banked.append(usage))
+    monkeypatch.setattr(type(TOKENS), "add", lambda _self, usage, **kw: banked.append(usage))
     _set_result(monkeypatch, stop_reason="refusal", is_error=True,
                 subtype="error_during_execution", result="",
                 usage={"input_tokens": 900, "output_tokens": 0})
@@ -737,6 +772,24 @@ def test_bridge_refusal_stop_raises_model_refusal_after_banking(monkeypatch):
     assert ei.value.route == "cli-mcp"
     assert ei.value.__cause__ is None and ei.value.__context__ is None
     assert banked == [{"input_tokens": 900, "output_tokens": 0}]
+
+
+@pytest.mark.parametrize("key", ["api_refusal_category", "apiRefusalCategory"])
+def test_bridge_refusal_carries_the_category_from_the_system_event(monkeypatch, key):
+    """The SDK delivers the refusal category as a system event just before the terminal result."""
+    import claude_agent_sdk as sdk
+
+    from vvaharness.backends.llm.models import ModelRefusal
+
+    _set_result(monkeypatch, stop_reason="refusal", is_error=True,
+                subtype="error_during_execution", result="")
+    _FakeClient.messages.insert(-1, sdk.SystemMessage(
+        subtype="model_refusal_no_fallback",
+        data={"type": "system", "subtype": "model_refusal_no_fallback", "original_model": "m",
+              key: "cyber", "api_refusal_explanation": "blocked", "content": ""}))
+    with pytest.raises(ModelRefusal) as ei:
+        _run_bridge(monkeypatch)
+    assert ei.value.category == "cyber"
 
 
 def test_bridge_raises_on_a_non_success_subtype_even_without_is_error(monkeypatch):
@@ -818,7 +871,7 @@ def test_bridge_accepts_a_clean_success_with_no_stop_reason_reported(monkeypatch
 # ── wall-clock timeout ────────────────────────────────────────────────────────
 #
 # `cli.agentic()`'s own `timeout` bounds the plain via:cli subprocess; this route
-# had NOTHING analogous, so a caller-configured ceiling (S2's `step2.timeout`,
+# had NOTHING analogous, so a caller-configured ceiling (S2's session timeout,
 # S6's `step6_verify.batch_wall_clock_ceiling` -- both intended to stop a session
 # from running past the point the outer batch/stage would abandon it anyway) was
 # silently dropped whenever the session also carried caller-supplied tools.
@@ -877,9 +930,9 @@ def test_agentic_with_tools_timeout_is_not_remapped_to_a_transport_error(
     folded into `_reraise_transport`'s generic `RuntimeError` -- the same
     distinction `cli.py`'s own `subprocess.TimeoutExpired` gets against a real
     transport failure, and the shape `is_timeout_failure` already recognises."""
-    from vvaharness.util.response_quality import is_timeout_failure
-
     import claude_agent_sdk as sdk
+
+    from vvaharness.util.response_quality import is_timeout_failure
 
     monkeypatch.setattr(sdk, "ClaudeSDKClient", _HangingClient)
     _small_grace(monkeypatch)
@@ -895,9 +948,9 @@ def test_agentic_with_tools_timeout_interrupts_then_closes_before_raising(
     typed VVAH-E008 error, instead of cancelling `async with ClaudeSDKClient`
     from outside (which the SDK's own close() docstring says skips its
     terminate/kill escalation and can leak the subprocess)."""
-    from vvaharness.backends.harness.models import CallTimeoutError
-
     import claude_agent_sdk as sdk
+
+    from vvaharness.backends.harness.models import CallTimeoutError
 
     monkeypatch.setattr(sdk, "ClaudeSDKClient", _HangingClient)
     _small_grace(monkeypatch)
@@ -959,7 +1012,7 @@ def test_build_options_sets_output_format_when_response_model_is_given():
     )
     assert opts.output_format == {
         "type": "json_schema",
-        "schema": cli_mcp._schema_for(_Reply),
+        "schema": plain_json_schema(_Reply),
     }
     assert set(opts.output_format["schema"]["properties"]) == {"verdict", "score"}
     assert "title" not in opts.output_format["schema"]
@@ -1028,7 +1081,7 @@ def test_bridge_threads_response_model_into_output_format(monkeypatch):
     opts = _FakeClient.captured_options
     assert opts.output_format == {
         "type": "json_schema",
-        "schema": cli_mcp._schema_for(_Reply),
+        "schema": plain_json_schema(_Reply),
     }
 
 
@@ -1043,8 +1096,70 @@ def test_bridge_falls_back_to_text_when_no_structured_output_is_present(monkeypa
     assert COUNTERS.snapshot().get("cli_mcp_structured_output_missing", 0) == before + 1
 
 
-def test_schema_for_strips_title_and_schema_keys():
-    schema = cli_mcp._schema_for(_Reply)
+def test_a_session_ending_without_a_submit_fails_an_open_coverage_gate(monkeypatch, tmp_path):
+    """The ended cli session cannot take a hold, so files left fail S2 with VVAH-E010."""
+    _install_fake_sdk(monkeypatch, result="THE THREAT MODEL", structured_output=None)
+    gate = FileCoverageGate(scope=frozenset({"a.py"}), repo_root=str(tmp_path))
+    with pytest.raises(CoverageUnmetError, match="ended without submitting"):
+        _run_bridge(monkeypatch, response_model=_Reply, parent_middleware=(gate,))
+
+
+def test_a_session_ending_without_a_submit_passes_a_met_coverage_gate(monkeypatch, tmp_path):
+    _install_fake_sdk(monkeypatch, result="THE THREAT MODEL", structured_output=None)
+    gate = FileCoverageGate(scope=frozenset({"a.py"}), repo_root=str(tmp_path))
+    gate.note_tool_result("ReadFiles", {}, json.dumps({"files": {"a.py": "x"}}))
+    assert _run_bridge(monkeypatch, response_model=_Reply,
+                       parent_middleware=(gate,)) == "THE THREAT MODEL"
+
+
+def test_a_message_that_pairs_a_submit_with_other_tools_holds_their_credits(monkeypatch):
+    import claude_agent_sdk as sdk
+
+    _install_fake_sdk(monkeypatch, result="R", structured_output={"verdict": "x", "score": 1})
+    _FakeClient.messages.insert(0, sdk.AssistantMessage(content=[
+        sdk.ToolUseBlock(id="r1", name="mcp__vvaharness__ReadFiles", input={}),
+        sdk.ToolUseBlock(id="s1", name=cli_mcp.CLI_STRUCTURED_OUTPUT_TOOL, input={})], model="m"))
+    held = []
+
+    class _Spy:
+        def hold_credits(self):
+            held.append("hold")
+
+    _run_bridge(monkeypatch, response_model=_Reply, parent_middleware=(_Spy(),))
+    assert held == ["hold"]
+
+
+def test_a_lone_submit_holds_no_credits(monkeypatch):
+    import claude_agent_sdk as sdk
+
+    _install_fake_sdk(monkeypatch, result="R", structured_output={"verdict": "x", "score": 1})
+    _FakeClient.messages.insert(0, sdk.AssistantMessage(content=[
+        sdk.ToolUseBlock(id="s1", name=cli_mcp.CLI_STRUCTURED_OUTPUT_TOOL, input={})], model="m"))
+    held = []
+
+    class _Spy:
+        def hold_credits(self):
+            held.append("hold")
+
+    _run_bridge(monkeypatch, response_model=_Reply, parent_middleware=(_Spy(),))
+    assert held == []
+
+
+def test_results_noted_while_a_submit_is_judged_count_only_after_it_is_held(tmp_path):
+    from vvaharness.backends.harness import middleware_hooks
+
+    gate = FileCoverageGate(scope=frozenset({"a.py", "b.py"}), repo_root=str(tmp_path))
+    middleware_hooks.hold_credits((gate,))
+    gate.note_tool_result("ReadFiles", {}, json.dumps({"files": {"a.py": "x"}}))
+
+    hold = middleware_hooks.hold_for_verdict((gate,), None, offered=frozenset({"ReadFiles"}))
+
+    assert "2 in-scope file(s)" in hold and "b.py" in hold
+    assert gate._uncovered() == ["b.py"]
+
+
+def test_plain_json_schema_strips_title_and_schema_keys():
+    schema = plain_json_schema(_Reply)
     assert "title" not in schema
     assert "$schema" not in schema
     assert set(schema["properties"]) == {"verdict", "score"}
@@ -1085,38 +1200,6 @@ def test_transport_failures_map_to_the_typed_errors():
             RuntimeError("CERTIFICATE_VERIFY_FAILED"), tag="t")
     with pytest.raises(RuntimeError, match="cli MCP bridge failed"):
         cli_mcp._reraise_transport(RuntimeError("something else"), tag="t")
-
-
-def test_abort_hook_registration_is_idempotent():
-    """cli.abort() must reach processes this module did not spawn itself."""
-    calls = []
-
-    def _hook():
-        calls.append(1)
-
-    before = list(claude_cli._ABORT_HOOKS)
-    try:
-        claude_cli.register_abort_hook(_hook)
-        claude_cli.register_abort_hook(_hook)
-        assert claude_cli._ABORT_HOOKS.count(_hook) == 1
-        claude_cli.cancel._ABORT.clear()
-        claude_cli.abort()
-        assert calls == [1]
-    finally:
-        claude_cli._ABORT_HOOKS[:] = before
-        claude_cli.reset_abort()
-
-
-def test_a_raising_abort_hook_never_breaks_the_abort():
-    before = list(claude_cli._ABORT_HOOKS)
-    try:
-        claude_cli.register_abort_hook(lambda: 1 / 0)
-        claude_cli.cancel._ABORT.clear()
-        claude_cli.abort()
-        assert claude_cli.aborted() is True
-    finally:
-        claude_cli._ABORT_HOOKS[:] = before
-        claude_cli.reset_abort()
 
 
 # ── dispatch routing: the knob and the tool condition ────────────────────────
@@ -1282,3 +1365,112 @@ def test_each_bridged_tool_invokes_its_own_function():
     ctx = asyncio.run(by_name["GraphContext"].handler(
         {"file": "a.py", "symbol": "f"}))
     assert json.loads(ctx["content"][0]["text"])["symbol"] == "f"
+
+
+def test_invalid_args_are_refused_before_the_tool_runs():
+    calls = {"n": 0}
+
+    @tool
+    def Typed(file: str, line: int) -> dict:
+        """Needs an int line."""
+        calls["n"] += 1
+        return {"ok": True}
+
+    called: set[str] = set()
+    sdk_tools = cli_mcp._to_sdk_tools([Typed], parent_middleware=(), called=called)
+    out = asyncio.run(sdk_tools[0].handler({"file": "a.py", "line": "not-a-number"}))
+    assert out["is_error"] is True
+    assert "ValidationError" in out["content"][0]["text"]
+    assert calls["n"] == 0
+    assert called == set()
+
+
+def test_an_oversized_tool_result_is_capped_like_every_other_route():
+    from vvaharness.backends.llm.tools import TOOL_RESULT_CAP
+
+    @tool
+    def Huge(file: str) -> str:
+        """Returns too much."""
+        return "x" * (TOOL_RESULT_CAP * 2)
+
+    sdk_tools = cli_mcp._to_sdk_tools([Huge], parent_middleware=(), called=set())
+    text = asyncio.run(sdk_tools[0].handler({"file": "a.py"}))["content"][0]["text"]
+    assert len(text) < TOOL_RESULT_CAP + 500
+    assert "truncated" in text
+
+
+# -- a coverage gate's unmet error reaches the caller as VVAH-E010, never a looping denial ----
+
+class _UnmetGate:
+    def hold_for_verdict(self, response=None, available=None):
+        raise CoverageUnmetError("1 of 1 in-scope file(s) cannot reach the model",
+                                 stage="s2", missing=("a.py",))
+
+
+def test_gate_lets_the_submit_through_when_a_coverage_gate_is_unmet(monkeypatch):
+    gate_fn = _gate_of(monkeypatch, response_model=_Reply, parent_middleware=(_UnmetGate(),))
+    assert _decide(gate_fn, cli_mcp.CLI_STRUCTURED_OUTPUT_TOOL) == {}
+
+
+def test_a_session_whose_coverage_gate_was_unmet_raises_vvah_e010(monkeypatch):
+    client = _install_fake_sdk(monkeypatch)
+    plain = client.receive_response
+
+    async def submit_then_replay(self):
+        hook = type(self).captured_options.hooks["PreToolUse"][0].hooks[0]
+        await hook({"tool_name": cli_mcp.CLI_STRUCTURED_OUTPUT_TOOL, "tool_input": {}}, "t1", None)
+        async for m in plain(self):
+            yield m
+
+    monkeypatch.setattr(client, "receive_response", submit_then_replay)
+
+    with pytest.raises(CoverageUnmetError) as raised:
+        _run_bridge(monkeypatch, response_model=_Reply, parent_middleware=(_UnmetGate(),))
+
+    assert "VVAH-E010" in str(raised.value) and raised.value.missing == ("a.py",)
+
+
+# -- the file gate's hold reaches the model as the PreToolUse denial ------------------------
+
+def _submit(gate_fn):
+    return _decide(gate_fn, cli_mcp.CLI_STRUCTURED_OUTPUT_TOOL)
+
+
+def test_a_denied_submit_lists_the_files_left_with_the_tools_the_session_offers(monkeypatch):
+    gate = FileCoverageGate(scope=frozenset({"src/a.py", "src/b.py"}), repo_root=".")
+    gate_fn = _gate_of(monkeypatch, response_model=_Reply, parent_middleware=(gate,))
+
+    first = _submit(gate_fn)
+    gate.note_tool_result("Read", {"file_path": "src/a.py"}, "1\tx = 1")
+    second = _submit(gate_fn)
+    gate.note_tool_result("Read", {"file_path": "src/b.py"}, "1\tx = 1")
+
+    reasons = [r["hookSpecificOutput"]["permissionDecisionReason"] for r in (first, second)]
+    assert [_permission(r) for r in (first, second)] == ["deny", "deny"]
+    assert 'Read("src/a.py")' in reasons[0] and 'Read("src/b.py")' in reasons[0]
+    assert "Keep exploring" in reasons[0] and "ReadFiles" not in reasons[0]
+    assert 'Read("src/a.py")' not in reasons[1] and 'Read("src/b.py")' in reasons[1]
+    assert _submit(gate_fn) == {}
+
+
+def test_a_cli_session_that_keeps_resubmitting_raises_vvah_e010(monkeypatch):
+    gate = FileCoverageGate(scope=frozenset({"a.py"}), repo_root=".")
+    client = _install_fake_sdk(monkeypatch)
+    plain = client.receive_response
+    decisions = []
+
+    async def resubmit(self):
+        hook = type(self).captured_options.hooks["PreToolUse"][0].hooks[0]
+        for _ in range(NO_PROGRESS_HOLDS + 1):
+            decisions.append(await hook({"tool_name": cli_mcp.CLI_STRUCTURED_OUTPUT_TOOL,
+                                         "tool_input": {}}, "t1", None))
+        async for m in plain(self):
+            yield m
+
+    monkeypatch.setattr(client, "receive_response", resubmit)
+
+    with pytest.raises(CoverageUnmetError) as raised:
+        _run_bridge(monkeypatch, response_model=_Reply, parent_middleware=(gate,))
+
+    assert [_permission(d) for d in decisions] == ["deny"] * NO_PROGRESS_HOLDS + [None]
+    assert raised.value.missing == ("a.py",) and "VVAH-E010" in str(raised.value)

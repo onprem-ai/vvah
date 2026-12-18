@@ -30,6 +30,7 @@ from types import SimpleNamespace
 import pytest
 from langchain_core.tools import tool
 
+from vvaharness.backends.harness import middleware_hooks
 from vvaharness.backends.harness.deepagents.evidence_gate import EvidenceGate
 from vvaharness.backends.harness.deepagents.tool_budget import ToolCallBudget
 from vvaharness.backends.llm import tool_adapter
@@ -240,11 +241,11 @@ def test_evidence_gate_degradation_is_counted_and_warned(tmp_path, capsys):
                                parent_middleware=(gate,))
     assert stack.required == frozenset({"Probe"})
     before = COUNTERS.snapshot().get(tool_adapter.EVIDENCE_UNENFORCED_COUNTER, 0)
-    tool_adapter._WARNED.clear()
+    middleware_hooks._WARNED.clear()
     stack.report_evidence_degradation(tag="s6 verify[1] f0", label="sdk")
     err = capsys.readouterr().err
     assert "WARN [sdk]" in err
-    assert "submit_guard already rejected" in err
+    assert "already rejected" in err
     assert tool_adapter.EVIDENCE_UNENFORCED_COUNTER in err
     assert (COUNTERS.snapshot().get(tool_adapter.EVIDENCE_UNENFORCED_COUNTER, 0)
             == before + 1)
@@ -275,7 +276,7 @@ def test_a_refused_call_does_not_count_as_evidence(tmp_path, capsys):
                                fact_tools=("Probe",),
                                parent_middleware=(budget, gate))
     assert "exhausted" in stack.dispatch("Probe", {"file": "app.py"})
-    tool_adapter._WARNED.clear()
+    middleware_hooks._WARNED.clear()
     capsys.readouterr()
     stack.report_evidence_degradation(tag="s6", label="sdk")
     assert "WARN [sdk]" in capsys.readouterr().err
@@ -309,7 +310,7 @@ def test_the_degradation_warning_fires_once_per_route_and_stage(tmp_path, capsys
     gate = EvidenceGate(required_tools=frozenset({"Probe"}), counter="t_adapter_once")
     stack = tool_adapter.build(_builder(Probe), model="m", cwd=str(tmp_path),
                                fact_tools=("Probe",), parent_middleware=(gate,))
-    tool_adapter._WARNED.clear()
+    middleware_hooks._WARNED.clear()
     stack.report_evidence_degradation(tag="s6", label="sdk")
     assert "WARN [sdk]" in capsys.readouterr().err
     stack.report_evidence_degradation(tag="s6", label="sdk")
@@ -329,7 +330,7 @@ def test_submit_guard_holds_when_no_required_tool_was_called(tmp_path):
     before = COUNTERS.snapshot().get("t_adapter_submit_guard", 0)
     hold = stack.submit_guard()
     assert hold is not None
-    assert "GraphImporters" in hold
+    assert "TraceReach(file, symbol)" in hold
     assert COUNTERS.snapshot().get("t_adapter_submit_guard", 0) == before + 1
     # max_rejections=1 is spent — the gate relents rather than holding forever.
     assert stack.submit_guard() is None
@@ -375,6 +376,21 @@ def test_submit_guard_ignores_middleware_with_no_hold_seam(tmp_path):
                                fact_tools=("Probe",),
                                parent_middleware=(SimpleNamespace(),))
     assert stack.submit_guard() is None
+
+
+def test_submit_guard_forwards_the_candidate_response(tmp_path):
+    """A `hold_for_verdict` that inspects content (unlike EvidenceGate) must see the response."""
+    seen = []
+
+    class _ContentGate:
+        def hold_for_verdict(self, response=None, available=None):
+            seen.append(response)
+
+    stack = tool_adapter.build(_builder(Probe), model="m", cwd=str(tmp_path),
+                               fact_tools=("Probe",),
+                               parent_middleware=(_ContentGate(),))
+    assert stack.submit_guard("the-candidate") is None
+    assert seen == ["the-candidate"]
 
 
 # ── the documented deepagents-only list is not faked ─────────────────────────

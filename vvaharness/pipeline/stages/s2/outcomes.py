@@ -16,8 +16,12 @@
 """Step 2's reply parsing and the deterministic finalisation of its threats."""
 from __future__ import annotations
 
-from vvaharness.models import ContextPackage, ThreatModel
+import itertools
+
+from vvaharness.codegraph.security.categories import category_for_cwe
+from vvaharness.models import ContextPackage, Threat, ThreatModel
 from vvaharness.report.redact import redact
+from vvaharness.rules.cwe import norm_cwe
 from vvaharness.scope import resolve_inventory_path
 from vvaharness.util import console, logs
 from vvaharness.util import errlog as _errlog
@@ -39,10 +43,50 @@ def _parse_threat_model(raw: str) -> ThreatModel:
             f"(got keys: {sorted(data.keys())[:8]}) — likely a sub-object "
             "of a truncated or malformed response")
     return ThreatModel.model_validate(data)
-def _finalize_threats(tm: ThreatModel, ctx: ContextPackage | None) -> None:
-    """Assigns ids by list position and resolves surface_files to inventory form, dropping what ctx cannot validate."""
-    for i, t in enumerate(tm.threats, start=1):
-        t.id = f"T{i}"
+
+
+def _threat_category(t: Threat, sites: dict[tuple[str, int], list[tuple[str, list[str]]]]) -> str:
+    """The category of *t*'s cited sites, preferring one of its own CWE, else its CWE's category."""
+    cited = [site for file, line in t.related_sinks for site in sites.get((file, line), [])]
+    own = norm_cwe(t.cwe)
+    same = [category for category, cwes in cited if own and own in map(norm_cwe, cwes)]
+    return (same or [category for category, _ in cited] or [category_for_cwe(t.cwe)])[0]
+
+
+def _stamp_categories(tm: ThreatModel, ctx: ContextPackage | None) -> None:
+    """Sets every threat's site category from the sites it cites, falling back to its CWE."""
+    sites: dict[tuple[str, int], list[tuple[str, list[str]]]] = {}
+    for s in (ctx.unsafe_sinks if ctx else []):
+        sites.setdefault((s.file, s.line), []).append((s.category, s.cwe))
+    for t in tm.threats:
+        t.category = _threat_category(t, sites)
+
+
+def _renumber(tm: ThreatModel, keep_ids: bool = False) -> None:
+    """Ids every threat T1..Tn (with *keep_ids*, only an empty id is named, the next free T<n>) and points each ``enables`` at its targets' new ids, dropping unknown and self edges."""
+    taken = {t.id for t in tm.threats if t.id} if keep_ids else set()
+    free = (f"T{i}" for i in itertools.count(1) if f"T{i}" not in taken)
+    new_ids = [t.id if keep_ids and t.id else next(free) for t in tm.threats]
+    renamed = {new: new for t, new in zip(tm.threats, new_ids, strict=True) if not t.id}
+    for t, new in zip(tm.threats, new_ids, strict=True):
+        if t.id:
+            renamed[t.id] = new
+    position = {new: i for i, new in enumerate(new_ids, 1)}
+    dropped = backward = 0
+    for i, (t, new) in enumerate(zip(tm.threats, new_ids, strict=True), 1):
+        t.id = new
+        kept = tuple(dict.fromkeys(renamed[e] for e in t.enables if renamed.get(e, new) != new))
+        dropped += len(t.enables) - len(kept)
+        backward += sum(1 for e in kept if position[e] < i)
+        t.enables = kept
+    COUNTERS.bump("s2_enables_dropped", dropped)
+    COUNTERS.bump("s2_enables_backward", backward)
+
+
+def _finalize_threats(tm: ThreatModel, ctx: ContextPackage | None, keep_ids: bool = False) -> None:
+    """Assigns ids (kept when *keep_ids*) and site categories, and resolves surface_files to inventory form, dropping what ctx cannot validate."""
+    _renumber(tm, keep_ids)
+    _stamp_categories(tm, ctx)
     if ctx is None or not tm.threats:
         return
     valid = set(ctx.all_files)
@@ -68,24 +112,3 @@ def _finalize_threats(tm: ThreatModel, ctx: ContextPackage | None) -> None:
                     "every surface_files path was rejected — no threat keeps a "
                     "validated surface; s3 will mint no investigation unit",
                     dropped=sample)
-
-
-# (kind, step2 key, counter); threats carry no counter here, _cap_threats already bumps its own
-_OUTPUT_CAPS = (
-    ("threats", "max_threats", None),
-    ("assets", "max_assets", "s2_assets_truncated"),
-    ("trust_boundaries", "max_trust_boundaries", "s2_trust_boundaries_truncated"),
-)
-
-
-def _warn_output_caps(raw: tuple[int, int, int], tm: ThreatModel,
-                      limits: tuple[int, int, int]) -> None:
-    """Warn for each step2 output cap that dropped part of the threat model, naming its key."""
-    kept = (len(tm.threats), len(tm.assets), len(tm.trust_boundaries))
-    for (kind, key, counter), total, n, limit in zip(_OUTPUT_CAPS, raw, kept, limits):
-        if n >= total:
-            continue
-        if counter:
-            COUNTERS.bump(counter, total - n)
-        log.warning(Event.S2_CAP_TRUNCATED, kind=kind, kept=n, total=total,
-                    excluded=total - n, cap=f"step2.{key}", limit=limit)

@@ -30,23 +30,34 @@ import argparse
 import json
 import os
 import sys
-from collections import deque
 from pathlib import Path
 
 import vvaharness.models as models  # noqa: F401
 # Reuse the package's checkpoint loader (SQLite-backed, schema-validating)
 # rather than a local one.
-from vvaharness.orchestrator.checkpoints import load_ckpt, run_id_for
+from vvaharness.orchestrator.checkpoints import load_ckpt, repo_id_for
 from vvaharness.orchestrator import store
 
+_SCANS_WITH_CHECKPOINTS = (
+    "SELECT s.scan_id, s.started_at, s.stop_after, r.repo_root FROM scans s "
+    "JOIN repos r ON r.repo_id = s.repo_id "
+    "WHERE EXISTS (SELECT 1 FROM checkpoints k WHERE k.scan_id = s.scan_id) "
+    "ORDER BY s.started_at DESC, s.rowid DESC")
 
-def _avail_runs() -> list[tuple[str, str | None]]:
+
+def _avail_scans() -> list[tuple[str, str, str | None, str]]:
     con = store.connect()
     try:
-        return list(con.execute(
-            "SELECT run_id, repo_root FROM runs ORDER BY updated_at DESC"))
+        return list(con.execute(_SCANS_WITH_CHECKPOINTS))
     finally:
         con.close()
+
+
+def _tier(unit) -> str:
+    """How S3 picked this unit's sinks: a traced source-to-sink chain, a reach walk, or the file join."""
+    if unit.chain_resolved:
+        return "chain"
+    return "reach" if unit.reach_resolved else "file"
 
 
 def _count_loc(p: Path) -> int:
@@ -60,69 +71,48 @@ def _fmt(n: int) -> str:
     return f"{n/1000:.1f}k" if n >= 1000 else str(n)
 
 
-def _bfs_reaches(start: str, graph: dict, sinks: set[str], max_hops: int) -> set[str]:
-    if not start:
-        return set()
-    hit: set[str] = set()
-    seen = {start}
-    q = deque([(start, 0)])
-    while q:
-        node, d = q.popleft()
-        for nx in graph.get(node, ()):
-            if nx in seen:
-                continue
-            seen.add(nx)
-            if nx in sinks:
-                hit.add(nx)
-            if d + 1 < max_hops:
-                q.append((nx, d + 1))
-    return hit
-
-
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--repo", required=True, help="target repo that was scanned")
-    ap.add_argument("--run-id",
-                    help="explicit run id; default = derived from --repo path "
-                         "(must match the absolute path the scan ran against)")
+    ap.add_argument("--scan-id",
+                    help="scan to inspect; default = the repo's latest scan that holds "
+                         "checkpoints, the one --resume continues (the repo id is derived "
+                         "from the absolute path the scan ran against)")
     ap.add_argument("--state-dir",
                     help="state root containing vvaharness.db; default = "
                          "$VVAHARNESS_STATE_DIR or ~/.vvaharness/state")
     ap.add_argument("--file", help="show which unit(s) contain this file")
     ap.add_argument("--json", nargs="?", const="-",
                     help="dump TaskManifest as JSON (to path, or stdout if bare)")
-    ap.add_argument("--max-hops", type=int, default=12,
-                    help="BFS depth for orphaned-sink check")
     args = ap.parse_args()
 
     repo = Path(args.repo).resolve()
     if args.state_dir:
         os.environ["VVAHARNESS_STATE_DIR"] = args.state_dir
-    run_id = args.run_id or run_id_for(repo)
+    scan_id = args.scan_id or store.latest_scan(repo_id_for(repo), with_checkpoints=True)
 
-    ctx = load_ckpt(None, run_id, "s1")
-    tm = load_ckpt(None, run_id, "s2")
-    manifest = load_ckpt(None, run_id, "s3")
+    ctx = load_ckpt(None, scan_id, "s1") if scan_id else None
+    tm = load_ckpt(None, scan_id, "s2") if scan_id else None
+    manifest = load_ckpt(None, scan_id, "s3") if scan_id else None
     if ctx is None or manifest is None:
-        avail = _avail_runs()
-        listing = ("\n    ".join(f"{r}  {root or ''}" for r, root in avail)
+        avail = _avail_scans()
+        listing = ("\n    ".join(f"{sid}  {started}  {stop or '-'}  {root}"
+                                 for sid, started, stop, root in avail)
                    if avail else "<none>")
-        print(f"error: missing s1/s3 checkpoint for run_id {run_id} in "
+        print(f"error: missing s1/s3 checkpoint for scan {scan_id or '<none>'} in "
               f"{store.db_path()}\n"
-              f"  (run pipeline with --stop-after s3 first; run_id is SHA-256\n"
-              f"   of the scanned repo's absolute path — if the scan ran\n"
-              f"   against a different path, pass --run-id explicitly)\n"
-              f"  available run_ids:\n    " + listing,
+              f"  (run the pipeline with --stop-after s3 first; the repo id is derived\n"
+              f"   from the scanned repo's absolute path — if the scan ran against a\n"
+              f"   different path, pass --scan-id explicitly)\n"
+              f"  scans with checkpoints (scan_id, started, stop_after, repo):\n    " + listing,
               file=sys.stderr)
         return 1
 
     print(f"# Inspect — {repo.name}")
     print(f"  db:      {store.db_path()}")
-    print(f"  run_id:  {run_id}\n")
+    print(f"  scan_id: {scan_id}\n")
 
     # ── ContextPackage summary ───────────────────────────────────────────
-    cg = ctx.call_graph or {}
-    n_edges = sum(len(v) for v in cg.values())
     print("## s1 ContextPackage")
     print(f"  language        : {ctx.language}")
     print(f"  files in scope  : {len(ctx.all_files)}")
@@ -130,30 +120,9 @@ def main() -> int:
     print(f"  entry points    : {len(ctx.entry_points)}  "
           f"({sum(1 for e in ctx.entry_points if e.reachable_from_unauth)} unauth)")
     print(f"  unsafe sinks    : {len(ctx.unsafe_sinks)}")
-    print(f"  call-graph      : {len(cg)} nodes / {n_edges} edges  "
-          f"({len(getattr(ctx, 'call_graph_files', {}) or {})} located fns)")
     if tm:
         print(f"  threat model    : {len(tm.assets)} assets, "
               f"{len(tm.trust_boundaries)} boundaries, {len(tm.threats)} threats")
-    print()
-
-    # ── Orphaned sinks (no entry→sink path in call graph) ────────────────
-    sink_fns = {s.function for s in ctx.unsafe_sinks if s.function}
-    entry_files = {e.file for e in ctx.entry_points}
-    reached: set[str] = set()
-    for ep in ctx.entry_points:
-        reached |= _bfs_reaches(ep.function, cg, sink_fns, args.max_hops)
-    orphans = [s for s in ctx.unsafe_sinks
-               if s.function not in reached and s.file not in entry_files]
-    ns = len(ctx.unsafe_sinks)
-    print("## Taint reachability")
-    print(f"  {ns - len(orphans)}/{ns} sinks "
-          f"({(100*(ns-len(orphans))/ns) if ns else 0:.0f}%) "
-          f"reachable from ≥1 entry point (max_hops={args.max_hops})")
-    if orphans:
-        print(f"  ORPHANED ({len(orphans)}):")
-        for s in orphans:
-            print(f"    - {s.file}:{s.line}  {s.function}()  «{(s.snippet or '')[:60]}»")
     print()
 
     # ── Investigation unit table ─────────────────────────────────────────
@@ -186,14 +155,14 @@ def main() -> int:
         rows.append((u, loc))
 
     print(f"## s3 Investigation Units ({len(units)})")
-    print(f"  {'id':<16} {'rank':>4} {'files':>5} {'LOC':>7} "
+    print(f"  {'id':<16} {'rank':>4} {'files':>5} {'LOC':>7} {'sinks':<5} "
           f"{'langs':<14} threat")
-    print(f"  {'-'*16} {'-'*4} {'-'*5} {'-'*7} {'-'*14} {'-'*40}")
+    print(f"  {'-'*16} {'-'*4} {'-'*5} {'-'*7} {'-'*5} {'-'*14} {'-'*40}")
     for u, loc in rows:
         langs = ",".join(u.languages[:3]) or "-"
         threat = (u.threat or "").replace("\n", " ")
         print(f"  {u.id:<16} {u.risk_rank:>4} {len(u.files):>5} {_fmt(loc):>7} "
-              f"{langs:<14} {threat[:60]}")
+              f"{_tier(u):<5} {langs:<14} {threat[:60]}")
     print()
 
     # ── LOC distribution ─────────────────────────────────────────────────
@@ -211,19 +180,14 @@ def main() -> int:
         print()
 
     # ── Threat coverage ──────────────────────────────────────────────────
-    # Each unit's own `id` IS the threat id it was minted from (there is
-    # exactly one unit per threat) — no separate `threat_id` field to join on.
     if tm and tm.threats:
-        covered = {u.id for u in units}
-        ids = [t.id for t in tm.threats]
-        missing = [t for t in ids if t not in covered]
+        ids = tm.threat_ids()
+        missing = manifest.threats_without_unit_for(tm)
         print("## Threat coverage")
         print(f"  {len(ids) - len(missing)}/{len(ids)} threats have a unit")
-        if missing:
-            by_id = {t.id: t for t in tm.threats}
-            for tid in missing:
-                t = by_id[tid]
-                print(f"  UNCOVERED {tid}: {getattr(t, 'threat', '')[:70]}")
+        by_id = dict(zip(ids, tm.threats))
+        for tid in missing:
+            print(f"  UNCOVERED {tid}: {by_id[tid].threat[:70]}")
         print()
 
     # ── --file lookup ────────────────────────────────────────────────────
@@ -237,7 +201,7 @@ def main() -> int:
             in_scope = any(needle == f or f.endswith("/" + needle)
                            for f in ctx.all_files)
             print(f"  NOT in any unit "
-                  f"({'in scope but unassigned — BUG' if in_scope else 'not in scope (excluded by s1)'})")
+                  f"({'in scope, named by no threat' if in_scope else 'not in scope (excluded by s1)'})")
         else:
             for u in hits:
                 print(f"  -> {u.id} (rank {u.risk_rank}, {len(u.files)} files)")
@@ -251,13 +215,7 @@ def main() -> int:
                 "files_in_scope": len(ctx.all_files),
                 "entry_points": [e.model_dump() for e in ctx.entry_points],
                 "unsafe_sinks": [s.model_dump() for s in ctx.unsafe_sinks],
-                "call_graph_nodes": len(cg),
-                "call_graph_edges": n_edges,
             },
-            "orphaned_sinks": [
-                {"file": s.file, "line": s.line, "function": s.function}
-                for s in orphans
-            ],
             "units": [
                 dict(u.model_dump(), loc=loc) for u, loc in rows
             ],

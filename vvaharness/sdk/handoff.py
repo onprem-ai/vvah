@@ -15,22 +15,20 @@
 """Bringing your own findings: seed a stage's checkpoint, then resume from the stage after it."""
 from __future__ import annotations
 
+import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from vvaharness.models import Finding, TaskManifest, ThreatModel
+from vvaharness.models import Finding
 from vvaharness.orchestrator import store as _store
-from vvaharness.orchestrator.checkpoints import run_id_for, save_ckpt
+from vvaharness.orchestrator.checkpoints import (
+    DISCOVERY_STAGES,
+    repo_id_for,
+    seed_external_findings,
+)
 
 MAX_INJECTED_FINDINGS = 2_000
-
-#: Stages whose checkpoint must also be seeded for a resumed run to skip discovery. `scan_repo`
-#: gates every stage on its OWN checkpoint, so seeding s4 alone still RUNS s2 -- which is agentic
-#: and costs a model call the caller explicitly did not ask for. s0/s1 are deliberately NOT seeded:
-#: they are deterministic and free, and s1 builds the graph S6 verification reads.
-DISCOVERY_STAGES: tuple[str, ...] = ("s2", "s3")
-
 
 class HandoffError(ValueError):
     """Raised when findings cannot be handed to the pipeline."""
@@ -38,12 +36,20 @@ class HandoffError(ValueError):
 
 @dataclass(frozen=True)
 class Handoff:
-    """A seeded checkpoint: which run it belongs to, and how to resume onto it."""
+    """A seeded checkpoint: the repo and scan it belongs to, and how to resume onto it."""
 
-    run_id: str
+    repo_id: str
+    scan_id: str
     stage: str
     finding_count: int
     skipped: tuple[str, ...] = ()
+
+    @property
+    def run_id(self) -> str:
+        """Deprecated alias of :attr:`repo_id`, kept for one release."""
+        warnings.warn("Handoff.run_id is deprecated; use Handoff.repo_id", DeprecationWarning,
+                      stacklevel=2)
+        return self.repo_id
 
     @property
     def resume_argv(self) -> tuple[str, ...]:
@@ -65,27 +71,14 @@ def inject_findings(repo: Path | str, findings: Sequence[Finding], *,
     repo_path = Path(repo).expanduser().resolve()
     if not repo_path.is_dir():
         raise HandoffError(f"repo is not a directory: {repo}")
-    run_id = run_id_for(repo_path)
-    ckpt_dir = _store.state_root() / "checkpoints" / run_id
-    _store.register_run(run_id, repo_root=str(repo_path), repo_name=repo_path.name, app_id=None)
-    save_ckpt(ckpt_dir, run_id, "s4",
-              {"findings": list(findings), "outcomes": _outcomes(findings),
-               "input_kind": "external"})
-    skipped = _seed_discovery(ckpt_dir, run_id) if skip_discovery else ()
-    return Handoff(run_id=run_id, stage="s4", finding_count=len(findings), skipped=skipped)
-
-
-def _seed_discovery(ckpt_dir: Path, run_id: str) -> tuple[str, ...]:
-    """Seeds empty s2/s3 checkpoints so the resumed run reports them cached instead of running."""
-    save_ckpt(ckpt_dir, run_id, "s2", ThreatModel())
-    save_ckpt(ckpt_dir, run_id, "s3", TaskManifest(units=[]))
-    return DISCOVERY_STAGES
-
-
-def _outcomes(findings: Sequence[Finding]) -> dict[str, str]:
-    """One outcome per distinct origin, so S4's coverage tally names who supplied the findings."""
-    origins = {str(getattr(f, "origin", None) or "external") for f in findings}
-    return dict.fromkeys(sorted(origins), "injected")
+    repo_id = repo_id_for(repo_path)
+    ckpt_dir = _store.state_root() / "checkpoints" / repo_id
+    _store.register_repo(repo_id, repo_root=str(repo_path), repo_name=repo_path.name)
+    scan_id = _store.start_scan(repo_id, stop_after="inject")
+    skipped = seed_external_findings(ckpt_dir, scan_id, findings, skip_discovery=skip_discovery)
+    _store.finish_scan(scan_id)
+    return Handoff(repo_id=repo_id, scan_id=scan_id, stage="s4", finding_count=len(findings),
+                   skipped=skipped)
 
 
 __all__ = ["DISCOVERY_STAGES", "MAX_INJECTED_FINDINGS", "Handoff", "HandoffError",

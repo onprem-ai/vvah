@@ -12,7 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Execute a single fix-validation session via the harness."""
+"""Run one case's fix-validation panel: the three persona sessions, then host synthesis."""
+
+# There is no orchestrator model. The host runs each persona as its own read-only session,
+# concurrently, on every route; the last persona is a tie-breaker, started only when the others do
+# not agree on every gate; each returns a schema-validated PersonaReport as structured
+# output. The host stamps the reports with the case id, runs the deterministic consensus, and
+# writes validation_report.json + synthesized_gates.json for host scoring downstream.
 
 from __future__ import annotations
 
@@ -25,11 +31,12 @@ import shutil
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
-from typing import Any, Final, cast
+from typing import Any, Final, NamedTuple
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from vvaharness.backends.harness import (
+    READ_TOOLS,
     Harness,
     HarnessCLINotFoundError,
     HarnessError,
@@ -37,11 +44,14 @@ from vvaharness.backends.harness import (
     HarnessResult,
     HarnessToolUse,
     StreamingOptions,
+    SubagentDefinition,
+    ToolPolicy,
     get_harness,
 )
 from vvaharness.backends.harness.capabilities import capabilities_for
-from vvaharness.backends.harness.claude.facts import SUBMIT_PROMPT_SUFFIX
+from vvaharness.backends.harness.claude.facts import mcp_name
 from vvaharness.backends.harness.deepagents.model_call_budget import ModelCallBudget
+from vvaharness.backends.harness.models import permitted_natives
 from vvaharness.backends.harness.repeat_guard import guard_repeats
 from vvaharness.backends.llm.deepagents import raise_if_refused
 from vvaharness.backends.llm.models import (
@@ -49,6 +59,7 @@ from vvaharness.backends.llm.models import (
     ModelRefusal,
     call_timeout_error,
 )
+from vvaharness.models.vocab import normalise_gate_name
 from vvaharness.report.redact import redact_tree
 from vvaharness.util import console, logs
 from vvaharness.validation.config import Config
@@ -56,7 +67,6 @@ from vvaharness.validation.constants.artifacts import (
     ANTHROPIC_API_KEY,
     ANTHROPIC_AUTH_TOKEN,
     MANIFEST_FILENAME,
-    ORCHESTRATOR_LOG_DIRNAME,
     SESSION_ENV_FLAG,
     SESSION_ENV_GH_ARCHIVED_TOKEN,
     SESSION_ENV_GH_TOKEN,
@@ -71,31 +81,29 @@ from vvaharness.validation.constants.artifacts import (
     VALIDATION_REPORT_FILENAME,
 )
 from vvaharness.validation.constants.paths import FIX_VALIDATION
+from vvaharness.validation.constants.policy import VALIDATION_POLICY
+from vvaharness.validation.constants.tools import FACT_TOOLS
+from vvaharness.validation.enums.synthesis import SynthesisConfidence
 from vvaharness.validation.io.message_logger import stream_and_log
-from vvaharness.validation.io.persona_report_stash import extract_subagent_reports
-from vvaharness.validation.models import HarnessTerminalState, Manifest, PersonaReport
+from vvaharness.validation.models import Manifest, PersonaReport
 from vvaharness.validation.session.config_inject import inject_claude_config
 from vvaharness.validation.session.errors import ValidationSessionError
-from vvaharness.validation.session.launch_prompt import build_launch_prompt
-from vvaharness.validation.session.rules import (
-    orchestrator_rules_text,
-    persona_rules_text,
-)
+from vvaharness.validation.session.launch_prompt import build_persona_prompt
+from vvaharness.validation.session.rules import persona_rules_text
 from vvaharness.validation.session.setup import (
-    DEFAULT_FACT_TOOLS,
     VALIDATION_GRAPH_NAME,
-    VALIDATION_POLICY,
-    ValidationOutput,
     build_validation_tools,
     validation_log_dir,
-    validation_skill_root,
     validation_write_gate,
 )
 from vvaharness.validation.subagents import load_agents
 from vvaharness.validation.synthesis._consensus import synthesize_gates_for_finding
+from vvaharness.validation.synthesis._narrative import Narrative, compose_narrative
 from vvaharness.validation.tools.fact_specs import build_validation_fact_specs
 
 log = logs.get_logger(__name__)
+
+__all__ = ["build_persona_options", "launch_session"]
 
 # Environment variables propagated into validation sessions when the profile does not override them.
 _DEFAULT_VALIDATE_ENV_VARS: tuple[str, ...] = (
@@ -113,13 +121,22 @@ _BACKSTOP_GRACE_S: Final = 2 * TIMEOUT_STOP_GRACE_SECONDS
 #: Heartbeat wake interval; module-level so tests can shrink it.
 _HEARTBEAT_SECS: Final = 60.0
 
+#: Appended to every persona's system prompt on the `cli` and `sdk` routes, which publish
+#: the fact tools over MCP under a prefixed name.
+_CLAUDE_FACT_TOOL_NOTE: Final = (
+    "## Fact tool names (this run)\n\n"
+    "Your fact tools are named with an `mcp__facts__` prefix on this run: "
+    + ", ".join(f"`{mcp_name(name)}`" for name in FACT_TOOLS) + "."
+)
+
 
 @dataclasses.dataclass
 class _HeartbeatState:
     """Shared bookkeeping between the logged message stream and the heartbeat ticker task."""
 
+    #: Who a tool call is attributed to when the message names no agent: the persona.
+    label: str = "session"
     last_activity: float = dataclasses.field(default_factory=time.monotonic)
-    #: Per-agent HarnessToolUse count; None (orchestrator-level calls) counts as "orchestrator".
     tool_counts: dict[str, int] = dataclasses.field(default_factory=dict)
 
 
@@ -146,7 +163,7 @@ def _build_env(
     workspace: Path,
     output_dir: Path,
 ) -> dict[str, str]:
-    """Build the subprocess environment dict for the validation session."""
+    """Build the subprocess environment dict for a validation session."""
     # Propagate the API auth token so auth works inside Claude Code and standalone.
     effective_api_key = (
         os.environ.get(ANTHROPIC_AUTH_TOKEN) or os.environ.get(ANTHROPIC_API_KEY, "")
@@ -225,89 +242,57 @@ def _write_workspace_json(workspace: Path, filename: str, payload: Any) -> None:
             tmp.unlink(missing_ok=True)
 
 
-def _write_validation_outputs(workspace: Path, structured: Any) -> None:
-    """Persist structured validation output to the workspace JSON artifacts."""
-    if isinstance(structured, BaseModel):
-        structured = structured.model_dump(mode="json")
-    if not isinstance(structured, dict):
-        log.warning("structured validation output is not a dict; skipping host write")
-        return
-    findings = structured.get("findings")
-    gates = structured.get("synthesized_gates")
-    target_status = structured.get("target_jira_status")
-    if findings is not None:
-        _write_workspace_json(
-            workspace,
-            VALIDATION_REPORT_FILENAME,
-            {"target_jira_status": target_status, "findings": findings},
-        )
-    if gates is not None:
-        _write_workspace_json(workspace, SYNTHESIZED_GATES_FILENAME, gates)
+def _injects_claude_config(config: Config) -> bool:
+    """Whether this backend receives the injected ``.claude/`` directory."""
+    return capabilities_for(config.agent.via).reads_injected_claude_config
 
 
-def _synthesize_gates(
-    reports: list[PersonaReport], tracking_ids: list[str],
-) -> list[dict]:
-    """One entry per tracking id the personas actually reported gates for."""
-    synthesized: list[dict] = []
-    for tracking_id in tracking_ids:
-        gates = synthesize_gates_for_finding(reports, tracking_id)
-        if gates:
-            synthesized.append({
-                "tracking_id": tracking_id,
-                "gates": [gate.model_dump() for gate in gates],
-            })
-    return synthesized
+# --------------------------------------------------------------------------- persona sessions
 
 
-def _write_host_synthesized_gates(
-    workspace: Path,
-    terminal_state: HarnessTerminalState,
-    tracking_ids: list[str],
-) -> None:
-    """Synthesize persona reports, write synthesized_gates.json; failure leaves prior output."""
-    if not isinstance(terminal_state, dict):
-        log.warning("terminal harness state is not a dict; skipping host synthesis")
-        return
-    reports = extract_subagent_reports(terminal_state)
-    missing = sorted(set(FIX_VALIDATION.agent_names) - {r.persona for r in reports})
-    if missing:
-        console.write(f"  [s11] no report from {', '.join(missing)}; "
-                      f"gates that need their vote cannot reach consensus")
-    if not reports:
-        log.warning("no valid persona reports extracted; skipping host synthesis")
-        return
-
-    synthesized = _synthesize_gates(reports, tracking_ids)
-    if synthesized:
-        _write_workspace_json(workspace, SYNTHESIZED_GATES_FILENAME, synthesized)
+def _personas(config: Config) -> list[SubagentDefinition]:
+    """The panel's persona definitions, in panel order, with this run's rules and overrides."""
+    suffix = persona_rules_text()
+    if _injects_claude_config(config):
+        suffix = f"{suffix}\n\n{_CLAUDE_FACT_TOOL_NOTE}"
+    agents = load_agents(
+        FIX_VALIDATION.agent_names,
+        model_overrides=_persona_overrides(config),
+        tools_override=config.agent.validate_tools,
+        prompt_suffix=suffix,
+        max_model_calls=config.agent.max_model_calls,
+    )
+    return [agents[name] for name in FIX_VALIDATION.agent_names]
 
 
-def _orchestrator_call_budget(config: Config) -> ModelCallBudget | None:
-    """The orchestrator's model-call cap, or None when orchestrator_max_model_calls <= 0."""
-    limit = config.agent.orchestrator_max_model_calls
-    if limit <= 0:
+def _model_call_budget(persona: SubagentDefinition) -> ModelCallBudget | None:
+    """The persona's model-call cap with a forced final report turn, or None when uncapped."""
+    if not persona.max_model_calls:
         return None
     return ModelCallBudget(
-        limit=limit,
-        outcome_tools=frozenset({ValidationOutput.__name__}),
-        counter="s11_orchestrator_model_call_budget_final_turn",
+        limit=persona.max_model_calls,
+        outcome_tools=frozenset({PersonaReport.__name__}),
+        counter=f"subagent_model_call_budget_final_turn[{persona.name}]",
         stage="s11",
     )
 
 
-def build_validation_options(
+def build_persona_options(
     config: Config,
     manifest: Manifest,
     workspace: Path,
     output_dir: Path,
-    system_prompt: str | None,
+    persona: SubagentDefinition,
 ) -> StreamingOptions:
-    """Compose a StreamingOptions instance for the validation session."""
-    path_cfg = FIX_VALIDATION
+    """One persona's read-only session: its prompt, tools, budget and report schema."""
+    granted = persona.tools or ()
+    reads = tuple(t for t in granted if t in READ_TOOLS)
+    facts = tuple(t for t in granted if t in FACT_TOOLS)
+    denied = tuple(dict.fromkeys(
+        [*VALIDATION_POLICY.disallowed_tools, *(persona.disallowed_tools or ())]))
     injects_claude = _injects_claude_config(config)
     return StreamingOptions(
-        model=config.agent.model,
+        model=persona.model or config.agent.model,
         model_provider=config.agent.provider,
         use_responses_api=config.agent.use_responses_api,
         cwd=workspace,
@@ -316,96 +301,28 @@ def build_validation_options(
         max_turns=config.agent.max_turns,
         max_budget_usd=config.agent.max_budget_usd,
         timeout=config.agent.timeout,
-        system_prompt=system_prompt,
+        system_prompt=persona.prompt,
         setting_sources=("project",),
         cli_path=_resolve_binary(config.agent.binary) if injects_claude else None,
-        tool_policy=VALIDATION_POLICY,
+        tool_policy=ToolPolicy(allowed_tools=reads, disallowed_tools=denied),
         permissions=validation_write_gate(workspace),
-        response_model=ValidationOutput,
-        # Orchestrator and personas: force the outcome tool only to end a session, not every turn.
+        response_model=PersonaReport,
+        # Force the report tool only on the turn that ends the session, not every turn.
         force_verdict_only=True,
+        # deepagents builds the fact tools through the tool builder; the `cli` and `sdk` routes
+        # publish fact_tool_specs over MCP.
         tool_builder=build_validation_tools,
-        fact_tools=DEFAULT_FACT_TOOLS,
-        # deepagents ignores these; Claude cli/sdk lacks langchain, needs them for any fact tools
-        fact_tool_specs=build_validation_fact_specs(workspace),
-        skill_root=validation_skill_root(workspace) if injects_claude else None,
+        fact_tools=facts,
+        fact_tool_specs=tuple(
+            spec for spec in build_validation_fact_specs(workspace) if spec.name in facts),
+        # Only the granted reads (and the session's own fact tools) run: no writes, no `task`.
+        permitted_tool_calls=permitted_natives(reads),
+        # ...and the gate must not trade the post-scan read deny set for the detection one.
+        post_scan_reads=True,
+        parent_middleware=tuple(m for m in (_model_call_budget(persona),) if m is not None),
+        omit_empty_skills=True,
         graph_name=VALIDATION_GRAPH_NAME,
-        agents=load_agents(
-            path_cfg.agent_names,
-            model_overrides=_persona_overrides(config),
-            tools_override=config.agent.validate_tools,
-            # Claude reads rules from injected .claude/; the suffix carries mcp__facts__ tool names
-            prompt_suffix=(SUBMIT_PROMPT_SUFFIX if injects_claude
-                           else persona_rules_text()),
-            max_model_calls=config.agent.max_model_calls,
-        ),
-        parent_middleware=tuple(
-            m for m in (_orchestrator_call_budget(config),) if m is not None),
         cache_markers=config.agent.cache_markers,
-    )
-
-
-def _injects_claude_config(config: Config) -> bool:
-    """Whether this backend receives the injected ``.claude/`` directory."""
-    return capabilities_for(config.agent.via).reads_injected_claude_config
-
-
-def _rules_section(config: Config) -> str:
-    """Build the prompt's Rules section, inlining rules for backends skipping ``.claude/``."""
-    if _injects_claude_config(config):
-        return (
-            "## Rules\n\n"
-            "Follow the rules auto-loaded from `.claude/rules/`. They define persona\n"
-            "isolation, anti-manipulation safeguards, evidence requirements, gate\n"
-            "definitions, weights, and decision thresholds."
-        )
-    return (
-        "## Rules\n\n"
-        "These are the validation rules referred to above. Follow them as written.\n\n"
-        f"{orchestrator_rules_text()}"
-    )
-
-
-def _synthesizes_gates_on_host(config: Config) -> bool:
-    """Whether the host synthesizes gates from this backend's subagent reports."""
-    return capabilities_for(config.agent.via).returns_schema_validated_reports
-
-
-def _synthesis_section(config: Config) -> str:
-    """Build the prompt's gate-synthesis section, stating whether host or agent owns synthesis."""
-    if _synthesizes_gates_on_host(config):
-        return (
-            "## Synthesis boundary\n\n"
-            "Do NOT synthesize across personas, compute scores, or fill "
-            "`synthesized_gates` —\nthe host performs deterministic synthesis and "
-            "scoring from the structured persona\nreports after you finish. Always "
-            "emit `synthesized_gates` as an empty list `[]`."
-        )
-    return (
-        "## Synthesis boundary\n\n"
-        "Fill `synthesized_gates` with one entry per finding, each carrying all four\n"
-        "gates, applying the synthesis rules from the validation rules above: where two\n"
-        "or more personas agree on a gate use that status; where only one evaluated it\n"
-        "use that status; where they disagree take the LOWEST (most conservative) status\n"
-        "and show both perspectives in your justification.\n\n"
-        "Do NOT compute scores. `raw_score`, `fix_status` and `merge_readiness` are\n"
-        "recomputed on the host from the gate statuses you report, and the values you\n"
-        "put in those fields are ignored."
-    )
-
-
-def _load_system_prompt(config: Config, path_cfg: object) -> str | None:
-    """Read the system prompt file if present, else return None."""
-    prompt_file = getattr(path_cfg, "system_prompt_file", None)
-    if not prompt_file:
-        return None
-    path = config.paths.prompts_dir / prompt_file
-    if not path.exists():
-        return None
-    return (
-        f"{path.read_text().rstrip()}\n\n"
-        f"{_synthesis_section(config)}\n\n"
-        f"{_rules_section(config)}\n"
     )
 
 
@@ -419,7 +336,7 @@ def _failure_reason(terminal: HarnessResult | None, exit_code: int) -> str:
     parts = [f"validation session ended with subtype={terminal.subtype!r}"]
     if terminal.subtype == _STRUCTURED_RETRY_SUBTYPE:
         parts.append(
-            "the model never returned a response matching the validation schema -- "
+            "the model never returned a response matching the report schema -- "
             "either schema-validation retries were exhausted, or a model fallback "
             "retracted the response and no retry replaced it"
         )
@@ -433,12 +350,7 @@ async def _bounded_stream(
     timeout: float | None,
     effort: str | None,
 ) -> tuple[int, str]:
-    """Run *do_stream* under the route-independent backstop; raise CallTimeoutError on expiry.
-
-    A hard stop for a harness that ignores ``options.timeout`` or whose own graceful stop
-    hangs: the whole drain gets ``timeout + _BACKSTOP_GRACE_S``. ``timeout`` falsy (None or
-    <=0) means unbounded -- unchanged behavior for any caller that never sets it.
-    """
+    """*do_stream* within ``timeout + _BACKSTOP_GRACE_S`` (<= 0: no bound), or CallTimeoutError."""
     if timeout is None or timeout <= 0:
         return await do_stream()
     deadline = asyncio.timeout(timeout + _BACKSTOP_GRACE_S)
@@ -456,8 +368,7 @@ async def _bounded_stream(
         ) from exc
 
 
-# PLR0913 noqa: args are independent session inputs; keyword-only covers PLR0917, mirroring
-# _run_and_check below.
+# PLR0913 noqa: args are independent session inputs; keyword-only covers PLR0917.
 async def _stream_session(  # noqa: PLR0913
     harness: Harness,
     prompt: str,
@@ -467,16 +378,12 @@ async def _stream_session(  # noqa: PLR0913
     *,
     case_label: str = "",
     route: str = "",
+    agent_label: str = "session",
 ) -> tuple[int, str | None, list[HarnessMessage]]:
-    """Stream and log one session, returning its exit code, observed sid and messages.
-
-    A heartbeat prints every _HEARTBEAT_SECS (see _heartbeat_ticker), guard_repeats aborts a
-    repeat loop (VVAH-E009), and the drain itself is bounded by _bounded_stream. ``getattr``
-    throughout: some callers (tests) pass a bare placeholder ``options``.
-    """
+    """Stream and log one session: exit, sid, messages; bounded drain, guard_repeats (VVAH-E009)."""
     # Collect every message alongside the flushed live log to recover the terminal HarnessResult.
     messages: list[HarnessMessage] = []
-    heartbeat = _HeartbeatState()
+    heartbeat = _HeartbeatState(label=agent_label)
     started = time.monotonic()
     ticker = asyncio.create_task(
         _heartbeat_ticker(heartbeat, case_label or session_id, started)
@@ -489,7 +396,7 @@ async def _stream_session(  # noqa: PLR0913
                               stage="s11", route=route),
                 messages, heartbeat,
             ),
-            log_dir=log_dir / ORCHESTRATOR_LOG_DIRNAME,
+            log_dir=log_dir,
             session_id=session_id,
             live=False,
         )
@@ -524,59 +431,6 @@ def _raise_if_session_refused(terminal: HarnessResult | None, exit_code: int) ->
         ) from exc
 
 
-# PLR0913 noqa: args are independent session inputs; keyword-only covers PLR0917 at 2 call sites
-async def _run_and_check(  # noqa: PLR0913
-    *,
-    harness: Harness,
-    prompt: str,
-    options: StreamingOptions,
-    session_id: str,
-    log_dir: Path,
-    workspace: Path,
-    tracking_ids: list[str],
-    host_gate_synthesis: bool = True,
-    route: str = "",
-) -> int:
-    """Stream the session, log it, and raise ValidationSessionError on failure."""
-    exit_code, observed_sid, messages = await _stream_session(
-        harness, prompt, options, session_id, log_dir,
-        case_label=", ".join(tracking_ids) if tracking_ids else session_id,
-        route=route,
-    )
-    terminal = next(
-        (m for m in reversed(messages) if isinstance(m, HarnessResult)), None
-    )
-    # The exit-code check precedes both writes: a failed session must leave no verdict in workspace.
-    if exit_code != 0:
-        log.error("Session %s exited with code %d", session_id, exit_code)
-        raise ValidationSessionError(
-            _failure_reason(terminal, exit_code),
-            exit_code=exit_code,
-        )
-    # Before both writes: a refused turn's partial state must not become gates
-    _raise_if_session_refused(terminal, exit_code)
-    if terminal is not None and terminal.structured is not None:
-        _write_validation_outputs(workspace, terminal.structured)
-    # Backends whose subagents return schema-validated reports get deterministic host synthesis.
-    if host_gate_synthesis and terminal is not None and terminal.state is not None:
-        _write_host_synthesized_gates(
-            workspace, cast(HarnessTerminalState, terminal.state), tracking_ids
-        )
-    # A "success" result can persist nothing; state counts only if synthesis wrote it.
-    if (
-        terminal is not None
-        and terminal.structured is None
-        and (not host_gate_synthesis or terminal.state is None)
-    ):
-        raise ValidationSessionError(
-            "validation session reported success but returned no structured output "
-            "and no terminal state; no validation_report.json could be written",
-            exit_code=exit_code,
-        )
-    log.debug("Session %s completed (observed_sid=%s)", session_id, observed_sid)
-    return exit_code
-
-
 async def _log_stream(
     source: AsyncIterator[HarnessMessage],
     collected: list[HarnessMessage],
@@ -588,9 +442,140 @@ async def _log_stream(
         if heartbeat is not None:
             heartbeat.last_activity = time.monotonic()
             if isinstance(msg, HarnessToolUse):
-                agent = msg.agent or "orchestrator"
+                agent = msg.agent or heartbeat.label
                 heartbeat.tool_counts[agent] = heartbeat.tool_counts.get(agent, 0) + 1
         yield msg
+
+
+class _PersonaOutcome(NamedTuple):
+    """What one persona session produced: its report, or why there is none."""
+
+    persona: str
+    report: PersonaReport | None
+    error: str | None
+
+
+def _report_from(terminal: HarnessResult | None) -> PersonaReport | None:
+    """The session's structured PersonaReport, else one parsed from its final text, else None."""
+    if terminal is None:
+        return None
+    candidates: list[object] = [
+        terminal.structured.model_dump(mode="json")
+        if isinstance(terminal.structured, BaseModel) else terminal.structured]
+    if terminal.result_text:
+        with contextlib.suppress(ValueError):
+            candidates.append(json.loads(terminal.result_text.strip()))
+    for data in candidates:
+        with contextlib.suppress(ValidationError):
+            return PersonaReport.model_validate(data)
+    return None
+
+
+def _stamped(report: PersonaReport, persona: str, case_id: str) -> PersonaReport:
+    """The report as the host attributes it: its persona, the case id, canonical gate names."""
+    # Each session reviews exactly one case, so whatever the model echoed is replaced.
+    gates = [g.model_copy(update={"gate_name": normalise_gate_name(g.gate_name)})
+             for g in report.gates]
+    return report.model_copy(update={"persona": persona, "tracking_id": case_id, "gates": gates})
+
+
+class _PersonaRun(NamedTuple):
+    """Everything one persona session needs besides the persona itself."""
+
+    harness: Harness
+    config: Config
+    manifest: Manifest
+    workspace: Path
+    output_dir: Path
+
+
+async def _persona_terminal(
+    run: _PersonaRun, persona: SubagentDefinition,
+) -> HarnessResult | None:
+    """Stream one persona session to its terminal result; ValidationSessionError on failure."""
+    exit_code, _sid, messages = await _stream_session(
+        run.harness,
+        build_persona_prompt(persona.name, run.manifest, run.workspace),
+        build_persona_options(run.config, run.manifest, run.workspace, run.output_dir, persona),
+        f"{run.manifest.session_id}-{persona.name}",
+        validation_log_dir(run.workspace) / persona.name,
+        case_label=f"{run.manifest.case_id or run.manifest.session_id} [{persona.name}]",
+        route=run.config.agent.via,
+        agent_label=persona.name,
+    )
+    terminal = next((m for m in reversed(messages) if isinstance(m, HarnessResult)), None)
+    if exit_code != 0:
+        raise ValidationSessionError(_failure_reason(terminal, exit_code), exit_code=exit_code)
+    _raise_if_session_refused(terminal, exit_code)
+    return terminal
+
+
+async def _run_persona(run: _PersonaRun, persona: SubagentDefinition) -> _PersonaOutcome:
+    """Run one persona session; any failure but a missing CLI becomes an outcome with no report."""
+    try:
+        terminal = await _persona_terminal(run, persona)
+    except HarnessCLINotFoundError:
+        raise
+    except ValidationSessionError as exc:
+        error = exc.reason_string()
+    except Exception as exc:
+        log.warning("persona %s session crashed: %s", persona.name, type(exc).__name__)
+        error = f"{type(exc).__name__}: {exc}"[:500]
+    else:
+        report = _report_from(terminal)
+        return _PersonaOutcome(
+            persona.name, report, None if report else "session returned no PersonaReport")
+    return _PersonaOutcome(persona.name, None, error)
+
+
+# --------------------------------------------------------------------------- outputs
+
+
+def _clear_outputs(workspace: Path) -> None:
+    """Remove any earlier report/gates, so a run with no reports can never score a stale verdict."""
+    for name in (SYNTHESIZED_GATES_FILENAME, VALIDATION_REPORT_FILENAME):
+        try:
+            (workspace / name).unlink(missing_ok=True)
+        except OSError:
+            log.warning("cannot remove stale %s", name)
+
+
+def _reports_or_raise(outcomes: list[_PersonaOutcome], case_id: str) -> list[PersonaReport]:
+    """The stamped reports, naming each persona that sent none; no report at all fails closed."""
+    for outcome in outcomes:
+        if outcome.error:
+            console.write(f"  [s11] no report from {outcome.persona}: {outcome.error[:300]}")
+    reports = [_stamped(o.report, o.persona, case_id) for o in outcomes if o.report is not None]
+    if not reports:
+        # Nothing to synthesize: the case is INCONCLUSIVE with no score.
+        raise ValidationSessionError(
+            "no persona returned a report -- "
+            + " | ".join(f"{o.persona}: {(o.error or '')[:300]}" for o in outcomes))
+    return reports
+
+
+def _needs_tiebreak(outcomes: list[_PersonaOutcome], case_id: str) -> bool:
+    """True unless the reports so far give every required gate a HIGH-confidence consensus."""
+    reports = [_stamped(o.report, o.persona, case_id) for o in outcomes if o.report is not None]
+    gates = synthesize_gates_for_finding(reports, case_id)
+    return not gates or any(g.confidence is not SynthesisConfidence.HIGH for g in gates)
+
+
+def _validation_report(manifest: Manifest, narrative: Narrative) -> dict[str, Any]:
+    """The validation_report.json document; the verdict itself is scored on the host later."""
+    finding = manifest.finding
+    return {
+        "target_jira_status": "",
+        "findings": [{
+            "tracking_id": manifest.case_id,
+            "finding_title": finding.title if finding else manifest.case_id,
+            "finding_description": finding.description if finding else "",
+            "affected_files": ",".join(manifest.affected_files),
+            "justification": narrative.rationale,
+            "conditions_for_full_fix": narrative.conditions,
+            "recommendations": narrative.recommendations,
+        }],
+    }
 
 
 async def launch_session(
@@ -600,32 +585,29 @@ async def launch_session(
     output_dir: Path,
     harness: Harness | None = None,
 ) -> int:
-    """Run a fix-validation session and return the exit code (0 on success)."""
+    """Run the persona panel for one case and write its report and gates; 0 on success."""
     if _injects_claude_config(config):
         inject_claude_config(workspace_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    path_cfg = FIX_VALIDATION
-    options = build_validation_options(
-        config=config,
-        manifest=manifest,
-        workspace=workspace_dir,
-        output_dir=output_dir,
-        system_prompt=_load_system_prompt(config, path_cfg),
-    )
-    log.info(
-        "Launching validation session %s for %s in %s",
-        manifest.session_id, manifest.case_id, workspace_dir,
-    )
-    # One case per session, so its id is the only tracking id the personas can report under.
-    tracking_ids = [manifest.case_id] if manifest.case_id else []
-    return await _run_and_check(
-        harness=harness if harness is not None else get_harness(config.agent.via),
-        prompt=build_launch_prompt(manifest),
-        options=options,
-        session_id=manifest.session_id,
-        log_dir=validation_log_dir(workspace_dir),
-        workspace=workspace_dir,
-        tracking_ids=tracking_ids,
-        host_gate_synthesis=_synthesizes_gates_on_host(config),
-        route=config.agent.via,
-    )
+    _clear_outputs(workspace_dir)
+    harness = harness if harness is not None else get_harness(config.agent.via)
+    personas = _personas(config)
+    log.info("Launching validation panel %s for %s in %s",
+             manifest.session_id, manifest.case_id, workspace_dir)
+    run = _PersonaRun(harness, config, manifest, workspace_dir, output_dir)
+    *primary, tiebreaker = personas
+    outcomes = list(await asyncio.gather(*(_run_persona(run, persona) for persona in primary)))
+    if _needs_tiebreak(outcomes, manifest.case_id):
+        console.write(f"  [s11] panel did not agree on every gate; starting {tiebreaker.name}")
+        outcomes.append(await _run_persona(run, tiebreaker))
+    reports = _reports_or_raise(outcomes, manifest.case_id)
+    missing = [o.persona for o in outcomes if o.report is None]
+    gates = synthesize_gates_for_finding(reports, manifest.case_id)
+    _write_workspace_json(workspace_dir, VALIDATION_REPORT_FILENAME,
+                          _validation_report(manifest, compose_narrative(gates, reports, missing)))
+    if gates:
+        _write_workspace_json(workspace_dir, SYNTHESIZED_GATES_FILENAME, [{
+            "tracking_id": manifest.case_id,
+            "gates": [gate.model_dump(mode="json") for gate in gates],
+        }])
+    return 0

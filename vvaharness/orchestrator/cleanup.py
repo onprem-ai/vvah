@@ -94,11 +94,9 @@ def _retry_writable(op, path: Path) -> None:
 
 
 def _rm_path(path: Path) -> None:
-    """Path-based removal for a platform without directory descriptors (Windows).
-
-    Windows has no symlink-swap hazard that descriptors would close here, but the link checks
-    still apply: a link is unlinked itself and its target is never listed or chmod-ed.
-    """
+    """Path-based removal for a platform without directory descriptors (Windows)."""
+    # Windows has no symlink-swap hazard that descriptors would close here, but the link checks
+    # still apply: a link is unlinked itself and its target is never listed or chmod-ed.
     if _is_link(path):
         _unlink_link(path)
         return
@@ -117,11 +115,9 @@ def _rm_path(path: Path) -> None:
 
 
 def _rmtree_rw(path: Path) -> None:
-    """Remove *path* and what is under it, best effort; a link is removed itself, never followed.
-
-    Clears the read-only bit where Windows needs it (RO `.git/objects/*` files otherwise leave the
-    tree behind). A survivor is not raised: the caller checks for it.
-    """
+    """Remove *path* and what is under it, best effort; a link is removed itself, never followed."""
+    # Clears the read-only bit where Windows needs it (RO `.git/objects/*` files otherwise leave the
+    # tree behind). A survivor is not raised: the caller checks for it.
     try:
         if _is_link(path):
             _unlink_link(path)
@@ -147,11 +143,9 @@ def _preserve_set(cfg) -> set[str]:
 
 
 def _purge_clone(root: Path, keep: set[str]) -> None:
-    """Delete the cloned source under `root` but preserve the named artifact folders (security-scan/ and security-remediation/ by default).
-
-    `root` must be a plain directory. A link, or anything else, at that path is refused and left
-    alone: following it would empty or chmod whatever it points at, outside the workspace.
-    """
+    """Delete the cloned source under `root` but preserve the named artifact folders (security-scan/ and security-remediation/ by default)."""
+    # `root` must be a plain directory. A link, or anything else, at that path is refused and left
+    # alone: following it would empty or chmod whatever it points at, outside the workspace.
     if not os.path.lexists(root):
         return
     if _is_link(root) or not root.is_dir():

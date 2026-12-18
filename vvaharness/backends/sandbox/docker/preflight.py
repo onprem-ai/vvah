@@ -12,11 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Refuse a spec this machine cannot run, before any container exists, and return its options.
-
-Deliberately imports no `docker`: everything here is checkable without a daemon, so the
-daemon-dependent half stays in the backend and these checks stay testable on any install.
-"""
+"""Refuse a spec this machine cannot run, before any container exists, and return its options."""
+# Deliberately imports no `docker`: everything here is checkable without a daemon, so the
+# daemon-dependent half stays in the backend and these checks stay testable on any install.
 
 from __future__ import annotations
 
@@ -51,13 +49,11 @@ OPTION_NAMES: Final[frozenset[str]] = frozenset(
 
 
 def _as_count(name: str, value: object) -> int:
-    """Coerce one raw YAML value to a positive int, naming the knob on refusal.
-
-    Raises:
-        SandboxConfigError: If *value* is not an ASCII whole number greater than zero --
-            Docker's own parser rejects non-ASCII digits (e.g. Arabic-Indic) that Python's
-            `str.isdigit()` alone accepts.
-    """
+    """Coerce one raw YAML value to a positive int, naming the knob on refusal."""
+    # Raises:
+    #     SandboxConfigError: If *value* is not an ASCII whole number greater than zero --
+    #         Docker's own parser rejects non-ASCII digits (e.g. Arabic-Indic) that Python's
+    #         `str.isdigit()` alone accepts.
     text = str(value).strip()
     if (
         isinstance(value, bool)
@@ -71,13 +67,11 @@ def _as_count(name: str, value: object) -> int:
 
 
 def _as_size(name: str, value: object) -> str:
-    """Coerce one raw YAML value to a Docker size string (`512m`, `8g`), unit required.
-
-    Raises:
-        SandboxConfigError: If *value* is not ASCII digits greater than zero followed by a
-            b/k/m/g unit -- Docker's own parser rejects non-ASCII digits, and a zero-sized
-            tmpfs is unbounded, not empty.
-    """
+    """Coerce one raw YAML value to a Docker size string (`512m`, `8g`), unit required."""
+    # Raises:
+    #     SandboxConfigError: If *value* is not ASCII digits greater than zero followed by a
+    #         b/k/m/g unit -- Docker's own parser rejects non-ASCII digits, and a zero-sized
+    #         tmpfs is unbounded, not empty.
     text = str(value).strip()
     digits = text[:-1]
     if (
@@ -95,11 +89,9 @@ def _as_size(name: str, value: object) -> str:
 
 
 def _require_known_names(raw: Mapping[str, object]) -> None:
-    """Reject a misspelled knob rather than ignoring it.
-
-    Raises:
-        SandboxConfigError: If *raw* names anything outside `OPTION_NAMES`.
-    """
+    """Reject a misspelled knob rather than ignoring it."""
+    # Raises:
+    #     SandboxConfigError: If *raw* names anything outside `OPTION_NAMES`.
     unknown = sorted(set(raw) - OPTION_NAMES)
     if unknown:
         msg = f"unknown sandbox.docker option(s) {unknown}; valid: {sorted(OPTION_NAMES)}"
@@ -107,12 +99,10 @@ def _require_known_names(raw: Mapping[str, object]) -> None:
 
 
 def limits_from(raw: Mapping[str, object]) -> DockerLimits:
-    """Validate and coerce the profile's raw `sandbox.docker:` mapping into typed limits.
-
-    A `None` value is dropped rather than kept: a knob written bare in YAML parses as None,
-    and a retained None reads as "set" to `dict.get(key, default)` while being falsy
-    everywhere else. Absent and null must mean the same thing.
-    """
+    """Validate and coerce the profile's raw `sandbox.docker:` mapping into typed limits."""
+    # A `None` value is dropped rather than kept: a knob written bare in YAML parses as None,
+    # and a retained None reads as "set" to `dict.get(key, default)` while being falsy
+    # everywhere else. Absent and null must mean the same thing.
     _require_known_names(raw)
     stated = {name: value for name, value in raw.items() if value is not None}
     pids = stated.get("pids_limit")
@@ -128,11 +118,9 @@ def limits_from(raw: Mapping[str, object]) -> DockerLimits:
 
 
 def _require_posix_identity() -> None:
-    """Refuse a platform with no uid/gid to run the container as.
-
-    Raises:
-        SandboxUnavailableError: On a platform lacking `os.getuid` (Windows).
-    """
+    """Refuse a platform with no uid/gid to run the container as."""
+    # Raises:
+    #     SandboxUnavailableError: On a platform lacking `os.getuid` (Windows).
     if not hasattr(os, "getuid"):
         msg = (
             "the docker sandbox runs the container as the invoking user's uid:gid, which this "
@@ -142,16 +130,14 @@ def _require_posix_identity() -> None:
 
 
 def _require_mount_source(mount: Mount) -> None:
-    """Refuse a mount Docker will reject, or that would surface as a late failure.
-
-    The mount list is derived, so every refusal names the setting that produced it: an `EV_*`
-    file sitting directly in `$HOME` is as much a cause of a `$HOME` bind as `--scan-report` is.
-
-    Raises:
-        SandboxUnavailableError: If the source is relative, contains `..`, does not exist, or
-            is too broad (`models.is_over_broad`) -- either binds far
-            more of the host than the setting that named it implies.
-    """
+    """Refuse a mount Docker will reject, or that would surface as a late failure."""
+    # The mount list is derived, so every refusal names the setting that produced it: an `EV_*`
+    # file sitting directly in `$HOME` is as much a cause of a `$HOME` bind as `--scan-report` is.
+    #
+    # Raises:
+    #     SandboxUnavailableError: If the source is relative, contains `..`, does not exist, or
+    #         is too broad (`models.is_over_broad`) -- either binds far
+    #         more of the host than the setting that named it implies.
     source = mount.source
     if not source.is_absolute() or ".." in source.parts:
         msg = f"sandbox mount source must be an absolute path without '..', got {str(source)!r}"
@@ -170,18 +156,16 @@ def _require_mount_source(mount: Mount) -> None:
 
 
 def _require_distinct_binds(mounts: Sequence[Mount]) -> None:
-    """Refuse a bind table two mounts cannot share, naming the settings that asked for them.
-
-    Docker's volume table is keyed by host source, so a second mount of one directory silently
-    replaces the first: the forwarded argv then names a container path nothing mounted, or a
-    read-only bind comes back `rw` because the duplicate carried the other mode. Two sources
-    claiming one target is the same collision from the other side, and the daemon reports that
-    one only as an opaque duplicate-mount-point failure.
-
-    Raises:
-        SandboxUnavailableError: If two mounts share a source but not their target and mode, or
-            share a target but not their source.
-    """
+    """Refuse a bind table two mounts cannot share, naming the settings that asked for them."""
+    # Docker's volume table is keyed by host source, so a second mount of one directory silently
+    # replaces the first: the forwarded argv then names a container path nothing mounted, or a
+    # read-only bind comes back `rw` because the duplicate carried the other mode. Two sources
+    # claiming one target is the same collision from the other side, and the daemon reports that
+    # one only as an opaque duplicate-mount-point failure.
+    #
+    # Raises:
+    #     SandboxUnavailableError: If two mounts share a source but not their target and mode, or
+    #         share a target but not their source.
     by_source: dict[Path, Mount] = {}
     by_target: dict[Path, Mount] = {}
     for mount in mounts:
@@ -213,11 +197,9 @@ def _require_distinct_binds(mounts: Sequence[Mount]) -> None:
 
 
 def _require_image(image: str) -> None:
-    """Refuse an empty image, which otherwise fails deep inside the Docker client.
-
-    Raises:
-        SandboxUnavailableError: If *image* is blank.
-    """
+    """Refuse an empty image, which otherwise fails deep inside the Docker client."""
+    # Raises:
+    #     SandboxUnavailableError: If *image* is blank.
     if not image.strip():
         msg = (
             "sandbox.image is not set. Build the shipped image with "
@@ -228,11 +210,9 @@ def _require_image(image: str) -> None:
 
 
 def check(spec: SandboxSpec) -> DockerLimits:
-    """Refuse unless this machine can run *spec*, returning its validated limits.
-
-    Refusing here rather than at first use is the point: by the time `run` fails, an image
-    may already have been pulled and a container created.
-    """
+    """Refuse unless this machine can run *spec*, returning its validated limits."""
+    # Refusing here rather than at first use is the point: by the time `run` fails, an image
+    # may already have been pulled and a container created.
     _require_posix_identity()
     _require_image(spec.image)
     for mount in spec.mounts:

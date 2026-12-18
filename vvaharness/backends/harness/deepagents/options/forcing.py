@@ -22,7 +22,6 @@ from langchain_anthropic import ChatAnthropic
 from langchain_core.runnables import Runnable
 
 from vvaharness.backends.harness.deepagents import tool_choice_rejection
-from vvaharness.util.counters import COUNTERS
 
 __all__ = ["ForcingChatAnthropic"]
 
@@ -79,5 +78,4 @@ def _reforce(bound: Runnable[Any, Any], forced: dict[str, Any]) -> Runnable[Any,
     existing = held.get("tool_choice") or {}
     if "disable_parallel_tool_use" in existing:
         forced["disable_parallel_tool_use"] = existing["disable_parallel_tool_use"]
-    COUNTERS.bump("deepagents_tool_choice_reforced_under_adaptive_thinking")
     return bound.bind(tool_choice=forced)

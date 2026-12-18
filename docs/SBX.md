@@ -14,445 +14,159 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
-# Sandbox (SBX, Beta): Run vvaharness inside Docker
+# Sandbox (SBX, Beta): run vvaharness inside Docker
 
-> [!NOTE]
-> **What "sandbox" means in this document.** The vvaharness sandbox is a Docker
-> container that vvaharness starts around one of its own runs, so that the
-> operating system, and not only vvaharness's own checks, limits what the run can
-> read, write and reach. It is separate from any sandbox a model provider or
-> agent SDK applies to its own tools. It reduces the risk of scanning code you do
-> not trust; it does not remove it.
+Run `scan`, `remediate`, `validate` and `ev-replay` inside a Docker container. The operating system then limits what a hostile repository can read, write and reach. This page is for operators who scan code they do not fully trust.
 
-The sandbox is a Beta feature: its settings are not yet final. It is opt-in:
-unless you turn it on, vvaharness runs as usual,
-directly on your host. It runs on Linux and macOS, and on Windows inside WSL2
-([Windows: run inside WSL2](#windows-run-inside-wsl2)); in Windows itself a
-contained run is refused.
+The sandbox is Beta: its `sandbox:` settings can still change. It is opt-in; without it, vvaharness runs on your host.
 
 > [!IMPORTANT]
-> **The sandbox narrows what a hostile repository can reach. It does not make
-> scanning untrusted code safe on its own.**
+> **The sandbox narrows what a hostile repository can reach. It does not make scanning untrusted code safe on its own.**
 >
-> - The container still holds your model credentials and still sends source to
->   your model provider.
-> - Like the default profile, the shipped `sandbox.yaml` stops after S9. S10 fix
->   mode, which you turn on with `--remediate` or `vvaharness remediate`, edits the
->   mounted repository.
-> - Reaching anything beyond model endpoints requires changing the `egress`
->   setting and, for `scoped`, adding the appropriate grant.
+> - The container holds your model credentials and sends source to your model provider.
+> - The shipped `sandbox.yaml` turns S10 and S11 off. S10 fix mode (`--remediate`, or `vvaharness remediate`) edits the mounted repository.
+> - Reaching more than the model endpoints needs a changed `egress` setting, and for `scoped` a named grant.
 >
-> Read [Risks and limitations](#risks-limitations-and-trust-boundaries) before you rely on it.
+> Read [What it does not stop](#what-it-does-not-stop) and [Not supported](#not-supported) before you rely on it.
 
-**Contents**
+On this page, the *gate* is the set of checks that vvaharness runs on your machine before it starts a container, and the *sidecar* is the second container that carries all outbound traffic under `mediated` and `scoped`.
 
-- [Why the sandbox exists](#why-the-sandbox-exists)
-- [What it protects against](#what-it-protects-against)
-- [Architecture](#architecture)
-- [Getting started](#getting-started)
-- [User guide](#user-guide)
-- [CI/CD integration](#cicd-integration)
-- [Best practices](#best-practices)
-- [Reference](#reference)
-- [Risks, limitations, and trust boundaries](#risks-limitations-and-trust-boundaries)
-- [Design principles](#design-principles)
-- [Further reading](#further-reading)
+## What the sandbox protects against
 
-<details><summary>Key terms used in this document</summary>
+**What you get:** an operating-system boundary around one vvaharness command. **When to use it:** for third-party code or an unreviewed fork. **What to do:** pass `sandbox.yaml` with `--config` ([Quick start](#quick-start)).
 
-| Term | Meaning |
-|---|---|
-| Target | The repository you scan. |
-| Contained run | A vvaharness command that runs inside the sandbox's container. |
-| `sandbox.yaml` | The shipped profile that turns the sandbox on. Pass it with `--config`. |
-| Gate | The checks vvaharness runs on your machine before it starts the container. It refuses a run that is not safe to start. |
-| Egress | Where the run may connect to over the network: `none` (nowhere), `mediated` (your model provider only, the shipped setting), `scoped` (your model provider plus named extras) or `open` (anywhere). |
-| Proxy, or egress sidecar | A second, small container that every outbound connection passes through under `mediated` and `scoped`. It allows only the permitted hosts. |
-| Mount | A folder on your machine that the container can see. |
-| `fs` | Whether the container may write to the target: `workspace-write` (it may, the shipped setting) or `read-only`. |
-| Grant | A named extra destination that `scoped` allows: `ingest` (report upload), `ev` (exploit verification against a target on your machine) or `semgrep` (Semgrep registry rules). |
-| State directory | Where vvaharness keeps its progress and a contained run's reports, by default `~/.vvaharness/state`. |
-
-</details>
-
-## Why the sandbox exists
-
-A scan reads code that someone else wrote, and sends much of it to a model as
-prompt text. Repository content can therefore try to steer the model, and
-through it the agents' file tools.
-
-Without the sandbox, vvaharness runs on your host as your user. Its agents' file
-tools are confined by checks inside its own process
-([security.md](security.md#repo-isolation--sandboxing)), not by the operating
-system. Those checks do not limit CPU or memory, and if one of them is bypassed,
-the run can reach whatever your account can: files outside the target,
-credentials in your home directory, other checkouts, and any network
-destination.
-
-The sandbox puts an operating-system boundary around the run:
+Without the sandbox, checks inside vvaharness's own process confine the file tools ([Execution boundary](security.md#execution-boundary)). If one is bypassed, the run reaches whatever your account reaches. The sandbox moves the limit to the operating system:
 
 | | Without the sandbox | With the sandbox |
 |---|---|---|
-| Read | Any file your account can read | Only the directories the run needs ([Mounts](#mounts)) |
-| Write | Anywhere your account can write | Only the target (under `fs: workspace-write`), the run's own state directory, the output directories you name, an in-memory `/tmp` and home directory, and under `mediated` or `scoped` the in-memory socket volume it shares with the proxy. The root filesystem is read-only. |
-| Network | Any destination | Under the shipped `egress: mediated`, only the model endpoints the run uses, and nothing else. An endpoint is the gateway URL your profile or environment names, or when none is named, the provider's public API: `api.anthropic.com` or `api.openai.com` ([What the proxy allows](#what-the-proxy-allows)). |
-| Credentials | Every credential your account can read, in the environment or on disk | Your model keys are still inside the container, because the model calls need them. Other credentials in your environment stay on the host unless [Environment](#environment) lets them cross, and your home directory itself is never mounted. |
-| Resources | No limit | A process limit always; memory and CPU limits when you set them |
-| Privileges | Your user's | Runs as your user and cannot gain extra powers (every Linux capability dropped, `no-new-privileges`) |
+| Read | Any file your account can read | Only the image and the directories mounted for the run ([Mounts](#mounts)) |
+| Write | Anywhere your account can write | Only the target (under `fs: workspace-write`), its own state subtree, the directories of `--workspace` and `--scan-report`, and in-memory scratch space |
+| Network | Any destination | Under the shipped `egress: mediated`, only the run's model endpoints |
+| Credentials | Every credential your account can read | Your model keys, because model calls need them. Other variables stay on the host unless [Environment](#environment) lets them cross. |
+| Privileges | Your user's | Your uid and gid, no capabilities, a process limit ([Container security posture](#container-security-posture)) |
 
-The in-process checks still run inside the container, as defence in depth.
+It targets three attacks:
 
-**When to use it.** Use the sandbox for code you do not fully trust, such as
-third-party code or an unreviewed fork. For a repository you trust, the
-in-process controls are usually enough. Either way, the sandbox does not replace
-the rest of
-[Hardening](security.md#hardening-for-less-trusted-or-sensitive-targets): keep
-config and credentials outside the target, and review every fix.
-
-## What it protects against
-
-The sandbox is built for a hostile repository: one whose content tries to turn the
-run against you.
-
-### 1. Prompt injection
-
-- **Attack:** text planted in the repository steers the model's file tools to
-  read credentials or other checkouts, and to send them out.
-- **Defence:** the run reads only the image and the directories mounted for it
-  ([Mounts](#mounts)), and sends only to its model endpoints and the destinations
-  you grant ([What the proxy allows](#what-the-proxy-allows)).
-- **Holds under:** reads, always; sends, `mediated` and `scoped`.
-
-### 2. Reaching other systems (network pivot)
-
-- **Attack:** the run reaches internal services, services on your own machine,
-  other containers, or a cloud metadata service such as `169.254.169.254`.
-- **Defence:** the container has no network of its own, and its only way out is
-  the proxy
-  ([How `mediated` and `scoped` work](#how-mediated-and-scoped-work)).
-- **Holds under:** `mediated`, `scoped` and `none`. Under `scoped` with the `ev`
-  grant, the target's forwarded ports on this machine are reachable by design.
-
-### 3. Running commands through git settings (git driver execution)
-
-- **Attack:** a filter, textconv, diff or merge driver in the repository's git
-  config runs a command inside the container, where your model keys are. Or git
-  metadata the run plants runs at your next git command on the host.
-- **Defence:** the gate refuses a git config that names a driver or includes
-  another file, before any container starts
-  ([What the gate refuses](#what-the-gate-refuses)). The target's `.git` is
-  mounted read-only, and git metadata the run creates at the target's root is
-  moved aside when the run ends.
-- **Holds under:** always.
+- **Prompt injection.** Text in the repository steers the model's file tools to read credentials or other checkouts, then send them out. The run reads only the image and mounted directories, and sends only to its model endpoints and your grants.
+- **Network pivot.** The run reaches internal services, services on your machine, other containers or a cloud metadata service. The container has no network interface except loopback, and its only way out is the sidecar ([How a contained run reaches the network](#how-a-contained-run-reaches-the-network)).
+- **Git driver execution.** A driver in the repository's git config runs a command where your model keys are, or git metadata the run plants runs at your next git command on the host. The gate refuses a config that names a driver, mounts the target's `.git` read-only, and moves aside metadata the run creates at the target's root.
 
 ### What it does not stop
 
-- Data sent to a destination the run may reach: your model provider receives
-  source by design, and a granted destination such as `semgrep.dev` accepts data
-  too.
-- Any network protection under `egress: open`, which reaches every destination.
-- A `.git` the run writes in a subdirectory, which is not moved aside
-  ([Security considerations](#security-considerations)).
+- **Data sent to a destination the run may reach.** Your model provider receives source by design ([Data sent to the model provider](security.md#data-sent-to-the-model-provider)). A granted destination such as `semgrep.dev` accepts data too.
+- **Everything under `egress: open`.** It reaches every destination, including services on this machine, and other containers can reach back.
+- **A secret file in a mounted directory.** A flag or an `EV_*` setting that names a file mounts its whole directory, so a `.env` beside it is readable ([Mounts](#mounts)).
+- **A target inside the state directory.** The gate allows it, and the container then sees other targets' state. Scan a directory outside the state directory.
+- **Changes to the target.** Under `fs: workspace-write` the run can write any file in the target, and S10 fix mode edits source by design.
+- **A `.git` written in a subdirectory.** Only the target's top-level `.git` is mounted read-only, and the gate moves aside only git metadata at the root ([If the run created git metadata](#if-the-run-created-git-metadata)). Review `git status` before you run git in a subdirectory.
+- **An allowlist that also reads the environment.** Endpoint variables such as `ANTHROPIC_BASE_URL` add hosts ([What the proxy allows](#what-the-proxy-allows)).
+- **Runaway resources and flaws below the container.** Memory and CPU are uncapped unless you set `docker.mem_limit` and `docker.nano_cpus`. Docker enforces the boundary, and vvaharness sets no seccomp or AppArmor profile of its own.
+- **Unauthorized targets.** Containment does not make it acceptable to scan code, or send exploit traffic to a target, that you are not authorized to test ([What not to scan](security.md#what-not-to-scan)).
 
-If any of these threats could come from the code you scan, use the sandbox with
-`egress: mediated` or `scoped`.
+If any of these could come from the code you scan, use `egress: mediated` or `scoped`, scan a fresh clone, and review the result. All Beta limits are in [Docker sandbox (Beta)](limitations.md#docker-sandbox-beta). Report a vulnerability in the sandbox itself as [SECURITY.md](../SECURITY.md#reporting-a-vulnerability) says.
 
-## Architecture
+## How it works
 
-A contained command has two parts: a gate on your host, which checks everything
-and starts the containers, and the containers themselves, which run the command.
-
-### How a contained run reaches the network
-
-The scan has no network of its own: every connection goes through a small proxy
-that allows only the hosts the run may reach. In detail, under the shipped
-`egress: mediated`, and under `scoped`, the scan container has
-no network interface except loopback. Its only way out is a Unix socket on a
-per-run, in-memory volume that it shares with an egress sidecar:
-
-```mermaid
-flowchart LR
-  subgraph SCAN["Scan container: loopback only, no network interface"]
-    run["vvaharness run"]:::proc
-    relay["relay<br/>127.0.0.1:3128"]:::proc
-    run -->|"HTTPS_PROXY"| relay
-  end
-  vol[("Per-run in-memory volume<br/>Unix socket")]:::store
-  subgraph SIDE["Egress sidecar"]
-    squid["socat → squid<br/>allowlisted hosts only<br/>CONNECT :443"]:::proc
-  end
-  model["Model endpoints<br/>api.anthropic.com, api.openai.com<br/>or your gateway"]:::net
-  blocked["Not reachable<br/>this machine, LAN, other containers,<br/>cloud metadata, any other host"]:::deny
-
-  relay -->|"Unix socket"| vol
-  vol -->|"Unix socket"| squid
-  squid -->|"HTTPS"| model
-  run --x|"no route"| blocked
-
-  classDef proc fill:#d6e9f8,stroke:#2b6ca3,color:#000
-  classDef store fill:#e3f1e0,stroke:#3c7a35,color:#000
-  classDef net fill:#fde2c8,stroke:#b5651d,color:#000
-  classDef deny fill:#f8d7da,stroke:#a12a2a,stroke-dasharray:5 3,color:#000
-```
-
-The harness relays `127.0.0.1:3128` inside the scan container to the socket. In
-the sidecar, socat hands each connection to squid, which listens on the
-sidecar's own loopback, allows `CONNECT` on port 443 to allowlisted hosts, and
-plain HTTP on port 80 only to a host an `http://` endpoint names. Under
-`scoped`, each grant adds the destination it names
-([Scoped grants](#scoped-grants)), and the `ev` grant forwards the target's
-port to this machine
-([Exploit verification under containment](#exploit-verification-under-containment)).
-
-### Egress modes
-
-| `egress` | Network | Reaches | Exploit verification | Use when |
-|---|---|---|---|---|
-| `none` | No network of its own, and no proxy | Nothing, and the repository is mounted read-only | Refused | Only S0, and S1 without its auto-exclude survey, with `--skip-preflight`. No stage that calls a model can run. |
-| `mediated` (shipped) | No network of its own; connects only through the proxy | The model endpoints only ([What the proxy allows](#what-the-proxy-allows)) | Refused for an armed run | A scan or follow-up that needs only a model, including one of untrusted code |
-| `scoped` | The same as `mediated` | The model endpoints, plus what each grant opens: `ingest` and `semgrep` through the proxy, `ev` as forwarded ports to this machine | With the `ev` grant | A run that also uploads its report, verifies exploits against a local target, or fetches Semgrep registry rules. Grant only what it uses. |
-| `open` | Docker's default network, unrestricted | Any destination, including services on this machine, other containers and cloud metadata. A `WARN` prints on every run. | Yes | Only when the sidecar cannot reach your model, for example on a network that reaches it only through an upstream proxy. Never on a cloud VM or a shared Docker host. |
-
-> [!WARNING]
-> A `sandbox:` block with no `egress` setting gets unrestricted network access.
-
-### Container security posture
-
-The sidecar runs only under `mediated` and `scoped`.
-
-| Setting | Scan container | Egress sidecar |
-|---|---|---|
-| Root filesystem | Read-only | Read-only |
-| Linux capabilities | All dropped | All dropped |
-| `no-new-privileges` | Yes | Yes |
-| User | Your uid and gid | A fixed unprivileged user |
-| Process limit | 4096 (`docker.pids_limit`) | 256 |
-| Writable scratch | In-memory `/tmp` and home directory, 1 GB each, `noexec` | In-memory, 64 MB each |
-| Network | Loopback only under `mediated`, `scoped` and `none`; Docker's default bridge under `open` | Docker's default bridge |
-| Image | Built locally and pinned by ID; pulled only with `allow_pull: true` | Built locally and pinned by ID; never pulled |
-| Memory and CPU | Not limited unless you set `docker.mem_limit` and `docker.nano_cpus` | Not limited |
-| System-call filter | Docker's standard filter (seccomp) | Docker's standard filter (seccomp) |
-
-vvaharness sets no seccomp or AppArmor profile of its own. The gate prints a
-`WARN` when the Docker daemon applies no seccomp profile, and when you run
-vvaharness as root, in which case the container runs as root too, still with
-every capability dropped.
-
-### How the gate validates a run
-
-Before a contained command runs, the gate on your host:
-
-1. **Decides whether to contain.** `scan`, `remediate`, `validate` (and `s11`)
-   and `ev-replay` are contained, unless you pass `--no-sandbox` or ask for
-   `--help`. Everything else runs on the host.
-2. **Loads a trusted profile.** A profile inside the target cannot choose the
-   image, mounts or environment, and a `sandbox:` block that is malformed is
-   refused, never treated as no sandbox
-   ([Profile and trust](#profile-and-trust)).
-3. **Checks the command and its inputs.** It refuses `--repo-file`, a missing
-   `--repo`, a target another command is using, a path that leaves the target
-   through a symlink, and a target whose git config names a driver
-   ([What the gate refuses](#what-the-gate-refuses)).
-4. **Derives the mounts and refuses unsafe ones**, such as a directory that is
-   too broad, contains the target, or overlaps a read-only mount
-   ([Mounts](#mounts)).
-5. **Checks Docker.** The daemon must be local, the sandbox image must be
-   present, and under `mediated` or `scoped` the sidecar image too.
-   The image is pinned by ID, so a re-tag cannot swap it ([Image](#image)).
-
-Each refusal prints one `ERROR:` line and exits `2`. No scan container is created
-until every refusal has passed. Before that, only the egress sidecar, and for
-exploit verification under `open` a gateway probe, can start, and both are
-removed if a later check fails.
-
-Inside the container, the gate passes the profile it checked explicitly, so the
-container does not pick its own. The harness runs from its own directory with
-`PYTHONSAFEPATH=1`, so a module in the target cannot shadow it. A run counts as
-contained only inside an image that carries the marker file
-`/etc/vvaharness/contained`.
-
-## Getting started
-
-### Quick start
-
-From the repository root:
-
-```bash
-uv sync --extra sandbox                    # or: pip install '.[sandbox]'
-docker build -f docker/sandbox/Dockerfile -t vvaharness-sandbox:local \
-  --build-arg VVAHARNESS_IMAGE_VERSION="$(uv run python -c 'import vvaharness; print(vvaharness.__version__)')" \
-  --build-arg VVAHARNESS_IMAGE_GIT_SHA="$(git rev-parse --short HEAD)" .
-docker build -t vvaharness-egress:local - < docker/sandbox/egress.Dockerfile
-vvaharness doctor --config vvaharness/config/profiles/sandbox.yaml
-vvaharness estimate --repo /path/to/target
-vvaharness scan --repo /path/to/target --config vvaharness/config/profiles/sandbox.yaml
-```
-
-The [User guide](#user-guide) explains each step.
-
-### How it works
+The gate on your host checks everything and starts the containers. The containers run the command.
 
 | Question | Answer |
 |---|---|
-| What runs inside | `scan`, `remediate`, `validate` (and its `s11` alias) and `ev-replay`. `doctor`, `setup`, `estimate` and `gc` always run on the host. |
-| How | Before the subcommand starts, the CLI creates a container from a locally built image and runs the same command inside it, with every path rewritten to its mount. Output streams to your terminal, and the command returns the contained run's exit code. |
-| Turn it on | Pass a profile with a `sandbox:` block with `--config`, normally the shipped `vvaharness/config/profiles/sandbox.yaml`. A profile without the block runs uncontained. |
-| Turn it off for one run | Add `--no-sandbox` to `scan`, `remediate`, `validate` or `ev-replay`. |
-| When it cannot start | It prints one `ERROR: …` line and exits `2`. A profile that asks for containment never falls back to an uncontained run. |
+| What runs inside | `scan`, `remediate`, `validate` (and its `s11` alias) and `ev-replay`. Every other command, such as `doctor`, `setup`, `estimate`, `gc` and `dedup`, runs on the host. |
+| How | The CLI runs the same command inside a container from a locally built image, with every path rewritten to its mount. Output streams to your terminal, and the command returns the contained run's exit code. |
+| Turn it on | Pass a profile with a `sandbox:` block through `--config`, normally the shipped `vvaharness/config/profiles/sandbox.yaml`. A profile without the block runs uncontained. |
+| Turn it off for one run | Add `--no-sandbox` to `scan`, `remediate`, `validate` or `ev-replay`. The flag does not appear in `--help`. |
+| When it cannot start | It prints one `ERROR:` line and exits `2`. A profile that asks for containment never falls back to an uncontained run. |
+
+### How a contained run reaches the network
+
+Under `mediated` and `scoped`, the scan container has no network interface except loopback. Every connection leaves through the sidecar:
+
+1. The run sends model traffic to its proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ANTHROPIC_PROXY`, `OPENAI_PROXY`), which point at `127.0.0.1:3128` in the scan container. The model clients use this relay even for a host that the profile's `no_proxy` covers.
+2. A relay copies each connection over a per-run, in-memory Unix socket to the sidecar, where `socat` hands it to `squid`.
+3. `squid` allows `CONNECT` on port 443 to allowlisted hosts, and plain HTTP on port 80 only to a host that an `http://` endpoint names. It denies everything else and tunnels TLS without decrypting it.
+4. The sidecar connects out through Docker's default bridge, or through an upstream proxy ([Behind a company proxy](#behind-a-company-proxy)).
+
+<p align="center">
+<img src="images/sandbox-egress.svg" alt="A loopback-only scan container sends traffic through a relay and socket volume to a sidecar proxy that allows listed destinations, optionally through an upstream proxy, and denies the rest." width="820">
+</p>
+
+Under `scoped`, each grant adds the one destination it names ([Scoped grants](#scoped-grants)). If the sidecar reports no listening socket within 20 seconds, the run is refused. A sidecar image without `socat` is refused too: rebuild it ([Build the images](#build-the-images)).
+
+### Egress modes
+
+| `egress` | Network path | Reaches | Use when |
+|---|---|---|---|
+| `none` | No network of its own, no sidecar | Nothing. The repository is mounted read-only. | Only S0, and S1 without its auto-exclude survey, with `--skip-preflight --stop-after s1`. No stage that calls a model can run. A missing-credential message says `sandbox.egress: none gives the run no network, so no model credential is passed in`; exporting a key does not help. |
+| `mediated` (shipped) | Loopback only; through the sidecar | The model endpoints only ([What the proxy allows](#what-the-proxy-allows)) | A scan or follow-up that needs only a model, including a scan of untrusted code. |
+| `scoped` | The same as `mediated` | The model endpoints, plus what each grant opens ([Scoped grants](#scoped-grants)) | A run that also uploads its report, verifies exploits against a local target, or fetches Semgrep registry rulesets. Grant only what the run uses. |
+| `open` | Docker's default bridge, unrestricted | Any destination, including services on this machine, other containers and cloud metadata. The gate prints a `WARN` on every run, and the proxy settings in your Docker client config, credentials included, reach the container. | Only when a run needs more than `scoped` grants. A company proxy needs `sandbox.upstream_proxy`, not `open` ([Behind a company proxy](#behind-a-company-proxy)). Never on a cloud VM or a shared Docker host. |
+
+> [!WARNING]
+> A `sandbox:` block with no `egress` key gets `egress: open`, which is unrestricted. Always write `egress` explicitly.
+
+### Container security posture
+
+| Setting | Scan container | Sidecar (`mediated`, `scoped`) |
+|---|---|---|
+| Root filesystem, capabilities | Read-only; all dropped | Read-only; all dropped |
+| `no-new-privileges`, init process | Yes | Yes |
+| User | Your uid and gid | Fixed unprivileged user `65534:65534` |
+| Process limit | 4096 (`docker.pids_limit`) | 4096 |
+| Writable scratch | In-memory `/tmp` and home directory, 1 GB each (`docker.tmpfs_size`), `noexec,nosuid,nodev` | In-memory, 64 MB each |
+| Image | Built locally, pinned by ID. Pulled only with `allow_pull: true`. | Built locally, pinned by ID. Never pulled. |
+| System-call filter | Docker's default seccomp profile | Docker's default seccomp profile |
+
+The image also removes setuid bits, runs the harness from its own install directory (never from the repository mount), and pins git hooks and `fsmonitor` off. Every container and volume the gate starts carries the label `com.visa.vvaharness.sandbox`. The gate prints a `WARN` when the daemon applies no seccomp profile, and when you run as root, because the container then runs as root too.
+
+## Get started
+
+### Quick start
+
+Run these from a checkout of the repository, which the image builds need as their build context.
+
+```bash
+uv sync --extra sandbox                    # with pip: pip install '.[sandbox]', then activate the environment and drop `uv run`
+```
+
+Build both images ([Build the images](#build-the-images)), then:
+
+```bash
+uv run vvaharness doctor --config vvaharness/config/profiles/sandbox.yaml
+uv run vvaharness estimate --repo <path>
+uv run vvaharness scan --repo <path> --config vvaharness/config/profiles/sandbox.yaml
+```
 
 ### Requirements
 
 | Need | Detail |
 |---|---|
-| Platform | Linux or macOS, or Windows inside WSL2 ([Windows: run inside WSL2](#windows-run-inside-wsl2)). Windows itself is refused, because the container runs as the invoking user's uid and gid. |
-| Docker | A running local Docker Engine or Docker Desktop. A `DOCKER_HOST` or current Docker CLI context that names another machine is refused, because every mount is a path on this host. |
-| Python extra | `uv sync --extra sandbox`, or `pip install '.[sandbox]'`. It adds the Docker client library. |
-| Images | The sandbox image, and for `egress: mediated` or `scoped` the egress proxy image, both built locally ([Build the images](#build-the-images)). |
-| macOS file sharing | Docker Desktop must share every path the run mounts (Settings → Resources → File sharing). A path it does not share fails when the container starts. |
-| Credentials | API keys in the environment or `.env`; see [Credentials in the container](#credentials-in-the-container). |
+| Platform | Linux or macOS, or Windows inside WSL2 ([Windows: run inside WSL2](#windows-run-inside-wsl2)). Windows itself is refused. |
+| Docker | A running local Docker Engine or Docker Desktop. A `DOCKER_HOST` or Docker CLI context that names another machine is refused. |
+| Python extra | The `sandbox` extra from [Quick start](#quick-start). Without it, a `via: docker` profile is refused with a message that names the extra. |
+| macOS file sharing | Docker Desktop must share every path the run mounts (Settings, Resources, File sharing), or the container fails to start. |
 
-### Windows: run inside WSL2
+#### Windows: run inside WSL2
 
-In Windows itself, from PowerShell or CMD, a contained run stops with "the docker
-sandbox runs the container as the invoking user's uid:gid, which this platform
-does not have". Run vvaharness inside a WSL2 Linux distribution instead:
+In Windows itself, a contained run stops with "the docker sandbox runs the container as the invoking user's uid:gid, which this platform does not have". Use a WSL2 Linux distribution instead:
 
-1. Install a distribution, for example `wsl --install -d Ubuntu` from an
-   administrator PowerShell. Docker Desktop's own `docker-desktop` distribution
-   cannot be used.
-2. In Docker Desktop, turn on WSL integration for that distribution (Settings →
-   Resources → WSL integration), then apply and restart.
-3. Inside the distribution, clone vvaharness, and keep the repository, the
-   target, the collection and the state directory on the Linux filesystem, for
-   example under your home directory, not under `/mnt/c`. Then follow
-   [Quick start](#quick-start).
-4. Files copied from `/mnt/c` are usually group- and world-writable. vvaharness
-   ignores such a `.env` and refuses such an overlay, so run `chmod 600` on them
-   after copying.
-5. For exploit verification against a target that runs on Windows, turn on WSL
-   mirrored networking, so that `localhost` inside the distribution reaches it.
-   Add this to `.wslconfig` in your Windows user folder, then run
-   `wsl --shutdown` and restart Docker Desktop:
-
-   ```ini
-   [wsl2]
-   networkingMode=mirrored
-   ```
-
-   This applies to every WSL distribution, and shares the distribution's loopback
-   with Windows; see [Security considerations](#security-considerations).
-
-What does not work under WSL2 is listed in [Not supported](#not-supported).
-
-### Enterprise networks: private CA and PyPI mirror
-
-Two common settings of a corporate network stop the sandbox image from
-building, and both are fixed when you build it.
-
-**A private CA.** On a network that terminates TLS with its own certificate
-authority, the sandbox image must trust that CA, or `pip` fails while the image
-builds and model calls fail inside the container. The container does not read
-your host's CA settings: variables such as `SSL_CERT_FILE` do not cross into it.
-
-1. Copy the CA certificate, as a PEM file ending in `.crt` or `.pem`, into
-   `docker/sandbox/ca/`. Files there are git-ignored.
-2. Build, or rebuild, the sandbox image ([Build the images](#build-the-images)).
-   The build adds every certificate in that directory to the image's trust
-   store, which `pip` and the model clients in the container use.
-3. Read the build output. A file that is not a PEM certificate, or that also
-   holds a private key, is skipped with a line such as
-   `docker/sandbox/ca: skipping <file>: not a PEM certificate, or it holds a private key`,
-   and no other file in the directory reaches the image.
-4. Check which certificates the image trusts:
-
-   ```bash
-   docker run --rm --network none --entrypoint ls vvaharness-sandbox:local \
-     /usr/local/share/ca-certificates/
-   ```
-
-The egress sidecar needs no CA, because it tunnels TLS without decrypting it.
-
-**A PyPI mirror.** If your network reaches PyPI only through a mirror, the build
-fails at `pip install`, often with a `403 Forbidden` from
-`files.pythonhosted.org`. Pass the mirror to the sandbox image build, and pass
-its credentials, if it needs any, as a BuildKit secret so that they stay out of
-the image layers:
-
-```bash
-docker build -f docker/sandbox/Dockerfile -t vvaharness-sandbox:local \
-  --build-arg VVAHARNESS_IMAGE_VERSION="$(uv run python -c 'import vvaharness; print(vvaharness.__version__)')" \
-  --build-arg VVAHARNESS_IMAGE_GIT_SHA="$(git rev-parse --short HEAD)" \
-  --build-arg PIP_INDEX_URL=https://<mirror-host>/<path>/simple \
-  --build-arg PIP_TRUSTED_HOST=<mirror-host> \
-  --secret id=netrc,src=$HOME/.netrc .
-```
-
-- `PIP_TRUSTED_HOST` makes `pip` skip TLS verification for that host. Leave it
-  out when the mirror's certificate verifies, for example once its CA is in
-  `docker/sandbox/ca/`.
-- Leave out `--secret` when the mirror needs no credentials.
-- The build gives `pip` a 60-second read timeout and 10 retries. For a slower
-  mirror, raise them, for example `--build-arg PIP_TIMEOUT=300`.
-- A hash mismatch from `pip` on a slow mirror usually means a large download was
-  cut off; build again. If it repeats, check the mirror.
-
-Build the images on each machine that uses them, and do not push one to a shared
-registry: it embeds every certificate you added, and `docker history` records
-the build-argument values, such as your `PIP_INDEX_URL`. If your network also
-requires an upstream proxy, see [Not supported](#not-supported).
+1. Turn on Docker Desktop's WSL integration for that distribution (Settings, Resources, WSL integration).
+2. Inside the distribution, clone vvaharness. Keep the repository, the target, the collection and the state directory on the Linux filesystem, not under `/mnt/c`. Files on `/mnt/c` read as group- and world-writable, so vvaharness ignores such a `.env` and refuses such a `config.local.yaml` overlay. For a file you copy in, run `chmod 600` on it and `chmod go-w` on its directory.
+3. Follow [Quick start](#quick-start). For exploit verification, run the target inside the same distribution.
 
 ### Credentials in the container
 
-- The image has no `claude` CLI on its `PATH` and no Node.js, and a host `claude`
-  login is not mounted. A `via: cli` role, and S11 on `via: sdk`, therefore
-  cannot run in the container. Other `via: sdk` stages can: `claude-agent-sdk`
-  carries its own copy of the CLI, which they run with the API key.
-- The shipped `sandbox.yaml` runs every stage on `via: deepagents`, and one
-  Anthropic credential is enough:
-  - S1–S10 and exploit verification take `ANTHROPIC_SDK_API_KEY` and
-    `ANTHROPIC_SDK_BASE_URL`, from its `sdk:` block. With no
-    `ANTHROPIC_SDK_API_KEY`, they fall back to `ANTHROPIC_API_KEY` or
-    `ANTHROPIC_AUTH_TOKEN`, and say so.
-  - S11, when you turn it on, reads `ANTHROPIC_API_KEY` (or
-    `ANTHROPIC_AUTH_TOKEN`, which wins) and `ANTHROPIC_BASE_URL`, so it needs one
-    of those two keys.
-- These are the shipped profile's needs. The credentials follow the provider each
-  role uses: a profile or overlay that routes every role to OpenAI needs
-  `OPENAI_API_KEY`, and `OPENAI_BASE_URL` for a gateway, and no Anthropic key.
-  `doctor` lists what your profile needs.
-- A value already set in your shell takes precedence over `.env`, and crosses
-  into the container. Only the variables listed in
-  [Environment](#environment) cross.
+General credential setup, and which credential wins when several are set, are in [Credentials and `.env`](USER_GUIDE.md#credentials-and-env). These points are specific to the container:
 
-### Performance
+- **Variables load on the host first.** Only the families that [Environment](#environment) lists cross. A `.env` inside the target is ignored.
+- **The image has no `claude` CLI, and your host login is never mounted.** A role on `via: cli`, a role with no `via:`, and S11 on `via: sdk` cannot run in the container. The shipped `sandbox.yaml` routes every role to `via: deepagents`. For other roles use `via: openai`, or `via: sdk` (not for S11).
+- **The gate refuses such a role before any container starts**, with exit `2` and a message that names the role. It checks only the roles the command calls, so an off stage such as S10 does not block a run. With exploit verification armed, even `--stop-after ev` does not get its roles past this check.
+- **Credentials follow each role's route.** `deepagents` roles read the `sdk:` block's variables (`ANTHROPIC_SDK_API_KEY`, `ANTHROPIC_SDK_BASE_URL`). S11 reads `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`, and `ANTHROPIC_BASE_URL`. `via: openai` roles read `OPENAI_API_KEY`, and `OPENAI_BASE_URL` for a gateway.
 
-The sandbox costs little time:
-
-- **Start-up and teardown: 1–2 seconds per command**, to create and remove the
-  container, and under `mediated` or `scoped` the egress sidecar.
-- **Proxy latency: negligible.** Each model connection takes one extra local hop
-  through the sidecar, which tunnels TLS without decrypting it. That is small
-  next to a model's own response time, which is measured in seconds.
-- **Overall: well under one percent** of a scan that runs for several minutes,
-  because the start-up cost is paid once per command and most of a scan's time
-  is its model calls.
-
-## User guide
-
-The steps below go from a fresh install to a contained detection scan, then
-cover follow-up commands, remediation and validation, settings, Semgrep, exploit
-verification and clean-up. Run the commands from the repository root.
-
-### Install the sandbox extra
-
-```bash
-uv sync --extra sandbox        # or: pip install '.[sandbox]'
-```
+For a gateway or a private CA, see [Connect through a gateway or private CA](models.md#connect-through-a-gateway-or-private-ca) and [Enterprise networks](#enterprise-networks-private-ca-and-pypi-mirror).
 
 ### Build the images
 
-Build the sandbox image from the repository root, so that the source is in the
-build context:
+Build the sandbox image from the repository root, so that the source is in the build context. The build needs BuildKit. With pip instead of `uv`, write `python` for `uv run python`.
 
 ```bash
 docker build -f docker/sandbox/Dockerfile -t vvaharness-sandbox:local \
@@ -460,245 +174,85 @@ docker build -f docker/sandbox/Dockerfile -t vvaharness-sandbox:local \
   --build-arg VVAHARNESS_IMAGE_GIT_SHA="$(git rev-parse --short HEAD)" .
 ```
 
-The two build arguments label the image with the version and commit it was
-built from. `doctor` compares that version with the installed harness and warns
-when the image is stale, and the run manifest records both values. An image
-built without them still runs, but `doctor` warns that a run cannot say which
-image scanned.
-
-Then build the egress proxy sidecar, which `egress: mediated` (the shipped
-setting) and `egress: scoped` need:
+The build arguments label the image with its version and commit. `doctor` warns when the version differs from the installed harness, and the run manifest records both. Then build the sidecar, which `mediated` (the shipped setting) and `scoped` need:
 
 ```bash
 docker build -t vvaharness-egress:local - < docker/sandbox/egress.Dockerfile
 ```
 
-Neither image is fetched for you. An absent sandbox image is pulled only when
-`sandbox.allow_pull: true`. The sidecar is never pulled or built for you, even
-then, because every outbound request passes through it.
+Leave `sandbox.allow_pull` off: a pulled image is whatever a registry returns. The sidecar is never pulled or built for you, because every outbound request passes through it. For a profile that loads the Semgrep plugin, add `--build-arg INSTALL_SEMGREP=1` ([Run Semgrep in the sandbox](#run-semgrep-in-the-sandbox)).
 
-Rebuild both images after every upgrade: a stale image scans with the code it
-was built from, so its results can differ from the installed version. The
-sidecar build installs the distribution's current squid, so rebuilding it also
-picks up squid security fixes.
-
-Adjust the sandbox image build for your environment:
-
-| Situation | What to do |
-|---|---|
-| A private CA terminates TLS on your network, or PyPI is reachable only through a mirror | See [Enterprise networks](#enterprise-networks-private-ca-and-pypi-mirror). |
-| Your profile loads the Semgrep plugin | Add `--build-arg INSTALL_SEMGREP=1`; see [Run Semgrep in the sandbox](#run-semgrep-in-the-sandbox). |
+> [!IMPORTANT]
+> Rebuild both images after every upgrade. A stale image scans with the code it was built from, so results can differ from the installed version. A stale sidecar also keeps the `squid` version it was built with, so rebuilding it picks up security fixes.
 
 ### Check readiness
 
-```bash
-vvaharness doctor --config vvaharness/config/profiles/sandbox.yaml
-```
-
-`doctor` sends one short request per model route, which spends a few tokens. For
-a profile with a `sandbox:` block it adds these rows. It never pulls an image.
-
-| Row | Checks |
-|---|---|
-| `sandbox (docker)` | The `[sandbox]` extra is installed and the daemon answers. |
-| `sandbox daemon` | The daemon endpoint is local, and its server version. |
-| `sandbox image` | The image is present, and its baked version matches the installed harness. |
-| `sandbox egress proxy` | Under `egress: mediated` or `scoped`, the sidecar image is present. The row also lists the grants. |
-| `state dir filesystem` | `VVAHARNESS_STATE_DIR` is not on a network filesystem. |
-| `sandbox EV egress`, `sandbox EV reachability` | When exploit verification is armed: `egress` is `scoped` with the `ev` grant, or `open`, and the target port answers from the host. |
+For a profile with a `sandbox:` block, `doctor` adds rows for the Docker daemon, both images, the model routes, an upstream proxy, the state directory's filesystem and, when exploit verification is armed, its route and target. It never pulls an image. See [Check readiness with `setup` and `doctor`](USER_GUIDE.md#check-readiness-with-setup-and-doctor).
 
 ### Run a first contained scan
 
-Estimate the run first. `estimate` runs on the host and spends nothing:
+Run the `estimate` and `scan` from [Quick start](#quick-start). `estimate` runs on the host. `sandbox.yaml` has S10 and S11 off, so the scan reports vulnerabilities and edits no source.
 
-```bash
-vvaharness estimate --repo /path/to/target
-```
+> [!NOTE]
+> Always pass the profile with an explicit `--config`. An auto-detected `./config.yaml` that the config trust check ignores falls back to the packaged default, which has no `sandbox:` block, so the run is uncontained.
 
-Then run the scan. Like the default profile, `sandbox.yaml` stops after S9, so
-the scan finds and reports vulnerabilities and edits no source:
-
-```bash
-vvaharness scan --repo /path/to/target --config vvaharness/config/profiles/sandbox.yaml
-```
-
-Always pass the profile with an explicit `--config`. An auto-detected
-`./config.yaml` that the config trust check ignores falls back to the packaged
-default, which has no `sandbox:` block and runs uncontained.
-
-The contained run prints container paths, such as `/vvaharness-state/...`. When
-it ends, the gate prints where each one is on this machine, and for a `scan`, how
-to resume. For example:
-
-```text
-  [out] artifacts dir /vvaharness-state/artifacts/<run_id>/<instance_id>
-  ...
-  NOTE: sandbox: the paths above are the container's; on this machine they are:
-    /workspace          /path/to/target
-    /vvaharness-state   <state dir>/contained/<run_id>
-    /vvaharness-config  /path/to/vvaharness/config/profiles
-  To resume, re-run the same command here with --resume, not the container's resume hint.
-```
+The contained run prints container paths such as `/vvaharness-state/...`. When it ends, the gate prints a `NOTE` that maps each one to its place on this machine (for example `/workspace` to `<path>`, `/vvaharness-state` to `<state dir>/contained/<repo_id>`) and, for a `scan`, tells you to resume with `--resume` here, not with the container's resume hint.
 
 ### Find the report and run follow-up commands
 
-A contained scan writes its report into the state directory, not into
-`<repo>/security-scan/`, because the repository mount can be read-only. The
-report, SARIF and `findings.json` are in
-`$VVAHARNESS_STATE_DIR/contained/<run_id>/artifacts/<run_id>/<instance_id>/`.
-The default state directory is `~/.vvaharness/state`. Every output location is
-listed in [Output locations](#output-locations).
-
-Follow-up commands see only state from the same side: a contained run's state
-is visible only to contained commands. Run them with the same sandbox profile as
-the scan:
+A contained scan writes its report, SARIF and `findings.json` into the state directory, not into `<repo>/security-scan/`: `$VVAHARNESS_STATE_DIR/contained/<repo_id>/artifacts/<repo_id>/<scan_id>/` (default state directory `~/.vvaharness/state`; see [Output locations](#output-locations)). A contained run's state is visible only to contained commands, so run follow-ups with the same sandbox profile:
 
 ```bash
-# Resume an interrupted scan
-vvaharness scan --repo /path/to/target \
-  --config vvaharness/config/profiles/sandbox.yaml --resume
-
-# Propose fixes without editing source
-vvaharness remediate --repo /path/to/target \
-  --config vvaharness/config/profiles/sandbox.yaml --mode report-only
+vvaharness scan --repo <path> --config vvaharness/config/profiles/sandbox.yaml --resume
+vvaharness remediate --repo <path> --config vvaharness/config/profiles/sandbox.yaml --mode report-only
 ```
 
-- Standalone `remediate` looks for the report in `<repo>/security-scan/` first,
-  then falls back to the newest report in the state artifacts directory for that
-  repository, and says so when it does.
-- An uncontained follow-up of a target that has contained state prints a `NOTE`
-  saying so.
+Standalone `remediate` looks for the report in `<repo>/security-scan/` first, then in the state artifacts directory, and says which it used.
 
-### Record a run for audit
-
-The run manifest, written beside the report, records how the run was contained
-in its `sandbox` section:
-
-| Field | Records |
-|---|---|
-| `sandboxed`, `containment_provenance` | Whether the run was contained, and how the containment was established |
-| `image_version`, `image_git_sha` | The version and commit baked into the image ([Build the images](#build-the-images)) |
-| `forwarded_config`, `forwarded_config_sha256` | The profile the gate passed to the container, and its hash |
-| `config_forward_ok`, `config_forward_detail` | Whether the container ran the profile the gate checked, and why not when it did not |
-
-Keep the manifest with the report when you need to show later which image and
-which profile produced a result.
-
-### If the run created git metadata
-
-Under `fs: workspace-write`, a run can write git metadata at the root of a
-target that had none. When the run ends, the gate moves it aside and prints a
-`WARN` for each item, for example:
-
-```text
-  WARN: sandbox: the contained run created /path/to/target/.git, a .git that git run there would use, with any hook or driver named. It was moved to /path/to/target/.git.vvaharness-quarantine-20261113T101500; inspect it, then delete it.
-```
-
-A bare layout is moved into `.git.vvaharness-quarantine-<time>-bare` the same
-way: every one of `HEAD`, `objects`, `refs`, `config`, `packed-refs`, `branches`,
-`hooks` and `info` present at the root, including any the target already had,
-such as its own `config` or `hooks` folder. A quarantined `.git` holds nothing of
-yours and is safe to delete; for a bare layout, move back any of your own files
-first. Do not run git inside either. If the gate cannot move it aside, the
-command exits `2` even when the scan succeeded.
+## Use the sandbox
 
 ### Turn on remediation and validation
 
-S10 (remediation) and S11 (validation) are off in `sandbox.yaml`. Turn them on
-only for a clean working tree you will review: in its default fix mode, S10
-edits source in the mounted repository.
+S10 and S11 are off in `sandbox.yaml`. Turn them on only for a clean working tree that you will review. In its default fix mode, S10 edits source in the mounted repository.
 
 ```bash
-# Run S10 fix mode at the end of the scan
-vvaharness scan --repo /path/to/target \
-  --config vvaharness/config/profiles/sandbox.yaml --remediate
-
-# Or run them on an earlier contained scan
-vvaharness remediate --repo /path/to/target --config vvaharness/config/profiles/sandbox.yaml
-vvaharness validate --repo /path/to/target --config vvaharness/config/profiles/sandbox.yaml
+vvaharness scan --repo <path> --config vvaharness/config/profiles/sandbox.yaml --remediate   # S10 at the end of the scan
+vvaharness remediate --repo <path> --config vvaharness/config/profiles/sandbox.yaml
+vvaharness validate --repo <path> --config vvaharness/config/profiles/sandbox.yaml
 ```
 
-- `--remediate` turns on S10 only. For S11 in the scan as well, set
-  `step_remediate.enabled: true` and `step_validate.enabled: true` in a copy of
-  the profile ([Change a setting](#change-a-setting)).
-- S10, `remediate` and `validate` write `<repo>/security-remediation/`, so they
-  need `fs: workspace-write`, which `sandbox.yaml` sets.
-- S11 needs `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`; see
-  [Credentials in the container](#credentials-in-the-container).
+- `--remediate` turns on S10 only. For S11 in the scan, set `step_remediate.enabled: true` and `step_validate.enabled: true` in a copy of the profile ([Change a setting](#change-a-setting)).
+- S10, `remediate` and `validate` write `<repo>/security-remediation/`, so they need `fs: workspace-write`, which `sandbox.yaml` sets.
 - `--stop-after s9` skips S10 and S11 with any profile.
+
+What S10 and S11 do: [Remediate: propose or apply fixes](features.md#remediate-propose-or-apply-fixes).
 
 ### Change a setting
 
-Do not edit the shipped `sandbox.yaml`. Copy it to a directory you own, outside
-the target, because the CLI refuses a `--config` inside it, edit the copy, and
-pass the copy with `--config`:
+Do not edit the shipped `sandbox.yaml`. Copy it to a directory you own, outside the target (the CLI refuses a `--config` inside the target), edit the copy and pass it with `--config`:
 
 ```bash
 mkdir -p ~/vvaharness-profiles
-cp vvaharness/config/profiles/sandbox.yaml ~/vvaharness-profiles/sandbox-strict.yaml
-# Edit the copy, for example: set sandbox.docker.mem_limit to 8g
-vvaharness scan --repo /path/to/target --config ~/vvaharness-profiles/sandbox-strict.yaml
+cp vvaharness/config/profiles/sandbox.yaml ~/vvaharness-profiles/sandbox-strict.yaml   # then edit the copy
+vvaharness scan --repo <path> --config ~/vvaharness-profiles/sandbox-strict.yaml
 ```
 
-A `config.local.yaml` overlay beside the shipped profiles applies to all of
-them, so a `sandbox:` block in it contains every profile in that directory.
-Every key is listed in [`sandbox:` settings](#sandbox-settings).
+A `config.local.yaml` overlay applies to every profile in its directory, so a `sandbox:` block in it contains all of them ([Override a profile safely](USER_GUIDE.md#override-a-profile-safely)). Every key is in [`sandbox:` settings](#sandbox-settings).
 
 ### Set the time limit
 
-`sandbox.yaml` stops a contained run after `timeout_seconds: 28800`, 8 hours of
-wall-clock time: the container is killed, and the command exits `2`. The limit
-exists so that a run stalled on a lost network still ends. It is not an
-estimate of how long a scan takes.
-
-A scan's duration depends mostly on its model calls, so it grows with the size
-of the repository and with S10 and S11. For a large repository with remediation,
-raise the limit in your copy of the profile, or set it to `null` for no limit:
-
-```yaml
-sandbox:
-  # ... the copy's other sandbox keys stay ...
-  timeout_seconds: 43200   # 12 hours; null means no limit
-```
-
-A scan stopped by the limit can continue from its checkpoints with `--resume`.
+`sandbox.yaml` sets `timeout_seconds: 28800`, 8 hours of wall-clock time. On expiry the container is killed and the command exits `2`. The limit ends a run that stalled on a lost network. Scan time grows with repository size and with S10 and S11, so raise the limit in your copy for a large repository. A key that is absent or `null` sets no limit at all, so keep a finite value. `--resume` continues a scan that the limit stopped.
 
 ### Run Semgrep in the sandbox
 
-Both Semgrep integrations ([integrations.md](integrations.md)) work in a
-contained run.
+Both Semgrep integrations ([integrations.md](integrations.md#integration-options)) work in a contained run.
 
-**An existing Semgrep report** needs nothing extra. Pass it to a scan with any
-sandbox profile. Its directory is mounted read-only at `/vvaharness-semgrep`, and
-the run needs no `semgrep` and no egress beyond the model endpoints:
+**An existing Semgrep report** needs nothing extra: pass `--semgrep-report <file>` with any sandbox profile. Its directory is mounted read-only at `/vvaharness-semgrep`. The run needs no `semgrep` binary and no egress beyond the model endpoints.
 
-```bash
-vvaharness scan --repo /path/to/target \
-  --config vvaharness/config/profiles/sandbox.yaml --semgrep-report semgrep.json
-```
+**Semgrep run with the scan** needs an image that carries Semgrep and a profile that loads the plugin. The shipped `semgrep.yaml` has no `sandbox:` block, so it runs on the host. Give a copy of `sandbox.yaml` the plugin instead:
 
-**Semgrep run with the scan** needs an image with Semgrep in it and a profile
-with the plugin. The shipped `semgrep.yaml` has no `sandbox:` block, so it runs
-on the host. Give a copy of `sandbox.yaml` the plugin instead:
-
-1. Build the sandbox image with Semgrep. The default image has none, and a scan
-   that loads the plugin warns before the container starts:
-
-   ```bash
-   docker build -f docker/sandbox/Dockerfile -t vvaharness-sandbox:local \
-     --build-arg VVAHARNESS_IMAGE_VERSION="$(uv run python -c 'import vvaharness; print(vvaharness.__version__)')" \
-     --build-arg VVAHARNESS_IMAGE_GIT_SHA="$(git rev-parse --short HEAD)" \
-     --build-arg INSTALL_SEMGREP=1 .
-   ```
-
-   The image then carries `semgrep`, in a virtualenv of its own, at the version
-   pinned in `docker/sandbox/semgrep-requirements.txt`.
-
-2. Copy `sandbox.yaml` to a directory you own, outside the target. In the copy,
-   add `plugins` under the existing `sdk:` key (not a second `sdk:`), and give the
-   run a route to the Semgrep registry with the `semgrep` grant. Change the
-   existing `egress` and `egress_grants` values rather than adding the keys a
-   second time:
+1. Build the sandbox image with `--build-arg INSTALL_SEMGREP=1` added to the command in [Build the images](#build-the-images). The default image has none, and a scan that loads the plugin warns before the container starts.
+2. Copy `sandbox.yaml` to a directory you own, outside the target. Add `plugins` under the existing `sdk:` key (not a second `sdk:`), and change the existing `egress` and `egress_grants` values:
 
    ```yaml
    sdk:
@@ -714,47 +268,18 @@ on the host. Give a copy of `sandbox.yaml` the plugin instead:
      egress_grants: [semgrep]     # was: []; opens semgrep.dev, and nothing else
    ```
 
-3. Run it:
+3. Run `vvaharness scan --repo <path> --config ~/vvaharness-profiles/sandbox-semgrep.yaml`.
 
-   ```bash
-   vvaharness scan --repo /path/to/target \
-     --config ~/vvaharness-profiles/sandbox-semgrep.yaml
-   ```
-
-**Your own rules, without the registry.** Local rule files need no network, so
-the copy can keep `egress: mediated` and needs no grant. List each file as an
-absolute path in a directory of its own; the gate mounts that directory
-read-only at the same path. A relative, `~` or missing path refuses the scan
-before it starts.
-
-```yaml
-sdk:
-  plugins:
-    - name: semgrep
-      configs: ["/absolute/path/to/rules/app.yml"]
-      rulesets: []
-```
-
-If something is missing, the gate says what before the container starts: an
-image built without Semgrep, registry rulesets with no route, or a `semgrep`
-grant with no rulesets to fetch.
+**Your own rules, without the registry.** Local rule files need no network, so the copy keeps `egress: mediated` and needs no grant. List each file under `configs` as an absolute path in a directory of its own, with `rulesets: []`. The gate mounts that directory read-only at the same path. A relative, `~` or missing path refuses the scan. Only a `scan` loads the plugin; its options are in [Run Semgrep inside a scan](integrations.md#run-semgrep-inside-a-scan).
 
 ### Run exploit verification in the sandbox
 
 > [!WARNING]
-> **Exploit verification (Beta, API only) sends live attack traffic, including
-> state-changing requests, to a target on this machine.** Run it only against an
-> application you are authorized to test. It turns on when `EV_API_COLLECTION` is
-> set; see [features.md](features.md#exploit-verification-add-live-api-evidence).
+> **Exploit verification (Beta, API only) sends live attack traffic, including state-changing requests, to a target on this machine.** Run it only against an application you are authorized to test. It turns on when `EV_API_COLLECTION` is set. See [Arm and disarm exploit verification](features.md#arm-and-disarm-exploit-verification).
 
-The shipped `sandbox.yaml` uses `egress: mediated`, which refuses an armed run.
-To verify inside the container:
+The shipped `sandbox.yaml` uses `egress: mediated`, which refuses an armed run. To verify inside the container:
 
-1. Start the target on this machine, on a port of 1024 or above other than 3128
-   and 9090. On Linux Docker Engine, make it listen on an interface the Docker
-   gateway can reach, not only on `127.0.0.1`
-   ([Reachability](#reachability-and-callbacks)).
-
+1. Start the target on this machine, on a port of 1024 or above other than 3128 and 9090 ([Reachability and callbacks](#reachability-and-callbacks)).
 2. Copy `sandbox.yaml` and give the copy the `ev` grant:
 
    ```yaml
@@ -764,286 +289,137 @@ To verify inside the container:
      egress_grants: [ev]     # was: []
    ```
 
-3. Keep the collection and any certificate files in a dedicated directory, such
-   as `~/ev-inputs/`, and set the target as a loopback URL:
+3. Put the collection and any certificate files under `~/ev-inputs/` ([Mounts](#mounts)), and set the target as a loopback URL. Authentication variables are in [Arm and disarm exploit verification](features.md#arm-and-disarm-exploit-verification).
 
    ```bash
    export EV_API_COLLECTION=~/ev-inputs/openapi.json
    export EV_TARGET_URL=http://127.0.0.1:8000
    ```
 
-   Credentials for an authenticated API come from the `EV_AUTH_*` variables,
-   and a client certificate from `EV_TARGET_CLIENT_CERT` and
-   `EV_TARGET_CLIENT_KEY`.
+4. Run `vvaharness doctor --config ~/vvaharness-profiles/sandbox-ev.yaml`, whose `sandbox EV egress` and `sandbox EV reachability` rows confirm the route and the target. Then run `vvaharness scan --repo <path> --config ~/vvaharness-profiles/sandbox-ev.yaml`.
 
-4. Check readiness. The `sandbox EV egress` and `sandbox EV reachability` rows
-   confirm the route and that the target port answers:
+To be sure no traffic is sent, unset `EV_API_COLLECTION`, remove it from `./.env` and `~/.env`, and start a fresh run without `--resume`. `--stop-after ev` and `ev-replay` also send traffic. How the container reaches the target: [Exploit verification under containment](#exploit-verification-under-containment).
 
-   ```bash
-   vvaharness doctor --config ~/vvaharness-profiles/sandbox-ev.yaml
-   ```
+### Record a run for audit
 
-5. Run the scan:
+The run manifest ([Run manifest](architecture.md#run-manifest)) has a `sandbox` section. Keep it with the report when you must show later which image and profile produced a result. It records whether the run was contained and how (`sandboxed`, `containment_provenance`), the version and commit baked into the image (`image_version`, `image_git_sha`), the profile the gate passed to the container with its hash (`forwarded_config`, `forwarded_config_sha256`), and whether the container ran that profile (`config_forward_ok`, `config_forward_detail`). On a mismatch, the run prints a `WARNING` and still completes.
 
-   ```bash
-   vvaharness scan --repo /path/to/target --config ~/vvaharness-profiles/sandbox-ev.yaml
-   ```
+### If the run created git metadata
 
-To send no traffic, unset `EV_API_COLLECTION` and start a fresh run without
-`--resume`. How the container reaches the target, and what it may send to, is in
-[Exploit verification under containment](#exploit-verification-under-containment).
+Under `fs: workspace-write`, a run can write git metadata at the root of a target that had none. When the run ends, the gate moves it aside and prints a `WARN` for each item:
+
+```text
+  WARN: sandbox: the contained run created <path>/.git, a .git that git run there would use, with any hook or driver named. It was moved to <path>/.git.vvaharness-quarantine-<time>; inspect it, then delete it.
+```
+
+A bare layout (any of `HEAD`, `objects`, `refs`, `config`, `packed-refs`, `branches`, `hooks` and `info` at the root, including files the target already had) is moved the same way into `.git.vvaharness-quarantine-<time>-bare`. A quarantined `.git` holds nothing of yours, so delete it. For a bare layout, move back any of your own files first. Do not run git inside either one. If the gate cannot move the metadata aside, the command exits `2` even when the scan succeeded.
+
+### Enterprise networks: private CA and PyPI mirror
+
+Two corporate-network settings stop the sandbox image from building. Fix both when you build it.
+
+**A private CA.** The image must trust the CA that terminates TLS on your network, or `pip` fails during the build and model calls fail inside the container. The container does not read your host's CA settings. Copy the CA certificate, as a PEM file ending in `.crt` or `.pem`, into `docker/sandbox/ca/` (git-ignored), then build or rebuild the sandbox image. The build adds every certificate in that directory to the image's trust store, and skips with a message a file that is not a PEM certificate or that also holds a private key. The sidecar needs no CA, because it tunnels TLS without decrypting it.
+
+**A PyPI mirror.** If your network reaches PyPI only through a mirror, the build fails at `pip install`, often with a `403 Forbidden`. Add these arguments to the build command. Pass credentials as a BuildKit secret so that they stay out of the image layers, and leave `--secret` out if the mirror needs none:
+
+```bash
+  --build-arg PIP_INDEX_URL=https://<mirror-host>/<path>/simple \
+  --secret id=netrc,src=$HOME/.netrc
+```
+
+If the mirror's certificate comes from a private CA, add that CA to `docker/sandbox/ca/`. For a slow mirror, raise `pip`'s 60-second read timeout with `--build-arg PIP_TIMEOUT=300`.
+
+> [!WARNING]
+> **Do not skip TLS verification for the mirror.** The build argument `PIP_TRUSTED_HOST=<mirror-host>` makes `pip` skip certificate checks for that host. `pip` then sends your `netrc` credentials to an unverified host and installs the packages of an image that holds your model keys, so anyone on the network path can read the credentials or alter the packages. Add the mirror's CA instead.
+
+Build the images on each machine that uses them, and do not push one to a shared registry: it embeds every certificate you added, and `docker history` records your build-argument values. If model traffic must also leave through a company proxy, see [Behind a company proxy](#behind-a-company-proxy).
 
 ### Clean up
 
-`vvaharness gc` deletes a run's artifacts directory together with its
-checkpoints, so copy out any report you need to keep first.
+`vvaharness gc` deletes a run's artifacts directory together with its checkpoints. Copy out any report you need first.
 
 ```bash
-vvaharness gc --run /path/to/target --dry-run   # show what would be deleted
-vvaharness gc --run /path/to/target             # this target, including its contained state
-vvaharness gc --max-age-days 14                 # age-based pruning; see below
+vvaharness gc --repo <path> --dry-run  # show what would be deleted
+vvaharness gc --repo <path>            # this target, including its contained state
+vvaharness gc --max-age-days 14        # age-based pruning
 ```
 
-An age-based `gc` deletes runs older than `--max-age-days` and, with
-`--keep-runs` (default 100), any beyond the most recent N. It removes a
-target's contained state by age only. See
-[State directory](#state-directory) for what `gc` handles.
+Options, defaults and refusals: [Resume and clean up](USER_GUIDE.md#resume-and-clean-up). What `gc` removes of a contained run: [State directory](#state-directory).
 
 ## CI/CD integration
 
-### What a CI job needs
+The sandbox runs in a CI job on Linux or macOS ([Requirements](#requirements)). A job needs:
 
-The sandbox runs in a CI job whose environment provides the following:
+- **A Docker daemon on the same machine as vvaharness, seeing the same paths.** The gate bind-mounts the target, the state directory and the profile by the paths it sees, and Docker resolves them on the daemon's machine. Run vvaharness in a step on the runner itself.
+- **Both images, built in the job** with BuildKit and the image build arguments ([Build the images](#build-the-images)). Leave `allow_pull` off.
+- **A non-root user, and a daemon with its default seccomp profile.**
+- **A route to the model.** Behind a mandatory company proxy, set `sandbox.upstream_proxy: true` and `HTTPS_PROXY` to a proxy that needs no password ([Behind a company proxy](#behind-a-company-proxy)).
+- **A state directory on local disk** (`VVAHARNESS_STATE_DIR`), from which you collect the report as a job artifact ([Output locations](#output-locations)).
 
-- **A Docker daemon on the same machine as vvaharness, seeing the same paths.**
-  The gate bind-mounts the target, the state directory and the profile by the
-  paths it sees, and Docker resolves those paths on the daemon's machine. Run
-  vvaharness in a step on the runner or agent machine itself, where Docker is
-  installed.
-- **Linux or macOS**, with Docker Engine or Docker Desktop
-  ([Requirements](#requirements)).
-- **Both images, built in the job**, with BuildKit and the
-  `VVAHARNESS_IMAGE_VERSION` and `VVAHARNESS_IMAGE_GIT_SHA` build arguments
-  ([Build the images](#build-the-images)).
-- **A non-root user, and a daemon with its default seccomp profile.** The gate
-  prints a `WARN` when either is not the case.
-- **A route to the model** that the egress sidecar can take directly. Behind a
-  mandatory upstream proxy, `mediated` and `scoped` cannot reach the model; use a
-  model gateway the runner reaches directly, or `egress: open`
-  ([Not supported](#not-supported)).
-- **A state directory on local disk** (`VVAHARNESS_STATE_DIR`). Collect the report
-  from it as a job artifact ([Output locations](#output-locations)).
+Two setups do not provide this. A job container that reaches the host's daemon through a mounted Docker socket sees the workspace at a different path from the host, so Docker creates an empty directory for each path it cannot find and the contained run does not see your files; the gate cannot detect this. Docker-in-Docker is a daemon on another machine, for example `tcp://docker:2376`, so the gate refuses it. `sandbox.allow_remote_daemon: true` skips only that check: set it only for a daemon that sees this machine's filesystem at the same paths.
 
-### Setups that do not provide it
+In the job, the exit code is `2` when the gate or the sandbox refuses or fails, otherwise the command's own. Variables such as `GITHUB_TOKEN` do not cross unless `env_allowlist` names them ([Environment](#environment)). The relay replaces every control character except newline and tab with a space on stdout and stderr, because the scanned target can influence the output. A line without a control character passes unchanged, so this is not a filter for a CI runner's in-band commands.
 
-- **A job container that reaches the host's daemon through a mounted socket**,
-  such as a GitHub Actions `container:` job, a Jenkins `docker.inside` step or an
-  Azure DevOps container job. The job sees the workspace at a different path
-  from the host, and Docker creates an empty directory in place of each path it
-  cannot find, so the contained run does not see your files. Nothing detects
-  this.
-- **Docker-in-Docker.** A Docker-in-Docker service is a daemon on another machine,
-  such as `tcp://docker:2376`, so the gate refuses it. A Docker socket or a
-  loopback address counts as local. `sandbox.allow_remote_daemon: true` skips
-  only that check: the mounts still resolve on the other daemon's filesystem.
-  Set it only for a daemon that sees this machine's filesystem at the same
-  paths.
-- **A runner with no Docker daemon of its own.**
-
-### In the job
-
-- **Exit codes:** `2` when the gate or the sandbox refuses or fails, otherwise
-  the command's own exit code. No terminal is needed.
-- **CI secrets stay on the host.** Variables such as `GITHUB_TOKEN`, `AWS_*` or
-  `SYSTEM_*` do not cross into the container unless `env_allowlist` names them
-  ([Environment](#environment)).
-
-## Best practices
-
-### Local scans
-
-- **Estimate before you scan.** `estimate` runs on the host and spends nothing.
-- **Pass the profile with an explicit `--config`** on every command, including
-  follow-ups.
-- **Use the same sandbox profile for every follow-up**: `--resume`, `remediate`,
-  `validate` and `ev-replay`.
-- **Keep inputs and outputs in dedicated directories**, such as
-  `~/vvaharness-reports/` and `~/ev-inputs/`, not in your home directory itself,
-  `/tmp` or the target. Keep `VVAHARNESS_STATE_DIR` on local disk.
-- **Rebuild both images after every upgrade**, and the sidecar regularly for squid
-  security fixes.
-- **Stop a run with Ctrl-C or `SIGTERM`**, which removes the container and the
-  sidecar. A process killed outright (`SIGKILL`, a crash) cannot clean up: its
-  scan container keeps running, under `mediated` or `scoped` the sidecar and its
-  socket volume stay up, and git metadata it created is not moved aside. The
-  next contained run removes leftover containers, including a gateway probe or
-  sidecar from a run killed during preflight, and prints a `NOTE` for each;
-  `docker ps -f label=com.visa.vvaharness.sandbox` lists what is left.
-- **Copy out reports you need** before `gc` evicts the run.
-- **Don't keep your profile copy, a `config.local.yaml` or `.env` inside the
-  target.** The CLI refuses an explicit `--config` inside the scan target.
-- **Don't scan a directory inside the state directory.** Its mount can show the
-  container other targets' state
-  ([Security considerations](#security-considerations)).
-- **Don't run an uncontained follow-up against a target while a contained command
-  is using it.** Uncontained `remediate`, `validate` and `ev-replay` take no run
-  lock, so nothing refuses them; see [State directory](#state-directory).
-
-### CI/CD operators
-
-- **Build both images in the job** ([What a CI job needs](#what-a-ci-job-needs)).
-- **Run as a non-root user, on a daemon with its default seccomp profile.** The
-  gate prints a `WARN` when either is not the case.
-- **Keep `VVAHARNESS_STATE_DIR` on local disk**, not on a network filesystem.
-- **Don't push a locally built image to a shared registry.** It embeds your CA
-  roots and records your build arguments.
-- **Don't set `allow_pull` or `allow_remote_daemon`** unless you trust the
-  registry, or the remote daemon shares this filesystem.
-- **Don't use `egress: open` on a cloud VM or a shared Docker host.** It reaches
-  the instance metadata service and shares Docker's default bridge with other
-  containers.
-
-### Untrusted targets
-
-- **Scan a fresh clone.** A fresh clone has no git driver settings for the gate to
-  refuse, no stray `.git` directories, and no work of yours for S10 to edit.
-  Review `git status` and the diff after a contained run.
-- **Keep the network narrow.** Stay on `egress: mediated`. When a run needs more,
-  use `scoped` with only the grants it needs. Use `open` only when the sidecar
-  cannot reach your model.
-- **Cap memory and CPU.** Set `docker.mem_limit` and `docker.nano_cpus` in your
-  copy of the profile.
-- **Keep fix mode for a clean working tree you will review.** The shipped
-  profile stops after S9; turn on S10 with `--remediate` or `remediate` only
-  when you mean to.
-- **Don't widen `env_allowlist` beyond what a run needs.** Every prefix it names
-  crosses into the container at every egress setting.
-- **Don't add the `semgrep` grant unless the run fetches registry rulesets.**
-  Local rule files need no network.
-
-## Reference
+## Settings, mounts and gate rules
 
 ### `sandbox:` settings
 
-A `sandbox:` block that is present but malformed, such as one with an unknown
-key, a wrong type, a blank list entry or no `via`, is refused with exit `2`. It
-is never treated as "no sandbox". Delete the whole block to run uncontained.
+A `sandbox:` block that is present but malformed is refused with exit `2`. Malformed means an unknown key, a wrong type, a blank list entry, an empty block or no `via`. It is never treated as "no sandbox". Delete the whole block to run uncontained.
 
 | Key | Default | `sandbox.yaml` | Meaning |
 |---|---|---|---|
-| `via` | — | `docker` | `docker`, the one shipped backend, or `none`. Required when the block exists. |
-| `fs` | `workspace-write` | `workspace-write` | Whether the repository mount is writable; see [Filesystem](#filesystem-fs). |
-| `egress` | `open` | `mediated` | How the container reaches the network; see [Egress modes](#egress-modes). |
-| `image` | — | `vvaharness-sandbox:local` | A tag, or a digest such as `vvaharness-sandbox@sha256:<digest>`. See [Image](#image). |
-| `allow_pull` | `false` | `false` | Pull an absent image instead of refusing. The sidecar image is never pulled. |
-| `allow_remote_daemon` | `false` | `false` | Accept a daemon on another machine. Set it only when that daemon shares this filesystem. |
-| `timeout_seconds` | none | `28800` (8 hours) | Wall-clock limit for the contained run, so that a run stalled on a lost network still ends. On expiry the container is killed and the command exits `2`. Raise it, or set `null` for no limit, in your copy of the profile. |
-| `env_allowlist` | `[]` | `[]` | Extra environment-variable name prefixes to pass into the container; see [Environment](#environment). |
-| `egress_grants` | `[]` | `[]` | The destinations an `egress: scoped` run may reach beyond the model endpoints; see [Scoped grants](#scoped-grants). Required under `scoped`, refused under any other `egress`. |
-| `docker.pids_limit` | `4096` | `4096` | Process and thread limit. |
-| `docker.tmpfs_size` | `1g` | `1g` | Size of the writable `/tmp` and home directory. |
-| `docker.mem_limit`, `docker.nano_cpus` | none | none | Memory limit (for example `8g`) and CPU quota in billionths of a CPU. |
+| `via` | none (required) | `docker` | `docker`, the one shipped backend, or `none`. |
+| `fs` | `workspace-write` | `workspace-write` | Whether the repository mount is writable ([Filesystem](#filesystem-fs)). |
+| `egress` | `open` | `mediated` | How the container reaches the network ([Egress modes](#egress-modes)). |
+| `image` | none (required) | `vvaharness-sandbox:local` | A tag, or a digest such as `vvaharness-sandbox@sha256:<digest>`. |
+| `allow_pull` | `false` | `false` | Pull an absent image instead of refusing. Never applies to the sidecar image. A YAML boolean. |
+| `allow_remote_daemon` | `false` | `false` | Accept a daemon on another machine that shares this filesystem. A YAML boolean. |
+| `timeout_seconds` | none (no limit) | `28800` | Wall-clock limit ([Set the time limit](#set-the-time-limit)). |
+| `env_allowlist` | `[]` | `[]` | Extra environment-variable name prefixes to pass in ([Environment](#environment)). |
+| `egress_grants` | `[]` | `[]` | Destinations an `egress: scoped` run may reach beyond the model endpoints ([Scoped grants](#scoped-grants)). Required under `scoped`, refused under any other `egress`. |
+| `upstream_proxy` | `false` | `false` | `true` or `docker-desktop` sends the sidecar's connections through a company proxy, under `mediated` and `scoped` only ([Behind a company proxy](#behind-a-company-proxy)). A string such as `"true"` is refused. |
+| `docker.pids_limit` | `4096` | `4096` | Process and thread limit of the scan container. A whole number above zero. |
+| `docker.tmpfs_size` | `1g` | `1g` | Size of each in-memory directory (`/tmp`, home). A Docker size string such as `512m`. |
+| `docker.mem_limit` | none | `null` | Memory limit, a Docker size string such as `8g`. |
+| `docker.nano_cpus` | none | `null` | CPU quota in billionths of a CPU. A whole number above zero. |
 
-#### Image
+An unknown key under `sandbox.docker` is refused the same way.
 
-The image is resolved once, before the container starts, and the run uses that
-image ID, so a re-tag during start-up cannot swap it. A digest also pins the
-image across runs.
-
-An image you build yourself must carry the root-owned marker file
-`/etc/vvaharness/contained`, as `docker/sandbox/Dockerfile` does. The contained
-run refuses to start without it, so that a host run given the internal
-containment flag cannot act contained.
+The gate resolves the image once and the run uses that image ID, so a re-tag during start-up cannot swap it. A digest also pins it across runs. An image you build yourself must carry the root-owned marker file `/etc/vvaharness/contained`, as `docker/sandbox/Dockerfile` does. Without it the contained run refuses to start, with exit `2`, so a host run cannot act contained.
 
 ### Filesystem (`fs`)
 
-`fs` decides only the repository mount. The container's root filesystem is
-read-only at both settings.
+`fs` decides only the repository mount. The container's root filesystem is read-only at both settings.
 
 | Value | Repository mount | Use it for |
 |---|---|---|
-| `read-only` | Read-only | The tightest write containment, for a scan that stops after S9 and for `ev-replay`. The packaged skills cannot be copied into the target, so S2 and S4 run without them ([SKILLS.md](SKILLS.md)), and S10, S11, `remediate` and `validate` cannot write `<repo>/security-remediation/`. |
-| `workspace-write` | Read-write | The shipped setting. S2 and S4 get the packaged skills, and remediation and validation can write their case files. S10 fix mode, when you turn it on, can edit source in the mounted repository. |
+| `read-only` | Read-only | The tightest write containment, for a scan with S10 and S11 off and for `ev-replay`. S2 and S4 run without the native skill list, because the run cannot copy the packaged skills into the target ([The temporary copy in the target](SKILLS.md#the-temporary-copy-in-the-target)). S10, S11, `remediate` and `validate` cannot write `<repo>/security-remediation/`. |
+| `workspace-write` | Read-write | The shipped setting. A scan copies the packaged skills into `<repo>/.vvaharness/skills` for its length. Remediation and validation can write their case files, and S10 fix mode can edit source. |
 
-Under `egress: none` the repository is mounted read-only whatever `fs` says, and
-the run prints a `NOTE` saying so: every stage that writes the repository needs a
-model, which that setting cannot reach.
+Under `egress: none` the repository is mounted read-only whatever `fs` says, and the run prints a `NOTE` that says so.
 
 ### Egress
 
-The four modes are compared in [Egress modes](#egress-modes), under
-Architecture.
-
-#### How `mediated` and `scoped` work
-
-Under `mediated` and `scoped` the only way out is the sidecar:
-
-- The scan container has no network interface except loopback, the same as under
-  `none`, so it cannot reach any address directly, including a Docker network
-  gateway or the host.
-- It shares one in-memory volume with the sidecar, holding a Unix socket. The
-  harness relays `127.0.0.1:3128` inside the scan container to that socket, and
-  the sidecar hands the connection to squid, which listens on the sidecar's own
-  loopback only.
-- The container's proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ANTHROPIC_PROXY`,
-  `OPENAI_PROXY`) point at that relay. Other loopback traffic bypasses it.
-- squid allows `CONNECT` to an allowlisted host on port 443, and plain HTTP on
-  port 80 only to a host that an `http://` endpoint URL names. It denies
-  everything else, including other protocols such as `ftp://`, and tunnels TLS
-  without decrypting it.
-- The sidecar runs with a read-only root filesystem, no capabilities and a fixed
-  non-root user. It does not reveal its version, its hostname or the container's
-  address to the hosts it connects to.
-- If the sidecar does not start, the run is refused. A sidecar image without
-  `socat` is refused the same way; rebuild it from
-  `docker/sandbox/egress.Dockerfile`.
+[Egress modes](#egress-modes) compares the four settings. These are the rules for the two that use the sidecar.
 
 #### What the proxy allows
 
-Under `mediated`, the proxy allows only the model endpoints your profile and
-environment use. Nothing else.
-
-The allowlist is derived, never listed by hand, from three sources:
+The gate derives the proxy's allowlist; you never list hosts by hand. Under `mediated` it holds only the model endpoints your profile and environment use, from three sources:
 
 1. The host of every `sdk`, `openai` and `cli` `base_url` in the profile.
-2. The host of any `ANTHROPIC_BASE_URL`, `ANTHROPIC_SDK_BASE_URL` or
-   `OPENAI_BASE_URL` that crosses into the container.
-3. A provider's default host, only while a model role in the profile routes to
-   that provider and nothing above names its endpoint: `api.anthropic.com` when
-   no `sdk` or `cli` `base_url`, `ANTHROPIC_SDK_BASE_URL` or `ANTHROPIC_BASE_URL`
-   is set, and `api.openai.com` when no `openai` `base_url` or `OPENAI_BASE_URL`
-   is set. A run that names a gateway, or uses no model of that provider, never
-   calls the default, so the default is not allowed. The shipped `sandbox.yaml`
-   routes every role to Anthropic, so it gets `api.anthropic.com` alone.
+2. The host of any `ANTHROPIC_BASE_URL`, `ANTHROPIC_SDK_BASE_URL` or `OPENAI_BASE_URL` that crosses into the container.
+3. A provider's public API host, only while a model role routes to that provider and nothing above names its endpoint.
 
-Under `scoped`, each grant adds the one destination it names
-([Scoped grants](#scoped-grants)). A tracing endpoint such as
-`LANGSMITH_ENDPOINT` or `OTEL_EXPORTER_OTLP_ENDPOINT` is never allowlisted, even
-when `env_allowlist` carries it in.
+A tracing endpoint variable is never allowlisted, even when `env_allowlist` carries it in. Rules for endpoint URLs:
 
-Rules for endpoint URLs:
-
-- **Ports.** Every endpoint host is reachable over HTTPS on port 443. An
-  `http://` URL also opens plain HTTP on port 80 for its host. Any other port is
-  refused when the profile loads, because the proxy would deny it mid-scan.
-- **Hostnames.** A host read off an endpoint URL must be one bare hostname.
-  squid's leading-dot form, which matches every name under a domain, is refused,
-  and so is a host with `*`, `%`, a space or a trailing dot, or an IPv6 literal.
-- **Loopback.** A loopback endpoint (`localhost`, `127.0.0.1`, `::1`) names the
-  container itself, not your machine, so a mediated run cannot reach a server
-  there. A route `base_url` or a granted destination on loopback is refused when
-  the profile loads, including one a variable fills in: `sandbox.yaml` takes
-  `sdk.base_url` from `ANTHROPIC_SDK_BASE_URL` and `openai.base_url` from
-  `OPENAI_BASE_URL`. A provider variable on loopback that no route takes, such as
-  `ANTHROPIC_BASE_URL` under `sandbox.yaml`, prints a `WARN` instead, since it may
-  be unused (`ANTHROPIC_BASE_URL` is, whenever `sdk.base_url` is set).
+- **Ports.** Every endpoint host is reachable over HTTPS on port 443. An `http://` URL also opens plain HTTP on port 80 for its host. A URL with any other port is refused before any container starts, because the proxy would deny it mid-scan: in the profile when it loads, and in an endpoint variable at run start and in `doctor`.
+- **Hostnames.** A host must be one bare hostname: squid's leading-dot form, `*`, `%`, a space, a trailing dot and an IPv6 literal are refused.
+- **Credentials in a URL.** A username or password in an endpoint URL never appears in a sandbox message. One that holds an unencoded `#`, `/`, `?`, `[` or `]` is refused: percent-encode it (`%23` for `#`, `%40` for `@`).
+- **Loopback.** A loopback endpoint (`localhost`, `127.*`, `::1`, `0.0.0.0`) names the container itself, so a mediated run cannot reach a server there. A route `base_url` or granted destination on loopback is refused when the profile loads, even one that a variable fills in. A provider variable on loopback that no route takes prints a `WARN` instead.
 
 #### Scoped grants
 
-`egress: scoped` is `mediated` plus the destinations named in
-`sandbox.egress_grants`, from a closed list. Each grant opens one destination and
-lets the one family of variables that destination needs cross. There is no way
-to add a host by name.
+`egress: scoped` is `mediated` plus the destinations named in `sandbox.egress_grants`, from a closed list. Each grant opens one destination and lets one family of variables cross. You cannot add a host by name.
 
 ```yaml
 sandbox:
@@ -1055,132 +431,67 @@ sandbox:
 | Grant | Opens | Lets cross |
 |---|---|---|
 | `ingest` | The host of `output.ingest_url` (`VVAHARNESS_INGEST_URL`), where S9 uploads the report | `VVAHARNESS_INGEST_TOKEN` |
-| `ev` | The port of each loopback `EV_TARGET_URL`, `EV_AUTH_LOGIN_URL` and `EV_AUTH_TOKEN_URL`, forwarded from the container's loopback to the same port on this machine, and one host-loopback port for the target's out-of-band callback ([Exploit verification under containment](#exploit-verification-under-containment)) | `EV_*` |
-| `semgrep` | `semgrep.dev`, where the Semgrep plugin fetches its registry `rulesets`, only when the plugin lists some. Not `metrics.semgrep.dev`: the plugin runs Semgrep with `--metrics=off`. | Nothing |
+| `ev` | The port of each loopback `EV_TARGET_URL`, `EV_AUTH_LOGIN_URL` and `EV_AUTH_TOKEN_URL`, forwarded to the same port on this machine, and one host-loopback port for the target's out-of-band callback ([Exploit verification under containment](#exploit-verification-under-containment)) | `EV_*` |
+| `semgrep` | `semgrep.dev`, where the Semgrep plugin fetches its registry `rulesets`, and only when the plugin lists some | Nothing |
 
-- An unknown grant, a grant under any other `egress`, and `scoped` with no grant
-  are refused when the profile loads.
-- When `output.ingest_url` is set but the run gives it no route (`none`,
-  `mediated`, or `scoped` without `ingest`), the gate prints a `WARN`, and the
-  contained run skips the upload, since its token does not cross. Under `open`
-  the upload goes out directly.
-- An `output.ingest_verify` set to a CA-bundle path is not mounted into the
-  container, so under `open` or the `ingest` grant the contained upload refuses to
-  send unverified, and is skipped with an error in the log. Build the CA into the
-  image, or upload from a host run.
-- The Semgrep plugin's registry rulesets without the `semgrep` grant are handled
-  the same way as an upload with no route: the gate prints a `WARN`, and the run
-  has no evidence from them.
-- The `semgrep` grant opens a public service that accepts user accounts, so, like
-  a model endpoint, it is a destination data could be sent to from inside the
-  container. Grant it only to a run that fetches registry rulesets.
+An unknown grant, a grant under any other `egress`, and `scoped` with no grant are refused when the profile loads. When `output.ingest_url` is set but the run has no route to it (`none`, `mediated`, or `scoped` without `ingest`), the gate prints a `WARN` and the contained run skips the upload, because its token does not cross. A CA-bundle path in `output.ingest_verify` is not mounted, so the contained upload is skipped and logs an error: build the CA into the image, or upload from a host run. Registry rulesets without the `semgrep` grant get a `WARN` and yield no evidence. The `semgrep` grant opens a public service, so data could be sent there, as to a model endpoint.
+
+#### Behind a company proxy
+
+On a network that reaches the model only through a company proxy, set `sandbox.upstream_proxy` in your copy of `sandbox.yaml`. The sidecar then sends what its allowlist lets through to that proxy. The allowlist still decides first, so the proxy never sees a connection the sidecar refuses. The setting applies under `mediated` and `scoped` only, and is refused under `open` and `none`.
+
+```yaml
+sandbox:
+  via: docker
+  egress: mediated
+  upstream_proxy: true
+```
+
+| Value | The sidecar leaves through | Use it when |
+|---|---|---|
+| `false` (default) | No proxy: it connects directly | The model endpoint is reachable directly. |
+| `true` | The proxy that `HTTPS_PROXY` (or `https_proxy`) names in your shell or `.env`, as `http://<host>:<port>` | The proxy needs no password. Works on any Docker daemon, including a CI runner. |
+| `docker-desktop` | Docker Desktop's own proxy, which follows Settings > Resources > Proxies | You use Docker Desktop. If the company proxy needs a login, Docker Desktop signs in where it supports that. |
+
+- **No credentials.** vvaharness never handles proxy credentials. An `HTTPS_PROXY` with a username or password, an `https://` scheme, a path or no port is refused, and a proxy that asks for a login (HTTP 407) is not supported. Use `docker-desktop`, or a local proxy that signs in for you, such as px or cntlm.
+- **One proxy.** `HTTPS_PROXY` and `https_proxy` must name the same proxy. `HTTP_PROXY` is not read.
+- **A proxy on this machine** (loopback) is reached through Docker's host gateway. On Linux it must also listen on the Docker bridge address, for example `172.17.0.1`.
+- **Bypass.** A domain in the profile's `no_proxy` skips the proxy. An IP, a CIDR range or `*` is ignored with a `WARN`.
+- **An unreachable proxy** refuses the run before the scan starts, and so does `docker-desktop` on any other daemon.
 
 ### Mounts
 
 | Host path | In the container | Mode |
 |---|---|---|
 | The `--repo` target | `/workspace` | Per `fs` |
-| The target's `.git`, under `fs: workspace-write` | `/workspace/.git` | Read-only; see below |
-| `$VVAHARNESS_STATE_DIR/contained/<run_id>` (default `~/.vvaharness/state/contained/<run_id>`), this target's own state | `/vvaharness-state` | Read-write at both `fs` settings |
+| The target's `.git`, under `fs: workspace-write` | `/workspace/.git` | Read-only |
+| `$VVAHARNESS_STATE_DIR/contained/<repo_id>` (this target's own state) | `/vvaharness-state` | Read-write at both `fs` settings |
 | The directory of the profile the gate chose | `/vvaharness-config` | Read-only |
-| The directory of `--step1-config` | `/vvaharness-overlay` | Read-only |
-| The directory of `--semgrep-report` | `/vvaharness-semgrep` | Read-only |
+| The directory of `--step1-config`, of `--semgrep-report` | `/vvaharness-overlay`, `/vvaharness-semgrep` | Read-only |
 | `--workspace` | `/vvaharness-workspace` | Read-write |
 | The directory of `--scan-report` | `/vvaharness-report` | Read-write |
 | The directory of each file an `inject:` setting names | Where the contained run resolves that setting | Read-only |
 | The directory of each Semgrep plugin rule file (`configs`), on a `scan` | The same path | Read-only |
 | The directory of each `EV_*` file setting, when exploit verification is armed | `/vvaharness-ev/<setting>` | Read-only |
+| A copy of the MITRE reference database (`$VVAHARNESS_MITRE_DB`, default `~/.vvaharness/reference/mitre.db`), when this machine has one | `/vvaharness-reference/mitre.db` | Read-only |
 
-- **`.git` is read-only** because a hook or `.git/config` written there runs on
-  the host at your next git command in the checkout. A symlinked `.git` gets no
-  mount, and neither does a target without one. A `.git` the run creates there is
-  moved aside when it ends ([Security considerations](#security-considerations)).
-- **A path already inside a mount** gets no second mount.
-- **Only these paths are mounted.** A host path that a variable names, such as a
-  CA bundle, crosses only when it is inside a mount ([Environment](#environment)),
-  and `--log-file` works only for a path inside a mounted directory. Build a CA
-  into the image, and write the log inside a mount or keep the relayed stderr.
-- **An `inject:` file** that does not exist on this machine is skipped with a
-  `NOTE`, as a host run skips it. One that cannot be mounted safely, or that would
-  break a rule in [What the gate refuses](#what-the-gate-refuses), is skipped with
-  a `WARN`. Either way the run has no such context.
-- **A Semgrep rule file** (`configs`) that is not an absolute path, not a file, or
-  whose directory cannot be mounted refuses the scan, since the plugin would fail
-  it.
+- **`.git` is read-only** because a hook written there would run on the host at your next git command. A git directory inside the target that a `.git` points to (a `gitdir:` pointer, linked worktree or submodule) is mounted read-only too. A target without a `.git` gets no mount.
+- **A named directory is mounted whole**, every sibling and any `.env` included. Put each input in a dedicated directory, such as `~/vvaharness-reports/` or `~/ev-inputs/`. `--log-file` works only inside a mounted directory; otherwise the relayed stderr is the log.
+- **An `inject:` file** that is absent on this machine is skipped with a `NOTE`, as on a host run. One that cannot be mounted safely is skipped with a `WARN`. Either way the run has no such context.
+- **The MITRE reference database** is mounted as a checked copy that is deleted when the run ends. The original is never mounted. Without a usable copy, the run warns and goes without MITRE data.
 
 ### What the gate refuses
 
-The gate refuses a run that could let the container see files beyond what the
-scan needs.
+The gate loads the profile under the same config trust check as the commands it contains ([Override a profile safely](USER_GUIDE.md#override-a-profile-safely)): a profile inside the target cannot choose the image, mounts or environment of the run that scans it, unless you set `VVAHARNESS_ALLOW_CWD_CONFIG=1` on the host (it never crosses into the container). It then refuses any run that could let the container see files beyond what the scan needs. Each refusal prints one `ERROR:` line and exits `2` before any scan container exists. The gate passes the profile it checked to the container, so the container does not choose its own.
 
-The gate refuses each of the following with exit `2`, before a container starts.
-
-**Commands and inputs**
-
-- `--repo-file` batch mode, because its entries can name directories nothing
-  mounted. Run one contained `--repo` scan per repository.
-- A contained command without `--repo`.
-- A path flag or `EV_*` file setting that goes through the target but resolves
-  outside it, for example through a symlink in the target.
-
-**Mounts**
-
-- A mount whose source is too broad: `/`, a shared system directory such as
-  `/tmp`, `/etc` or `/Users`, the per-user temporary directory, or your home
-  directory or a directory above it. Keep reports and inputs in a dedicated
-  directory, such as `~/vvaharness-reports/`.
-- A mount, other than the target's own, whose directory contains the target,
-  because it would show the container every checkout beside the target.
-- A writable mount (`--workspace`, `--scan-report`, the state mount) that
-  overlaps a read-only one (the target under `fs: read-only`, its `.git`, the
-  profile's or `--step1-config`'s directory, an `EV_*` file's directory), in
-  either direction, because the read-only files would be writable through a
-  second path.
-- A `VVAHARNESS_STATE_DIR` that is the target or inside it, at either `fs`
-  setting, and any other mount that contains the state directory or sits inside
-  it, because the state directory holds every target's findings and the database
-  that host commands trust. A target inside the state directory is allowed.
-
-**Git configuration in the target**
-
-Git runs a filter, textconv, external-diff or merge driver on the target's files
-inside the container, where the run holds your model credentials, and the
-image's hook and `core.fsmonitor` pins cannot reach it. So the gate refuses, at
-either `fs` setting:
-
-- A target whose git config sets such a driver, or includes another config file.
-  It checks `.git/config`, `.git/config.worktree` and each submodule's own config
-  (`.git/modules/<path>/config`).
-- A `.git` that is a symlink or holds a `commondir`, a symlinked `.git/config`,
-  and a `gitdir:` or `commondir` pointer that names a container path
-  (`/workspace`, `/vvaharness-…`) or goes through a symlink in the target. Each of
-  these could place such config on the writable mount out of the check's sight.
-
-A `.git` that is a `gitdir:` pointer file is followed when it points into the
-target, and the git directory it names is checked and mounted read-only too. One
-that points elsewhere on this machine is not mounted, so git in the container
-finds nothing there. A fresh clone has none of these settings; remove the
-setting, or scan a fresh clone.
-
-**Spelling and links**
-
-- A `--repo` spelled differently from the directory's own name only in case, on a
-  case-insensitive volume such as the macOS default. Each spelling would get its
-  own run lock and state, so two commands against one target would not exclude
-  each other. The error names the spelling to pass.
-- A `--config` that is a symbolic link into another directory, when either
-  directory holds a `config.local.yaml`: this machine would apply the overlay
-  beside the link, the container the one beside the profile it points to. Pass
-  the profile's real path.
-
-The gate compares directories as the filesystem sees them, not as they are
-spelled: on a case-insensitive volume, `Repo` and `REPO` are one directory.
+- **Commands and inputs.** `--repo-file` batch mode, a contained command without `--repo`, and a model role the command calls on a route the image cannot run ([Credentials in the container](#credentials-in-the-container)). A path flag or `EV_*` file setting that goes through the target but resolves outside it, for example through a symlink. A `--repo` spelled differently from the directory's own name only in case, on a case-insensitive volume such as the macOS default; the error names the spelling to pass.
+- **Mounts.** A source that is too broad: `/`, a shared system directory such as `/tmp`, `/etc`, `/var`, `/opt` or `/Users`, or your home directory or a directory above it. A mount, other than the target's own, whose directory contains the target. A writable mount (`--workspace`, `--scan-report`, the state mount) that overlaps a read-only one, except the read-only `.git` over the repository. A `VVAHARNESS_STATE_DIR` that is the target or inside it, and any other mount that contains it or sits inside it. Two settings that resolve to one host directory with different targets or modes, and a source that does not exist.
+- **Profile and Docker.** A `--config` that is a symbolic link into another directory, when either directory holds a `config.local.yaml`: pass the profile's real path. A daemon on another machine, a missing sandbox or sidecar image (the sandbox image unless `allow_pull: true`), and a Windows host.
+- **Git configuration in the target.** Git runs a filter, textconv, external-diff or merge driver on the target's files, and inside the container that happens where the run holds your model credentials. So, at either `fs` setting, the gate refuses a target whose git config (`.git/config`, `.git/config.worktree`, each submodule's) sets such a driver or includes another file. It also refuses a `.git` layout that could hide such config: a symlink, a `commondir`, or a `gitdir:` pointer that names a container path, crosses a symlink or resolves to the repository root. A pointer that stays inside the target is followed. A fresh clone has none of these: remove the setting, or scan a fresh clone.
 
 ### Environment
 
-A host variable crosses into the container only when it belongs to one of these
-families, and only when the run can use that family. Every other variable stays
-on the host.
+A host variable crosses into the container only when it belongs to one of these families, and only when the run can use that family. Every other variable stays on the host.
 
 | Family | Crosses under |
 |---|---|
@@ -1193,304 +504,77 @@ on the host.
 | `VVAHARNESS_GHE_TOKEN`, `VVAHARNESS_GHE_ARCHIVED_TOKEN` | `open` only |
 | `EV_*`, exploit verification's settings and credentials | `scoped` with the `ev` grant, `open` |
 
-Under `egress: none` there is no network, so only the first two families cross.
-A variable in two families, such as `VVAHARNESS_GHE_TOKEN`, crosses only where
-both do. `sandbox.env_allowlist` names extra prefixes, which cross at every
-setting. In addition:
+Under `egress: none` only the first two families cross. A variable in two families crosses only where both do. `sandbox.env_allowlist` names extra prefixes, which cross at every setting, so name only what the run needs. Also:
 
-- Any other `ANTHROPIC_*` or `OPENAI_*` name does not cross, including one only a
-  model library reads, such as `ANTHROPIC_CUSTOM_HEADERS`, and the session
-  variables a coding agent that launches the scan exports, such as
-  `ANTHROPIC_MODEL`. Name one in `env_allowlist` if the run needs it.
-- `GEMINI_*` and `GOOGLE_*` do not cross: only `doctor` reads them, for a Gemini
-  CLI the image does not carry.
-- `CLAUDE_*` and `GITHUB_TOKEN` do not cross. The run does not need them, and a
-  coding agent that launches the scan exports its own session variables under
-  `CLAUDE_`.
-- `LANGSMITH_*` and `LANGCHAIN_*` cross only when `env_allowlist` names them, so
-  tracing cannot become an unnoticed egress path.
-- `VVAHARNESS_ALLOW_CWD_CONFIG` never crosses.
-- A value that is a host path crosses only when the path is inside a mount, and
-  is rewritten to its container path; otherwise the variable is dropped.
-- The gate sets `VVAHARNESS_STATE_DIR` to the state mount, so checkpoints and
-  `--resume` outlive the container.
-
-### Container settings
-
-Every contained run gets:
-
-- a read-only root filesystem, with writable `tmpfs` only for `/tmp` and the
-  home directory;
-- all Linux capabilities dropped, and `no-new-privileges`;
-- a process limit and an init process;
-- your uid and gid, so files it writes into the repository are owned by you.
-
-Its working directory is the installed harness (`/opt/vvaharness`), never the
-repository mount, and the image sets `PYTHONSAFEPATH=1`, so a module planted in
-the target cannot shadow the harness.
-
-### Profile and trust
-
-- The gate reads the profile before anything is contained, so it applies the same
-  config trust check as the commands it contains
-  ([Configuration](USER_GUIDE.md#select-and-safely-override-a-profile)). A profile
-  inside the scan target cannot choose the image, mounts or environment of the
-  run that scans it, unless you set `VVAHARNESS_ALLOW_CWD_CONFIG=1` on the host.
-- The profile the gate chose is mounted and passed to the contained run
-  explicitly, so the container does not pick its own.
-- `scan`, `remediate`, `validate` and `ev-replay` given `-h` or `--help` print
-  their help without starting a container.
-- The container's output is relayed to your terminal with every control character
-  except newline and tab replaced by a space, on stdout and stderr alike and
-  whether or not they are a terminal, because the scanned target can influence
-  it. The harness's own output on stdout is JSON, which carries a control
-  character only in an escaped `\uXXXX` form the scrub leaves untouched, so a
-  machine reader of it loses nothing.
+- Any other `ANTHROPIC_*` or `OPENAI_*` name does not cross, including a name only a model library reads. `GITHUB_TOKEN` and `CLAUDE_*` do not cross either. Name one in `env_allowlist` if the run needs it.
+- `LANGSMITH_*` and `LANGCHAIN_*` cross only when `env_allowlist` lists the namespace itself (`LANGSMITH_` or `LANGCHAIN_`), so tracing cannot become an unnoticed egress path.
+- `VVAHARNESS_ALLOW_CWD_CONFIG`, `VVAHARNESS_IMAGE_VERSION`, `VVAHARNESS_IMAGE_GIT_SHA` and `VVAHARNESS_EV_HOST_GATEWAY` never cross.
+- A value that is an existing absolute path crosses only when it is inside a mount, rewritten to its container path. Otherwise the variable is dropped. The gate sets `VVAHARNESS_STATE_DIR` to the state mount, so checkpoints and `--resume` outlive the container.
 
 ### Output locations
 
-Each target gets its own state subtree, `$VVAHARNESS_STATE_DIR/contained/<run_id>`,
-which the container sees as `/vvaharness-state`, so a contained run can neither
-read nor change another target's state, unless the target directory contains
-other targets' state, such as `$VVAHARNESS_STATE_DIR/contained`
-([Security considerations](#security-considerations)). An uncontained run is
-unchanged.
+Each target gets its own state subtree, `$VVAHARNESS_STATE_DIR/contained/<repo_id>`, which the container sees as `/vvaharness-state`. A contained run can neither read nor change another target's state, unless the target directory itself contains it ([What it does not stop](#what-it-does-not-stop)).
 
 | Output | Uncontained run | Contained run |
 |---|---|---|
-| Markdown report, SARIF, `findings.json`, `*_errors.jsonl` | `<repo>/security-scan/` | `artifacts/<run_id>/<instance_id>/` in the target's state subtree, printed as `[out] artifacts dir /vvaharness-state/...` |
-| `ev-replay` report and its `.json` sidecar | `<repo>/security-scan/` | The artifacts directory of the run whose stored requests it replayed |
-| S10 and S11 case files | `<repo>/security-remediation/` | `<repo>/security-remediation/`; needs `fs: workspace-write` |
-| Run manifest | The working directory | Beside the report, because the container's working directory is read-only; the state subtree if the run stops before that directory exists |
-| Checkpoints and code-graph workspace | `$VVAHARNESS_STATE_DIR` | The target's state subtree |
+| Report, SARIF, `findings.json`, `*_errors.jsonl` | `<repo>/security-scan/` | `artifacts/<repo_id>/<scan_id>/` in the state subtree, printed as `[out] artifacts dir /vvaharness-state/...` |
+| `ev-replay` report and its `.json` sidecar | `<repo>/security-scan/` | The artifacts directory of the run it replayed |
+| S10 and S11 case files | `<repo>/security-remediation/` | The same. Needs `fs: workspace-write`. |
+| Run manifest (`run_manifest_<time>.json`) | The working directory | Beside the report, or in the state subtree if the run stops before that directory exists |
+| Checkpoints and code-graph workspace | `$VVAHARNESS_STATE_DIR` | The state subtree |
 
-`<run_id>` is the hash of the target path that also names its checkpoints, and
-each contained invocation gets its own `<instance_id>`, so a later scan does not
-overwrite an earlier report. The directories are created owner-only.
-
-- **Finding a report again.** Report discovery checks both locations, repository
-  first. `validate` reads the case files under `<repo>/security-remediation/`,
-  which S10 writes in either mode.
-- **The run manifest** gains a `sandbox` section: whether the run was contained,
-  the version and commit baked into the image, and whether the profile the gate
-  chose is the one the contained run loaded (`config_forward_ok`); see
-  [Record a run for audit](#record-a-run-for-audit).
+`<repo_id>` is the hash of the target path that also names its checkpoints. Each contained invocation gets its own `<scan_id>`, so a later scan does not overwrite an earlier report.
 
 ### State directory
 
-- **Follow-up commands see only state from the same side.** A contained run's
-  state is visible only to contained commands, and an uncontained run's only to
-  uncontained ones.
-- **Run lock.** On Docker Desktop, file locks do not cross the state-directory
-  mount, so every contained command takes its target's run lock on the host. A
-  second contained command, or a host scan, against the same target is refused
-  while one runs, and `gc` leaves that target's contained state alone.
-  Uncontained `remediate`, `validate` and `ev-replay` take no run lock, so they
-  are not refused.
-- **Retention.** `vvaharness gc` deletes a run's artifacts directory together
-  with its checkpoints. `gc --run <repo>` also removes that target's contained
-  state subtree, and an age-based `gc` removes subtrees not written for
-  `--max-age-days`. Because the contained run writes that subtree, `gc` reclaims a
-  directory in it that the run made unreadable and a tree nested deeper than the
-  open-file limit, and ignores a modification time more than a day in the future
-  when it judges age. A chain locked deeper than a few dozen levels is left with a
-  `WARN` rather than retried without bound; evict it with `gc --run` after fixing
-  its permissions.
-- **Keep the state directory on local disk.** SQLite's write-ahead log is unsafe
-  on a network filesystem, and `doctor` warns when it finds one.
-- **The state directory is a trust boundary.** A container writes only its own
-  target's subtree. The host never opens that subtree's database, and `gc` deletes
-  it without reading it. Whatever reads state still checks it: run and instance
-  IDs must have the exact form vvaharness creates, no directory under the state
-  root may be a symlink, a database that defines a trigger or view is refused, and
-  `remediate` reads a report from there only as a regular file inside the state
-  root. A malformed ID stops the command with an error that tells you to evict the
-  run (`vvaharness gc --run <repo>`) or remove the state directory.
+- **Same side only.** A contained run's state is visible only to contained commands, and an uncontained run's only to uncontained ones.
+- **Run lock.** Every contained command takes its target's run lock on the host. A second contained command against the same target is refused while one runs, `gc --repo` for that target refuses with exit `2`, and an age-based `gc` skips it. Uncontained commands take no run lock.
+- **Retention.** `gc --repo <repo>` removes that target's contained state subtree. An age-based `gc` removes subtrees not written for `--max-age-days`, and counts a modification time more than a day in the future as expired. `gc` deletes a subtree without reading it.
+- **After a crash.** A process killed outright (`SIGKILL`, a crash) cannot clean up: its containers keep running and git metadata the run created is not moved aside. The next contained run removes leftover containers and volumes whose owner process is gone, and prints a `NOTE` for each container. `Ctrl-C`, `SIGTERM` and `SIGHUP` do clean up.
+- **Local disk.** SQLite's write-ahead log is unsafe on a network filesystem, and `doctor` warns when it finds one.
+- **Trust boundary.** A container writes only its own target's subtree. Whatever reads state still checks it: IDs must have the form vvaharness creates, a symlinked directory is refused, a database with a trigger or view is refused, and `remediate` reads a report from there only as a regular file.
 
 ### Exploit verification under containment
 
-Exploit verification (Beta, API only) still targets only this machine. Inside a
-container, `127.0.0.1` is the container itself, so containment changes how
-exploit verification reaches your target, not where it may send.
+Exploit verification (Beta, API only) still targets only this machine. Inside a container, `127.0.0.1` is the container itself. So containment changes how exploit verification reaches your target, not where it may send. What exploit verification does and how to arm it: [Exploit verification: add live API evidence](features.md#exploit-verification-add-live-api-evidence).
 
 #### Egress and which commands are armed
 
-- Exploit verification needs `scoped` with the `ev` grant, or `egress: open`. A
-  profile that pairs `none`, `mediated`, or `scoped` without `ev` with an armed run
-  is refused before the container starts:
-  `ERROR: exploit verification needs a route to its target, but sandbox.egress is 'mediated': …`.
-  The message names what armed the run, so you can switch egress or disarm
-  exploit verification.
-- Only `scan` and `ev-replay` are armed. `remediate` and `validate` never verify,
-  so they get no exploit-verification bridge, forwarded port, out-of-band
-  callback, input mount or `EV_*` setting, although under `egress: open` they
-  still share Docker's default bridge like any `open` run.
-- `ev-replay` is contained like a scan, because it judges responses from the
-  target. It always counts as a verifying run, with or without
-  `EV_API_COLLECTION`: it gets the route to the target and the input mounts, and
-  under `none`, `mediated`, or `scoped` without `ev` the gate refuses it before a
-  container starts. It writes its report into the state artifacts directory, so
-  `fs: read-only` works.
-- A resumed run whose collection comes only from its checkpoint does not count as
-  armed under `enabled: auto`, so it gets no route to the target. Export
-  `EV_API_COLLECTION` again to resume a contained exploit-verification run.
+- The gate refuses an armed run under `none`, `mediated`, or `scoped` without `ev`, before the container starts. The message begins `ERROR: exploit verification needs a route to its target, but sandbox.egress is 'mediated'` and names what armed the run, so you can switch egress or disarm exploit verification.
+- Only `scan` and `ev-replay` are armed. `remediate` and `validate` never verify, so they get no exploit-verification route, forwarded port, callback, input mount or `EV_*` setting.
+- `ev-replay` always counts as verifying, with or without `EV_API_COLLECTION`, and the same refusal applies. It writes its report into the state artifacts directory, so `fs: read-only` works ([Re-check a fix with `ev-replay`](features.md#re-check-a-fix-with-ev-replay)).
+- A resumed run whose collection comes only from its checkpoint does not count as armed under `enabled: auto`, so it gets no route to the target. Export `EV_API_COLLECTION` again to resume a contained exploit-verification run.
 
 #### Target and forwarded ports
 
-Keep the target running on this machine, and keep writing `EV_TARGET_URL` as a
-loopback URL, such as `http://127.0.0.1:8000`.
+Keep the target on this machine and write `EV_TARGET_URL` as an IPv4 loopback URL, such as `http://127.0.0.1:8000` (not `[::1]`).
 
-- **Under `scoped` with `ev`**, loopback URLs are not rewritten. The container
-  listens on the same loopback port and forwards it, through the sidecar, to that
-  port on this machine, so exploit verification still sends only to loopback.
-  The forwarded ports are those of each loopback `EV_TARGET_URL`,
-  `EV_AUTH_LOGIN_URL` and `EV_AUTH_TOKEN_URL`, or the scheme's default port when
-  the URL names none. Nothing else on this machine is reachable, and the model
-  proxy still decides every other destination.
-- **Refused ports.** A port below 1024, which the unprivileged container cannot
-  listen on, port 3128 (the model proxy's) and port 9090 (the out-of-band
-  listener's) are refused before the container starts.
-- **IPv4 only.** Write the target as `127.0.0.1` or `localhost`, not `[::1]`: the
-  forward listens on IPv4 loopback.
-- **Under `open`**, a loopback `EV_TARGET_URL`, `EV_AUTH_LOGIN_URL` or
-  `EV_AUTH_TOKEN_URL` is rewritten inside the container to the host-gateway
-  address the Docker daemon reports.
-
-#### Allowed destinations
-
-A contained run accepts loopback, plus only the host-gateway addresses the Docker
-daemon reports, and `host.docker.internal` when it resolves to one of them. Every
-other address is refused, including other LAN addresses.
-
-- A gateway value that is not an IP literal in a range a Docker bridge uses (RFC
-  1918, or unique-local IPv6 `fc00::/7`), such as a public address,
-  `169.254.169.254` or another reserved range, is ignored, which leaves the run
-  loopback-only.
-- The gateway counts only when the gate started the container. A
-  `VVAHARNESS_EV_HOST_GATEWAY` set on the host is ignored and never crosses into
-  the container.
-- The gateway also requires the marker file `/etc/vvaharness/contained`, which
-  the image bakes in as root, so passing the containment flag on a host does not
-  admit it. A contained run refuses to start in an image without the marker
-  ([Image](#image)).
+- **Under `scoped` with `ev`**, loopback URLs are not rewritten. The container listens on the same loopback port and forwards it, through the sidecar, to that port on this machine. Nothing else on this machine is reachable.
+- **Refused ports.** A port below 1024, 3128 (the model proxy's) and 9090 (the out-of-band listener's) are refused before the container starts. A URL with no port means 80 or 443, so it is refused too.
+- **Under `open`**, a loopback `EV_TARGET_URL`, `EV_AUTH_LOGIN_URL` or `EV_AUTH_TOKEN_URL` is rewritten to the host-gateway address that the Docker daemon reports. Exploit verification then accepts loopback and only that address (and `host.docker.internal` when it resolves to it), and refuses every other address, including other LAN addresses.
 
 #### Reachability and callbacks
 
-- **Reachability.** On Linux Docker Engine the gateway is the bridge address, so
-  a target that listens only on `127.0.0.1` may not answer, under `open` and
-  `scoped` alike. Make the target listen on an interface the Docker gateway can
-  reach. `doctor` probes the target port from the host.
-- **Out-of-band callbacks under `open`.** The listener binds port 9090 on the
-  container's interfaces. That port is published only on host loopback, at a free
-  port reserved when the container is created, and `EV_OOB_URL` is set to that
-  published address.
-- **Out-of-band callbacks under `scoped`.** The listener binds the container's
-  loopback only, and the sidecar publishes the callback port instead, on host
-  loopback at a free port reserved when the run starts. It hands each callback
-  over the shared volume to the listener, and `EV_OOB_URL` is set to the published
-  address. Before the scan starts, the gate connects to that port and refuses the
-  run unless the sidecar sees the connection.
-- Other containers on Docker's default bridge can reach the sidecar's side of the
-  callback port, as they reach the listener under `open`. A callback counts only
-  when it carries a nonce the run minted.
+- **Reachability.** On Linux Docker Engine a target that listens only on `127.0.0.1` may not answer, under `open` and `scoped` alike. Make it listen on the Docker bridge address (for example `172.17.0.1`), not on every interface, because a target on `0.0.0.0` is also open to your network. `doctor` checks the target port from the host.
+- **Callbacks.** The out-of-band listener binds port 9090. Under `open`, Docker publishes it on host loopback only. Under `scoped`, the sidecar publishes the callback port on host loopback instead, and the gate refuses the run unless the sidecar sees a test connection to it. `EV_OOB_URL` names the published address. Other containers on Docker's default bridge can reach that port, so a callback counts only when it carries a nonce that the run minted.
 
 #### Input files
 
-For each of `EV_API_COLLECTION`, `EV_TARGET_CA_CERT`, `EV_TARGET_CLIENT_CERT` and
-`EV_TARGET_CLIENT_KEY` that is set, its directory is mounted read-only at
-`/vvaharness-ev/<setting>`, and the variable is rewritten.
-
-- A `~` or relative path means what it does on the host, relative to the
-  directory you run vvaharness in.
-- A path that does not exist is refused, and so is a file directly in a directory
-  too broad to mount, such as your home directory, `/tmp` or `/`, because its
-  directory would be mounted. Keep inputs in a dedicated directory, such as
-  `~/ev-inputs/`.
-- A file inside the target, such as a collection the repository ships, needs no
-  extra mount. One reached through a symlink in the target that resolves outside
-  it is refused.
+For each of `EV_API_COLLECTION`, `EV_TARGET_CA_CERT`, `EV_TARGET_CLIENT_CERT` and `EV_TARGET_CLIENT_KEY` that is set, the gate mounts its directory read-only at `/vvaharness-ev/<setting>` and rewrites the variable. A path that does not exist is refused, and so is a file directly in a directory too broad to mount, such as your home directory. A file inside the target needs no extra mount, unless a symlink in the target makes it resolve outside the target, which is refused.
 
 ## Risks, limitations, and trust boundaries
 
-### Security considerations
-
-The sandbox bounds what a run can reach. These choices stay with you:
-
-- **Data sent to the model.** The container holds your model credentials and
-  sends source to your provider, as a host run does. Apply
-  [Data sent to the LLM provider](security.md#data-sent-to-the-llm-provider).
-- **Fix mode.** When you turn on S10, or run `remediate` in its default fix mode,
-  it edits source in the mounted repository. Review every change before you merge
-  it.
-- **The checkout is writable under `fs: workspace-write`.** Only the top-level
-  `.git` is mounted read-only, and a target without one, such as a folder inside a
-  larger checkout, gets none, so a run can write a new `.git` in a subdirectory.
-  Git metadata it creates at the root of a target that had none (a `.git`, or a
-  bare layout such as `HEAD`, `objects`, `refs` and `config`, which can take the
-  target's own files of those names with it) is moved into
-  `.git.vvaharness-quarantine-<time>`, or for a bare layout
-  `.git.vvaharness-quarantine-<time>-bare`, with a `WARN` when the run ends.
-  Review `git status` after a contained run, before you run git in a subdirectory
-  of it, and delete any quarantined metadata you do not need.
-- **A target inside the state directory can see other targets' state.** The gate
-  allows a `--repo` inside `VVAHARNESS_STATE_DIR`, and if that directory holds
-  other targets' state, such as `$VVAHARNESS_STATE_DIR/contained`, the container
-  sees it, writable under `fs: workspace-write`. Scan a directory outside the
-  state directory.
-- **Memory and CPU are uncapped by default**, so a legitimate large scan is never
-  stopped by a guessed limit; only the process count is capped. For untrusted
-  targets, set `docker.mem_limit` (for example `8g`) and `docker.nano_cpus`.
-- **`egress: open` is unrestricted.** It reaches any destination, including
-  services on this machine: on Docker Desktop, `host.docker.internal` reaches
-  services bound to the host's loopback, and on Linux Docker Engine the bridge
-  gateway reaches services bound to all interfaces. Other containers on Docker's
-  default bridge can reach it back, and on a cloud VM it reaches the instance
-  metadata service. The gate prints a `WARN` on every `open` run. Prefer
-  `mediated` or `scoped`.
-- **WSL mirrored networking shares loopback with Windows.** With
-  `networkingMode=mirrored`, `localhost` inside every WSL distribution is also
-  Windows' loopback, so exploit verification's localhost-only rule then covers
-  services running on Windows too: a loopback `EV_TARGET_URL`, `EV_AUTH_LOGIN_URL`
-  or `EV_AUTH_TOKEN_URL` can name one. Check that each port you name belongs to
-  the target you are authorized to test, and turn mirrored networking off when you
-  no longer need it.
-- **The allowlist also reads the environment.** Under `mediated` and `scoped`,
-  endpoint variables such as `ANTHROPIC_BASE_URL` add hosts, as does a provider's
-  default host while a role uses that provider and nothing names its endpoint.
-  Review the environment as well as the profile
-  ([What the proxy allows](#what-the-proxy-allows)).
-- **You build the proxy image.** The sidecar is whatever image you tag
-  `vvaharness-egress:local`, and it keeps the squid version it was built with.
-  Build it from `docker/sandbox/egress.Dockerfile`, and rebuild it regularly for
-  squid security fixes.
-- **Authorization.** Containment does not make it acceptable to scan code, or to
-  send exploit traffic to a target, that you are not authorized to test.
+What the sandbox does not stop is in [What it does not stop](#what-it-does-not-stop). What it cannot run is below.
 
 ### Not supported
 
 | Not supported | Instead |
 |---|---|
-| Windows itself (outside WSL2) | Run inside WSL2 ([Windows: run inside WSL2](#windows-run-inside-wsl2)). |
-| Under WSL2, a Windows drive such as `/mnt/c` for the repository, target, collection, `.env`, profile or state directory. Files there read as group- and world-writable, so vvaharness ignores a `.env` and refuses an overlay there. | Keep them on the distribution's Linux filesystem, for example under your home directory. |
-| Docker Desktop's own `docker-desktop` WSL distribution. | Install a separate distribution, such as Ubuntu, and turn on WSL integration for it. |
-| `--repo-file` batch mode | Run one contained `--repo` scan per repository. |
-| `via: cli` roles, and S11 on `via: sdk`. The image has no `claude` CLI, and your host `claude` login is never mounted into the container. | Use `via: deepagents`, `via: sdk` or `via: openai`, as `sandbox.yaml` does. |
-| An upstream proxy under `mediated` or `scoped`. The sidecar connects out directly, not through a host `HTTPS_PROXY`. | Use a model gateway this machine reaches directly, or `egress: open` with the proxy variables set. |
+| Windows itself, because the container runs as your uid and gid. Under WSL2, a Windows drive such as `/mnt/c` for any input or the state directory. | [Windows: run inside WSL2](#windows-run-inside-wsl2) |
+| `--repo-file` batch mode, because its entries can name directories that nothing mounted. | One contained `--repo` scan per repository. |
+| `via: cli` roles, including a role with no `via:`, and S11 on `via: sdk`. The image has no `claude` CLI or Node.js, S11 looks the `claude` binary up on `PATH`, and your host login is never mounted. | `via: deepagents`, as `sandbox.yaml` does, or `via: openai` (for S11, only these two). Or `--no-sandbox`. |
+| A company proxy that needs a username or password, or speaks `https://`, and an IP or CIDR range in `no_proxy`. | `docker-desktop`, or a local proxy that signs in for you over `http://`, and bypass hosts by domain ([Behind a company proxy](#behind-a-company-proxy)). |
+| Containment of the Python API `sdk.remediate` and `sdk.validate`. They run in the calling process, and `sdk.remediate` refuses a profile that asks for a sandbox. | `vvaharness remediate` or `validate` with a sandbox profile ([Remediate and validate from code](sdk.md#remediate-and-validate-from-code)). |
 
-## Design principles
+`sdk.scan` from Python goes through the same containment gate as the CLI ([Run a scan from Python](sdk.md#run-a-scan-from-python)).
 
-The sandbox is self-hosted: it runs on your machine or CI runner, from images you
-build from this repository, and no vvaharness service takes part in the run. It
-is configurable per profile, from no network at all, through the model
-endpoints only, to a closed list of named extra destinations, with the
-filesystem, resource and time limits you set. Its trust model is written down:
-this document states what the sandbox bounds, what it refuses before a container
-starts, and what stays with you, so you can judge it against your own
-requirements before you rely on it.
-
-## Further reading
-
-[USER_GUIDE.md](USER_GUIDE.md) · [security.md](security.md) ·
-[features.md](features.md#exploit-verification-add-live-api-evidence) ·
-[integrations.md](integrations.md) · [limitations.md](limitations.md) ·
-[SECURITY.md](../SECURITY.md)

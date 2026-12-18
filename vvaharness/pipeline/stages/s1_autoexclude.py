@@ -14,7 +14,6 @@
 
 """Auto-derive a per-target step1 exclusion overlay from a deterministic repo survey."""
 from __future__ import annotations
-from vvaharness.util import logs
 
 import re
 from collections import Counter
@@ -25,24 +24,24 @@ import yaml
 # Module import keeps the monkeypatch seam for tests.
 from vvaharness.backends.llm import deepagents as _deepagents
 from vvaharness.backends.llm.models import refusal_resend_allowed
-from vvaharness.detect.matcher import compile_detectors, detector_hits
-from vvaharness.detect.patterns import detector_corpus
+from vvaharness.codegraph.handle import GraphHandle
+from vvaharness.codegraph.security.view import view_for
 from vvaharness.lang.detect import EXT_TO_LANG, is_web_template
-from vvaharness.pipeline.stages.s5.enrich import FileCache
 from vvaharness.report.redact import redact, redact_counts
 from vvaharness.scope import (
-    _DEDUP_DEFAULTS,
     _exclusion_sets,
+    effective_dedup,
+    ext_hit,
     glob_hit,
     scope_after,
 )
-from vvaharness.util import console
+from vvaharness.util import console, logs
 from vvaharness.util import errlog as _errlog
-from vvaharness.util.config import knob
+from vvaharness.util.config import effort_tier, knob
 from vvaharness.util.counters import COUNTERS
+from vvaharness.util.events import Event
 from vvaharness.util.git_paths import fold_name
 from vvaharness.util.response_quality import dispatch_or_retry_unforced, stage_floors
-from vvaharness.util.events import Event
 
 log = logs.get_logger(__name__)
 
@@ -117,9 +116,7 @@ _DEDUP_KEYS = {"enabled": bool, "exts": list, "min_cluster_size": int,
 _MIN_RESPONSE_CHARS = 40
 _MIN_RESPONSE_TOKENS = 10
 _TAG = "s1 autoexclude"
-
-# Reporting threshold only, never a rejection bar.
-_AGGRESSIVE_KEEP_RATIO = 0.10
+_AUTO_EXCLUDE_MAX_TOKENS = 8000
 
 
 def _survey(repo_root: Path, inventory: list[str]) -> tuple[str, int]:
@@ -282,14 +279,13 @@ _VENDOR_PATH_SEGMENTS = frozenset({
 })
 
 
-def _is_vendor_or_build_entry(entry: str) -> bool:
+def _is_vendor_or_build_entry(entry: str, exempt: frozenset[str]) -> bool:
     """Whether *entry* names vendored/built/minified output rather than app source."""
     # Vetoes exempt these: one bundled index.html else makes frontend/dist/** unexcludable
     low = entry.lower()
     if ".min." in low:
         return True
-    parts = [p for p in re.split(r"[\\/]+", low) if p not in ("", "*", "**")]
-    return any(p in _VENDOR_PATH_SEGMENTS for p in parts)
+    return any(p in exempt for p in re.split(r"[\\/]+", low))
 
 
 def _template_files(inventory: list[str]) -> list[str]:
@@ -321,6 +317,16 @@ def _key_material_files(inventory: list[str]) -> list[str]:
     return [rel for rel in inventory if _is_key_material(rel)]
 
 
+def _graph_sink_files(graph_handle: GraphHandle | None) -> list[str]:
+    """Files the security graph already identified as holding a sink or an entry point."""
+    if graph_handle is None:
+        return []
+    view = view_for(graph_handle)
+    paths = {s.path for s in view.sinks} | {d.path for d in view.entry_points.values()} | {
+        d.path for d in view.spans}
+    return sorted(p for p in paths if p)
+
+
 def _secret_bearing_files(inventory: list[str], repo_root: str) -> list[str]:
     """The files in *inventory* whose head (`_EXCERPT_CHARS`, so a large dump is sampled) `redact_counts` flags as carrying credential material."""
     root = Path(repo_root)
@@ -338,30 +344,6 @@ def _secret_bearing_files(inventory: list[str], repo_root: str) -> list[str]:
     return hits
 
 
-_CLIENT_SINK_LANGUAGES = frozenset({"javascript", "typescript"})
-_CLIENT_SINK_DETECTORS = compile_detectors(
-    [spec for spec in detector_corpus() if spec.rule_id == "detector-docwrite-location"])
-
-
-def _client_sink_files(inventory: list[str], repo_root: str, cfg) -> list[str]:
-    """The first-party JS/TS files in *inventory* where the DOM-sink detector fires.
-
-    Reuses s5's detector-docwrite-location rule (and its proximity gate) so s1
-    and s5 cannot disagree on what counts as a client-side DOM sink.
-    """
-    cache = FileCache(repo_root, max_kb=getattr(cfg.step1, "max_file_kb", 1024))
-    hits: list[str] = []
-    for rel in inventory:
-        if EXT_TO_LANG.get(Path(rel).suffix.lower()) not in _CLIENT_SINK_LANGUAGES:
-            continue
-        if _is_vendor_or_build_entry(rel):
-            continue
-        lines = cache.lines(rel)
-        if lines and detector_hits(rel, lines, _CLIENT_SINK_DETECTORS):
-            hits.append(rel)
-    return hits
-
-
 def _removes_protected_files(protected: list[str], kind: str,
                              entry: str) -> list[str]:
     """Which of the `protected` files the exclusion `entry` of the given kind would remove from scope."""
@@ -375,9 +357,7 @@ def _removes_protected_files(protected: list[str], kind: str,
                 continue
         elif kind == "ext":
             # endswith catches compound suffixes like '.blade.php'; Path.suffix returns '.php'
-            name = rel.rsplit("/", 1)[-1].lower()
-            suffix = Path(rel).suffix.lower()
-            if not (suffix == entry_l or name.endswith(entry_l)):
+            if not ext_hit(rel.rsplit("/", 1)[-1], (entry_l,)):
                 continue
         elif glob_hit(rel, [entry]) is None:
             continue
@@ -449,7 +429,8 @@ def vet_config_dedup(dd: dict) -> dict:
 
 def vet_overlay(repo_root: str | Path, cfg, *, dirs: list[str],
                 exts: list[str], globs: list[str],
-                inventory: list[str] | None = None
+                inventory: list[str] | None = None,
+                graph_handle: GraphHandle | None = None,
                 ) -> tuple[list[str], list[str], list[str]]:
     """Return the entries of a MODEL-proposed (dirs, exts, globs) triple that survive every deterministic veto."""
     # Model-only: operator overlays bypass; --resume re-vets; max_file_kb via run()'s gate
@@ -472,6 +453,8 @@ def vet_overlay(repo_root: str | Path, cfg, *, dirs: list[str],
 
     # One walk, reused as run()'s scope-gate baseline and by every protected-file classification
     inv = inventory if inventory is not None else scope_after(repo_root, cfg)
+    # A name the walk already excludes never reaches inv, and target/build/out reach it only as source
+    exempt = _VENDOR_PATH_SEGMENTS - _exclusion_sets(cfg)[0]
 
     def _run_containment_veto(protected: list[str], *, noun: str,
                               label: str, reason: str, counter: str,
@@ -482,7 +465,7 @@ def vet_overlay(repo_root: str | Path, cfg, *, dirs: list[str],
         def _veto(entries: list[str], kind: str) -> list[str]:
             kept: list[str] = []
             for entry in entries:
-                if _is_vendor_or_build_entry(entry):
+                if _is_vendor_or_build_entry(entry, exempt):
                     kept.append(entry)
                     COUNTERS.bump(counter_vendor)
                     continue
@@ -507,7 +490,7 @@ def vet_overlay(repo_root: str | Path, cfg, *, dirs: list[str],
                              _veto(globs, "glob"))
 
     # A wider "veto any known-language file" variant was measured out: it re-included vendored JS
-    if getattr(cfg.step1, "auto_exclude_protect_templates", True):
+    if knob(cfg, "step1.auto_exclude_protect_templates"):
         _run_containment_veto(
             _template_files(inv),
             noun="server-side template file(s)",
@@ -518,7 +501,7 @@ def vet_overlay(repo_root: str | Path, cfg, *, dirs: list[str],
             errlog_files_key="n_template_files",
             counter_vendor="s1_autoexclude_template_veto_vendor_exempt")
 
-    if getattr(cfg.step1, "auto_exclude_protect_key_material", True):
+    if knob(cfg, "step1.auto_exclude_protect_key_material"):
         _run_containment_veto(
             _key_material_files(inv),
             noun="key-material file(s)",
@@ -529,7 +512,7 @@ def vet_overlay(repo_root: str | Path, cfg, *, dirs: list[str],
             errlog_files_key="n_key_material_files",
             counter_vendor="s1_autoexclude_key_material_veto_vendor_exempt")
 
-    if getattr(cfg.step1, "auto_exclude_protect_secrets", True):
+    if knob(cfg, "step1.auto_exclude_protect_secrets"):
         _run_containment_veto(
             _secret_bearing_files(inv, repo_root),
             noun="secret-bearing file(s)",
@@ -540,41 +523,107 @@ def vet_overlay(repo_root: str | Path, cfg, *, dirs: list[str],
             errlog_files_key="n_secret_bearing_files",
             counter_vendor="s1_autoexclude_secret_bearing_veto_vendor_exempt")
 
-    if getattr(cfg.step1, "auto_exclude_protect_client_sinks", True):
+    if knob(cfg, "step1.auto_exclude_protect_graph_sinks"):
         _run_containment_veto(
-            _client_sink_files(inv, repo_root, cfg),
-            noun="first-party client file(s) with a DOM sink",
-            label="client-sink-containment",
-            reason="s1_autoexclude_client_sink_veto",
-            counter="s1_autoexclude_client_sink_veto",
-            counter_files="s1_autoexclude_client_sink_files_protected",
-            errlog_files_key="n_client_sink_files",
-            counter_vendor="s1_autoexclude_client_sink_veto_vendor_exempt")
+            _graph_sink_files(graph_handle),
+            noun="graph-identified sink/entry-point file(s)",
+            label="graph-sink-containment",
+            reason="s1_autoexclude_graph_sink_veto",
+            counter="s1_autoexclude_graph_sink_veto",
+            counter_files="s1_autoexclude_graph_sink_files_protected",
+            errlog_files_key="n_graph_sink_files",
+            counter_vendor="s1_autoexclude_graph_sink_veto_vendor_exempt")
 
     return dirs, exts, globs
 
 
-def run(repo_root: str | Path, cfg, *, out_path: str | Path) -> Path:
+def write_overlay(path: Path, overlay: dict) -> None:
+    """Serialise a step1 overlay with the header that marks it as auto-generated."""
+    path.write_text(
+        "# Auto-generated by vvaharness auto-step1 — appended to global step1.\n"
+        + yaml.safe_dump(overlay, sort_keys=False, default_flow_style=False),
+        encoding="utf-8")
+
+
+def _removed_by_entry(removed: list[str], dirs: list[str], exts: list[str],
+                      globs: list[str]) -> dict[str, dict[str, int]]:
+    """How many of the *removed* files each overlay entry accounts for, per key (entries may overlap)."""
+    dir_names = {fold_name(d): d for d in dirs}
+    by_dir: dict[str, int] = {}
+    by_ext: dict[str, int] = {}
+    by_glob: dict[str, int] = {}
+    for rel in removed:
+        for name in {fold_name(part) for part in rel.split("/")[:-1]} & dir_names.keys():
+            by_dir[dir_names[name]] = by_dir.get(dir_names[name], 0) + 1
+        for ext in exts:
+            if ext_hit(rel.rsplit("/", 1)[-1], (ext.lower(),)):
+                by_ext[ext] = by_ext.get(ext, 0) + 1
+        for glob in globs:
+            if glob_hit(rel, [glob]):
+                by_glob[glob] = by_glob.get(glob, 0) + 1
+    counts = {"dirs": by_dir, "exts": by_ext, "globs": by_glob}
+    return {key: n for key, n in counts.items() if n}
+
+
+def gate_scope(repo_root: str | Path, cfg, *, dirs: list[str], exts: list[str],
+               globs: list[str], max_file_kb: int | None,
+               inventory: list[str] | None = None
+               ) -> tuple[list[str], list[str], list[str], int | None, list[str]]:
+    """Measure a vetted overlay on the real walk; discard it if it empties the scope, else return it plus the files it removes."""
+    # Gate on the walk's measured effect: the vetoes miss catch-all globs and max_file_kb entirely
+    repo_root = str(repo_root)
+    inv = inventory if inventory is not None else scope_after(repo_root, cfg)
+    n_before = len(inv)
+    after = scope_after(repo_root, cfg, dirs=dirs, exts=exts, globs=globs,
+                        max_file_kb=max_file_kb)
+    n_after = len(after)
+    # Measured under the VETTED overlay, which can differ from the model's proposal
+    removed = sorted(set(inv) - set(after))
+    if n_before and not n_after:
+        # Drop the overlay rather than abort: same scope as --no-auto-step1.
+        log.warning(Event.S1_OVERLAY_EMPTIES_SCOPE, files_before=n_before, files_after=0,
+                    remedy="scanning with global step1 only")
+        _errlog.log(_TAG, _TAG,
+                    f"auto-exclude overlay would empty the scope "
+                    f"({n_before} files -> 0); overlay discarded",
+                    reason="s1_autoexclude_empty_scope",
+                    files_before=n_before)
+        COUNTERS.bump("s1_autoexclude_empty_scope")
+        return [], [], [], None, []
+    # Reporting threshold only, never a rejection bar
+    if n_before and n_after / n_before < float(knob(cfg, "step1.auto_exclude_warn_keep_ratio")):
+        # Warn but apply: only a fully emptied scope is unambiguously wrong.
+        sample = ", ".join(removed[:3])
+        log.warning(Event.S1_OVERLAY_AGGRESSIVE, files_before=n_before, files_after=n_after,
+                    dropped=f"{100 * (1 - n_after / n_before):.0f}%", example=sample or None,
+                    remedy="re-run with --no-auto-step1 if coverage looks wrong")
+        COUNTERS.bump("s1_autoexclude_aggressive")
+    if removed:
+        # Every applied cut is logged, not only aggressive ones, so a quiet cut stays visible
+        log.info(Event.S1_OVERLAY_APPLIED, files_before=n_before, files_after=n_after,
+                 removed=len(removed),
+                 by_entry=_removed_by_entry(removed, dirs, exts, globs) or None,
+                 max_file_kb=max_file_kb, example=", ".join(removed[:3]))
+        COUNTERS.bump("s1_autoexclude_files_removed", len(removed))
+    return dirs, exts, globs, max_file_kb, removed
+
+
+def run(repo_root: str | Path, cfg, *, out_path: str | Path,
+       graph_handle: GraphHandle | None = None) -> Path:
     """Survey `repo_root`, always write a step1 overlay YAML (possibly empty) to `out_path`, and return it."""
     repo_root = str(repo_root)
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
 
     base_dirs, base_exts, base_globs = _exclusion_sets(cfg)
-    cur_max_kb = int(getattr(cfg.step1, "max_file_kb", 1024))
-    cur_dedup = dict(_DEDUP_DEFAULTS)
-    user_dd = getattr(cfg.step1, "config_dedup", None)
-    if user_dd is not None:
-        raw_dd = (user_dd if isinstance(user_dd, dict)
-                  else getattr(user_dd, "_data", None) or vars(user_dd))
-        # Drop None as s1_preprocess._dedup_configs does: `exts: null` else crashes list(cur_dedup)
-        cur_dedup.update({k: v for k, v in raw_dd.items() if v is not None})
+    cur_max_kb = int(knob(cfg, "step1.max_file_kb"))
+    cur_dedup = effective_dedup(cfg)
 
     # One walk, shared by the survey and the scope gate below
     inv = scope_after(repo_root, cfg)
     survey, n_files = _survey(Path(repo_root), inv)
-    model = getattr(cfg.models, "autoexclude", None) or cfg.models.preprocess
-    max_tok = int(getattr(cfg.step1, "auto_exclude_max_tokens", 8000))
+    model = cfg.models.autoexclude
+    max_tok = _AUTO_EXCLUDE_MAX_TOKENS
 
     user_prompt = f"""Below is a deterministic survey of a repository. Propose
 ADDITIONAL scan exclusions so the security scanner only sees production code.
@@ -613,7 +662,7 @@ be excluded via exclude_globs (e.g. "that-repo/**"). Be conservative."""
 
     console.write(f"  [auto-step1] surveying {repo_root} ({n_files} files, "
                   f"prompt {len(user_prompt)} chars)")
-    effort = knob(cfg, "step1.auto_exclude_effort", None) or None
+    effort = effort_tier(cfg, "step1.auto_exclude_effort")
 
     def _dispatch(*, drop_thinking: bool) -> str:
         return _deepagents.dispatch_prompt(
@@ -654,36 +703,17 @@ be excluded via exclude_globs (e.g. "that-repo/**"). Be conservative."""
              if g not in set(base_globs)]
 
     dirs, exts, globs = vet_overlay(repo_root, cfg, dirs=dirs, exts=exts,
-                                    globs=globs, inventory=inv)
+                                    globs=globs, inventory=inv,
+                                    graph_handle=graph_handle)
 
     # Decided before the scope gate so its measurement includes the shrinkage a lowered max_file_kb causes.
     mfk = data.get("max_file_kb")
     new_max_kb = (int(mfk) if isinstance(mfk, (int, float)) and int(mfk) > 0
                   and int(mfk) != cur_max_kb else None)
 
-    # Gate on the walk's measured effect: the vetoes miss catch-all globs and max_file_kb entirely
-    n_before = len(inv)
-    after = scope_after(repo_root, cfg, dirs=dirs, exts=exts, globs=globs,
-                        max_file_kb=new_max_kb)
-    n_after = len(after)
-    # Measured under the VETTED overlay, which can differ from the model's proposal
-    removed = sorted(set(inv) - set(after))
-    if n_before and not n_after:
-        # Drop the overlay rather than abort: same scope as --no-auto-step1.
-        log.warning(Event.S1_OVERLAY_EMPTIES_SCOPE, files_before=n_before, files_after=0,
-                    remedy="scanning with global step1 only")
-        _errlog.log(_TAG, _TAG,
-                    f"auto-exclude overlay would empty the scope "
-                    f"({n_before} files -> 0); overlay discarded",
-                    reason="s1_autoexclude_empty_scope",
-                    files_before=n_before)
-        dirs, exts, globs, new_max_kb = [], [], [], None
-    elif n_before and n_after / n_before < _AGGRESSIVE_KEEP_RATIO:
-        # Warn but apply: only a fully emptied scope is unambiguously wrong.
-        sample = ", ".join(removed[:3])
-        log.warning(Event.S1_OVERLAY_AGGRESSIVE, files_before=n_before, files_after=n_after,
-                    dropped=f"{100 * (1 - n_after / n_before):.0f}%", example=sample or None,
-                    remedy="re-run with --no-auto-step1 if coverage looks wrong")
+    dirs, exts, globs, new_max_kb, removed = gate_scope(
+        repo_root, cfg, dirs=dirs, exts=exts, globs=globs,
+        max_file_kb=new_max_kb, inventory=inv)
 
     overlay: dict = {"exclude_dirs": dirs, "exclude_exts": exts,
                      "exclude_globs": globs}
@@ -706,22 +736,12 @@ be excluded via exclude_globs (e.g. "that-repo/**"). Be conservative."""
                 dd_out[k] = v
             elif typ is int and isinstance(v, (int, float)):
                 dd_out[k] = int(v)
-        # Read-site veto: refuse unsafe widenings before the proposal reaches the overlay
+        # The one veto: refuse unsafe widenings before the proposal reaches the overlay
         dd_out = vet_config_dedup(dd_out)
         if dd_out:
             overlay["config_dedup"] = dd_out
 
-    # Writer-site veto: re-checked before serialisation so no later setter can bypass it
-    if "config_dedup" in overlay:
-        overlay["config_dedup"] = vet_config_dedup(overlay["config_dedup"])
-        if not overlay["config_dedup"]:
-            del overlay["config_dedup"]
-
-    out.write_text(
-        "# Auto-generated by vvaharness auto-step1 — appended to global step1.\n"
-        + yaml.safe_dump(overlay, sort_keys=False, default_flow_style=False),
-        encoding="utf-8",
-    )
+    write_overlay(out, overlay)
     extras = []
     if "max_file_kb" in overlay:
         extras.append(f"max_file_kb={overlay['max_file_kb']}")
@@ -729,5 +749,6 @@ be excluded via exclude_globs (e.g. "that-repo/**"). Be conservative."""
         extras.append(f"config_dedup={sorted(overlay['config_dedup'])}")
     console.write(f"  [auto-step1] wrote {out}  "
                   f"(+{len(dirs)} dirs, +{len(exts)} exts, +{len(globs)} globs"
-                  f"{', ' + ', '.join(extras) if extras else ''})")
+                  f"{', ' + ', '.join(extras) if extras else ''}; "
+                  f"removes {len(removed)} of {len(inv)} files)")
     return out

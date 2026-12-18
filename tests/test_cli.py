@@ -172,6 +172,13 @@ def test_scan_help_does_not_validate_config(tmp_path, monkeypatch):
     assert cli.main(["scan", "--help", "--config", str(tmp_path / "missing.yaml")]) == 0
 
 
+def test_the_first_separator_is_dropped_before_the_command_reads_help(capsys):
+    """The containment gate reads `scan -- --help` as a help request because the parser drops
+    the first bare `--` before dispatch; pin that, or the gate would skip containment for a run."""
+    assert cli.main(["scan", "--no-sandbox", "--", "--help"]) == 0
+    assert capsys.readouterr().out.startswith("usage: vvaharness scan")
+
+
 @pytest.mark.parametrize("flag", ["--help", "-h"])
 def test_remediate_help_prints_usage_and_does_not_dispatch(flag, capsys, monkeypatch):
     """`remediate` had no help of its own: `--help` fell through to the real
@@ -208,7 +215,7 @@ def test_doctor_reconciles_tls_warning_when_probe_succeeds(monkeypatch, capsys):
     monkeypatch.setattr(environment, "run_checks", lambda cfg_path: fake_checks)
     monkeypatch.setattr(cli, "_load_and_configure",
                         lambda cfg_path, label: object())
-    monkeypatch.setattr(orchestrator, "probe_backends", lambda cfg: True)
+    monkeypatch.setattr(orchestrator, "probe_backends", lambda cfg, **kw: True)
 
     rc = cli._doctor([])
 
@@ -228,12 +235,40 @@ def test_doctor_does_not_reconcile_when_tls_check_is_ok(monkeypatch, capsys):
     monkeypatch.setattr(environment, "run_checks", lambda cfg_path: fake_checks)
     monkeypatch.setattr(cli, "_load_and_configure",
                         lambda cfg_path, label: object())
-    monkeypatch.setattr(orchestrator, "probe_backends", lambda cfg: True)
+    monkeypatch.setattr(orchestrator, "probe_backends", lambda cfg, **kw: True)
 
     rc = cli._doctor([])
 
     assert rc == 0
     assert "didn't block anything" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("collection, skipped", [
+    (None, True),
+    ("c.json", False),
+])
+def test_doctor_probe_skips_ev_models_only_when_ev_is_unarmed(
+        collection, skipped, monkeypatch):
+    from vvaharness import orchestrator
+    from vvaharness.orchestrator.config_paths import EV_MODEL_ROLES
+    from vvaharness.util import environment
+
+    if collection:
+        monkeypatch.setenv("EV_API_COLLECTION", collection)
+    else:
+        monkeypatch.delenv("EV_API_COLLECTION", raising=False)
+    monkeypatch.setattr(environment, "run_checks", lambda cfg_path: [])
+    monkeypatch.setattr(cli, "_load_and_configure", lambda cfg_path, label: object())
+    seen = {}
+
+    def _probe(cfg, skip_roles=()):
+        seen["skip"] = set(skip_roles)
+        return True
+
+    monkeypatch.setattr(orchestrator, "probe_backends", _probe)
+
+    assert cli._doctor([]) == 0
+    assert seen["skip"] == (set(EV_MODEL_ROLES) if skipped else set())
 
 
 def _blocking_client_trust():
@@ -307,8 +342,8 @@ def test_help_describes_default_off_post_scan_stages(capsys):
     assert "--remediate enables S10 only" in out
     assert "in-scan S11 needs step_validate.enabled: true" in out
     assert "--stop-after s9 skips both" in out
-    assert "sdk/full profiles enable S10/S11; default/taint/sandbox disable them" in out
-    assert "local overlay can override" in out
+    assert "The shipped profiles disable S10/S11" in out
+    assert "A local overlay can enable them" in out
     assert "Standalone remediate and validate remain available" in out
     assert "default profile EDITS" not in out
     assert "edits source by default" not in out
@@ -330,7 +365,7 @@ def test_agent_instructions_describe_default_off_post_scan_stages(variant):
     assert "--remediate` enables S10 only" in text
     assert "there is no scan `--validate` flag" in text
     assert "Standalone `remediate` and `validate` remain available" in text
-    assert "Other profiles or a local overlay can enable them" in text
+    assert "A local overlay can enable them" in text
     assert "explicitly skip both stages with any profile" in text
     assert "plain default-profile `scan` continues into S10" not in text
 
@@ -835,7 +870,7 @@ def test_setup_describes_default_off_post_scan_stages(monkeypatch, tmp_path, cap
     assert "packaged default profile skips S10 remediation and S11 validation" in out
     assert "--remediate enables S10 only and can edit target source" in out
     assert "in-scan S11 needs step_validate.enabled: true" in out
-    assert "Other profiles or a local overlay can enable S10/S11" in out
+    assert "A local overlay can enable S10/S11" in out
     assert "--stop-after s9 skips both with any profile" in out
     assert "shipped default profile runs remediation in fix mode" not in out
     assert not (tmp_path / ".env").exists()

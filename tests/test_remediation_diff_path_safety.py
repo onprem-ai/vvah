@@ -27,11 +27,13 @@ import subprocess
 from pathlib import Path
 
 from vvaharness.remediation_agent.artifacts.diff import (
+    _resolve_ref,
     _safe_repo_path,
     capture_git_diff,
     snapshot_files,
     synth_unified_diff,
 )
+from vvaharness.remediation_agent.policy.revert import revert_files
 from vvaharness.util.git_hardening import HostGit
 
 
@@ -130,6 +132,8 @@ def test_capture_git_diff_pins_deterministic_safe_git_options(
         stdout = "true\n" if "rev-parse" in cmd else ""
         if "diff" in cmd:
             stdout = "diff --git a/app/x.py b/app/x.py\n"
+        if not kwargs.get("text"):
+            return subprocess.CompletedProcess(cmd, 0, stdout=stdout.encode(), stderr=b"")
         return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
 
     monkeypatch.setattr(
@@ -149,8 +153,9 @@ def test_capture_git_diff_pins_deterministic_safe_git_options(
     assert all("color.ui=false" in command for command, _ in calls)
     diff_command = next(command for command, _ in calls if "diff" in command)
     assert "--no-ext-diff" in diff_command
-    # --no-textconv: a textconv program named by the target's git config must not run
-    assert diff_command[-4:] == ["--no-ext-diff", "--no-textconv", "--", "app/x.py"]
+    # --no-textconv: a textconv program named by the target's git config must not run.
+    # --relative: headers name repo-relative paths when repo is below the git toplevel
+    assert diff_command[-5:] == ["--no-ext-diff", "--no-textconv", "--relative", "--", "app/x.py"]
 
 
 def test_snapshot_skips_absolute_path(tmp_path: Path) -> None:
@@ -214,3 +219,176 @@ def test_synth_diff_renders_in_repo_change(tmp_path: Path) -> None:
     assert "new line" in diff
     # The out-of-repo file's contents never leak into the diff.
     assert "SECRET" not in diff
+
+
+# ------------------------------------------- a leading "/" names the repo root
+def _repo_with_app(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    (repo / "app").mkdir(parents=True)
+    (repo / "app.py").write_text("v=1\n")
+    (repo / "app" / "x.py").write_text("x=1\n")
+    return repo
+
+
+def test_a_leading_slash_is_read_as_the_repo_root(tmp_path: Path) -> None:
+    """``/app.py`` is how a model writes "the file at the repo root", not a host path."""
+    repo = _repo_with_app(tmp_path)
+
+    assert _safe_repo_path(repo, "/app.py") == (repo / "app.py").resolve()
+    assert _safe_repo_path(repo, "/app.py:12") == (repo / "app.py").resolve()
+    assert _safe_repo_path(repo, "/app/x.py:3-9") == (repo / "app" / "x.py").resolve()
+
+
+def test_a_rooted_reference_to_a_file_not_yet_created_stays_in_the_repo(tmp_path: Path) -> None:
+    repo = _repo_with_app(tmp_path)
+    ref = "/vvah_leading_slash_probe_new.py"
+    assert not Path(ref).exists()
+
+    assert _safe_repo_path(repo, ref) == (repo / "vvah_leading_slash_probe_new.py").resolve()
+
+
+def test_resolve_ref_labels_a_rooted_reference_without_the_slash(tmp_path: Path) -> None:
+    repo = _repo_with_app(tmp_path)
+
+    assert _resolve_ref(repo, "/app.py:10")[0] == "app.py"
+    assert _resolve_ref(repo, "/app/x.py")[0] == "app/x.py"
+    assert _resolve_ref(repo, "app.py")[0] == "app.py"
+
+
+def test_an_absolute_path_inside_the_repo_is_accepted_with_a_relative_label(tmp_path: Path) -> None:
+    repo = _repo_with_app(tmp_path)
+
+    label, path = _resolve_ref(repo, str(repo / "app" / "x.py"))
+
+    assert label == "app/x.py"
+    assert path == (repo / "app" / "x.py").resolve()
+
+
+def test_a_rooted_reference_naming_a_host_file_is_still_refused(tmp_path: Path) -> None:
+    """The reinterpretation stops at anything that exists outside the repo."""
+    repo = _repo_with_app(tmp_path)
+    outside = tmp_path / "secret.txt"
+    outside.write_text("secret\n")
+
+    assert _safe_repo_path(repo, str(outside)) is None
+    assert _safe_repo_path(repo, f"{outside}:1") is None
+    assert _safe_repo_path(repo, "/") is None
+    assert _safe_repo_path(repo, str(repo)) is None
+
+
+def test_a_rooted_reference_cannot_climb_out_of_the_repo(tmp_path: Path) -> None:
+    repo = _repo_with_app(tmp_path)
+    (tmp_path / "secret.txt").write_text("secret\n")
+
+    for ref in ("/../secret.txt", "/app/../../secret.txt", "/./../secret.txt"):
+        assert _safe_repo_path(repo, ref) is None, ref
+
+
+def test_a_rooted_reference_through_a_symlink_out_of_the_repo_is_refused(tmp_path: Path) -> None:
+    repo = _repo_with_app(tmp_path)
+    outside = tmp_path / "real.txt"
+    outside.write_text("secret\n")
+    (repo / "link.txt").symlink_to(outside)
+
+    assert _safe_repo_path(repo, "/link.txt") is None
+    assert _safe_repo_path(repo, str(repo / "link.txt")) is None
+
+
+def test_unc_and_drive_references_are_refused_even_with_a_leading_slash(tmp_path: Path) -> None:
+    repo = _repo_with_app(tmp_path)
+
+    for ref in ("//attacker/share/x", "///attacker/x", "/\\attacker/x", r"\\attacker\share\x",
+                "C:/Windows/x", "/C:/Windows/x:1"):
+        resolved = _resolve_ref(repo, ref)
+        # ``/C:/Windows/x`` is a plain rooted path, read as a (nonexistent) in-repo file; it must
+        # never be treated as a drive, and nothing may leave the repo.
+        assert resolved is None or resolved[1].is_relative_to(repo.resolve()), ref
+    for ref in ("//attacker/share/x", "///attacker/x", r"\\attacker\share\x", "C:/Windows/x"):
+        assert _resolve_ref(repo, ref) is None, ref
+
+
+def test_snapshot_files_reads_a_rooted_reference_under_its_repo_relative_name(tmp_path: Path) -> None:
+    repo = _repo_with_app(tmp_path)
+
+    snap = snapshot_files(repo, ["/app.py", "app.py", "/app/x.py"])
+
+    assert snap == {"app.py": "v=1\n", "app/x.py": "x=1\n"}
+
+
+def test_snapshot_files_still_drops_an_escape(tmp_path: Path) -> None:
+    repo = _repo_with_app(tmp_path)
+    (tmp_path / "secret.txt").write_text("secret\n")
+
+    assert snapshot_files(repo, [str(tmp_path / "secret.txt"), "/../secret.txt"]) == {}
+
+
+def test_synth_diff_for_a_rooted_reference_matches_the_plain_one(tmp_path: Path) -> None:
+    """The reported failure: ``/app.py`` was refused and the fix produced no diff."""
+    repo = _repo_with_app(tmp_path)
+
+    rooted = synth_unified_diff(repo, {}, ["/app.py"])
+
+    assert rooted is not None
+    assert rooted == synth_unified_diff(repo, {}, ["app.py"])
+    assert "//app.py" not in rooted
+    assert "b/app.py" in rooted
+
+
+def test_synth_diff_pairs_a_rooted_reference_with_its_pre_edit_snapshot(tmp_path: Path) -> None:
+    repo = _repo_with_app(tmp_path)
+    before = snapshot_files(repo, ["/app.py"])
+    (repo / "app.py").write_text("v=2\n")
+
+    diff = synth_unified_diff(repo, before, ["/app.py"])
+
+    assert diff is not None
+    assert "-v=1" in diff and "+v=2" in diff
+    assert diff.count("diff --git") == 1, "the snapshot key and the rooted reference are one file"
+
+
+def test_synth_diff_still_refuses_an_escape_next_to_a_rooted_reference(tmp_path: Path) -> None:
+    repo = _repo_with_app(tmp_path)
+    (tmp_path / "secret.txt").write_text("secret\n")
+
+    diff = synth_unified_diff(repo, {}, ["/app.py", str(tmp_path / "secret.txt"), "/../secret.txt"])
+
+    assert diff is not None
+    assert "secret" not in diff
+    assert "b/app.py" in diff
+
+
+def test_revert_files_restores_a_rooted_reference_inside_the_repo_only(tmp_path: Path,
+                                                                       monkeypatch) -> None:
+    """``repo / "/app.py"`` is the host path ``/app.py``; revert must write and unlink the repo file."""
+    repo = _repo_with_app(tmp_path)
+    (repo / "app.py").write_text("edited\n")
+    (repo / "created.py").write_text("agent made me\n")
+    touched: list[Path] = []
+    real_write, real_unlink = Path.write_text, Path.unlink
+
+    def spy_write(self, *args, **kwargs):
+        touched.append(Path(self))
+        return real_write(self, *args, **kwargs)
+
+    def spy_unlink(self, *args, **kwargs):
+        touched.append(Path(self))
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", spy_write)
+    monkeypatch.setattr(Path, "unlink", spy_unlink)
+
+    reverted = revert_files(repo, ["/app.py", "/created.py"], {"app.py": "v=1\n", "created.py": None})
+
+    assert sorted(reverted) == ["app.py", "created.py"]
+    assert (repo / "app.py").read_text() == "v=1\n"
+    assert not (repo / "created.py").exists()
+    assert touched and all(p.resolve().is_relative_to(repo.resolve()) for p in touched), touched
+
+
+def test_revert_files_still_refuses_a_host_file(tmp_path: Path) -> None:
+    repo = _repo_with_app(tmp_path)
+    outside = tmp_path / "secret.txt"
+    outside.write_text("keep me\n")
+
+    assert revert_files(repo, [str(outside), "/../secret.txt"], {"secret.txt": None}) == []
+    assert outside.read_text() == "keep me\n"

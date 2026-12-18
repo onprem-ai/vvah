@@ -91,6 +91,8 @@ def introduced_unsafe_workflow_refs(
 
 
 def _references(text: str) -> list[tuple[str, str]]:
+    # The snapshot keeps CR line endings; `^` starts a line only after LF
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     return [
         (match.group("workflow"), match.group("ref"))
         for match in _USES.finditer(text)

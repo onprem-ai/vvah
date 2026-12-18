@@ -124,7 +124,7 @@ def parse_diff_patch(workspace: Path) -> list[FileChange]:
     if not diff_file.exists():
         return []
     parser = _DiffParser()
-    for line in diff_file.read_text(errors="replace").splitlines():
+    for line in diff_file.read_text(encoding="utf-8", errors="replace").splitlines():
         parser.feed(line)
     return parser.finish()
 

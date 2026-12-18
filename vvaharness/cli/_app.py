@@ -79,7 +79,7 @@ def estimate(ctx: typer.Context) -> None:
 
 
 @app.command("gc", context_settings=_PASSTHROUGH,
-             help="Delete old runs: checkpoints and code-graph workspaces (--keep-runs / --max-age-days / --dry-run).")
+             help="Delete old scans with their checkpoints, findings, threats and replay data, except each repo's newest recorded scan and the scans kept scans resumed from, and the code-graph workspaces and auto-step1 overlay of repos left with none (--keep-runs / --max-age-days / --dry-run).")
 def gc(ctx: typer.Context) -> None:
     _delegate("gc", ctx)
 
@@ -91,6 +91,14 @@ def gc(ctx: typer.Context) -> None:
                   "skips both.[/dim]")
 def scan(ctx: typer.Context) -> None:
     _delegate("scan", ctx)
+
+
+@app.command("dedup", context_settings=_PASSTHROUGH,
+             help="Read-only; compares the target scan with older scans: each earlier threat and "
+                  "finding is matched, resolved, missed or unproven, and the target's own are new. "
+                  "Writes a SARIF, nothing to the store.")
+def dedup(ctx: typer.Context) -> None:
+    _delegate("dedup", ctx)
 
 
 @app.command("remediate", context_settings=_PASSTHROUGH,
@@ -118,7 +126,7 @@ def ev_replay(ctx: typer.Context) -> None:
 
 
 COMMANDS: frozenset[str] = frozenset({
-    "setup", "init", "doctor", "estimate", "gc", "scan", "remediate", "ev-replay",
+    "setup", "init", "doctor", "estimate", "gc", "scan", "dedup", "remediate", "ev-replay",
     *VALIDATE_COMMANDS,
 })
 

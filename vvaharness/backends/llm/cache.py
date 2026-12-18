@@ -17,7 +17,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from vvaharness.backends.harness.provider_routing import routes_to_anthropic
 from vvaharness.report.redact import redact
 from vvaharness.util import console
 from vvaharness.util.tokens import TOKENS, unparsed_cache_keys
@@ -27,25 +26,6 @@ CACHE_EST_MARGIN = 1.35
 
 # Falsey kill-switch spellings: PyYAML parses unquoted `cache_markers: off` as the bool False
 _DISABLED_SPELLINGS = ("off", "false", "no", "0", "none")
-
-
-PREFIX_CACHE_BREAKPOINT = "breakpoint"
-PREFIX_CACHE_IMPLICIT = "implicit"
-PREFIX_CACHE_NONE = "none"
-
-
-def prefix_cache_class(via: str, *, model_id: str = "",
-                       provider: str | None = None) -> str:
-    """The prompt-prefix caching mechanism a route's requests can use."""
-    if via == "sdk":
-        return PREFIX_CACHE_BREAKPOINT
-    if via == "openai":
-        return PREFIX_CACHE_IMPLICIT
-    if via == "deepagents":
-        if routes_to_anthropic(model_id, provider):
-            return PREFIX_CACHE_BREAKPOINT
-        return PREFIX_CACHE_IMPLICIT
-    return PREFIX_CACHE_NONE
 
 
 def markers_enabled(cfg: Mapping) -> bool:

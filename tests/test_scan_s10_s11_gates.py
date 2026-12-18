@@ -83,6 +83,7 @@ def _stub_through_s9(monkeypatch, repo: Path) -> FinalReport:
     monkeypatch.setattr(scan, "_prune_ev_replays", lambda *a, **k: None)
     monkeypatch.setattr(
         scan.s0_seed, "run", lambda *a, **k: scan.s0_seed.SeedPackage())
+    monkeypatch.setattr(scan, "build_graph", lambda *a, **k: None)
     monkeypatch.setattr(
         scan.s2, "run", lambda *a, **k: scan.ThreatModel())
     monkeypatch.setattr(

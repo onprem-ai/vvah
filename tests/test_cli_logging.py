@@ -127,6 +127,66 @@ def _decompose_cfg():
 # ─────────────────────────────────────────────────────────────────────────────
 # Level resolution (from VVAHARNESS_LOG_LEVEL, via the CLI region)
 # ─────────────────────────────────────────────────────────────────────────────
+@pytest.mark.parametrize("field", ["event", "detail"])
+def test_renderer_flattens_newlines_and_terminal_controls(field):
+    event = {"level": "warning", "logger": "vvaharness.test",
+             field: "before\nforged\x1b[31m\r\x9bafter"}
+    rendered = logs._ProductRenderer(colour=False)(None, "warning", event)
+    assert "before\\nforged" in rendered
+    assert not any(c in rendered for c in ("\n", "\r", "\x1b", "\x9b"))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file permissions")
+@pytest.mark.parametrize("existing", [False, True])
+def test_log_file_creation_and_append_modes(tmp_path, existing):
+    import os
+    import stat
+
+    _reset_channel()
+    dest = tmp_path / "private.log"
+    if existing:
+        dest.write_text("existing\n", encoding="utf-8")
+        dest.chmod(0o640)
+    previous = os.umask(0)
+    try:
+        logs.configure(path=dest)
+        logging.getLogger("vvaharness.test").warning("mode-test")
+        _close_our_handlers()
+    finally:
+        os.umask(previous)
+    assert stat.S_IMODE(dest.stat().st_mode) == (0o640 if existing else 0o600)
+    assert "mode-test" in dest.read_text(encoding="utf-8")
+
+
+def test_log_handler_opens_destination_once(tmp_path, monkeypatch):
+    import os
+
+    dest = tmp_path / "single-open.log"
+    real_open = os.open
+    calls = []
+
+    def counted_open(path, flags, mode=0o777, **kwargs):
+        if Path(path) == dest:
+            calls.append((flags, mode))
+        return real_open(path, flags, mode, **kwargs)
+
+    monkeypatch.setattr(logs.os, "open", counted_open)
+    handlers = logs._handlers(dest)
+    try:
+        file_handler = next(h for h in handlers if isinstance(h, logging.FileHandler))
+        record = logging.LogRecord("vvaharness.test", logging.WARNING,
+                                   __file__, 1, "single-open-marker", (), None)
+        file_handler.emit(record)
+        file_handler.flush()
+        assert len(calls) == 1
+        assert calls[0][1] == 0o600
+        assert calls[0][0] & os.O_APPEND
+        assert "single-open-marker" in dest.read_text(encoding="utf-8")
+    finally:
+        for handler in handlers:
+            handler.close()
+
+
 def test_no_level_configured_lands_on_the_warning_floor(monkeypatch, capsys):
     # A warning must not need a flag, so the floor is WARNING rather than off --
     # and the redacting formatter therefore covers every warning the package

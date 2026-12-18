@@ -16,7 +16,6 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -48,6 +47,22 @@ def test_gateway_ok_when_base_url_set(monkeypatch):
     c = env._gateway_check()
     assert c.status == OK
     assert "api.example" in c.detail
+
+
+@pytest.mark.parametrize("base", [
+    "https://user:pw-s3cr3t@gw.example/v1",
+    "https://user:pw?s3cr3t@gw.example",     # "?" in the password: strip userinfo before the query
+    "https://user:pw/s3cr3t@gw.example",
+    "https://gw.example/v1?token=s3cr3t",    # a token in the query, as before
+])
+def test_gateway_row_never_prints_a_credential_in_the_base_url(monkeypatch, base):
+    """The endpoint row echoed ANTHROPIC_BASE_URL with its `user:password@` part."""
+    _clear_anthropic(monkeypatch)
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", base)
+    c = env._gateway_check()
+    assert c.status == OK
+    assert "s3cr3t" not in c.detail and "pw" not in c.detail
+    assert "gw.example" in c.detail
 
 
 def test_gateway_ok_with_real_key_no_base_url(monkeypatch):
@@ -101,6 +116,28 @@ def test_tls_check_fail_hint_names_route_correct_variables(monkeypatch):
     assert c.status == WARN
     assert "SSL_CERT_FILE" in c.detail
     assert "via:cli" in c.detail
+
+
+@pytest.mark.parametrize("base", [
+    "https://user:pw#s3cr3t@gw.example",
+    "https://user:pw?s3cr3t@gw.example",
+    "https://user:pw/s3cr3t@gw.example",
+    "https://user:pw[s3cr3t@gw.example",
+])
+def test_tls_check_reads_a_base_url_whose_password_holds_a_delimiter(monkeypatch, base):
+    """urlparse read the password's "#", "?", "/" or "[" as the end of the host, so doctor
+    died with a ValueError whose message quoted the start of the password."""
+    seen = []
+
+    def _refuse(addr, *a, **k):
+        seen.append(addr)
+        raise OSError("no network in tests")
+
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", base)
+    monkeypatch.setattr(env.socket, "create_connection", _refuse)
+    c = env.tls_check()
+    assert seen == [("gw.example", 443)]
+    assert "s3cr3t" not in c.detail and "pw" not in c.detail
 
 
 def test_tls_check_ok_via_bundle_scopes_node_variable(monkeypatch, tmp_path):
@@ -177,6 +214,23 @@ def test_client_tls_check_is_ok_when_the_client_trust_accepts_the_endpoint(
     _client_tls_env(monkeypatch, tmp_path, roles=_DETECTION, client_ok=True, node_ok=False)
     c = env.client_tls_check(tmp_path / "p.yaml")
     assert c.status == OK and "OS trust store" in c.detail
+
+
+@pytest.mark.parametrize("base", [
+    "https://user:pw#s3cr3t@gw.example",
+    "https://user:pw?s3cr3t@gw.example",
+    "https://user:pw[s3cr3t@gw.example",
+])
+def test_client_tls_check_reads_a_base_url_whose_password_holds_a_delimiter(
+        monkeypatch, tmp_path, base):
+    """The same urlparse trap as tls_check: a delimiter in the password ended the host."""
+    _client_tls_env(monkeypatch, tmp_path, roles=_DETECTION, client_ok=True, node_ok=False)
+    dialled: list = []
+    monkeypatch.setattr(env, "_handshake", lambda ctx, host, port: dialled.append((host, port)))
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", base)
+    c = env.client_tls_check(tmp_path / "p.yaml")
+    assert dialled == [("gw.example", 443)]
+    assert c.status == OK and "s3cr3t" not in c.detail and "pw" not in c.detail
 
 
 def test_client_tls_check_blocks_when_only_the_node_bundle_trusts_the_endpoint(
@@ -575,9 +629,7 @@ def test_recommend_default_when_jwt_and_claude(monkeypatch):
     assert prof == "default"
 
 
-def test_recommend_sdk_when_only_sdk_key(monkeypatch, tmp_path):
-    # An SDK key but NO Claude Code auth: sdk.yaml is the drop-in all-SDK
-    # profile (every role via: sdk), so it is the right recommendation.
+def test_recommend_default_when_only_sdk_key(monkeypatch, tmp_path):
     monkeypatch.setattr(env.Path, "home", lambda: tmp_path)   # no on-disk CLI login
     monkeypatch.setattr(env.shutil, "which", lambda c: None)  # no claude on PATH
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
@@ -585,7 +637,7 @@ def test_recommend_sdk_when_only_sdk_key(monkeypatch, tmp_path):
     monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.setenv("ANTHROPIC_SDK_API_KEY", "sk-ant-x")
-    assert env.recommend_profile()[0] == "sdk"
+    assert env.recommend_profile()[0] == "default"
 
 
 def test_claude_agent_uses_claude_json_login(monkeypatch, tmp_path):
@@ -815,16 +867,14 @@ def test_deepagents_excluded_role_is_invalid(role, monkeypatch, tmp_path):
 
 
 def test_all_deepagents_roles_pass_config_gate(monkeypatch, tmp_path):
-    """Every widened role is accepted by the doctor gate (graph_annotate is
-    included here because llm mode makes it active)."""
+    """Every widened role is accepted by the doctor gate."""
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-x")
     monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://gw.example/")
     lines = "".join(
         f"  {r}: {{id: claude-x, via: deepagents}}\n"
         for r in sorted(env.DEEPAGENTS_ROLES) if r != "validate")
     cfg = tmp_path / "p.yaml"
-    cfg.write_text(f"models:\n{lines}step0:\n  callgraph_detection: llm\n",
-                   encoding="utf-8")
+    cfg.write_text(f"models:\n{lines}", encoding="utf-8")
     checks = env.config_check(cfg)
     assert not _has(checks, "via:deepagents roles")
 
@@ -860,6 +910,104 @@ def test_post_scan_deepagents_credential_gap_warns(monkeypatch, tmp_path):
     assert c.required is False
 
 
+_EV_JUDGE_ON_OPENAI = (
+    "models:\n  exploit_verification:\n"
+    "    judge: {id: gpt-x, via: deepagents, provider: openai}\n")
+
+
+@pytest.mark.parametrize("enabled, collection, armed", [
+    (None, None, False),
+    (None, "c.json", True),
+    ("true", None, True),
+    ("false", "c.json", False),
+])
+def test_ev_credential_gap_blocks_only_when_ev_is_armed(
+        enabled, collection, armed, monkeypatch, tmp_path):
+    """An EV role's credential gap blocks doctor only when EV will run, as in scan's preflight."""
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    if collection:
+        monkeypatch.setenv("EV_API_COLLECTION", collection)
+    else:
+        monkeypatch.delenv("EV_API_COLLECTION", raising=False)
+    switch = (f"step6_exploit_verification:\n  enabled: {enabled}\n"
+              if enabled else "")
+    cfg = tmp_path / "p.yaml"
+    cfg.write_text(_EV_JUDGE_ON_OPENAI + switch, encoding="utf-8")
+    c = next(c for c in env.config_check(cfg) if c.name == "via:deepagents gpt-x")
+    assert c.status == (FAIL if armed else WARN)
+    assert c.required is armed
+    assert ("needed only when exploit verification is armed" in c.detail) is not armed
+
+
+def test_unarmed_ev_gap_on_a_via_openai_role_warns(monkeypatch, tmp_path):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("EV_API_COLLECTION", raising=False)
+    cfg = tmp_path / "p.yaml"
+    cfg.write_text(
+        "models:\n  exploit_verification:\n    judge: {id: gpt-x, via: openai}\n",
+        encoding="utf-8")
+    c = next(c for c in env.config_check(cfg) if c.name == "via:openai credential")
+    assert c.status == WARN and c.required is False
+    assert "armed" in c.detail
+
+
+def test_unarmed_ev_does_not_hide_a_detection_gap_on_the_same_model(monkeypatch, tmp_path):
+    """A model shared with a detection role still blocks while EV is unarmed."""
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("EV_API_COLLECTION", raising=False)
+    cfg = tmp_path / "p.yaml"
+    cfg.write_text(
+        _EV_JUDGE_ON_OPENAI
+        + "  threatmodel: {id: gpt-x, via: deepagents, provider: openai}\n",
+        encoding="utf-8")
+    c = next(c for c in env.config_check(cfg) if c.name == "via:deepagents gpt-x")
+    assert c.status == FAIL and c.required is True
+
+
+@pytest.mark.parametrize("agent_chains, blocks", [(None, True), ("true", True), ("false", False)])
+def test_chain_credential_gap_blocks_only_when_agent_chains_is_on(
+        agent_chains, blocks, monkeypatch, tmp_path):
+    """S8 never calls models.chain with agent_chains off, so scan skips its credential; so must doctor."""
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    switch = f"step8:\n  agent_chains: {agent_chains}\n" if agent_chains else ""
+    cfg = tmp_path / "p.yaml"
+    cfg.write_text(
+        "models:\n  chain: {id: gpt-x, via: deepagents, provider: openai}\n" + switch,
+        encoding="utf-8")
+    c = next(c for c in env.config_check(cfg) if c.name == "via:deepagents gpt-x")
+    assert c.status == (FAIL if blocks else WARN)
+    assert c.required is blocks
+    assert ("needed only when step8.agent_chains is on" in c.detail) is not blocks
+
+
+def test_idle_note_names_every_setting_a_shared_model_waits_on(monkeypatch, tmp_path):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("EV_API_COLLECTION", raising=False)
+    cfg = tmp_path / "p.yaml"
+    cfg.write_text(
+        _EV_JUDGE_ON_OPENAI
+        + "  chain: {id: gpt-x, via: deepagents, provider: openai}\n"
+        + "step8:\n  agent_chains: false\n",
+        encoding="utf-8")
+    c = next(c for c in env.config_check(cfg) if c.name == "via:deepagents gpt-x")
+    assert c.status == WARN and c.required is False
+    assert ("needed only when exploit verification is armed or step8.agent_chains is on"
+            in c.detail)
+
+
+def test_idle_roles_lists_unarmed_ev_and_disabled_chain(monkeypatch, tmp_path):
+    from vvaharness import config as config_mod
+    from vvaharness.orchestrator.config_paths import EV_MODEL_ROLES
+
+    monkeypatch.delenv("EV_API_COLLECTION", raising=False)
+    cfg = tmp_path / "p.yaml"
+    cfg.write_text("models: {}\nstep8:\n  agent_chains: false\n", encoding="utf-8")
+    assert set(env.idle_roles(config_mod.load(cfg))) == {*EV_MODEL_ROLES, "chain"}
+    monkeypatch.setenv("EV_API_COLLECTION", "c.json")
+    cfg.write_text("models: {}\n", encoding="utf-8")
+    assert env.idle_roles(config_mod.load(cfg)) == {}
+
+
 def test_deepagents_anthropic_gateway_gap_blocks(monkeypatch, tmp_path):
     """A deepagents-Anthropic profile with a JWT-shaped
     ANTHROPIC_API_KEY and no base URL must hit the gateway FAIL in the static
@@ -877,6 +1025,45 @@ def test_deepagents_anthropic_gateway_gap_blocks(monkeypatch, tmp_path):
     assert "ANTHROPIC_BASE_URL" in gw.detail
 
 
+@pytest.mark.parametrize("collection, blocks", [(None, False), ("c.json", True)])
+def test_sdk_gateway_gap_on_an_idle_ev_role_blocks_only_when_armed(
+        collection, blocks, monkeypatch, tmp_path):
+    """Scan's preflight drops unarmed EV roles before its gateway check; doctor must agree."""
+    _clear_anthropic(monkeypatch)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "eyJhbGciOiJI.fake.jwt")  # JWT shape
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    if collection:
+        monkeypatch.setenv("EV_API_COLLECTION", collection)
+    else:
+        monkeypatch.delenv("EV_API_COLLECTION", raising=False)
+    cfg = tmp_path / "p.yaml"
+    cfg.write_text(
+        "models:\n  threatmodel: {id: gpt-5.5, via: deepagents, provider: openai}\n"
+        "  exploit_verification:\n    attacker: {id: claude-x, via: sdk}\n",
+        encoding="utf-8")
+    gw = next(c for c in env.config_check(cfg) if c.name == "via:sdk endpoint")
+    assert gw.status == (FAIL if blocks else WARN)
+    assert gw.required is blocks
+    assert ("needed only when exploit verification is armed" in gw.detail) is not blocks
+
+
+def test_an_idle_sdk_role_does_not_hide_an_active_deepagents_gateway_gap(monkeypatch, tmp_path):
+    """Regression guard: the sdk gateway row graded down for an unarmed EV role was still read as
+    the gateway check, so the active deepagents/anthropic detection role's gap went unreported
+    and doctor exited 0 on a run that fails at preflight."""
+    _clear_anthropic(monkeypatch)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "eyJhbGciOiJI.fake.jwt")  # JWT shape
+    monkeypatch.delenv("EV_API_COLLECTION", raising=False)
+    cfg = tmp_path / "p.yaml"
+    cfg.write_text(
+        "models:\n  threatmodel: {id: claude-x, via: deepagents, provider: anthropic}\n"
+        "  exploit_verification:\n    attacker: {id: claude-x, via: sdk}\n",
+        encoding="utf-8")
+    checks = env.config_check(cfg)
+    assert any(c.status == FAIL and c.required and "ANTHROPIC_BASE_URL" in c.detail
+               for c in checks if c.name == "via:deepagents endpoint")
+
+
 def test_deepagents_openai_route_skips_gateway_check(monkeypatch, tmp_path):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     cfg = tmp_path / "p.yaml"
@@ -887,10 +1074,9 @@ def test_deepagents_openai_route_skips_gateway_check(monkeypatch, tmp_path):
     assert not _has(checks, "via:deepagents endpoint")
 
 
-def test_graph_annotate_skipped_in_rules_mode(monkeypatch, tmp_path):
-    """Rules-mode guard, doctor side: taint.yaml's shape (graph_annotate configured
-    but callgraph_detection: rules) contributes no backend and no credential
-    check, because the model is never called at runtime."""
+def test_an_unregistered_model_role_adds_no_backend(monkeypatch, tmp_path):
+    """A role no stage reads (here the retired `graph_annotate`) contributes no
+    backend and no credential check, because the model is never called."""
     for v in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
         monkeypatch.delenv(v, raising=False)
     monkeypatch.setattr(env.shutil, "which", lambda c: "/usr/bin/claude")
@@ -898,31 +1084,12 @@ def test_graph_annotate_skipped_in_rules_mode(monkeypatch, tmp_path):
     cfg.write_text(
         "models:\n"
         "  graph_annotate: {id: claude-x, via: deepagents}\n"
-        "  deepdive: {id: m, via: cli}\n"
-        "step0:\n  callgraph_detection: rules\n",
+        "  deepdive: {id: m, via: cli}\n",
         encoding="utf-8")
     checks = env.config_check(cfg)
     active = next(c for c in checks if c.name == "active backends")
     assert "deepagents" not in active.detail
     assert not _has(checks, "via:deepagents claude-x")
-
-
-def test_graph_annotate_checked_in_llm_mode(monkeypatch, tmp_path):
-    for v in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
-        monkeypatch.delenv(v, raising=False)
-    monkeypatch.setattr(env.shutil, "which", lambda c: "/usr/bin/claude")
-    cfg = tmp_path / "p.yaml"
-    cfg.write_text(
-        "models:\n"
-        "  graph_annotate: {id: claude-x, via: deepagents}\n"
-        "  deepdive: {id: m, via: cli}\n"
-        "step0:\n  callgraph_detection: llm\n",
-        encoding="utf-8")
-    checks = env.config_check(cfg)
-    active = next(c for c in checks if c.name == "active backends")
-    assert "deepagents" in active.detail
-    c = next(c for c in checks if c.name == "via:deepagents claude-x")
-    assert c.status == FAIL and c.required is True  # detection role, no cred
 
 
 def test_role_resolution_is_one_definition():
@@ -931,8 +1098,9 @@ def test_role_resolution_is_one_definition():
     unwrap that could drift from scan again."""
     from vvaharness.orchestrator import config_paths
     assert env._iter_model_roles is config_paths._iter_model_roles
-    assert "graph_annotate" in config_paths._MODEL_ROLES
-    assert "callgraph_creation" in config_paths._MODEL_ROLES
+    assert config_paths._MODEL_ROLES == (
+        "autoexclude", "threatmodel", "deepdive", "verify", "chain", "remediate", "validate",
+        "exploit_verification")
 
 
 def test_config_check_sdk_fallback_kept_with_deepagents(monkeypatch, tmp_path):
@@ -1222,3 +1390,15 @@ def test_optin_step_issues_never_block_scan(monkeypatch, tmp_path):
     checks = env.config_check(cfg)
     _ok, _warn, n_blocking = env.summarize(checks)
     assert n_blocking == 0
+
+
+def test_mitre_data_check_reports_the_vendored_versions():
+    c = env.mitre_data_check()
+    assert c.status == env.OK and "CWE " in c.detail and "CAPEC " in c.detail
+
+
+def test_mitre_data_check_warns_when_the_cwe_data_is_stale(monkeypatch):
+    from vvaharness.orchestrator.store import reference
+    monkeypatch.setattr(reference, "reference_versions", lambda: {"cwe_version": "4.10"})
+    c = env.mitre_data_check()
+    assert c.status == env.WARN and "refresh" in c.detail

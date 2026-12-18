@@ -64,3 +64,10 @@ def test_redaction_still_applies_before_control_stripping(capsys):
     console.write(f"key {_AWS_KEY}\x1b[2J")
     err = capsys.readouterr().err
     assert "[REDACTED-AWS-KEY]" in err and _AWS_KEY not in err and "\x1b" not in err
+
+
+def test_clean_strips_terminal_controls_and_keeps_text():
+    out = console.clean(f"before {_EVIL} after\npassword=hunter2secret")
+    assert not _controls(out)
+    assert "before ok" in out
+    assert out.endswith("after\npassword=hunter2secret")

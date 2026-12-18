@@ -38,6 +38,7 @@ from fixtures.deepagents_scaffolding import (
 )
 from vvaharness.backends.harness.deepagents.invalid_tool_args import RepairInvalidToolArgs
 from vvaharness.backends.harness.deepagents.options import build_oneshot_options
+from vvaharness.util.counters import COUNTERS
 from vvaharness.backends.harness.deepagents.options.graph_builder import (
     LogInvalidRequestShape,
     LogToolCalls,
@@ -92,6 +93,29 @@ def test_wrap_tool_call_never_logs_arguments_or_content(capsys):
     mw.wrap_tool_call(_FakeReq("Read"), lambda req: result)
     err = capsys.readouterr().err
     assert secret not in err
+
+
+def test_wrap_tool_call_logs_the_path_argument_only(capsys):
+    mw = LogToolCalls(tag="s4-deepdive")
+    req = _FakeReq("read_file")
+    req.tool_call["args"] = {"file_path": "/app/views.py", "pattern": "secret-pattern"}
+    mw.wrap_tool_call(req, lambda r: ToolMessage(content="abc", name="read_file", tool_call_id="1"))
+    err = capsys.readouterr().err
+    assert "[deepagents] tool read_file /app/views.py -> 3 chars [s4-deepdive]" in err
+    assert "secret-pattern" not in err
+
+
+def test_wrap_tool_call_counts_per_stage_and_tool():
+    COUNTERS.reset_all()
+    mw = LogToolCalls(tag="s6-verify")
+    mw.wrap_tool_call(_FakeReq("grep"), lambda r: ToolMessage(content="x" * 300, name="grep", tool_call_id="1"))
+    mw.wrap_tool_call(_FakeReq("grep"), lambda r: ToolMessage(content="", name="grep", tool_call_id="2"))
+    snap = COUNTERS.snapshot()
+    assert snap["tool_s6_grep_calls"] == 2
+    assert snap["tool_s6_grep_chars"] == 300
+    assert snap["tool_s6_grep_small"] == 1
+    assert "tool_s6_grep_ms" in snap
+    COUNTERS.reset_all()
 
 
 def test_wrap_tool_call_silent_without_a_tag(capsys):

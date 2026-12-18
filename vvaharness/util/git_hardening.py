@@ -56,11 +56,9 @@ class HostGit(NamedTuple):
 
 
 def _configured_pins(environ: Mapping[str, str]) -> list[tuple[str, str]]:
-    """The ``GIT_CONFIG_COUNT``/``KEY_n``/``VALUE_n`` pairs in *environ*, in order.
-
-    The sandbox image pins its git settings there (``docker/sandbox/Dockerfile``), and a run
-    inside it must keep them.
-    """
+    """The ``GIT_CONFIG_COUNT``/``KEY_n``/``VALUE_n`` pairs in *environ*, in order."""
+    # The sandbox image pins its git settings there (``docker/sandbox/Dockerfile``), and a run
+    # inside it must keep them.
     try:
         count = int(environ.get("GIT_CONFIG_COUNT", "0"))
     except ValueError:
@@ -76,12 +74,10 @@ def _configured_pins(environ: Mapping[str, str]) -> list[tuple[str, str]]:
 
 
 def _with_config(environ: Mapping[str, str], settings: list[tuple[str, str]]) -> dict[str, str]:
-    """*environ* with ``GIT_*`` dropped but the config pins kept, then *settings* appended.
-
-    Config given through the environment outranks the repository's own, and unlike ``-c`` it
-    carries a key and a value separately, so a driver whose name holds an ``=`` cannot be
-    misparsed into a different key. Child git processes (a submodule's) inherit it.
-    """
+    """*environ* with ``GIT_*`` dropped but the config pins kept, then *settings* appended."""
+    # Config given through the environment outranks the repository's own, and unlike ``-c`` it
+    # carries a key and a value separately, so a driver whose name holds an ``=`` cannot be
+    # misparsed into a different key. Child git processes (a submodule's) inherit it.
     pins = _configured_pins(environ) + settings
     env = {k: v for k, v in environ.items() if not k.startswith("GIT_")}
     env["GIT_CONFIG_COUNT"] = str(len(pins))
@@ -92,11 +88,9 @@ def _with_config(environ: Mapping[str, str], settings: list[tuple[str, str]]) ->
 
 
 def _driver_overrides(listed: bytes) -> list[tuple[str, str]]:
-    """Settings that turn every filter, textconv and external diff in *listed* into a no-op.
-
-    An empty command is skipped by git. A filter marked ``required`` would instead fail the
-    command when it does nothing, so that flag is cleared too.
-    """
+    """Settings that turn every filter, textconv and external diff in *listed* into a no-op."""
+    # An empty command is skipped by git. A filter marked ``required`` would instead fail the
+    # command when it does nothing, so that flag is cleared too.
     overrides: list[tuple[str, str]] = [("diff.external", "")]
     seen: set[str] = set()
     for entry in listed.decode("utf-8", "replace").split("\0"):
@@ -110,22 +104,20 @@ def _driver_overrides(listed: bytes) -> list[tuple[str, str]]:
 
 
 def host_git(repo: str | os.PathLike[str], environ: Mapping[str, str] | None = None) -> HostGit:
-    """The argv prefix and environment to run host git on *repo*, a target that may be hostile.
-
-    Git runs programs that a repository's own config names: ``core.fsmonitor`` and a hook on
-    nearly any command, a clean/smudge/process filter wherever it compares or writes a file
-    (`status`, `add`, `diff`, `checkout`) and a textconv on `diff`. This disables the first two
-    and every driver the config defines, whichever file it came from. A checkout carries no
-    config of its own unless its ``.git`` was supplied, which is when this matters. Anything
-    ``GIT_*`` is dropped from the environment too, apart from the config pins.
-
-    A command still sets what it needs on top of ``env`` (``GIT_INDEX_FILE``, a scratch object
-    directory), and passes ``--no-textconv`` and ``--no-ext-diff`` to a ``diff``.
-
-    Raises:
-        GitHardeningError: If git cannot read *repo*'s configuration. Running git there anyway
-            could run a driver this call failed to see.
-    """
+    """The argv prefix and environment to run host git on *repo*, a target that may be hostile."""
+    # Git runs programs that a repository's own config names: ``core.fsmonitor`` and a hook on
+    # nearly any command, a clean/smudge/process filter wherever it compares or writes a file
+    # (`status`, `add`, `diff`, `checkout`) and a textconv on `diff`. This disables the first two
+    # and every driver the config defines, whichever file it came from. A checkout carries no
+    # config of its own unless its ``.git`` was supplied, which is when this matters. Anything
+    # ``GIT_*`` is dropped from the environment too, apart from the config pins.
+    #
+    # A command still sets what it needs on top of ``env`` (``GIT_INDEX_FILE``, a scratch object
+    # directory), and passes ``--no-textconv`` and ``--no-ext-diff`` to a ``diff``.
+    #
+    # Raises:
+    #     GitHardeningError: If git cannot read *repo*'s configuration. Running git there anyway
+    #         could run a driver this call failed to see.
     source = os.environ if environ is None else environ
     base = _with_config(source, [("core.fsmonitor", ""), ("core.hooksPath", _NULL_HOOKS)])
     argv = ["git", "-C", os.fspath(repo)]

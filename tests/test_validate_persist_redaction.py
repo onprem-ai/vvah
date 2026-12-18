@@ -23,7 +23,7 @@ import pytest
 import yaml
 
 import vvaharness.config as harness_config
-from vvaharness.validation.cli._run import _persist_session_log
+from vvaharness.validation.cli._run import _persist_session_log, _print_result
 from vvaharness.validation.session.setup import validation_log_dir
 
 _PROFILES = Path(__file__).resolve().parents[1] / "vvaharness" / "config" / "profiles"
@@ -33,9 +33,7 @@ _FAKE_AWS_KEY = "AKIAIOSFODNN7EXAMPLE"
 
 @pytest.mark.parametrize("profile,enabled", [
     ("default.yaml", False),
-    ("sdk.yaml", True),
-    ("full.yaml", True),
-    ("taint.yaml", False),
+    ("semgrep.yaml", False),
 ])
 def test_profiles_declare_and_resolve_remediate_and_validate_defaults(
         profile: str, enabled: bool, monkeypatch) -> None:
@@ -56,7 +54,7 @@ def test_default_profile_header_states_sdk_key_required() -> None:
 
 def _make_workspace(tmp_path: Path) -> Path:
     workspace = tmp_path / "ws"
-    log_dir = validation_log_dir(workspace) / "orchestrator"
+    log_dir = validation_log_dir(workspace) / "security-architect"
     log_dir.mkdir(parents=True)
     (log_dir / "session.jsonl").write_text(
         '{"event": "bash", "secret": "' + _FAKE_AWS_KEY + '"}\n', encoding="utf-8"
@@ -87,7 +85,7 @@ def test_session_log_failure_leaves_no_unredacted_dest(tmp_path: Path) -> None:
     # If the source cannot be read/decoded, no destination file is left behind. The raw
     # transcript is never copied to disk first, so a failure can't strand an unredacted artifact.
     workspace = tmp_path / "ws"
-    log_dir = validation_log_dir(workspace) / "orchestrator"
+    log_dir = validation_log_dir(workspace) / "security-architect"
     log_dir.mkdir(parents=True)
     # A directory in place of session.jsonl: exists() is True, but read_text() raises OSError.
     (log_dir / "session.jsonl").mkdir()
@@ -112,3 +110,13 @@ def test_capture_transcript_hook_is_debug_gated() -> None:
     )
     text = hook.read_text(encoding="utf-8")
     assert "VALIDATION_DEBUG_TRANSCRIPT" in text, "raw transcript hook must be opt-in"
+
+
+def test_print_result_strips_controls_and_masks_secrets(capsys) -> None:
+    row = SimpleNamespace(tracking_id="T-1", reason_for_decision="FIXED", fix_confidence=0.9,
+                          justification="ok\x1b[31m red password=hunter2secret")
+    _print_result(row)
+    out = capsys.readouterr().out
+    assert "\x1b" not in out
+    assert "hunter2secret" not in out
+    assert "justification: ok" in out

@@ -18,19 +18,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from vvaharness.util import errlog as _errlog
-
-
-def _contained(root: Path, p: Path) -> Path | None:
-    """Resolve `p`; return it if inside `root`, else None (also covers a dangling symlink)."""
-    try:
-        rp = p.resolve(strict=True)
-    except OSError:
-        return None
-    try:
-        rroot = root.resolve(strict=True)
-    except OSError:
-        return None
-    return rp if rp.is_relative_to(rroot) else None
+from vvaharness.util.paths import within_repo
 
 
 def _cap_text(txt: str, cap_chars: int) -> str:
@@ -42,7 +30,7 @@ def _cap_text(txt: str, cap_chars: int) -> str:
 def _read_capped(root: Path, p: Path, cap_chars: int, *,
                  whole_or_nothing: bool = False) -> str:
     """Containment-check, read, cap `p`; `whole_or_nothing`: "" not a truncated prefix."""
-    rp = _contained(root, p)
+    rp = within_repo(root, p)
     if rp is None:
         # recovered=True: the containment refusal is policy working as designed, not a loss.
         _errlog.log("s2", "containment",

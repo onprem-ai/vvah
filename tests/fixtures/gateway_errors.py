@@ -121,7 +121,7 @@ REQUEST_ECHO_BODY: Final[dict] = {"detail": [{
 
 
 def real_openai_error(status: int, body: dict | None = None):
-    """The exception openai 3.22.1 itself raises for *status* with JSON *body* (_base_client.py:482)."""
+    """The exception the installed openai client itself raises for *status* with JSON *body*."""
     import httpx2
     import openai
 

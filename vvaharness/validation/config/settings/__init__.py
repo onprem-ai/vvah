@@ -19,10 +19,9 @@ from __future__ import annotations
 from vvaharness.validation.config.settings.agent import AgentConfig
 from vvaharness.validation.config.settings.config import Config, _parse_tools, load_config
 from vvaharness.validation.config.settings.ghe import GheConfig
-from vvaharness.validation.config.settings.paths import _ASSETS_ROOT, PathsConfig
+from vvaharness.validation.config.settings.paths import PathsConfig
 
 __all__ = [
-    "_ASSETS_ROOT",
     "AgentConfig",
     "Config",
     "GheConfig",

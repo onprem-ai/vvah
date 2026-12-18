@@ -12,11 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""What exploit verification needs from the daemon: the host's address, and a published port.
-
-Both must be known before the container is created -- its environment and port map are fixed
-there -- so neither can be read off the running container.
-"""
+"""What exploit verification needs from the daemon: the host's address, and a published port."""
+# Both must be known before the container is created -- its environment and port map are fixed
+# there -- so neither can be read off the running container.
 
 from __future__ import annotations
 
@@ -73,17 +71,15 @@ def _bindable(port: int) -> bool:
 
 
 def reserve_host_port(attempts: int = _PORT_ATTEMPTS) -> int:
-    """An unused host-loopback port to publish the OOB listener on.
-
-    Bound and released rather than left to Docker's own ephemeral choice: `EV_OOB_URL` must
-    name the published port in the container's environment, which is fixed at create time.
-    Two concurrent contained runs therefore never advertise the same port. The port is free
-    again between here and `containers.create`, so it is re-checked and the race retried --
-    losing it surfaces at create time as an opaque failure that names no port at all.
-
-    Raises:
-        SandboxUnavailableError: If every attempt lost the port to something else.
-    """
+    """An unused host-loopback port to publish the OOB listener on."""
+    # Bound and released rather than left to Docker's own ephemeral choice: `EV_OOB_URL` must
+    # name the published port in the container's environment, which is fixed at create time.
+    # Two concurrent contained runs therefore never advertise the same port. The port is free
+    # again between here and `containers.create`, so it is re-checked and the race retried --
+    # losing it surfaces at create time as an opaque failure that names no port at all.
+    #
+    # Raises:
+    #     SandboxUnavailableError: If every attempt lost the port to something else.
     for _ in range(attempts):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             sock.bind((HOST_LOOPBACK, 0))
@@ -100,31 +96,47 @@ def reserve_host_port(attempts: int = _PORT_ATTEMPTS) -> int:
 
 def _probed_gateway(client: docker.DockerClient, image: str,
                     labels: Mapping[str, str] | None = None) -> str:
-    """The address the real container will see for `host.docker.internal`, or `""`.
-
-    `entrypoint=""` because the sandbox image's ENTRYPOINT is `python3 -m vvaharness`. It only
-    reads /etc/hosts, so it runs as unprivileged as the scan container: the image bakes no
-    `USER`, and without these it would run as root with every default capability. *labels* are
-    the run's owner labels, so a probe that leaks (the host killed before `remove=True` fires)
-    is found by `sweep_orphans` like any other container this run started.
-    """
+    """The address the real container will see for `host.docker.internal`, or `""`."""
+    # `entrypoint=""` because the sandbox image's ENTRYPOINT is `python3 -m vvaharness`. It only
+    # reads /etc/hosts, so it runs as unprivileged as the scan container: the image bakes no
+    # `USER`, and without these it would run as root with every default capability. *labels* are
+    # the run's owner labels, so a probe that leaks (the host killed before `remove` fires) is
+    # found by `sweep_orphans` like any other container this run started.
+    #
+    # Not `containers.run`: docker-py returns its output only under the `json-file` and
+    # `journald` log drivers and `None` under any other driver, which would read as the
+    # address "None". `logs()` reads every driver that keeps logs; one that keeps none
+    # raises, and no output at all leaves the IPAM fallback to answer.
     from docker.errors import DockerException  # noqa: PLC0415 — lazy: optional extra
+    from requests.exceptions import RequestException  # noqa: PLC0415 — lazy: optional extra
 
-    with contextlib.suppress(DockerException, ValueError, IndexError):
-        out = client.containers.run(
-            image,
-            list(_PROBE),
-            entrypoint="",
-            network_mode="bridge",
-            extra_hosts={HOST_GATEWAY_NAME: HOST_GATEWAY_ALIAS},
-            user="65534:65534",
-            cap_drop=["ALL"],
-            security_opt=["no-new-privileges:true"],
-            read_only=True,
-            remove=True,
-            labels=dict(labels or {}),
-        )
-        text = out.decode("utf-8", "replace") if isinstance(out, bytes) else str(out)
+    container = None
+    with contextlib.suppress(DockerException, RequestException, ValueError, IndexError):
+        try:
+            container = client.containers.create(
+                image,
+                command=list(_PROBE),
+                entrypoint="",
+                network_mode="bridge",
+                extra_hosts={HOST_GATEWAY_NAME: HOST_GATEWAY_ALIAS},
+                user="65534:65534",
+                cap_drop=["ALL"],
+                security_opt=["no-new-privileges:true"],
+                read_only=True,
+                labels=dict(labels or {}),
+                # It only reads /etc/hosts; the Docker client config's proxies have no business
+                # here.
+                use_config_proxy=False,
+            )
+            container.start()
+            if container.wait()["StatusCode"] != 0:
+                return ""
+            out = container.logs(stdout=True, stderr=False)
+        finally:
+            if container is not None:
+                with contextlib.suppress(DockerException, RequestException):
+                    container.remove(force=True)
+        text = out.decode("utf-8", "replace") if isinstance(out, bytes) else str(out or "")
         return text.split()[0]
     return ""
 
@@ -143,16 +155,14 @@ def _ipam_gateway(client: docker.DockerClient) -> str:
 
 def plan(client: docker.DockerClient, image: str,
          labels: Mapping[str, str] | None = None) -> EVNetwork:
-    """Everything an `ev-bridge` run needs from the daemon, queried before any container exists.
-
-    Both addresses are forwarded (comma-separated, most authoritative first) because the two
-    sources disagree on Docker Desktop and `safety.host_gateways` accepts a pair. *labels* are
-    the run's owner labels, carried onto the gateway probe so a leaked one is sweepable.
-
-    Raises:
-        SandboxUnavailableError: If the daemon reports no route back to this machine, which
-            makes a contained EV run unable to reach a host-run target.
-    """
+    """Everything an `ev-bridge` run needs from the daemon, queried before any container exists."""
+    # Both addresses are forwarded (comma-separated, most authoritative first) because the two
+    # sources disagree on Docker Desktop and `safety.host_gateways` accepts a pair. *labels* are
+    # the run's owner labels, carried onto the gateway probe so a leaked one is sweepable.
+    #
+    # Raises:
+    #     SandboxUnavailableError: If the daemon reports no route back to this machine, which
+    #         makes a contained EV run unable to reach a host-run target.
     found = [addr for addr in (_probed_gateway(client, image, labels), _ipam_gateway(client))
              if addr]
     if not found:
@@ -171,13 +181,11 @@ def plan(client: docker.DockerClient, image: str,
 
 
 def forced_env(ev: EVNetwork | None) -> dict[str, str]:
-    """The EV settings that must describe the CONTAINER, applied after the caller's env.
-
-    Empty for a non-EV run. `EV_TARGET_URL` is deliberately absent: exploit verification
-    rewrites a loopback target in-container (`options._contained_target`) from the same forced
-    gateway, so the two cannot disagree. The EV input paths are remapped with every other
-    host-path value, under any egress (`remap.filter_env`).
-    """
+    """The EV settings that must describe the CONTAINER, applied after the caller's env."""
+    # Empty for a non-EV run. `EV_TARGET_URL` is deliberately absent: exploit verification
+    # rewrites a loopback target in-container (`options._contained_target`) from the same forced
+    # gateway, so the two cannot disagree. The EV input paths are remapped with every other
+    # host-path value, under any egress (`remap.filter_env`).
     if ev is None:
         return {}
     return {

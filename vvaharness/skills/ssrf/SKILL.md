@@ -1,6 +1,9 @@
 ---
 name: ssrf
-description: Hunt Server-Side Request Forgery (CWE-918) — any outbound fetch whose URL, scheme, host or port derives from a request. Activate on avatar-by-URL, webhook/callback registration, URL preview/unfurl, render-to-PDF/screenshot/thumbnailer, import-from-URL, feed ingest, OAuth redirect_uri/jwks_uri discovery, "test connection" probes, proxy and media passthrough, and on helpers named download/fetch/get_image/get_base64_image_blob/load_url whose bodies you cannot see. Ships probe.sh, which greps fetch sinks across seven ecosystems, url-parameter contracts, their call sites and allow-list posture in one pass. Keywords SSRF, requests.get, urlopen, httpx, fetch, axios, OkHttp, curl_exec, 169.254.169.254, cloud metadata, gopher://, allow_redirects, DNS rebinding, blind SSRF, URLField.
+description: Hunt Server-Side Request Forgery (CWE-918) — any outbound fetch whose URL, scheme, host or port derives from a request. Activate on avatar-by-URL, webhook/callback registration, URL preview/unfurl, render-to-PDF/screenshot/thumbnailer, import-from-URL, feed ingest, OAuth redirect_uri/jwks_uri discovery, "test connection" probes, proxy and media passthrough, and on helpers named download/fetch/get_image/get_base64_image_blob/load_url whose bodies you cannot see. Keywords SSRF, requests.get, urlopen, httpx, fetch, axios, OkHttp, curl_exec, 169.254.169.254, cloud metadata, gopher://, allow_redirects, DNS rebinding, blind SSRF, URLField.
+metadata:
+  kind: detection
+  cwes: "CWE-918"
 ---
 
 <!--
@@ -33,15 +36,13 @@ HARD GATE — all three, or no finding:
   (c) NO allow-list of scheme AND host enforced on the address actually connected to.
 Literal URL, or one only settable through deployment config: DROP.
 
-## Run the probe first
+## Where to look
 
-`sh .vvaharness/skills/ssrf/probe.sh` (optional arg: subtree) prints labelled path:line hits for
-fetch sinks in all seven ecosystems, indirect mechanisms (XXE, headless render, image coders,
-`dblink`), url-parameter contracts AND their call sites, request sources, allow-list and redirect
-posture, and — only when a sink exists — reference tables of internal targets, admin ports,
-schemes, redirect defaults, rebinding races and deny-list bypasses to cite. An empty ecosystem
-section means the repo does not use it; empty sink sections do NOT end the hunt. Trace helpers to
-callers with GraphImporters and GraphNeighbors.
+Search fetch sinks across every ecosystem the repo uses, plus indirect mechanisms (XXE, headless
+render, image coders, `dblink`), url-parameter contracts and their call sites, and the allow-list
+and redirect posture. No hit for one ecosystem means the repo does not use it; no sink hit does
+NOT end the hunt. Trace helpers to callers with TraceImpact (`direction="upstream"`) and
+TraceReach.
 
 ## THE SHAPE WE MISS MOST — an opaque fetch helper
 

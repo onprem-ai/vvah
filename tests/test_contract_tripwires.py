@@ -69,7 +69,12 @@ def test_validation_output_schema_unchanged():
 
 #: vvaharness modules the contracts may depend on, each verified to import stdlib only.
 #: vvaharness.report.cwe imports nothing but __future__, and report/__init__.py is empty.
-_ALLOWED_INTERNAL = ("vvaharness.models", "vvaharness.report.cwe")
+#: vvaharness.rules.cwe and vvaharness.report.redact import only stdlib modules.
+#: rules/__init__.py imports nothing; redact is needed before rendering escapes prose.
+_ALLOWED_INTERNAL = (
+    "vvaharness.models", "vvaharness.report.cwe", "vvaharness.rules.cwe",
+    "vvaharness.report.redact",
+)
 
 
 def _imports_run_at_import_time(node):
@@ -263,17 +268,29 @@ _REDACTION_CALLERS = (
     "backends/llm/tools.py",
     # The S0 count-query except path writes the exception through errlog.
     "codegraph/build.py",
+    # A graph tool that fails writes its exception through errlog and returns an error object.
+    "codegraph/tools.py",
+    "codegraph/tools_read_files.py",
+    # An unusable dedup reply and a malformed verdict are written through errlog.
+    "dedup/standalone.py",
     "evidence/configs.py",
     "evidence/read.py",
+    # The endpoint index logs each dropped route's reason, model text that can quote a credential
+    # from the target's source, redacted before its cap.
+    "exploit_verification/mapping/endpoint_index.py",
     "exploit_verification/safety.py",
     "injectors/cve_feed.py",
     "injectors/design_controls.py",
     "manifest.py",
+    "models/scan/_finding_section.py",
     "orchestrator/batch.py",
+    "orchestrator/content_id.py",
     "orchestrator/entry.py",
     "orchestrator/findings_json.py",
     "orchestrator/preflight.py",
-    "orchestrator/scan.py",
+    "orchestrator/scan/core.py",
+    "orchestrator/scan/phase4.py",
+    "orchestrator/scan/reporting.py",
     "pipeline/stages/s1_autoexclude.py",
     "pipeline/stages/s1_preprocess.py",
     "pipeline/stages/s2/__init__.py",
@@ -283,9 +300,8 @@ _REDACTION_CALLERS = (
     "pipeline/stages/s4_deepdive.py",
     "pipeline/stages/s6/session.py",
     "pipeline/stages/s6_verify.py",
-    "pipeline/stages/s7/outcomes.py",
-    "pipeline/stages/s7/session.py",
     "pipeline/stages/s7_dedup.py",
+    "pipeline/stages/s8/session.py",
     "pipeline/stages/s8_chain.py",
     "pipeline/stages/s9/typed_sarif.py",
     "remediation_agent/artifacts/writer.py",
@@ -293,8 +309,11 @@ _REDACTION_CALLERS = (
     "remediation_agent/plugin_runner/trace.py",
     "remediation_agent/runner.py",
     "report/redact.py",
+    "report/sarif_io.py",
     "scope/walk.py",
     "util/console.py",
+    # The S2 coverage trace redacts every string value before it reaches disk.
+    "util/coverage_log.py",
     "util/errlog.py",
     "util/logs.py",
     "util/response_quality.py",
@@ -303,6 +322,8 @@ _REDACTION_CALLERS = (
     "validation/cli/_run.py",
     "validation/models/output.py",
     "validation/session/launcher.py",
+    "validation/synthesis/_narrative.py",
+    "validation/session/launch_prompt.py",
 )
 
 
@@ -575,3 +596,14 @@ def test_every_module_binds_the_structlog_logger_not_the_stdlib_one():
     assert offenders == [], (
         "bind the logger with vvaharness.util.logs.get_logger(__name__) instead: "
         + ", ".join(offenders))
+
+
+def test_s6_outcomes_imports_first_in_a_fresh_interpreter():
+    result = subprocess.run(
+        [sys.executable, "-c", "import vvaharness.pipeline.stages.s6.outcomes"],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=str(pathlib.Path(__file__).parent.parent),
+    )
+    assert result.returncode == 0, result.stderr

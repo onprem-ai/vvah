@@ -18,12 +18,15 @@ from __future__ import annotations
 import logging
 import os
 import sys
+from io import TextIOWrapper
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import structlog
 
 from vvaharness.report.redact import redact
+from vvaharness.util.console import clean
+from vvaharness.util.private_files import private_opener
 
 __all__ = ["LEVELS", "configure", "get_logger"]
 
@@ -50,8 +53,7 @@ def get_logger(name: str) -> Any:
 
 
 def _final(logger: Any, name: str, event: dict[str, Any]) -> Any:
-    """Dispatch at call time: our formatter chain once configure() has run, else plain
-    kwargs for an embedder's own handlers (record attributes, no process-wide config)."""
+    """Our formatter chain once configure() has run, else plain kwargs for an embedder's own handlers."""
     if _CLI_MODE:
         return structlog.stdlib.ProcessorFormatter.wrap_for_formatter(logger, name, event)
     kwargs = structlog.stdlib.render_to_log_kwargs(logger, name, event)
@@ -90,8 +92,7 @@ def _event_code(_logger: Any, _name: str, event: dict[str, Any]) -> dict[str, An
 
 
 def _redact_value(v: Any) -> Any:
-    """Mask secrets in *v* regardless of its container, so a Path, list or exception
-    field cannot carry a credential past the ones a plain string field already caught."""
+    """Mask secrets in *v* whatever its container, so a Path, list or exception field cannot carry a credential."""
     if isinstance(v, str):
         return redact(v)
     if isinstance(v, (BaseException, os.PathLike)):
@@ -125,6 +126,11 @@ def _abbreviate(dotted: str) -> str:
     return ".".join([p[0] for p in parts[:-2]] + parts[-2:])
 
 
+def _flat(v: Any) -> str:
+    """One physical line, no terminal controls: fields cannot forge records or drive the TTY."""
+    return clean(v).replace("\n", "\\n")
+
+
 class _ProductRenderer:
     """One stderr line per record: clock, level, abbreviated class path, message, fields, code."""
 
@@ -138,16 +144,16 @@ class _ProductRenderer:
     def __call__(self, _logger: Any, _name: str, event: dict[str, Any]) -> str:
         level = str(event.get("level", "info"))
         clock = str(event.get("timestamp", ""))[11:23]
-        fields = " ".join(f"{k}={event[k]}" for k in event if k not in _SKIP)
+        fields = " ".join(f"{k}={_flat(event[k])}" for k in event if k not in _SKIP)
         code = event.get("code")
         tail = " ".join(x for x in (fields, f"({code})" if code else "") if x)
         line = (f"  {self._paint(clock, 'debug')} "
                 f"{self._paint(f'{_TAG.get(level, level.upper()):<5}', level)} "
-                f"{_abbreviate(str(event.get('logger', '')))} : {event.get('event', '')}")
+                f"{_abbreviate(str(event.get('logger', '')))} : {_flat(event.get('event', ''))}")
         if tail:
             line += "  " + self._paint(tail, "debug")
         exc = event.get("exception")
-        return f"{line}\n{exc}" if isinstance(exc, str) and exc else line
+        return f"{line}\n{clean(exc)}" if isinstance(exc, str) and exc else line
 
 
 def _supports_colour(stream: Any) -> bool:
@@ -216,17 +222,24 @@ def _formatter(handler: logging.Handler) -> logging.Formatter:
     )
 
 
+class _PrivateFileHandler(logging.FileHandler):
+    """Open once, with owner-only creation permissions; preserve existing modes."""
+
+    def _open(self) -> TextIOWrapper:
+        return cast(TextIOWrapper,
+                    open(self.baseFilename, self.mode, encoding=self.encoding,
+                         errors=self.errors, opener=private_opener))
+
+
 def _handlers(path: str | Path | None) -> list[logging.Handler]:
-    """Stderr always, plus a file handler when *path* is usable. Stderr is capped at
-    WARNING only once a file also tees it, so a default run keeps today's single,
-    uncapped handler."""
+    """Stderr always, plus a file handler when *path* is usable; stderr is capped at WARNING only once a file also gets the log."""
     stderr = _StderrHandler()
     if not path:
         return [stderr]
     try:
         dest = Path(path)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        file_handler: logging.Handler = logging.FileHandler(dest, encoding="utf-8")
+        file_handler: logging.Handler = _PrivateFileHandler(dest, encoding="utf-8")
     except OSError as exc:
         print(f"  WARN: cannot open log file {path} ({exc}); logging to stderr",
               file=sys.stderr)

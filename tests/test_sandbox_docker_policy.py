@@ -205,6 +205,16 @@ def test_the_sidecar_plan_reuses_the_scan_containers_hardening(tmp_path: Path) -
     assert "mem_limit" not in sidecar
 
 
+def test_the_sidecars_process_limit_outlasts_a_connection_burst(tmp_path: Path) -> None:
+    """Regression guard: with a process limit of 256, a burst of connections (two socat
+    children per tunnel) made fork fail, the socat bridge exited, and every later model
+    call in the run was reset."""
+    sidecar = policy.derive_sidecar(
+        conf_dir=str(tmp_path), socket_volume=_SOCKET_VOLUME, labels={}
+    ).container_kwargs()
+    assert sidecar["pids_limit"] >= 4096
+
+
 @pytest.mark.parametrize(("uid", "gid"), [(0, 0), (501, 20)])
 def test_the_sidecars_uid_is_fixed_and_never_the_invokers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, uid: int, gid: int
@@ -233,6 +243,35 @@ def test_the_sidecars_scratch_is_writable_by_that_fixed_uid(tmp_path: Path) -> N
     for options in sidecar["tmpfs"].values():
         assert "mode=1777" in options
         assert "size=" in options
+
+
+@pytest.mark.parametrize(
+    ("mode", "copied"),
+    [
+        (EgressMode.NONE, False),
+        (EgressMode.MEDIATED, False),
+        (EgressMode.OPEN, True),
+        (EgressMode.EV_BRIDGE, True),
+    ],
+)
+def test_the_docker_client_proxies_reach_only_an_unrestricted_run(
+    tmp_path: Path, mode: EgressMode, copied: bool
+) -> None:
+    """Regression guard: docker-py adds the Docker client config's proxies, credentials
+    included, to every container unless told not to, so under `none` and `mediated` they reached
+    the target past the env policy."""
+    spec = _spec(tmp_path, network=SandboxNetwork(mode=mode))
+    kwargs = policy.derive(spec, preflight.check(spec)).container_kwargs()
+    assert kwargs["use_config_proxy"] is copied
+
+
+def test_the_sidecar_never_gets_the_docker_client_proxies(tmp_path: Path) -> None:
+    """Its own plan's mode is `open` (it sits on the default bridge), so the opt-out is stated on
+    the plan rather than read off that mode; squid reads no env, so they would only sit there."""
+    sidecar = policy.derive_sidecar(
+        conf_dir=str(tmp_path), socket_volume=_SOCKET_VOLUME, labels={}
+    ).container_kwargs()
+    assert sidecar["use_config_proxy"] is False
 
 
 def test_the_working_directory_and_home_describe_the_container(tmp_path: Path) -> None:

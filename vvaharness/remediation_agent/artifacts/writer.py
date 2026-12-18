@@ -24,6 +24,7 @@ from vvaharness.remediation_agent.artifacts.layout import (
     DIFF_PATCH,
     EVIDENCE_DIR,
     FINDING_CASE_JSON,
+    REJECTED_PATCH,
     SUMMARY_MD,
     TRIAGE_JSON,
 )
@@ -99,8 +100,9 @@ _PEM_SHORT_CONTEXT_RE = re.compile(
 def write_case(out_dir: Path, verdict: RemediationVerdict,
                remediation: Remediation, *, meta: dict,
                target: RemediationTarget | None = None,
-               reverted_paths: tuple[str, ...] = ()) -> None:
-    """Persist one remediation attempt under *out_dir*: ``finding_case.json`` at the root plus evidence/ (``triage.json``, ``summary.md``, ``diff.patch``); the case file is only emitted when *target* is supplied."""
+               reverted_paths: tuple[str, ...] = (),
+               rejected_diff: str = "") -> None:
+    """Persist one remediation attempt under *out_dir*: ``finding_case.json`` at the root plus evidence/ (``triage.json``, ``summary.md``, ``diff.patch``, and ``rejected.patch`` when the post-gate reverted a patch); the case file is only emitted when *target* is supplied."""
     out_dir.mkdir(parents=True, exist_ok=True)
     evidence_dir = out_dir / EVIDENCE_DIR
     evidence_dir.mkdir(parents=True, exist_ok=True)
@@ -114,6 +116,9 @@ def write_case(out_dir: Path, verdict: RemediationVerdict,
     if remediation.diff:
         (evidence_dir / DIFF_PATCH).write_text(
             _redact_diff(remediation.diff), encoding="utf-8", newline="")
+    if rejected_diff:
+        (evidence_dir / REJECTED_PATCH).write_text(
+            _redact_diff(rejected_diff), encoding="utf-8", newline="")
 
     if target is not None:
         case = build_report(target, remediation, reverted_paths=reverted_paths)

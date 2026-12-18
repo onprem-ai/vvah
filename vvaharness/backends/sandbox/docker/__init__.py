@@ -12,8 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Everything Docker-specific in the sandbox family; the portable contract stays outside.
-
-Deliberately re-exports nothing: importing `backend` pulls in the `docker` distribution, which
-is an optional extra, so only `registry`'s factory reaches for it -- by module path, lazily.
-"""
+"""Everything Docker-specific in the sandbox family; the portable contract stays outside."""
+# Deliberately re-exports nothing: importing `backend` pulls in the `docker` distribution, which
+# is an optional extra, so only `registry`'s factory reaches for it -- by module path, lazily.

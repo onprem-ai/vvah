@@ -79,7 +79,8 @@ STAGES: tuple[Stage, ...] = (
           injectable=True, seams=(Seam.BRING_DTO,),
           caveat="deterministic: one InvestigationUnit per threat, zero model calls"),
     Stage("s4", Phase.ANALYZE, "Deep dive", Finding,
-          '{"findings": list[Finding], "outcomes": dict[str, str]}',
+          '{"findings": list[Finding], "outcomes": dict[str, str], '
+          '"dropped": list[DroppedFinding]}',
           agentic=True, injectable=True,
           seams=(Seam.BRING_DTO, Seam.ADD_TOOLS, Seam.ADD_SUBAGENTS),
           caveat="seed this to run S5 onward on findings you already have"),

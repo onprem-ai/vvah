@@ -21,6 +21,7 @@ from vvaharness.remediation_agent.policy_gate.action import (
 )
 from vvaharness.remediation_agent.policy_gate.diffscan import (
     cap_verdict,
+    diff_stats,
     inspect_diff,
 )
 from vvaharness.remediation_agent.policy_gate.gate import (
@@ -40,5 +41,6 @@ __all__ = [
     "Decision",
     "RemediationGate",
     "cap_verdict",
+    "diff_stats",
     "inspect_diff",
 ]

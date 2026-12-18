@@ -27,10 +27,10 @@ from vvaharness.validation.constants.artifacts import CLAUDE_DIRNAME
 from vvaharness.validation.session import config_inject
 
 
-def test_inject_raises_when_rules_source_missing(
+def test_inject_raises_when_settings_source_missing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Point the injector at a config source that has no rules/ subtree → fail closed.
+    # Point the injector at a config source with no settings.json → fail closed.
     fake_source = tmp_path / "claude_config"
     fake_source.mkdir()
     monkeypatch.setattr(config_inject, "CLAUDE_CONFIG_SOURCE", fake_source)
@@ -41,17 +41,18 @@ def test_inject_raises_when_rules_source_missing(
         config_inject.inject_claude_config(workspace)
 
 
-def test_inject_succeeds_with_rules_present_and_skills_optional(tmp_path: Path) -> None:
-    # rules/ is required; skills/ is optional at the source but, when present, is
-    # copied into the workspace. The scoring package stays host-side.
+def test_inject_copies_settings_and_hook_but_no_rules_or_skills(tmp_path: Path) -> None:
+    # Persona rules arrive inline in each system prompt, so no session auto-loads rules or
+    # skills from .claude/; the settings (deny-list) and hook are all that is staged.
     workspace = tmp_path / "ws"
     workspace.mkdir()
 
     config_inject.inject_claude_config(workspace)
 
     dest_claude = workspace / CLAUDE_DIRNAME
-    assert (dest_claude / "rules").is_dir()
-    if (config_inject.CLAUDE_CONFIG_SOURCE / "skills").exists():
-        assert (dest_claude / "skills").is_dir()
+    assert (dest_claude / "settings.json").is_file()
+    assert (dest_claude / "hooks" / "logging" / "capture_transcript.sh").is_file()
+    assert not (dest_claude / "rules").exists()
+    assert not (dest_claude / "skills").exists()
     # scoring is computed host-side; the package is not copied into the workspace.
     assert not (workspace / "scoring").exists()

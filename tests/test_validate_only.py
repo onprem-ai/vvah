@@ -42,7 +42,7 @@ def _cfg(step_validate: dict | None = None) -> config_mod.Config:
 def test_run_passes_repo_config_without_all(tmp_path: Path) -> None:
     """run() with no finding_ids sends --repo + --config and NO --all.
 
-    Omitting --all is what lets step_validate.max_findings apply in-scan; passing it
+    Omitting --all is what lets the profile's validation cap apply in-scan; passing it
     would uncap the selection and make the profile budget dead config.
     """
     seen: list[list[str]] = []
@@ -63,7 +63,7 @@ def test_profile_max_findings_reaches_selection(tmp_path: Path) -> None:
     """The in-scan argv (no --finding, no --all) resolves to a capped Selection.
 
     End-to-end over the real parser + _resolve_selection: the profile's
-    step_validate.max_findings arrives as the config cap, so the top-N budget the
+    validation cap arrives as the config cap, so the top-N budget the
     scan configured is the one validation enforces.
     """
     from vvaharness.validation.cli import _resolve_selection
@@ -260,17 +260,23 @@ def test_the_s11_gate_requires_findings_like_the_s10_gate_does() -> None:
     suite drives scan_repo as far as s11 — building that harness is a bigger change
     than the guard it would protect. A tripwire that names the consequence beats no pin
     at all; replace it the day a scan_repo harness exists.
+
+    Both gates key on `actionable_findings` (report.findings minus
+    carried-forward findings) instead of `report.findings` directly, so a scan whose
+    only findings are carried-forward also correctly reads as "nothing to act on" --
+    the underlying invariant this test pins (both gates must require SOME findings,
+    and must agree with each other) is unchanged.
     """
     import inspect
 
     from vvaharness.orchestrator import scan
 
-    src = inspect.getsource(getattr(scan, "_scan_repo_locked", scan.scan_repo))
-    assert 'if not (rem_on and report.findings):' in src
-    assert 'if not (val_on and report.findings):' in src, (
-        "the s11 gate no longer requires report.findings: a scan with zero findings "
-        "will run s11, get exit 1 back for having nothing to validate, and report a "
-        "clean scan as a failure"
+    src = inspect.getsource(scan.scan_repo)
+    assert 'if not (rem_on and actionable_findings):' in src
+    assert 'if not (val_on and actionable_findings):' in src, (
+        "the s11 gate no longer requires actionable_findings: a scan with zero "
+        "actionable findings will run s11, get exit 1 back for having nothing to "
+        "validate, and report a clean scan as a failure"
     )
 
 
@@ -278,25 +284,30 @@ def test_only_the_returns_after_s11_carry_validations_code() -> None:
     """s10's code outranks s11's, and the returns before s11 stay bare.
 
     Two invariants a later edit could break silently, in a function no test can drive
-    that far. `rem_rc or val_rc` — not max(), not sum() — is what makes precedence
-    structural: `or` yields the first truthy operand, so a broken pipeline can never be
-    downgraded to a validation verdict. And the three --stop-after returns that precede
-    s11 must keep `rem_rc or degraded_rc` with no `val_rc` folded in, because folding a
+    that far. The outcome helper takes the first non-zero of `rem_rc`, `val_rc` and
+    `degraded_rc` — not max(), not sum() — so precedence is structural: a broken
+    pipeline can never be downgraded to a validation verdict. And the three
+    --stop-after returns that precede s11 must pass no `val_rc`, because folding a
     validation code into a run that never validated would be a lie — `degraded_rc` is
     fine there: it is set right after s8 runs, well before s9/s10/s11.
     """
     import inspect
 
     from vvaharness.orchestrator import scan
+    from vvaharness.orchestrator.scan.core import _scan_outcome
 
-    src = inspect.getsource(getattr(scan, "_scan_repo_locked", scan.scan_repo))
-    assert src.count("rem_rc or val_rc or degraded_rc") == 2, (
-        "expected exactly the two ScanOutcome returns after the s11 block to fold in "
-        "val_rc (and degraded_rc)"
-    )
-    assert src.count("len(report.findings), rem_rc or degraded_rc)") == 3, (
-        "the --stop-after s8/s9/s10 returns must keep rem_rc/degraded_rc only — "
-        "none of them ran s11"
+    def code(**rcs) -> int:
+        report = SimpleNamespace(findings=[], degraded_reason="")
+        return _scan_outcome(Path("r.md"), report, **rcs).exit_code
+
+    assert code(rem_rc=1, val_rc=3, degraded_rc=0) == 1
+    assert code(rem_rc=0, val_rc=3, degraded_rc=1) == 3
+    assert code(rem_rc=0, degraded_rc=1) == 1
+
+    src = inspect.getsource(scan.scan_repo)
+    assert src.count("_scan_outcome(") == 5
+    assert src.count("val_rc=val_rc") == 2, (
+        "expected exactly the two returns after the s11 block to fold in val_rc"
     )
     # val_rc is initialised on the straight-line path, not at the call site: the
     # disabled and preflight-refused branches skip the call and still reach both folds.

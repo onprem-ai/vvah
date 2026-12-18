@@ -1,0 +1,69 @@
+# Copyright 2026 Visa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+rules:
+- id: py.tls.requests-verify-false
+  kind: sink
+  family: tls-verify
+  query: |
+    (call
+      function: (attribute object: (identifier) @o (#match? @o "^(requests|httpx)$")
+                           attribute: (identifier) @m
+                           (#match? @m "^(get|post|put|delete|patch|request)$"))
+      arguments: (argument_list) @args (#match? @args "verify\\s*=\\s*False")) @call
+  show: requests call (verify=False)
+  says: certificate verification explicitly disabled
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/Transport_Layer_Security_Cheat_Sheet.html
+  cwe: CWE-295
+- id: py.tls.ssl-unverified-context
+  kind: sink
+  family: tls-verify
+  query: |
+    (call
+      function: (attribute object: (identifier) @o (#eq? @o "ssl")
+                           attribute: (identifier) @m (#eq? @m "_create_unverified_context"))) @call
+  says: certificate verification explicitly disabled
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/Transport_Layer_Security_Cheat_Sheet.html
+  cwe: CWE-295
+- id: py.tls.verify-false-kwarg
+  kind: sink
+  family: tls-verify
+  query: |
+    (call arguments: (argument_list (keyword_argument name: (identifier) @k (#match? @k "^(verify|verify_ssl|ssl_verify|check_hostname)$") value: (false)))) @call
+  unless: (?i)^\s*(requests|httpx)\.(get|post|put|delete|patch|request)\(
+  show: TLS verification disabled
+  says: certificate verification explicitly disabled
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/Transport_Layer_Security_Cheat_Sheet.html
+  cwe: CWE-295
+- id: py.tls.cert-none
+  kind: sink
+  family: tls-verify
+  query: |
+    [(assignment left: (attribute attribute: (identifier) @a1 (#match? @a1 "^(verify_mode|check_hostname)$")) right: (_) @v1)
+     (keyword_argument name: (identifier) @a2 (#match? @a2 "^(cert_reqs|ssl_cert_reqs)$") value: (_) @v2)] @call
+  call_requires: CERT_NONE|=\s*False|['"]none['"]
+  show: TLS verification disabled
+  says: certificate verification explicitly disabled
+  cite: https://docs.python.org/3/library/ssl.html#ssl.CERT_NONE
+  cwe: CWE-295
+- id: py.tls.weak-protocol
+  kind: sink
+  family: tls-verify
+  query: |
+    [(attribute object: (identifier) @o (#eq? @o "ssl") attribute: (identifier) @m1 (#match? @m1 "^PROTOCOL_(SSLv2|SSLv3|SSLv23|TLSv1|TLSv1_1)$"))
+     (augmented_assignment left: (attribute attribute: (identifier) @m2 (#eq? @m2 "options")) right: (_) @v (#match? @v "~\\s*ssl\\.OP_NO_"))] @call
+  show: weak TLS protocol enabled
+  says: an obsolete SSL/TLS protocol version is allowed
+  cite: https://docs.python.org/3/library/ssl.html#ssl.OP_NO_SSLv3
+  cwe: CWE-326

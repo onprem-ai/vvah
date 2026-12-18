@@ -28,28 +28,32 @@ from types import SimpleNamespace
 import pytest
 
 import vvaharness.exploit_verification.executor._core as core_mod
+from vvaharness.exploit_verification.auth import AuthConfig
+from vvaharness.exploit_verification.collection.model import EndpointHint
 from vvaharness.exploit_verification.executor import EvResponse
 from vvaharness.exploit_verification.executor.model import RequestRecord
-from vvaharness.exploit_verification.collection.model import EndpointHint
 from vvaharness.exploit_verification.mapping import EndpointMatch
 from vvaharness.exploit_verification.options import EVOptions
 from vvaharness.exploit_verification.payloads.markers import mint_markers
 from vvaharness.exploit_verification.replay.capture import bundle_from
-from vvaharness.exploit_verification.replay.model import (MAX_BODY, ReplayBundle,
-                                                         ReplayOutcome)
+from vvaharness.exploit_verification.replay.model import (
+    MAX_BODY,
+    ReplayBundle,
+    ReplayOutcome,
+)
+from vvaharness.exploit_verification.verify import run as run_mod
 from vvaharness.exploit_verification.verify.model import BASELINE_LABEL, Verdict
 from vvaharness.exploit_verification.verify.repro import detail_from_record
-from vvaharness.exploit_verification.auth import AuthConfig
-from vvaharness.exploit_verification.verify import run as run_mod
-
 
 _BASE = "http://127.0.0.1:5000"
 
 
 def _finding(**kw):
-    base = dict(file="app.py", line_start=46, title="Reflected XSS via name",
-                description="xss in name", cwe="CWE-79", vuln_class="injection",
-                exploit_scenario="GET /greet?name=x", code_snippet="", sink_ref="app.py:47")
+    base = {
+        "file": "app.py", "line_start": 46, "title": "Reflected XSS via name",
+        "description": "xss in name", "cwe": "CWE-79", "vuln_class": "injection",
+        "exploit_scenario": "GET /greet?name=x", "code_snippet": "", "sink_ref": "app.py:47",
+    }
     base.update(kw)
     return SimpleNamespace(**base)
 
@@ -155,7 +159,7 @@ def test_a_control_that_is_the_baseline_is_not_stored_twice():
 def test_a_roleless_bundle_still_resolves_its_confirming_request():
     """Bundles written before roles existed keep replaying: baseline first, confirming
     last."""
-    from vvaharness.exploit_verification.replay.model import (ReplayBundle, ReplayRequest)
+    from vvaharness.exploit_verification.replay.model import ReplayBundle, ReplayRequest
     b = ReplayBundle(requests=[ReplayRequest(path="/a"), ReplayRequest(path="/b")])
     assert b.role_of(0) == "baseline" and b.role_of(1) == "confirming"
     assert b.confirming_index() == 1 and b.control_index() is None
@@ -327,7 +331,8 @@ def test_verify_finding_leaves_no_bundle_when_not_confirmed(monkeypatch):
 # Bundles are stored so a SEPARATE `ev-replay` invocation (after the fix is deployed)
 # can reuse them. The load-bearing property: they SURVIVE a fresh rescan's reset_run.
 
-from vvaharness.orchestrator import store            # noqa: E402
+from vvaharness.orchestrator import store
+from vvaharness.orchestrator.store import _schema
 
 
 @pytest.fixture
@@ -484,40 +489,59 @@ def test_prune_replays_is_a_no_op_when_everything_survives(state_dir):
     assert {k for k, _ in store.load_replays("run1")} == {"a", "b"}
 
 
-def test_save_replays_replaces_the_whole_set(state_dir):
-    store.save_replays("run1", [("k1", _bundle_bytes()), ("k2", _bundle_bytes())])
-    store.save_replays("run1", [("k3", _bundle_bytes())])       # re-run: new ground truth
-    assert {k for k, _ in store.load_replays("run1")} == {"k3"}
+def test_a_later_scans_bundles_are_what_replay_reads(state_dir):
+    first, second = store.start_scan("repo1"), store.start_scan("repo1")
+    store.save_replays(first, [("k1", _bundle_bytes()), ("k2", _bundle_bytes())])
+    store.save_replays(second, [("k3", _bundle_bytes())])       # re-run: new ground truth
+    assert {k for k, _ in store.load_replays("repo1")} == {"k3"}
+    con = store.connect()
+    try:
+        kept = {r[0] for r in con.execute("SELECT replay_key FROM ev_replays WHERE scan_id = ?",
+                                          (first,))}
+    finally:
+        con.close()
+    assert kept == {"k1", "k2"}                                 # the earlier scan keeps its own
 
 
-def test_empty_save_clears_the_set(state_dir):
-    store.save_replays("run1", [("k1", _bundle_bytes())])
-    store.save_replays("run1", [])                              # EV ran, nothing confirmed
-    assert store.load_replays("run1") == []
+def test_replay_reads_the_bundles_of_the_scan_it_resolved(state_dir):
+    """ev-replay resolves the scan once: a scan that stores bundles after that must not swap
+    the bundles out from under the artifacts dir the report goes to."""
+    first, second = store.start_scan("repo1"), store.start_scan("repo1")
+    store.save_replays(first, [("k1", _bundle_bytes())])
+    store.save_replays(second, [("k2", _bundle_bytes())])
+    assert {k for k, _ in store.load_replays("repo1", first)} == {"k1"}
 
 
-def test_replays_survive_reset_run(state_dir):
-    # THE headline property: a fresh rescan wipes checkpoints but must keep replay
-    # bundles, or replay-after-remediate-and-rescan is impossible.
-    store.register_run("run1", repo_root="/r")
-    store.save_replays("run1", [("k1", _bundle_bytes())])
-    store.reset_run("run1")
+def test_a_later_scan_that_confirmed_nothing_leaves_the_earlier_bundles_to_replay(state_dir):
+    first, second = store.start_scan("repo1"), store.start_scan("repo1")
+    store.save_replays(first, [("k1", _bundle_bytes())])
+    store.save_replays(second, [])                              # EV ran, nothing confirmed
+    assert {k for k, _ in store.load_replays("repo1")} == {"k1"}
+
+
+def test_replays_survive_a_rescan(state_dir):
+    # THE headline property: a fresh rescan must keep replay bundles, or
+    # replay-after-remediate-and-rescan is impossible.
+    store.register_repo("run1", repo_root="/r")
+    store.save_replays(store.start_scan("run1"), [("k1", _bundle_bytes())])
+    store.start_scan("run1")
     assert {k for k, _ in store.load_replays("run1")} == {"k1"}
 
 
-def test_replays_die_with_delete_run(state_dir):
-    store.register_run("run1", repo_root="/r")
-    store.save_replays("run1", [("k1", _bundle_bytes())])
-    store.delete_run("run1")
+def test_replays_die_with_delete_repo(state_dir):
+    store.register_repo("run1", repo_root="/r")
+    store.save_replays(store.start_scan("run1"), [("k1", _bundle_bytes())])
+    store.delete_repo("run1")
     assert store.load_replays("run1") == []                     # FK cascade reaped them
 
 
-def test_delete_replays_clears_only_that_run(state_dir):
-    store.save_replays("run1", [("k1", _bundle_bytes())])
-    store.save_replays("run2", [("k2", _bundle_bytes())])
-    assert store.delete_replays("run1") == 1
-    assert store.load_replays("run1") == []
-    assert {k for k, _ in store.load_replays("run2")} == {"k2"}
+def test_prune_replays_touches_only_its_own_scan(state_dir):
+    first, second = store.start_scan("repo1"), store.start_scan("repo2")
+    store.save_replays(first, [("k1", _bundle_bytes())])
+    store.save_replays(second, [("k2", _bundle_bytes())])
+    assert store.prune_replays(first, set()) == 1
+    assert store.load_replays("repo1") == []
+    assert {k for k, _ in store.load_replays("repo2")} == {"k2"}
 
 
 def test_oversized_bundle_is_skipped_not_persisted(state_dir, capsys):
@@ -534,7 +558,7 @@ def test_migration_v2_to_v3_adds_the_ev_tables(state_dir):
     sits between them — there is no intermediate version to migrate through."""
     p = store.db_path()
     con = sqlite3.connect(p)
-    con.executescript(store._DDL)
+    con.executescript(_schema._DDL_BASE)
     con.execute("DROP TABLE ev_replays")
     con.execute("DROP TABLE ev_probes")
     con.execute("PRAGMA user_version = 2")
@@ -553,16 +577,13 @@ def test_migration_v2_to_v3_adds_the_ev_tables(state_dir):
 
 # ── router → store: a confirmed finding's bundle is persisted ─────────────────
 
-from vvaharness.exploit_verification.verify import router as R      # noqa: E402
-from vvaharness.exploit_verification.collection.model import NormalizedCollection  # noqa: E402
-from vvaharness.pipeline.stages import s6_verify                    # noqa: E402
-from vvaharness.models import Finding, VulnClass                    # noqa: E402
-from vvaharness.orchestrator.checkpoints import run_id_for          # noqa: E402
-
-
-def _router_cfg():
-    return SimpleNamespace(models=SimpleNamespace(verify="m"),
-                           step6_exploit_verification=ev_block())
+from vvaharness.exploit_verification.collection.model import (
+    NormalizedCollection,
+)
+from vvaharness.exploit_verification.verify import router as R
+from vvaharness.models import Finding, VulnClass
+from vvaharness.orchestrator.checkpoints import repo_id_for
+from vvaharness.pipeline.stages import s6_verify
 
 
 _ROUTER_MATCH = [_match()]
@@ -576,7 +597,7 @@ def _wire_router(monkeypatch, verdict):
                         lambda cands, *a, **k: {fid: _ROUTER_MATCH for fid, _f, _st in cands})
     monkeypatch.setattr(R, "verify_candidate", lambda f, m, opts, auth, **kw: verdict)
     monkeypatch.setattr(s6_verify, "run",
-                        lambda findings, ctx, cfg, run_id="": (list(findings), []))
+                        lambda findings, ctx, cfg, repo_id="": (list(findings), []))
 
 
 def _router_finding():
@@ -599,27 +620,29 @@ def test_router_persists_a_confirmed_bundle(monkeypatch, state_dir, tmp_path):
     R.run([_router_finding()], _ctx_with_repo(repo),
           SimpleNamespace(models=SimpleNamespace(verify="m"),
                           step6_exploit_verification=ev_block()))
-    rows = store.load_replays(run_id_for(repo))
+    rows = store.load_replays(repo_id_for(repo))
     assert len(rows) == 1
     assert ReplayBundle.model_validate_json(rows[0][1]).subtype == "xss"
 
 
-def test_router_with_no_confirms_clears_prior_bundles(monkeypatch, state_dir, tmp_path):
+def test_router_with_no_confirms_keeps_the_prior_scans_bundles(monkeypatch, state_dir,
+                                                              tmp_path):
     repo = tmp_path / "repo"
-    store.save_replays(run_id_for(repo), [("stale", _bundle_bytes())])
+    store.save_replays(store.start_scan(repo_id_for(repo)), [("prior", _bundle_bytes())])
+    current = store.start_scan(repo_id_for(repo))
     _wire_router(monkeypatch, Verdict(status="NOT_CONFIRMED", subtype="sqli",
                                       evidence="no signal"))
     R.run([_router_finding()], _ctx_with_repo(repo),
           SimpleNamespace(models=SimpleNamespace(verify="m"),
-                          step6_exploit_verification=ev_block()))
-    assert store.load_replays(run_id_for(repo)) == []          # re-run cleared stale ground truth
+                          step6_exploit_verification=ev_block()), scan_id=current)
+    assert [k for k, _ in store.load_replays(repo_id_for(repo))] == ["prior"]
 
 
 # ── the replay ladder: re-send + re-decide (deterministic tiers) ─────────────
 
-from vvaharness.exploit_verification.executor.oob import OOBManager     # noqa: E402
-from vvaharness.exploit_verification.replay import run as replay_run_mod  # noqa: E402
-from vvaharness.exploit_verification.replay.model import ReplayRequest    # noqa: E402
+from vvaharness.exploit_verification.executor.oob import OOBManager
+from vvaharness.exploit_verification.replay import run as replay_run_mod
+from vvaharness.exploit_verification.replay.model import ReplayRequest
 
 
 def _sqli_bundle(*, authed=True, oob_nonces=None, auth_strategy="none"):
@@ -708,9 +731,25 @@ def test_replay_run_no_bundles_is_a_clean_noop(state_dir, tmp_path, capsys):
 def test_replay_run_requires_a_target_url(state_dir, tmp_path, monkeypatch):
     monkeypatch.delenv("EV_TARGET_URL", raising=False)
     repo = tmp_path / "repo"
-    store.save_replays(run_id_for(repo),
+    store.save_replays(repo_id_for(repo),
                        [("k", _sqli_bundle().model_dump_json().encode())])
     assert replay_run_mod.replay_run(repo, [], _replay_cfg()) == 2
+
+
+def test_replay_run_refuses_a_zero_request_budget_before_sending(state_dir, tmp_path, monkeypatch,
+                                                                capsys):
+    """`ev-replay` sends live traffic without arming EV, so it refuses a knob with no
+    meaningful zero itself, before any request."""
+    monkeypatch.setenv("EV_TARGET_URL", _BASE)
+    sent: list = []
+    monkeypatch.setattr(core_mod, "_send", lambda *a, **k: sent.append(a))
+    repo = tmp_path / "repo"
+    store.save_replays(repo_id_for(repo),
+                       [("k", _sqli_bundle().model_dump_json().encode())])
+    cfg = SimpleNamespace(step6_exploit_verification=ev_block(max_requests_per_finding=0))
+    assert replay_run_mod.replay_run(repo, [], cfg) == 2
+    assert not sent
+    assert "max_requests_per_finding" in capsys.readouterr().err
 
 
 def test_replay_run_refuses_a_non_local_oob_callback_base(state_dir, tmp_path, monkeypatch,
@@ -720,7 +759,7 @@ def test_replay_run_refuses_a_non_local_oob_callback_base(state_dir, tmp_path, m
     monkeypatch.setenv("EV_TARGET_URL", _BASE)
     monkeypatch.setenv("EV_OOB_URL", "http://192.168.1.50:9090")
     repo = tmp_path / "repo"
-    store.save_replays(run_id_for(repo),
+    store.save_replays(repo_id_for(repo),
                        [("k", _sqli_bundle().model_dump_json().encode())])
     assert replay_run_mod.replay_run(repo, [], _replay_cfg()) == 2
     assert "EV_OOB_URL" in capsys.readouterr().err
@@ -731,7 +770,7 @@ def test_replay_run_accepts_a_loopback_oob_callback_base(state_dir, tmp_path, mo
     monkeypatch.setenv("EV_OOB_URL", "http://127.0.0.1:9090")
     monkeypatch.setattr(core_mod, "_send", _send_const(404, ""))
     repo = tmp_path / "repo"
-    store.save_replays(run_id_for(repo),
+    store.save_replays(repo_id_for(repo),
                        [("k", _sqli_bundle().model_dump_json().encode())])
     assert replay_run_mod.replay_run(repo, [], _replay_cfg()) != 2
 
@@ -741,7 +780,7 @@ def test_replay_run_reports_and_exits_1_when_still_vulnerable(state_dir, tmp_pat
     monkeypatch.setattr(core_mod, "_send",
                         _send_const(200, "You have an error in your SQL syntax"))
     repo = tmp_path / "repo"
-    store.save_replays(run_id_for(repo),
+    store.save_replays(repo_id_for(repo),
                        [("k", _sqli_bundle().model_dump_json().encode())])
 
     rc = replay_run_mod.replay_run(repo, [], _replay_cfg())
@@ -754,29 +793,28 @@ def test_replay_run_reports_and_exits_1_when_still_vulnerable(state_dir, tmp_pat
 
 
 @pytest.mark.usefixtures("sandbox_image_marker")
-def test_a_contained_replay_report_lands_in_the_replayed_instances_artifacts_dir(
+def test_a_contained_replay_report_lands_in_the_replayed_scans_artifacts_dir(
         state_dir, tmp_path, monkeypatch):
     """Contained, the repo mount may be read-only, so the report goes to the state artifacts dir
-    of the instance whose bundles were replayed — the one `load_replays` resolves — and nothing
-    goes into the checkout."""
+    of the scan whose bundles were replayed — the one `load_replays` reads — and nothing goes
+    into the checkout."""
     monkeypatch.setenv("VVAHARNESS_IN_SANDBOX", "a" * 32)
     monkeypatch.setenv("EV_TARGET_URL", _BASE)
     monkeypatch.setattr(core_mod, "_send",
                         _send_const(200, "You have an error in your SQL syntax"))
     repo = tmp_path / "repo"
-    run_id = run_id_for(repo)
+    repo_id = repo_id_for(repo)
     payload = _sqli_bundle().model_dump_json().encode()
-    # Minted-shaped ids: the store validates one read back out of the container-writable DB
-    # before using it as a host path component, so a synthetic name is refused there.
-    old_inst, new_inst = "aa" * 16, "bb" * 16
-    store.save_replays(run_id, [("k-old", payload)], instance_id=old_inst)
-    store.save_replays(run_id, [("k-new", payload)], instance_id=new_inst)
+    store.register_repo(repo_id, repo_root=str(repo))
+    old_scan, new_scan = store.start_scan(repo_id), store.start_scan(repo_id)
+    store.save_replays(old_scan, [("k-old", payload)])
+    store.save_replays(new_scan, [("k-new", payload)])
 
     assert replay_run_mod.replay_run(repo, [], _replay_cfg()) == 1
 
-    assert store.latest_replay_instance(run_id) == new_inst
-    assert len(list(store.state_artifacts_dir(run_id, new_inst).glob("*_ev-replay.md"))) == 1
-    assert list(store.state_artifacts_dir(run_id, old_inst).glob("*_ev-replay.*")) == []
+    assert store.latest_replay_scan(repo_id) == new_scan
+    assert len(list(store.state_artifacts_dir(repo_id, new_scan).glob("*_ev-replay.md"))) == 1
+    assert list(store.state_artifacts_dir(repo_id, old_scan).glob("*_ev-replay.*")) == []
     assert not (repo / "security-scan").exists()           # nothing written into the repo
     assert not repo.exists()                               # ...not even the repo dir itself
 
@@ -800,13 +838,13 @@ def test_an_uncontained_replay_report_lands_beside_the_scans_and_never_through_a
 
     monkeypatch.setattr(core_mod, "_send", _record)
     repo = tmp_path / "repo"
-    run_id = run_id_for(repo)
-    store.save_replays(run_id, [("k", _sqli_bundle().model_dump_json().encode())])
+    repo_id = repo_id_for(repo)
+    store.save_replays(repo_id, [("k", _sqli_bundle().model_dump_json().encode())])
 
     assert replay_run_mod.replay_run(repo, [], _replay_cfg()) == 1
     assert sent                                             # the recorder sees live traffic
     assert len(list((repo / "security-scan").glob("*_ev-replay.md"))) == 1
-    assert not store.state_artifacts_root(run_id).exists()
+    assert not store.state_artifacts_root(repo_id).exists()
 
     import shutil
     shutil.rmtree(repo / "security-scan")
@@ -829,7 +867,7 @@ def test_replay_run_bills_the_judge_to_its_own_phase(state_dir, tmp_path, monkey
     """The remediation judge's model call is billed to `s6-ev-replay`, not `unscoped` —
     ev-replay is a separate command from a scan, doing different work, so its spend
     needs its own row in the report rather than falling into the catch-all bucket."""
-    from vvaharness.util.tokens import TOKENS, DEFAULT_PHASE
+    from vvaharness.util.tokens import DEFAULT_PHASE, TOKENS
 
     monkeypatch.setenv("EV_TARGET_URL", _BASE)
     monkeypatch.setattr(core_mod, "_send", _send_const(200, "ok, nothing to see"))
@@ -842,7 +880,7 @@ def test_replay_run_bills_the_judge_to_its_own_phase(state_dir, tmp_path, monkey
     monkeypatch.setattr(replay_run_mod, "judge_remediation", lambda **kw: fake_judge(**kw))
 
     repo = tmp_path / "repo"
-    store.save_replays(run_id_for(repo),
+    store.save_replays(repo_id_for(repo),
                        [("k", _sqli_bundle().model_dump_json().encode())])
 
     replay_run_mod.replay_run(repo, [], _replay_cfg())
@@ -905,8 +943,9 @@ def test_variation_does_not_fold_in_an_unrelated_signal(monkeypatch):
 
 # ── the remediation judge ────────────────────────────────────────────────────
 
-from vvaharness.exploit_verification.verify.judge import judge_remediation   # noqa: E402
 from test_ev_config import ev_block
+
+from vvaharness.exploit_verification.verify.judge import judge_remediation
 
 
 def _finding_ns(title="SQLi via id", cwe="CWE-89"):
@@ -1023,11 +1062,11 @@ def test_a_fresh_database_gets_the_ev_tables_without_migrating(state_dir):
     assert {"ev_replays", "ev_probes"} <= tables
 
 
-def test_ev_probes_round_trip_and_replace(state_dir):
+def test_ev_probes_round_trip_one_set_per_scan(state_dir):
     rid = "run-xyz"
-    store.register_run(rid, repo_root="/tmp/x")
-    row = {"finding_key": "k1", "finding_title": "SSTI via name", "file": "app/main.py",
-           "line_start": 38, "line_end": 41, "cwe": "CWE-94", "vuln_class": "injection",
+    store.register_repo(rid, repo_root="/tmp/x")
+    row = {"replay_key": "k1", "finding_title": "SSTI via name", "file": "app/views.py",
+           "line_start": 12, "line_end": 15, "cwe": "CWE-94", "vuln_class": "injection",
            "ev_class": "active", "ev_subtype": "ssti", "ev_verdict": "CONFIRMED",
            "endpoint_method": "GET", "endpoint_path": "/", "payload_label": "ssti-1",
            "injection_point": "query.name", "req_method": "GET", "req_url": "http://t/",
@@ -1039,9 +1078,10 @@ def test_ev_probes_round_trip_and_replace(state_dir):
     assert len(got) == 2
     assert got[0]["finding_title"] == "SSTI via name" and got[0]["cwe"] == "CWE-94"
     assert got[0]["ev_subtype"] == "ssti" and got[0]["resp_status"] == 200
-    # replace-per-run: a second save overwrites, it does not append
-    assert store.save_ev_probes(rid, [row]) == 1
-    assert len(store.load_ev_probes(rid)) == 1
+    # one set per scan: a later scan's probes are its own, the earlier scan keeps its two
+    later = store.start_scan(rid)
+    assert store.save_ev_probes(later, [row]) == 1
+    assert len(store.load_ev_probes(later)) == 1 and len(store.load_ev_probes(rid)) == 2
 
 
 def test_ev_probes_never_store_a_credential(state_dir):
@@ -1049,8 +1089,8 @@ def test_ev_probes_never_store_a_credential(state_dir):
     the caller didn't put in the payload. This pins that the writer stores what it's given
     and nothing injected — the row has only channel names, never a value."""
     rid = "run-cred"
-    store.register_run(rid, repo_root="/tmp/x")
-    store.save_ev_probes(rid, [{"finding_key": "k", "auth_applied": "header:authorization",
+    store.register_repo(rid, repo_root="/tmp/x")
+    store.save_ev_probes(rid, [{"replay_key": "k", "auth_applied": "header:authorization",
                                 "req_body": '{"q":"1"}', "resp_snippet": "ok"}])
     got = store.load_ev_probes(rid)[0]
     assert got["auth_applied"] == "header:authorization"     # the NAME, not a token
@@ -1076,9 +1116,11 @@ def test_replay_response_capture_redacts_the_body_but_keeps_the_raw_hash():
 # These populate `original` (what the target answered THEN); the fixtures above leave it
 # empty, which is what exercises the no-history fallbacks.
 
-from vvaharness.exploit_verification.replay.model import (ReplayResponse,      # noqa: E402
-                                                          ReplayResult)
-from vvaharness.exploit_verification.replay.report import _markdown            # noqa: E402
+from vvaharness.exploit_verification.replay.model import (
+    ReplayResponse,
+    ReplayResult,
+)
+from vvaharness.exploit_verification.replay.report import _markdown
 
 
 def _bundle_with_history(*, baseline=(200, '{"users":[{"id":1,"name":"alice"}]}'),
@@ -1193,9 +1235,11 @@ def test_the_configured_judge_max_tokens_reaches_the_model_call():
 
 
 def _result(**kw):
-    base = dict(finding_title="SQLi via id", finding_file="app.py", finding_line=10,
-                subtype="sqli", outcome=ReplayOutcome.REMEDIATED, reason="looks fixed",
-                method="agent-judged")
+    base = {
+        "finding_title": "SQLi via id", "finding_file": "app.py", "finding_line": 10,
+        "subtype": "sqli", "outcome": ReplayOutcome.REMEDIATED, "reason": "looks fixed",
+        "method": "agent-judged",
+    }
     base.update(kw)
     return ReplayResult(**base)
 

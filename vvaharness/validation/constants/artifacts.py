@@ -30,7 +30,6 @@ SYNTHESIZED_GATES_FILENAME: Final = "synthesized_gates.json"
 APP_DIRNAME: Final = "app"
 REMEDIATION_DIRNAME: Final = "security-remediation"
 FINDING_CASE_FILENAME: Final = "finding_case.json"
-FINDING_CASE_GLOB: Final = f"{REMEDIATION_DIRNAME}/*/{FINDING_CASE_FILENAME}"
 
 # Case states s11 will attempt, derived from CaseState so the lifecycle stays owned by state_of.
 VALIDATABLE_STATES: Final[frozenset[CaseState]] = frozenset({
@@ -63,18 +62,13 @@ AGENT_INSTRUCTION_FILENAMES: Final[tuple[str, ...]] = (
 # copy too is defense in depth, not the primary control.
 MCP_CONFIG_FILENAME: Final = ".mcp.json"
 LOGGING_DIRNAME: Final = "logging"
-ORCHESTRATOR_LOG_DIRNAME: Final = "orchestrator"
 
 # Only ENV_CLAUDE_BINARY/ENV_GHE_* are read (config.settings._EnvScalars); the rest are inert names
-ENV_MODEL: Final = "VVAHARNESS_MODEL"
 ENV_EFFORT: Final = "VVAHARNESS_EFFORT"
 ENV_MAX_TURNS: Final = "VVAHARNESS_MAX_TURNS"
-ENV_MAX_RETRIES: Final = "VVAHARNESS_MAX_RETRIES"
 ENV_CLAUDE_BINARY: Final = "VVAHARNESS_CLAUDE_BINARY"
 ENV_GHE_TOKEN: Final = "VVAHARNESS_GHE_TOKEN"  # noqa: S105
 ENV_GHE_ARCHIVED_TOKEN: Final = "VVAHARNESS_GHE_ARCHIVED_TOKEN"  # noqa: S105
-ENV_VIA: Final = "VVAHARNESS_VIA"
-ENV_MODEL_PROVIDER: Final = "VVAHARNESS_MODEL_PROVIDER"  # deepagents: openai|anthropic
 ENV_MAX_BUDGET_USD: Final = "VVAHARNESS_MAX_BUDGET_USD"
 ENV_MAX_FINDINGS: Final = "VVAHARNESS_MAX_FINDINGS"
 # Comma-separated reviewer-persona tool allow-list (step_validate.allowed_tools); unset → default.
@@ -103,7 +97,6 @@ BACKEND_DEEPAGENTS: Final = "deepagents"
 
 # Re-exported from the backend that owns the routing, so the vocabulary has one definition.
 PROVIDER_OPENAI: Final = Provider.OPENAI.value
-PROVIDER_ANTHROPIC: Final = Provider.ANTHROPIC.value
 
 VALIDATE_COMMAND: Final = "validate"
 # `s11` is a CLI alias for `validate`: the agentic validation agent is the s11 pipeline stage.
@@ -114,7 +107,7 @@ VALIDATE_COMMANDS: Final = (VALIDATE_COMMAND, VALIDATE_ALIAS_S11)
 ANTHROPIC_API_KEY: Final = "ANTHROPIC_API_KEY"
 ANTHROPIC_AUTH_TOKEN: Final = "ANTHROPIC_AUTH_TOKEN"  # noqa: S105
 
-# Session log filename written to the orchestrator log dir.
+# Session log filename written to each persona's log dir.
 SESSION_LOG_FILENAME: Final = "session.jsonl"
 
 # Redacted session transcript filename prefix: <prefix><safe_finding_id>.jsonl.
@@ -130,22 +123,19 @@ DEFAULT_MAX_TURNS: Final = 50
 DEFAULT_VALIDATION_VIA: Final = "deepagents"
 DEFAULT_MAX_BUDGET_USD: Final = 15.0
 DEFAULT_MAX_FINDINGS: Final = 20
-DEFAULT_EFFORT: Final = EffortLevel.HIGH
-# Whole-session wall clock, seconds; mirrors step_remediate's DEFAULT_TIMEOUT_S.
+#: No reasoning tier unless step_validate.effort names one: the personas' long-standing setting.
+DEFAULT_EFFORT: Final[EffortLevel | None] = None
+# Whole-session wall clock, seconds; a falsy override falls back to it, so S11 never runs
+# unbounded. Mirrors step_remediate's _TIMEOUT.
 DEFAULT_TIMEOUT_S: Final = 3600
 # Per-persona model-call cap (deepagents only); 0 leaves personas unmetered.
 DEFAULT_PERSONA_MAX_MODEL_CALLS: Final = 60
-# Orchestrator model-call cap (deepagents only); 0 leaves it unmetered.
-DEFAULT_ORCHESTRATOR_MAX_MODEL_CALLS: Final = 40
 
 TARGETS_DIRNAME: Final = "targets"
 OUTPUTS_DIRNAME: Final = "outputs"
-PROMPTS_DIRNAME: Final = "prompts"
 
 # Operator-supplied context inputs live here (cwd-relative), e.g. inputs/validator_hints.yaml.
 INPUTS_DIRNAME: Final = "inputs"
 VALIDATOR_HINTS_FILENAME: Final = "validator_hints.yaml"
-
-SYSTEM_PROMPT_FILENAME: Final = "system.md"
 
 MISSING_FIELD_PLACEHOLDER: Final = "N/A"

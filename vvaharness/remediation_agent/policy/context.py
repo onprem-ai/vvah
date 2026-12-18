@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import cast
 
 from vvaharness.config import is_network_path
 from vvaharness.orchestrator.config_paths import _resolve_against
@@ -24,18 +25,14 @@ from vvaharness.remediation_agent.frameworks import detect_frameworks
 from vvaharness.remediation_agent.playbook import Playbook
 from vvaharness.remediation_agent.policy_gate import RemediationGate
 from vvaharness.util import logs
+from vvaharness.util.config import knob
 
 log = logs.get_logger(__name__)
 
 
-def _sr(cfg, key: str, default):
-    sr = getattr(cfg, "step_remediate", None)
-    return getattr(sr, key, default) if sr else default
-
-
 def policy_enabled(cfg) -> bool:
     """Whether the policy gate / playbook are active for this run."""
-    return bool(_sr(cfg, "enforce_policy", True))
+    return bool(knob(cfg, "step_remediate.enforce_policy"))
 
 
 @dataclass
@@ -69,8 +66,10 @@ def _resolve_input(cfg, raw: str | None) -> str | None:
 
 def build_context(cfg, repo_root: str | Path) -> PolicyContext:
     """Load the gate + playbook (honouring profile path overrides) and detect the repo's frameworks once."""
-    policy_file = _resolve_input(cfg, _sr(cfg, "policy_file", None))
-    playbook_file = _resolve_input(cfg, _sr(cfg, "playbook_file", None))
+    policy_file = _resolve_input(cfg, cast("str | None", knob(cfg, "step_remediate.policy_file")))
+    playbook_file = _resolve_input(
+        cfg, cast("str | None", knob(cfg, "step_remediate.playbook_file"))
+    )
     gate = RemediationGate(policy_file)
     pb = Playbook(playbook_file)
     try:
@@ -82,14 +81,12 @@ def build_context(cfg, repo_root: str | Path) -> PolicyContext:
 
 
 def policy_banner(ctx: PolicyContext) -> list[str]:
-    """Console lines announcing the policy gate's state for one run; empty when disabled.
-
-    "policy gate ENABLED" alone reads as CWE/path-restrictive. With the shipped
-    policy (``default_action: allow``, empty ``deny``/``deny_paths``) that is
-    false: everything except ``forbid_patch_paths`` (CI/VCS/build files) is
-    patch-eligible. A second line makes that explicit instead of letting
-    "enabled" imply restrictions the operator never configured.
-    """
+    """Console lines announcing the policy gate's state for one run; empty when disabled."""
+    # "policy gate ENABLED" alone reads as CWE/path-restrictive. With the shipped
+    # policy (``default_action: allow``, empty ``deny``/``deny_paths``) that is
+    # false: everything except ``forbid_patch_paths`` (CI/VCS/build files) is
+    # patch-eligible. A second line makes that explicit instead of letting
+    # "enabled" imply restrictions the operator never configured.
     if not ctx.enabled:
         return []
     lines = [("  [Remediation Agent] policy gate ENABLED "

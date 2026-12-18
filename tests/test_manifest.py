@@ -90,6 +90,7 @@ def test_capture_yields_expected_fields(tmp_path, frozen_time, no_git, no_models
         assert m["config_profile"] == str(cfg)
         assert m["models"] == {}
         assert m["target_git_sha"] is None
+        assert m["reference_data"]["cwe_version"] and m["reference_data"]["capec_version"]
         assert m["exit_code"] is None
         # The per-stage section is composed on the way out, not seeded.
         assert "stages" not in m
@@ -292,18 +293,18 @@ def test_capture_records_stage_durations_and_tokens(tmp_path, frozen_time,
     from vvaharness.util.tokens import TOKENS
 
     monkeypatch.setattr(manifest, "_models",
-                        lambda cfg_path: {"decompose": {"id": "model-a",
-                                                        "via": "cli"}})
+                        lambda cfg_path: {"threatmodel": {"id": "model-a",
+                                                          "via": "cli"}})
     pricing_file = tmp_path / "pricing.yaml"
     pricing_file.write_text(
         "models:\n  model-a:\n    input_per_mtok: 3.0\n"
         "    output_per_mtok: 15.0\n", encoding="utf-8")
     monkeypatch.setenv("VVAHARNESS_PRICING_FILE", str(pricing_file))
 
-    STAGES.start("s3", "Step 3 — Decompose")
-    STAGES.done("s3", duration_sec=41.2)
+    STAGES.start("s2", "Step 2 — Threat model")
+    STAGES.done("s2", duration_sec=41.2)
     STAGES.mark("s4", "cached")
-    with TOKENS.phase("s3-decompose"):
+    with TOKENS.phase("s2-threatmodel"):
         TOKENS.add({"input_tokens": 1_000_000, "output_tokens": 100_000})
 
     cfg = tmp_path / "profile.yaml"
@@ -313,13 +314,13 @@ def test_capture_records_stage_durations_and_tokens(tmp_path, frozen_time,
         m["exit_code"] = 0
 
     written = json.loads(out.read_text(encoding="utf-8"))
-    s3 = written["stages"]["s3"]
-    assert s3["label"] == "Step 3 — Decompose"
-    assert s3["outcome"] == "completed" and s3["duration_sec"] == 41.2
-    assert s3["model"] == "model-a"
+    s2 = written["stages"]["s2"]
+    assert s2["label"] == "Step 2 — Threat model"
+    assert s2["outcome"] == "completed" and s2["duration_sec"] == 41.2
+    assert s2["model"] == "model-a"
     # 1 MTok input at $3 + 0.1 MTok output at $15 = $4.50
-    assert s3["cost_usd"] == pytest.approx(4.5)
-    assert s3["cost_estimated"] is False
+    assert s2["cost_usd"] == pytest.approx(4.5)
+    assert s2["cost_estimated"] is False
     # A cached stage is reported with no duration and no spend.
     assert written["stages"]["s4"]["outcome"] == "cached"
     assert written["stages"]["s4"]["duration_sec"] is None
@@ -337,10 +338,10 @@ def test_capture_reports_null_costs_without_a_price_table(tmp_path, frozen_time,
 
     monkeypatch.delenv("VVAHARNESS_PRICING_FILE", raising=False)
     monkeypatch.setattr(manifest, "_models",
-                        lambda cfg_path: {"chain": {"id": "model-a",
-                                                    "via": "cli"}})
-    STAGES.done("s8", duration_sec=1.0)
-    with TOKENS.phase("s8-chain"):
+                        lambda cfg_path: {"verify": {"id": "model-a",
+                                                     "via": "cli"}})
+    STAGES.done("s7", duration_sec=1.0)
+    with TOKENS.phase("s7-dedup"):
         TOKENS.add({"input_tokens": 10, "output_tokens": 2})
 
     cfg = tmp_path / "profile.yaml"
@@ -349,8 +350,8 @@ def test_capture_reports_null_costs_without_a_price_table(tmp_path, frozen_time,
     with manifest.capture(cfg, ["scan"], out=out) as m:
         m["exit_code"] = 0
 
-    assert m["stages"]["s8"]["tokens"]["prompt"] == 10
-    assert m["stages"]["s8"]["cost_usd"] is None
+    assert m["stages"]["s7"]["tokens"]["prompt"] == 10
+    assert m["stages"]["s7"]["cost_usd"] is None
     assert m["totals"]["cost_usd"] is None
     assert m["pricing"] is None
 
@@ -631,7 +632,7 @@ def test_models_extracts_roles(monkeypatch, tmp_path):
     role = types.SimpleNamespace(id="model-x", via="sdk")
     models_obj = types.SimpleNamespace(
         autoexclude=role,
-        preprocess=None,
+        verify=None,
         threatmodel=types.SimpleNamespace(id="model-y", via="cli"),
     )
     _patch_config(monkeypatch, models_obj)
@@ -646,15 +647,15 @@ def test_models_extracts_roles(monkeypatch, tmp_path):
                                     "resolved_route": "anthropic",
                                     "resolved_transport": None,
                                     "use_responses_api": None,
-                                    "declared_via": "sdk", "effective_effort": None}
+                                    "declared_via": "sdk", "effective_effort": "high"}
     assert roles["threatmodel"] == {"id": "model-y", "via": "cli",
                                     "provider": None,
                                     "resolved_route": "anthropic",
                                     "resolved_transport": None,
                                     "use_responses_api": None,
-                                    "declared_via": "cli", "effective_effort": None}
+                                    "declared_via": "cli", "effective_effort": "high"}
     # None roles are skipped entirely.
-    assert "preprocess" not in roles
+    assert "verify" not in roles
 
 
 def test_models_records_post_scan_roles(monkeypatch, tmp_path):
@@ -694,7 +695,7 @@ def test_models_records_post_scan_roles(monkeypatch, tmp_path):
                                  "resolved_route": "anthropic",
                                  "resolved_transport": None,
                                  "use_responses_api": None,
-                                 "declared_via": "cli", "effective_effort": None}
+                                 "declared_via": "cli", "effective_effort": "high"}
 
 
 def test_models_resolved_route_anthropic_from_model_name(monkeypatch, tmp_path):
@@ -710,7 +711,7 @@ def test_models_resolved_route_anthropic_from_model_name(monkeypatch, tmp_path):
                                     "resolved_route": "anthropic",
                                     "resolved_transport": None,
                                     "use_responses_api": None,
-                                    "declared_via": "deepagents", "effective_effort": None}
+                                    "declared_via": "deepagents", "effective_effort": "high"}
 
 
 def test_models_explicit_provider_beats_model_name(monkeypatch, tmp_path):
@@ -719,25 +720,25 @@ def test_models_explicit_provider_beats_model_name(monkeypatch, tmp_path):
     different vendors, which recording provider + resolved_route exists to
     make reproducible."""
     models_obj = types.SimpleNamespace(
-        dedup=types.SimpleNamespace(id="claude-compatible-proxy", via="deepagents",
-                                    provider="openai"),
-        chain=types.SimpleNamespace(id="gpt-5", via="openai", provider="openai"),
+        deepdive=types.SimpleNamespace(id="claude-compatible-proxy", via="deepagents",
+                                       provider="openai"),
+        threatmodel=types.SimpleNamespace(id="gpt-5", via="openai", provider="openai"),
     )
     _patch_config(monkeypatch, models_obj)
 
     roles = manifest._models(tmp_path / "cfg.yaml")
-    assert roles["dedup"] == {"id": "claude-compatible-proxy", "via": "deepagents",
-                              "provider": "openai",
-                              "resolved_route": "openai",
-                              "resolved_transport": "responses",
-                              "use_responses_api": None,
-                              "declared_via": "deepagents", "effective_effort": None}
-    assert roles["chain"] == {"id": "gpt-5", "via": "openai",
+    assert roles["deepdive"] == {"id": "claude-compatible-proxy", "via": "deepagents",
+                                 "provider": "openai",
+                                 "resolved_route": "openai",
+                                 "resolved_transport": "responses",
+                                 "use_responses_api": None,
+                                 "declared_via": "deepagents", "effective_effort": "high"}
+    assert roles["threatmodel"] == {"id": "gpt-5", "via": "openai",
                               "provider": "openai",
                               "resolved_route": "openai",
                               "resolved_transport": "chat_completions",
                               "use_responses_api": None,
-                              "declared_via": "openai", "effective_effort": None}
+                              "declared_via": "openai", "effective_effort": "high"}
 
 
 def test_models_resolved_route_follows_via_not_model_name(monkeypatch, tmp_path):
@@ -746,21 +747,21 @@ def test_models_resolved_route_follows_via_not_model_name(monkeypatch, tmp_path)
     The two directions that a name-only heuristic gets wrong:
     a gateway alias without "claude" on via:sdk still hits the Anthropic API,
     and a claude-named model on via:openai still hits the OpenAI-compatible
-    endpoint (full.yaml legitimately ships claude-named ids on other vias).
+    endpoint.
     """
     models_obj = types.SimpleNamespace(
-        preprocess=types.SimpleNamespace(id="sonnet-4-6-gw-alias", via="sdk"),
+        autoexclude=types.SimpleNamespace(id="sonnet-4-6-gw-alias", via="sdk"),
         verify=types.SimpleNamespace(id="claude-opus-4-7", via="openai"),
         deepdive=types.SimpleNamespace(id="claude-opus-4-7", via="cli"),
-        chain=types.SimpleNamespace(id="gpt-5", via="openai"),
+        threatmodel=types.SimpleNamespace(id="gpt-5", via="openai"),
     )
     _patch_config(monkeypatch, models_obj)
 
     roles = manifest._models(tmp_path / "cfg.yaml")
-    assert roles["preprocess"]["resolved_route"] == "anthropic"
+    assert roles["autoexclude"]["resolved_route"] == "anthropic"
     assert roles["verify"]["resolved_route"] == "openai"
     assert roles["deepdive"]["resolved_route"] == "anthropic"
-    assert roles["chain"]["resolved_route"] == "openai"
+    assert roles["threatmodel"]["resolved_route"] == "openai"
     # Even an explicit provider cannot re-route a fixed transport: it is
     # recorded verbatim but the via still decides the route.
     models_obj.verify.provider = "anthropic"
@@ -770,7 +771,7 @@ def test_models_resolved_route_follows_via_not_model_name(monkeypatch, tmp_path)
                                "resolved_route": "openai",
                                "resolved_transport": "chat_completions",
                                "use_responses_api": None,
-                               "declared_via": "openai", "effective_effort": None}
+                               "declared_via": "openai", "effective_effort": "high"}
 
 
 def test_models_unknown_via_records_null_route(monkeypatch, tmp_path):
@@ -791,7 +792,7 @@ def test_models_unknown_via_records_null_route(monkeypatch, tmp_path):
                                     "resolved_route": None,
                                     "resolved_transport": None,
                                     "use_responses_api": None,
-                                    "declared_via": "grpc-sidecar", "effective_effort": None}
+                                    "declared_via": "grpc-sidecar", "effective_effort": "high"}
 
 
 def test_effective_scan_controls_include_cache_panel_and_input_hashes(tmp_path):
@@ -841,8 +842,8 @@ def test_effective_scan_controls_include_cache_panel_and_input_hashes(tmp_path):
 
 
 def test_panel_persona_declared_route_is_ignored(tmp_path):
-    """A persona-level via/provider is dead config — the panel runs as
-    subagents inside the orchestrator's session — so the manifest records the
+    """A persona-level via/provider is dead config — every persona session runs
+    on the models.validate.orchestrator route — so the manifest records the
     inherited route, not the declared one."""
     cfg = tmp_path / "profile.yaml"
     cfg.write_text(
@@ -940,13 +941,13 @@ def test_models_via_defaults_to_cli(monkeypatch, tmp_path):
                                  "resolved_route": "anthropic",
                                  "resolved_transport": None,
                                  "use_responses_api": None,
-                                 "declared_via": "cli", "effective_effort": None}
+                                 "declared_via": "cli", "effective_effort": "high"}
     assert roles["verify"] == {"id": "null-via", "via": "cli",
                                "provider": None,
                                "resolved_route": "anthropic",
                                "resolved_transport": None,
                                "use_responses_api": None,
-                               "declared_via": "cli", "effective_effort": None}
+                               "declared_via": "cli", "effective_effort": "high"}
 
 
 def test_models_resolved_transport_records_the_responses_default(
@@ -1030,11 +1031,11 @@ def test_models_resolved_transport_hops_a_via_openai_role_to_responses(
         role = types.SimpleNamespace(id="model-a", via="openai")
         if override is not None:
             role.use_responses_api = override
-        models_obj = types.SimpleNamespace(chain=role)
+        models_obj = types.SimpleNamespace(threatmodel=role)
         _patch_config(monkeypatch, models_obj)
 
         roles = manifest._models(tmp_path / "cfg.yaml")
-        assert roles["chain"]["resolved_transport"] == "responses"
+        assert roles["threatmodel"]["resolved_transport"] == "responses"
     finally:
         EFFORT_REJECTIONS.tools_off.discard("model-a")
 
@@ -1048,11 +1049,11 @@ def test_models_resolved_transport_chat_only_veto_beats_an_explicit_override(
     TRANSPORT_MEMORY.chat_only.add("model-a")
     try:
         role = types.SimpleNamespace(id="model-a", via="openai", use_responses_api=True)
-        models_obj = types.SimpleNamespace(chain=role)
+        models_obj = types.SimpleNamespace(threatmodel=role)
         _patch_config(monkeypatch, models_obj)
 
         roles = manifest._models(tmp_path / "cfg.yaml")
-        assert roles["chain"]["resolved_transport"] == "chat_completions"
+        assert roles["threatmodel"]["resolved_transport"] == "chat_completions"
     finally:
         TRANSPORT_MEMORY.chat_only.discard("model-a")
 
@@ -1358,6 +1359,43 @@ def test_a_configured_but_missing_collection_still_records_its_path(tmp_path, mo
         assert m["ev_api_collection_sha256"] is None
 
 
+def test_a_network_collection_path_is_recorded_without_being_read(tmp_path, monkeypatch):
+    """A UNC collection is refused before EV runs because the first stat or read of
+    \\\\host\\share on Windows contacts that host. The manifest is written earlier than the
+    refusal, so it must record the path and leave the digest absent without opening it."""
+    import pathlib
+
+    from vvaharness.config import is_network_path
+
+    unc = "\\\\example.invalid\\share\\collection.json"
+    monkeypatch.setenv("EV_API_COLLECTION", unc)
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("models: {}\n")
+
+    touched: list[tuple[str, str]] = []
+    real_exists, real_read_bytes = pathlib.Path.exists, pathlib.Path.read_bytes
+
+    def spy_exists(self, *args, **kwargs):
+        if is_network_path(str(self)):
+            touched.append(("exists", str(self)))
+            return False                     # answered locally: the test never leaves the machine
+        return real_exists(self, *args, **kwargs)
+
+    def spy_read_bytes(self):
+        if is_network_path(str(self)):
+            touched.append(("read_bytes", str(self)))
+            return b""
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(pathlib.Path, "exists", spy_exists)
+    monkeypatch.setattr(pathlib.Path, "read_bytes", spy_read_bytes)
+
+    with manifest.capture(cfg, ["scan"], out=tmp_path / "m.json") as m:
+        assert m["ev_api_collection"] == unc
+        assert m["ev_api_collection_sha256"] is None
+    assert touched == []
+
+
 def test_ev_model_roles_are_recorded_under_their_dotted_names(tmp_path):
     """EV's roles are nested under models.exploit_verification, so the top-level loop
     misses them — and the judge is the confirmation authority, so which model held it
@@ -1408,21 +1446,17 @@ def test_models_records_every_top_level_roles_effort_knob(tmp_path):
         "models:\n"
         "  autoexclude: {id: model-a, via: sdk}\n"
         "  verify:      {id: model-v, via: sdk}\n"
-        "  dedup:       {id: model-d, via: sdk}\n"
         "  chain:       {id: model-c, via: sdk}\n"
         "  deepdive:    {id: model-dd, via: sdk}\n"
         "  remediate:   {id: model-r, via: sdk}\n"
         "step1: {auto_exclude_effort: low}\n"
         "step4: {effort: high}\n"
-        "step6_verify: {effort: medium}\n"
-        "step7_dedup: {effort: xhigh}\n"
-        "step8: {effort: max}\n", encoding="utf-8")
+        "step6_verify: {effort: medium}\n", encoding="utf-8")
     roles = manifest._models(cfg)
     got = {name: roles[name]["effective_effort"]
-           for name in ("autoexclude", "verify", "dedup", "chain", "deepdive",
-                        "remediate")}
-    assert got == {"autoexclude": "low", "verify": "medium", "dedup": "xhigh",
-                   "chain": "max", "deepdive": "high", "remediate": None}
+           for name in ("autoexclude", "verify", "deepdive", "remediate")}
+    assert got == {"autoexclude": "low", "verify": "medium",
+                   "deepdive": "high", "remediate": None}
 
 
 def test_capture_refreshes_resolved_transport_after_a_mid_run_hop(

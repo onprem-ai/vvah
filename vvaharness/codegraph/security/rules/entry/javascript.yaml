@@ -1,0 +1,87 @@
+# Copyright 2026 Visa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+rules:
+- id: js.entry.router-verb
+  kind: entry
+  entry_point: http-route
+  file_requires: (?i)\b(express|router|koa|fastify|hapi|restify|hono|polka)\b
+  query: |
+    (call_expression
+      function: (member_expression property: (property_identifier) @verb
+                                   (#match? @verb "^(get|post|put|delete|patch|all|options|head)$"))
+      arguments: (arguments . [(string) (template_string)] @route (_) @handler .))
+  cite: https://expressjs.com/en/guide/routing.html
+- id: js.entry.nest-route
+  kind: entry
+  grammars:
+  - typescript
+  - tsx
+  entry_point: http-route
+  file_requires: '@nestjs/'
+  query: |
+    (class_body
+      (decorator (call_expression function: (identifier) @verb
+                                  (#match? @verb "^(Get|Post|Put|Delete|Patch|All|Head|Options)$")
+                                  arguments: (arguments . (string)? @route)))
+      . (decorator)*
+      . (method_definition) @handler)
+  cite: https://docs.nestjs.com/controllers#routing
+- id: js.entry.next-route-handler
+  kind: entry
+  entry_point: http-route
+  path_requires: (^|/)app/.*route\.(js|jsx|ts|tsx|mjs)$
+  query: |
+    (export_statement
+      declaration: (function_declaration name: (identifier) @verb
+                                         (#match? @verb "^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$")) @handler)
+  show: '{verb} {path}'
+  cite: https://nextjs.org/docs/app/building-your-application/routing/route-handlers
+- id: js.entry.next-pages-api
+  kind: entry
+  entry_point: http-route
+  path_requires: (^|/)pages/api/
+  query: |
+    (export_statement "default" (function_declaration) @handler)
+  show: API {path}
+  cite: https://nextjs.org/docs/pages/building-your-application/routing/api-routes
+- id: js.entry.lambda-handler
+  kind: entry
+  entry_point: serverless
+  query: |
+    [(assignment_expression
+       left: (member_expression property: (property_identifier) @n (#eq? @n "handler"))
+       right: [(arrow_function) (function_expression)] @handler)
+     (export_statement
+       declaration: (lexical_declaration
+                      (variable_declarator name: (identifier) @n (#eq? @n "handler")
+                                           value: [(arrow_function) (function_expression)] @handler)))
+     (export_statement
+       declaration: (function_declaration name: (identifier) @n (#eq? @n "handler")) @handler)]
+  file_requires: \bevent\b
+  show: lambda {path}
+  cite: https://docs.aws.amazon.com/lambda/latest/dg/nodejs-handler.html
+- id: js.entry.main-module
+  kind: entry
+  entry_point: cli
+  query: |
+    (if_statement
+      condition: (parenthesized_expression
+                   (binary_expression
+                     left: (member_expression object: (identifier) @r (#eq? @r "require")
+                                              property: (property_identifier) @m (#eq? @m "main"))
+                     right: (identifier) @mod (#eq? @mod "module")))
+      consequence: (statement_block) @handler)
+  show: cli {path}
+  cite: https://nodejs.org/api/modules.html#accessing-the-main-module

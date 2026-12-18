@@ -126,10 +126,11 @@ def test_deepagents_options_do_not_discover_claude(tmp_path, monkeypatch):
         pytest.fail("DeepAgents must not discover the Claude executable")
 
     monkeypatch.setattr(launcher, "_resolve_binary", unexpected_lookup)
-    options = launcher.build_validation_options(
-        config, Manifest(jira_key="TEST-1", session_id="s1"),
-        tmp_path, tmp_path / "out", None)
-    assert options.cli_path is None
+    for persona in launcher._personas(config):
+        options = launcher.build_persona_options(
+            config, Manifest(jira_key="TEST-1", session_id="s1"),
+            tmp_path, tmp_path / "out", persona)
+        assert options.cli_path is None
 
 
 def test_oneshot_options_sets_cli_path():

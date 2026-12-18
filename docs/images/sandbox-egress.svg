@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+Copyright 2026 Visa, Inc.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+<svg viewBox="0 0 960 316" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="sandbox-egress-title sandbox-egress-desc" id="sandbox-egress-root">
+        <title id="sandbox-egress-title">How a contained scan reaches the network</title>
+        <desc id="sandbox-egress-desc">The scan container has only loopback; its traffic crosses a relay and a socket volume to a sidecar proxy that allows listed destinations and denies everything else.</desc>
+        <defs>
+      <style>#sandbox-egress-root { --color-paper:   #f5f5f5;   
+      --color-ink:     #2d3142;   
+      --color-muted:   #4f5d75;   
+      --color-accent:  #bf4520;   
+      --font-sans:     'Geist', system-ui, sans-serif;
+      --font-serif:    'Instrument Serif', 'Noto Serif', 'Noto Serif KR', serif;
+      --font-mono:     'Geist Mono', ui-monospace, monospace; }
+      #sandbox-egress-root { font-family: var(--font-sans); color: var(--color-ink); }
+      #sandbox-egress-root .diagram-container { width: 100%; overflow-x: auto; }
+      @media print {
+#sandbox-egress-root .diagram-container { overflow-x: visible; }
+}</style>
+          <marker id="sandbox-egress-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
+          <marker id="sandbox-egress-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bf4520"/></marker>
+          <marker id="sandbox-egress-arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/></marker>
+
+        </defs>
+
+        <rect width="100%" height="100%" fill="#f5f5f5"/>
+
+        <rect x="24" y="80" width="304" height="152" rx="8" fill="#2d3142" stroke="#2d3142" stroke-width="0.8" fill-opacity="0.02" stroke-opacity="0.10"/>
+<rect x="70" y="84" width="212" height="12" rx="2" fill="#f5f5f5"/>
+<text x="176" y="93" fill="#5a6580" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.14em">SCAN CONTAINER · LOOPBACK ONLY</text><rect x="504" y="80" width="176" height="152" rx="8" fill="#2d3142" stroke="#2d3142" stroke-width="0.8" fill-opacity="0.02" stroke-opacity="0.10"/>
+<rect x="538" y="84" width="108" height="12" rx="2" fill="#f5f5f5"/>
+<text x="592" y="93" fill="#5a6580" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.14em">EGRESS SIDECAR</text><path d="M 160,160 H 184" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#sandbox-egress-arrow)"/>
+<path d="M 312,160 H 352" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#sandbox-egress-arrow)"/>
+<path d="M 480,160 H 520" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#sandbox-egress-arrow)"/>
+<path d="M 664,148 H 692 Q 700,148 700,140 V 76 Q 700,68 708,68 H 760" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#sandbox-egress-arrow)"/>
+<path d="M 664,172 H 692 Q 700,172 700,180 V 244 Q 700,252 708,252 H 744" fill="none" stroke="#4f5d75" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#sandbox-egress-arrow)"/>
+<rect x="714" y="52" width="40" height="12" rx="2" fill="#f5f5f5"/>
+<text x="734" y="61" fill="#5a6580" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">ALLOW</text>
+<rect x="716" y="236" width="36" height="12" rx="2" fill="#f5f5f5"/>
+<text x="734" y="245" fill="#5a6580" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">DENY</text>
+<rect x="40" y="128" width="120" height="64" rx="6" fill="#f5f5f5"/>
+<rect x="40" y="128" width="120" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+<text x="100" y="158" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Scan process</text>
+<text x="100" y="174" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">proxy variables</text>
+<rect x="184" y="128" width="128" height="64" rx="6" fill="#f5f5f5"/>
+<rect x="184" y="128" width="128" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+<text x="248" y="158" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Relay</text>
+<text x="248" y="174" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">127.0.0.1:3128</text>
+<rect x="352" y="128" width="128" height="64" rx="6" fill="#f5f5f5"/>
+<rect x="352" y="128" width="128" height="64" rx="6" fill="#2d3142" stroke="#4f5d75" stroke-width="1" fill-opacity="0.05"/>
+<text x="416" y="158" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Socket volume</text>
+<text x="416" y="174" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">in-memory, per run</text>
+<rect x="520" y="120" width="144" height="80" rx="6" fill="#f5f5f5"/>
+<rect x="520" y="120" width="144" height="80" rx="6" fill="#bf4520" stroke="#bf4520" stroke-width="1" fill-opacity="0.08"/>
+<text x="592" y="158" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Allowlist proxy</text>
+<text x="592" y="174" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">socat, then squid</text>
+<rect x="760" y="36" width="176" height="64" rx="6" fill="#f5f5f5"/>
+<rect x="760" y="36" width="176" height="64" rx="6" fill="#2d3142" stroke="#2d3142" stroke-width="1" fill-opacity="0.03" stroke-opacity="0.30"/>
+<text x="848" y="60" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Allowed destination</text>
+<text x="848" y="76" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">on the allowlist,</text>
+<text x="848" y="88" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">via upstream proxy, if set</text>
+<rect x="760" y="220" width="176" height="64" rx="6" fill="#f5f5f5"/>
+<rect x="760" y="220" width="176" height="64" rx="6" fill="#2d3142" stroke="#2d3142" stroke-width="1" stroke-dasharray="4,3" fill-opacity="0.02" stroke-opacity="0.30"/>
+<text x="848" y="250" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Everything else</text>
+<text x="848" y="266" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">other hosts and ports</text>
+
+
+      </svg>

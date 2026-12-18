@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-import os
 from collections.abc import AsyncIterator
 from typing import NamedTuple, cast
 from uuid import uuid4
@@ -113,37 +112,26 @@ _NO_CREDENTIAL_MARKER = "no API key or authorization credentials were provided"
 
 
 def _stream_failure_headline(error: BaseException) -> str:
-    """The `HarnessProcessError` message for *error*: its class, or why no credential was sent.
-
-    A missing credential surfaces as a bare `TypeError`, and the class name alone says nothing.
-    In a contained run under `sandbox.egress: none` no credential crosses at all, so say why.
-    """
+    """The `HarnessProcessError` message for *error*: its class, or why no credential was sent."""
+    # A missing credential surfaces as a bare `TypeError`, and the class name alone says nothing.
+    # In a contained run under `sandbox.egress: none` no credential crosses at all, so say why.
     if _NO_CREDENTIAL_MARKER not in str(error):
         return f"DeepAgents stream failed: {type(error).__name__}"
     headline = "DeepAgents could not call the model: no API key or credentials were provided"
-    from vvaharness.backends.sandbox.models import SANDBOX_EGRESS_ENV  # noqa: PLC0415 — lazy
+    from vvaharness.backends.sandbox.models import (  # noqa: PLC0415 — lazy
+        NO_EGRESS_MODEL_CAUSE,
+        contained_without_egress,
+    )
 
-    if os.environ.get(SANDBOX_EGRESS_ENV) == "none":
-        headline += (" — sandbox.egress: none gives the run no network, so no model credential "
-                     "is passed in; use sandbox.egress: mediated to reach a model")
+    if contained_without_egress():
+        headline += f" — {NO_EGRESS_MODEL_CAUSE}; use sandbox.egress: mediated to reach a model"
     return headline
-
-
-def _is_reasoning_effort_rejection(exc: Exception) -> bool:
-    """Whether *exc* is the gateway rejecting the effort field or tier."""
-    return classify_effort_rejection(exc) is not None
 
 
 async def _bounded_astream_events(
     stream: AsyncIterator[object], timeout: float | None, graph_name: str, effort: str | None,
 ) -> AsyncIterator[object]:
-    """Yield *stream*'s events, bounded by *timeout* seconds; raise CallTimeoutError on expiry.
-
-    ``timeout`` falsy (None or <=0) is unbounded -- the original, unchanged code path. When
-    bounded, a fresh ``timeout_at`` cm per anext() shares one deadline instant but bounds only
-    the await (never a yield to the caller), and DeepAgents has no subprocess, so cancelling it
-    from outside is safe -- raise straight away, no interrupt/grace drain (contrast ClaudeHarness).
-    """
+    """Yield *stream*'s events within *timeout* s (falsy: unbounded), else CallTimeoutError."""
     if not timeout:
         async for event in stream:
             yield event
@@ -170,11 +158,7 @@ async def _bounded_astream_events(
 
 
 def _sent_effort_tier(options: SessionOptions) -> str | None:
-    """The reasoning_effort value this call actually sends, or None.
-
-    None on the route routes_to_anthropic() selects: that leg sends its own effort field
-    through _anthropic_thinking_kwargs, which never reads EFFORT_REJECTIONS.
-    """
+    """The reasoning_effort sent, or None on the Anthropic leg, which uses thinking kwargs."""
     if routes_to_anthropic(options.model, options.model_provider):
         return None
     resolved_transport = resolve_use_responses_api(
@@ -186,11 +170,7 @@ def _sent_effort_tier(options: SessionOptions) -> str | None:
 
 
 def _tools_off_exhausted(model_id: str, sent_tier: str, cls: str) -> bool:
-    """True once a model already forced to reasoning_effort='none' is rejected again.
-
-    Mirrors the openai route's fail-fast: once 'none' itself is rejected, or tools are
-    rejected again after the forced 'none', no further resend can help.
-    """
+    """True once a model forced to effort='none' is rejected again; no further resend helps."""
     return model_id in EFFORT_REJECTIONS.tools_off and (
         cls == "tools_conflict" or sent_tier == REASONING_OFF)
 
@@ -198,11 +178,7 @@ def _tools_off_exhausted(model_id: str, sent_tier: str, cls: str) -> bool:
 def _step_down_reasoning_effort(
     model_id: str, sent_tier: str, cls: str, exc: BaseException, *, transport: str,
 ) -> None:
-    """Remember *model_id*'s rejection by *cls* and warn once, naming the value sent next.
-
-    The tier arm uses the shared `step_down`, keyed per *transport*: a value rejected on the
-    Responses leg must not retire it on Chat.
-    """
+    """Record *model_id*'s *cls* rejection per transport; warn once naming the next value sent."""
     if cls == "field":
         EFFORT_REJECTIONS.field.add(model_id)
         COUNTERS.bump("llm_effort_field_dropped")
@@ -224,21 +200,13 @@ def _step_down_reasoning_effort(
 
 
 def _is_persistent_server_error(exc: BaseException) -> bool:
-    """Whether *exc* carries a persistent 5xx HTTP status (the client's own retries exhausted).
-
-    429 is a rate limit, not a server fault; a lower reasoning tier cannot clear it, so the
-    probe is scoped to SERVER_ERROR_STATUS, not the wider RETRYABLE_STATUS.
-    """
+    """Whether *exc* carries a persistent 5xx; 429 is excluded since a lower tier can't clear it."""
     return any(getattr(link, "status_code", None) in SERVER_ERROR_STATUS
                for link in exception_chain(exc))
 
 
 def _effort_transport(options: SessionOptions) -> str:
-    """The active transport for *options*: TRANSPORT_RESPONSES or TRANSPORT_CHAT_COMPLETIONS.
-
-    Deliberately NOT `_responses_active`: that predicate reads False for a PINNED Responses
-    call, which would mislabel a tier this call actually sent on Responses as a Chat rejection.
-    """
+    """The transport actually sent; a pinned Responses call makes `_responses_active` read False."""
     resolved = resolve_use_responses_api(
         options.model, options.model_provider, options.use_responses_api)
     return TRANSPORT_RESPONSES if resolved else TRANSPORT_CHAT_COMPLETIONS
@@ -285,11 +253,7 @@ async def _probe_server_error_oneshot(
     options: OneShotOptions, content: str | list[str | dict[str, object]],
     sent_tier: str, exc: Exception,
 ) -> OneShotResult | None:
-    """One direct resend at the next tier after a persistent server error, or None if ineligible.
-
-    A direct resend, not a recursive ``run_oneshot``: the retry decision must not re-enter and
-    probe a second rung if this one also fails.
-    """
+    """One direct resend at the next tier after a persistent server error, or None if ineligible."""
     probed = _probe_lower_tier_once(options.model, sent_tier)
     if probed is None:
         return None
@@ -311,11 +275,7 @@ async def _recover_oneshot_exception(
     harness: DeepAgentHarness, prompt: str, options: OneShotOptions,
     sent_tier: str | None, exc: Exception,
 ) -> OneShotResult:
-    """Handle a run_oneshot failure that is not an effort rejection.
-
-    Tries the forced-tool_choice fallback, then the server-error probe, then the
-    Responses-shape fallback to Chat Completions.
-    """
+    """Handle a non-effort run_oneshot failure: tool_choice, server-error, then Chat fallback."""
     if unforced := _rejecting_models(exc, options):
         # Bounded: a learned model binds auto and leaves the candidates, so no re-entry returns
         learn_tool_choice_unsupported(*unforced)
@@ -352,11 +312,7 @@ class _StreamProbeContext(NamedTuple):
 async def _probe_server_error_streaming(
     prompt: str, options: StreamingOptions, probed: str, ctx: _StreamProbeContext,
 ) -> AsyncIterator[HarnessMessage]:
-    """One direct resend at the next tier after a persistent server error.
-
-    A direct resend, not a recursive ``run_streaming``: the retry decision must not re-enter
-    and probe a second rung if this one also fails. *probed* is the next tier to send.
-    """
+    """One direct, non-recursive resend at the *probed* tier after a persistent server error."""
     probed_options = dataclasses.replace(options, effort=probed)
     probed_graph, probed_config = build_streaming_agent(probed_options)
     probed_runnable_config = cast(RunnableConfig, probed_config)

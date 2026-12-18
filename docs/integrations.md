@@ -16,291 +16,199 @@ limitations under the License.
 
 # Integrations
 
-Extend vvaharness with a **plugin**, or drive it from your own code with the **SDK**. The SDK
-needs no change to vvaharness. A plugin needs one line added to vvaharness, its
-`BUILTIN_PLUGINS` entry: only built-in plugins load, so a profile cannot run arbitrary code.
+Connect vvaharness to your pipeline, tools and code. This page lists every way in and out and how to
+turn each on. It is for operators and developers.
 
-Semgrep is the reference integration and ships two ways in — use this to pick one:
+## Integration options
 
-| | Mode A | Mode B |
-|---|---|---|
-| You want | Semgrep run as part of the scan | your existing Semgrep report verified |
-| vvaharness detects | independently, as usual | no S2–S4 discovery; S5 detectors and S6 can add findings |
-| Model spend | full pipeline | S2–S4 skipped; auto-step1, S6 and S8 still call models |
+| Integration | Direction | What you get | How to enable | Detail |
+|---|---|---|---|---|
+| SARIF 2.1.0 file | Out | Findings in a code-scanning service or gate | Every scan that reaches S9 | [SARIF](#feed-sarif-and-findingsjson-to-your-tools) |
+| `findings.json` and Markdown report | Out | The typed result for scripts; a report people read | Every scan that reaches S8 | [findings.json](#feed-sarif-and-findingsjson-to-your-tools), [report](architecture.md#markdown-report) |
+| Exit codes | Out | A pass or fail verdict for CI | Read `$?` after `vvaharness scan` | [CI job](#use-vvaharness-in-a-ci-job) |
+| Report upload | Out | Report and SARIF posted to your endpoint | `VVAHARNESS_INGEST_URL`, `VVAHARNESS_INGEST_TOKEN` | [Upload](#upload-the-report-to-an-ingest-endpoint) |
+| Model endpoints and gateways | Environment | Scans through your gateway, proxy or CA | `sdk:`, `openai:`, `cli:` blocks, `.env` | [Gateways](models.md#connect-through-a-gateway-or-private-ca) |
+| Docker sandbox | Environment | A scan in a container with controlled egress | A profile with a `sandbox:` block | [Sandbox](SBX.md#cicd-integration) |
+| AI coding agents | Environment | Operating instructions in the files agents read | `vvaharness setup --install-agents` | [Agents](#install-agent-instructions) |
+| Findings from another tool | In | Verification, dedup and a report for your findings | `--semgrep-report <path>`, or `inject_findings` | [Verify](#verify-semgrep-findings-you-already-have) |
+| Semgrep inside a scan | In | Semgrep results as evidence for the models | `--config` with the `semgrep` profile | [Semgrep](#run-semgrep-inside-a-scan) |
+| Context files | In | CVEs, design controls, application facts | The `inject:` keys | [Context](#add-context-files) |
+| API collection | In | Live evidence for findings on an HTTP endpoint | `EV_API_COLLECTION` | [EV](features.md#exploit-verification-add-live-api-evidence) |
+| Git host repositories | In | One scan over many repositories | `--repo-file`, `batch:` keys | [Batch](USER_GUIDE.md#scan-many-repositories) |
+| Diff scan input | In | A scan of only what a change touches | `--diff-base`, `--diff-file`, `--diff-reference`, `--force-full` | [Diff scan](features.md#scan-only-what-changed) |
+| Python SDK | Extension | Scans, handoffs, fixes and validation from code | `from vvaharness.sdk import ...` | [SDK](sdk.md) |
+| SDK plugin | Extension | Your graph tools and graph data in a scan | Register it in your own build, then `sdk.plugins` | [Plugins](sdk.md#install-a-plugin) |
+| Engine plugin | Extension | An extension of the code-graph engine | An SDK plugin's `enrichers` | [Engine plugins](graph-sdk/plugins.md#local-enrichers) |
 
-For the plugin-author walkthrough in depth, see
-[the SDK README](../vvaharness/sdk/README.md).
+## Send results to other systems
 
-## Write a plugin
+The Markdown report, `findings.json` and SARIF are redacted before they are written. For the output
+contract, see [Architecture: Outputs](architecture.md#outputs).
 
-Satisfy one Protocol. `VvahPlugin` is `runtime_checkable`, so conformance is the contract —
-no base class, nothing to register at import time.
+### Feed SARIF and `findings.json` to your tools
 
-```python
-from vvaharness.sdk import Contribution, PluginInfo
+Upload `<module>_<timestamp>_report.sarif` from `<repo>/security-scan/` to any service that accepts
+SARIF 2.1.0. Each result carries a CWE-labelled rule id, a level and a CVSS-based `security-severity`
+score; a fingerprint usually tracks an alert across scans ([Track a finding across
+scans](USER_GUIDE.md#track-a-finding-across-scans), [SARIF mapping](architecture.md#sarif-210-mapping)).
 
-class MyPlugin:
-    @property
-    def info(self) -> PluginInfo:
-        return PluginInfo(name="myscanner", version="1")
+`findings.json` in the same folder holds the whole typed result, so a script need not parse the Markdown. Check its `schema_version` (`"2.0"`) first. Each entry of `findings` holds the `finding` and
+its `severity`. The next scan replaces it.
 
-    def contribute(self) -> Contribution:
-        return Contribution(
-            enrichers=(MyGraphEnricher(),),        # write onto the code graph
-            graph_tools={"GraphMyThing": build},   # tools S2/S4/S6 may call
-            subagents=(my_specialist(),),          # accepted; no stage runs them
-        )
-```
+### Use vvaharness in a CI job
 
-Every `Contribution` field is optional, so fill only the seams you need:
-
-- **`enrichers`** reach `Workspace.analyze`, so every graph query downstream sees them. They
-  are `vvaharness.context_graph_sdk.plugins.GraphEnricher`, re-exported from `vvaharness.sdk`
-  rather than redefined.
-- **`graph_tools`** reach S2, S4 and S6, advertised and budgeted together.
-- **`subagents`** are accepted, but no stage runs them.
-
-Two rules keep a plugin from breaking the scan:
-
-1. **Never raise.** A plugin that raises fails the whole scan before S1, with exit code 1.
-   Return a node whose property records what went wrong instead, so the scan continues and the
-   failure stays visible in the graph.
-2. **Bound your own I/O.** The 300s plugin deadline is cooperative and cannot interrupt a
-   blocked callback, so a hung `enrich()` hangs the analysis.
-
-## Run Semgrep inside a scan (mode A)
-
-Run the shipped `semgrep.yaml` profile to give S2, S4 and S6 Semgrep evidence. It already
-loads the plugin with the `p/security-audit`, `p/python` and `p/secrets` registry rulesets,
-which Semgrep fetches over the network.
-
-> **Install `semgrep` on `PATH` first.** Without it, the scan continues, but Semgrep results
-> are absent or incomplete. Install it apart from vvaharness, since its pinned dependencies
-> cannot share an environment with vvaharness's, at the version the sandbox image uses:
-> `uv tool install semgrep==1.183.0` (or `pipx install semgrep==1.183.0`).
-
-At this version, two of Semgrep's own pinned dependencies carry moderate advisories that a fix
-cannot reach without breaking Semgrep's pins: `mcp` 1.29.0 (its HTTP client and server
-transports) and `opentelemetry-api` 1.37.0 (trace-state parsing). The plugin runs
-`semgrep scan` only, never Semgrep's MCP server, and keeping Semgrep in an environment of its
-own keeps these versions out of vvaharness's.
+The exit code is the verdict. A scan that completes exits 0 whether or not it found anything, so gate on
+the exit code first and on the findings second. Run the job outside the checkout with `--config`: vvaharness refuses a `--config` inside the scan target and ignores a `config.yaml` or
+`.env` there, so a hostile repository cannot configure its own scan.
 
 ```bash
-vvaharness scan --repo <path> --config vvaharness/config/profiles/semgrep.yaml
+REPO=<path-to-checkout>
+code=0
+vvaharness scan --repo "$REPO" --config <profile> --stop-after s9 || code=$?
+[ "$code" -eq 0 ] || { echo "scan did not complete: exit $code"; exit "$code"; }
+blocking=$(jq '[.findings[] | select(.severity == "critical" or .severity == "high")] | length' \
+  "$REPO/security-scan/findings.json")
+[ "$blocking" -eq 0 ] || { echo "$blocking blocking findings"; exit 1; }
 ```
 
-Semgrep output becomes a subgraph that S2, S4 and S6 query through four read-only tools:
-`GraphSemgrepFindings`, `GraphSemgrepTaintTrace`, `GraphSemgrepSinkCallers` and
-`GraphSemgrepCoverage`. Semgrep is evidence here, not a verdict — findings are still
-discovered by the pipeline.
+Exit `1` means the pipeline failed or the report is degraded, so do not trust a clean result. Exit `2`
+means the scan refused an input; earlier steps may have run. For every code, see
+[Exit codes](architecture.md#exit-codes). The `jq` line reads an uncontained scan; to contain a CI scan
+and to collect its `findings.json`, see [SBX: CI/CD integration](SBX.md#cicd-integration).
 
-To use your own rule files, never edit the shipped profile: add a git-ignored
-`config.local.yaml` beside it. Three overlay rules decide what survives:
+### Upload the report to an ingest endpoint
 
-- Mappings deep-merge, so the profile's `sdk` credentials stay.
-- Lists replace, so `plugins` must restate every plugin entry you want.
-- Use one `sdk:` key. YAML keeps only the last of two, so the first one's keys are lost.
+After S9, a scan can post its Markdown report and SARIF file to an HTTP endpoint that you run.
+
+> [!WARNING]
+> **The upload sends the bearer token and the full finding set to a destination the scan does not
+> limit.** Use an `https://` URL: an `http://` URL sends them in clear text, and
+> `VVAHARNESS_INGEST_VERIFY` has no effect on it. Keep verification at `true` or a CA bundle; use
+> `false` only for a disposable test endpoint. A CA-bundle path that does not exist skips the upload instead of falling back to no verification.
+>
+> **A value left in `.env` uploads on every scan that reaches S9**, `--stop-after s9` included; a stop
+> before S9 sends nothing. To turn the upload off, unset `VVAHARNESS_INGEST_URL` in the environment and
+> remove it from `./.env` and `~/.env`.
+
+Set the URL and the token in your environment or `.env`; with either unset the scan skips the upload.
+Set `VVAHARNESS_INGEST_VERIFY` only if the endpoint's certificate needs it: the default is `true`, a
+CA-bundle path verifies against that bundle (a relative path resolves against the config file's
+directory), and `false` turns verification off.
+
+```bash
+VVAHARNESS_INGEST_URL=<your-https-ingest-url>
+VVAHARNESS_INGEST_TOKEN=<your-bearer-token>
+```
+
+The request is a multipart `POST` with an `Authorization: Bearer` header: the report as `file`, the SARIF
+file as `sarifFile`, the field `repositoryName`, and `applicationId` when you pass `--application-id`.
+
+| Case | Result |
+|---|---|
+| Timeout | 60 seconds. |
+| Failure | Never fails the scan. The console prints `upload failed (non-fatal)` with the HTTP status and the start of the server response, or the connection error, and names only the scheme and host of your URL. |
+| `--resume` | Skips the upload after a success; tries again after a failure. |
+| Contained scan | Uploads only with the `ingest` egress grant or `egress: open`. A CA-bundle path does not reach the container. See [SBX: scoped grants](SBX.md#scoped-grants). |
+
+## Install agent instructions
+
+`vvaharness setup --install-agents` runs the whole setup, then writes the operating manual that makes
+an AI coding agent run vvaharness instead of editing it. Run it outside the scanned repository; it never
+overwrites a file. See
+[Check readiness with `setup` and `doctor`](USER_GUIDE.md#check-readiness-with-setup-and-doctor).
+
+## Add context files
+
+You get known CVEs, design controls and application facts into the threat model and the severity of
+each finding. Set the optional `inject:` keys `cve_file`, `controls_file` and `cmdb_file`. For formats
+and effects, see
+[Add context: CMDB, design controls and known CVEs](USER_GUIDE.md#add-context-cmdb-design-controls-and-known-cves).
+
+## Run Semgrep inside a scan
+
+You get Semgrep results as a code-graph subgraph that the models in S2, S4 and S6 query with four
+read-only tools.
+
+> [!IMPORTANT]
+> **Install `semgrep` on `PATH` first.** Without it the scan still runs, but Semgrep adds no evidence
+> and the scan logs a warning.
+
+1. Install the version the sandbox image uses, in its own environment: Semgrep's pinned
+   dependencies cannot resolve next to vvaharness's. `pipx install semgrep==1.183.0` also works.
+
+   ```bash
+   uv tool install semgrep==1.183.0
+   ```
+
+2. Run the shipped `semgrep` profile. It is `default.yaml` plus the plugin with the `p/security-audit`, `p/python` and
+   `p/secrets` registry rulesets, which Semgrep fetches over the network. It runs on the host; for the
+   sandbox, see [Run Semgrep in the sandbox](SBX.md#run-semgrep-in-the-sandbox).
+
+   ```bash
+   vvaharness scan --repo <path> --config vvaharness/config/profiles/semgrep.yaml
+   ```
+
+The plugin runs Semgrep once, during the graph build and before S0, with `--metrics=off` and no shell,
+for at most 120 seconds (less when the plugin deadline is nearer; under 15 seconds left, it does not
+start). A missing binary or a timeout never fails the scan: a `SemgrepScan` node records why in `note`,
+and `GraphSemgrepCoverage` reports it to the model. An empty tool answer is not proof the code is safe. Registry rulesets fail to download behind a private CA or proxy: set `SSL_CERT_FILE` or `REQUESTS_CA_BUNDLE` for Semgrep. For the graph elements and caps, see [Semgrep graph](graph-sdk/schema.md#semgrep-graph).
+
+### Use your own rule files
+
+Never edit the shipped profile. Put a git-ignored `config.local.yaml` next to it
+([Override a profile safely](USER_GUIDE.md#override-a-profile-safely)). Mappings deep-merge;
+lists replace, so `plugins` must restate every entry. Write one `sdk:` key: YAML
+keeps only the last of two.
 
 ```yaml
-# config.local.yaml, beside semgrep.yaml
 sdk:
   plugins:
     - name: semgrep
       configs: ["/absolute/path/to/local-rules.yml"]   # local rule files only
-      # rulesets: ["p/python"]                          # registry rules, fetched over the network
+      rulesets: []                                     # no registry fetch
 ```
 
-See [Select and safely override a profile](USER_GUIDE.md#select-and-safely-override-a-profile)
-for the overlay's ownership rules.
+`configs` takes at most 32 local rule files. A registry name or URL there is refused when the scan
+builds its code graph, before S0: exit `1`, after the credential check. `rulesets` (default `[]`) takes
+registry rulesets such as `p/python`, fetched over the network. The other keys are `executable`
+(`semgrep`), `timeout_seconds` (`120.0`) and `priority` (`100`; lower runs first). With both lists empty,
+the plugin logs a warning and adds nothing. A profile can name only plugins that the package
+registers. To check an entry before a scan spends anything, and for why, see
+[Install a plugin](sdk.md#install-a-plugin).
 
-To run Semgrep in the sandbox, see
-[Run Semgrep in the sandbox](SBX.md#run-semgrep-in-the-sandbox).
+## <a id="verify-findings-you-already-have-mode-b"></a>Verify Semgrep findings you already have
 
-Only names in `BUILTIN_PLUGINS` resolve; `semgrep` is the only entry. A dotted import path is
-deliberately refused, since a profile naming an arbitrary module would make config a
-code-execution surface. Every key except `name` is passed to your constructor as a keyword.
+You get verification, dedup and reporting of your own Semgrep report, without paying for discovery.
 
-## Verify findings you already have (mode B)
+1. Produce the report from the repository root with a relative target, so paths are repo-relative.
 
-Mode B verifies, dedupes and reports findings from an existing Semgrep report, with no S2–S4
-discovery spend. From the command line, pass the report to a fresh scan:
+   ```bash
+   cd <path>
+   semgrep --json --output semgrep.json --config <rules> .
+   ```
 
-```bash
-vvaharness scan --repo /path/to/app --semgrep-report semgrep.json --stop-after s9
-```
+2. Pass it to a fresh scan. The scan converts the report before any model call.
 
-The scan converts the report before any model spend, refuses one it cannot use, and makes its
-absolute paths repo-relative itself. It is a fresh scan, so it never resumes an earlier run's
-checkpoints and refuses `--resume`. It works in a contained run ([SBX.md](SBX.md)) too:
-the report travels into the container read-only, and needs no `semgrep` in the image.
-`ScanOptions(semgrep_report=...)` passes the same flag from Python.
+   ```bash
+   vvaharness scan --repo <path> --semgrep-report semgrep.json --stop-after s9
+   ```
 
-To hand over findings from another tool, or to edit them first, convert the report, seed the
-S4 checkpoint in a fresh state directory, and resume. A contained resume reads only the
-contained run's own state, so this route runs uncontained; use `--semgrep-report` for a
-contained run.
+The scan exits `2` when the path is not a local file, `--resume`, `--repo-file` or
+a diff-scan option is set, the file is not valid JSON or exceeds 64 MiB, it has no `results` list or
+over 2,000 results, or no result has a file and a start line.
 
-> **Use a fresh, empty `VVAHARNESS_STATE_DIR` for each handoff.** `inject_findings` writes
-> only the s2–s4 checkpoints. If an earlier scan of the same path left s5–s8 checkpoints in
-> the state directory, `resume=True` resumes those instead of verifying your findings. See
-> [SDK](features.md#sdk-integrate-discovery-in-python).
+Code graph, S0, S1, S5, S7 and S9 run with no model call. S2, S3 and S4 do not run; your findings
+replace them. S6 verifies your findings with a model and never adds new ones. S8 makes a model call
+only for the chain review, when `step8.agent_chains` is true. The auto-exclude survey is the other model
+call, and runs only with `step1.auto_exclude` or `--auto-step1`; no shipped profile enables it.
 
-```python
-import os
-import tempfile
+S5 drops a finding it cannot place (`file not in repo inventory`, an unreadable file, or a start line
+outside the file). When S6 verifies fewer findings than you passed, read the `[s5-enrich]` console line
+and the report's dropped list.
 
-from vvaharness.plugins.semgrep import findings_from_semgrep
-from vvaharness.sdk import ScanOptions, inject_findings, scan
+> [!WARNING]
+> **Exploit verification turns on when `EV_API_COLLECTION` is set in the environment**, and it sends live
+> requests to the target. Unset it for a run that must send no traffic. See
+> [Exploit verification](features.md#exploit-verification-add-live-api-evidence).
 
-os.environ["VVAHARNESS_STATE_DIR"] = tempfile.mkdtemp(prefix="vvah-handoff-")
-repo     = "/path/to/app"
-findings = findings_from_semgrep("semgrep.json", repo=repo)   # repo= is REQUIRED
-handoff  = inject_findings(repo, findings)                    # seeds s4, and s2+s3 as empty
-
-scan(ScanOptions(repo=repo, resume=True, stop_after="s9"))    # S5 onward: your findings plus S5/S6 additions
-```
-
-```
-pre runs     auto-step1 (one model call)
-s0  runs     deterministic         s5  runs     enrich, prefilter, detectors
---  builds   code graph            s6  runs     verify (agentic)
-s1  runs     deterministic         s7  runs     dedupe
-s2  SKIPPED  seeded empty          s8  runs     chain (model call) + report
-s3  SKIPPED  seeded empty          s9  runs     SARIF
-s4  SKIPPED  your findings
-```
-
-Every stage is gated on *its own* checkpoint, so seeding s4 alone would still run S2 and cost
-a model call you did not ask for. `inject_findings` therefore seeds empty `s2` and `s3` as
-well, reporting them on `Handoff.skipped`. Keep that default in a fresh state directory.
-`skip_discovery=False` leaves `s2` and `s3` untouched, and the injection survives only when
-real `s2` and `s3` checkpoints already exist for this state; otherwise S2–S4 run and replace
-your findings.
-
-s0 and s1 are not seeded: they make no model call, and S1's file inventory decides which
-injected paths S5 keeps. The code graph S6 reads is built on every run, between s0 and s1. The
-auto-step1 survey runs before s0 and makes one model call; pass
-`extra_argv=("--no-auto-step1",)` to skip it.
-
-Exploit verification turns on when `EV_API_COLLECTION` is set in the process environment, and it
-sends live requests, including state-changing ones, to the target. Unset the variable for a
-handoff that must send no traffic; see
-[Exploit verification](features.md#exploit-verification-add-live-api-evidence).
-
-## Drive a scan from your own code
-
-`scan()` runs one scan from Python and returns its exit code, so automation needs no shell
-wrapper.
-
-> **`scan()` spends model tokens and sends target source to the configured model provider.**
-> Run `vvaharness estimate --repo <path>` first; it spends nothing.
-
-```python
-from vvaharness.sdk import ScanOptions, scan
-
-result = scan(ScanOptions(repo="/path/to/app", profile="semgrep", stop_after="s9"))
-print(result.exit_code, result.argv)
-```
-
-`scan()` goes through `vvaharness scan`'s own entry point, so it inherits the config trust
-gate that rejects a profile read from inside the scanned repo. It does not load `.env` or
-write `run_manifest.json`, so export the credentials your profile needs first; see
-[SDK](features.md#sdk-integrate-discovery-in-python). `ScanOptions.argv()` is public: print
-it to reproduce any programmatic run on the command line.
-
-> **`remediate()` edits target source by default** (`mode="fix"`). Pass
-> `mode="report-only"` to get a proposed fix without edits, and run fix mode only on a copy
-> of the target. See [SDK integration choices](features.md#sdk-integration-choices).
-
-## Reference
-
-### Plugin types
-
-- **`PluginInfo`** — `name: str`, `version: str`, `priority: int = 100`. `name` and
-  `version` must be non-empty. `name` is the identity: unique across the set, 64 chars max.
-- **`Contribution`** — `enrichers: tuple = ()`, `graph_tools: Mapping = {}`,
-  `subagents: tuple = ()`. `merge()` concatenates two and raises on tool-name collision.
-
-### Finding fields
-
-Four fields are required. The rest are filled in as a finding moves down the pipeline, so an
-integrator supplies the first group and reads the others.
-
-| Group | Fields |
-|---|---|
-| Required | `title: str`, `file: str` (repo-relative), `line_start: int`, `vuln_class: VulnClass` |
-| Optional on input | `severity: Severity` (default `medium`), `origin: str` (e.g. `semgrep:<rule-id>`; rows S5 and S6 add carry `detector` or `s6_discovered`), `case_id: str` (kept when set; must be unique) |
-| Written by S4 | `cwe`, `description`, `impact`, `exploit_scenario`, `recommendation`, `source_ref`, `sink_ref` |
-| Written by S6 | `verdict` (`TRUE_POSITIVE`/`FALSE_POSITIVE`), `verdict_confidence` (0–10), `verdict_reason`, `is_repeat_clone` (a repeat-site copy S6 adds) |
-| Written by S7 | `duplicates` |
-| Written after S8 | `case_id`, when empty |
-| Scoring and EV | `cvss_*`, `vsvs_*`, `offensive_priority`, `ev_*` |
-
-Two closed vocabularies apply:
-
-```
-Severity    critical · high · medium · low · info
-
-VulnClass   injection · unsafe-deserialization · logic-flaw · info-leak · race-condition ·
-            use-after-free · heap-overflow · stack-overflow · format-string ·
-            integer-overflow · type-confusion · other
-```
-
-An unmapped CWE folds to `other` rather than being dropped.
-
-### Scan and handoff types
-
-- **`ScanOptions`** — `repo` (required), plus `profile`, `stop_after`, `resume`,
-  `application_id`, `repo_name`, `extra_argv`. Anything omitted keeps the CLI default; a bare
-  `profile` name resolves to a shipped profile.
-- **`ScanResult`** — `exit_code`, `argv`. `.ok` means exit 0.
-- **`Handoff`** — `run_id`, `stage`, `finding_count`, `skipped`. Capped at 2,000 findings.
-
-### Semgrep graph schema
-
-The reference enricher writes these, and its tools query them:
-
-| Element | Carries or connects |
-|---|---|
-| `SemgrepScan` node (exactly 1) | `complete`, `findingCount`, `errorCount`, `skippedCount`, `ruleCount`, `note` |
-| `SemgrepRule` node (1 per rule) | `ruleId`, `cweIds`, `vulnerabilityClasses` |
-| `SemgrepFinding` node (1 per result, at most 500, most severe kept) | `ruleId`, `filePath`, `semgrepStartLine`, `severity`, `message` |
-| `FLAGGED_BY` edge | innermost existing symbol containing the line → the finding |
-| `DETECTED_BY` edge | the finding → its rule |
-| `TRACE_TOUCHES` edge | the finding → each traced symbol, with `step` and `role` |
-
-Every finding always gets a `FLAGGED_BY` subject — symbol, else that path's `File` node, else
-a minted `SemgrepLocation` — so a finding on a path the repo walk skipped is never invisible.
-
-### Limits
-
-At most 16 plugins and 8 plugin graph tools per scan; 2,000 injected findings. Semgrep runs once
-per scan, for at most 120 s (`timeout_seconds`) or the remaining plugin deadline. Plugin order
-is `(priority, name)`, so a set has exactly one order. Ambiguity always raises rather than
-resolving quietly: a duplicate plugin name, a duplicate graph-tool name, a graph-tool name that
-matches a built-in graph tool, or a non-conforming object.
-
-## Gotchas
-
-Three path rules decide whether an injected finding reaches S6. S5 records every drop: its
-`[s5-enrich]` console line counts the drops, and the report lists each one under Dropped
-Findings. Check both when S6 verifies fewer findings than you injected.
-
-- **Pass `repo=` to `findings_from_semgrep`.** Semgrep emits *absolute* paths whenever it was
-  given an absolute target, and vvaharness keys findings on repo-relative paths. Without
-  `repo=`, S5 drops every finding as `file not in repo inventory`.
-- **Inject only paths in `ContextPackage.all_files`.** Paths the repo walk excluded —
-  vendored trees, prior `security-scan/` output, anything the profile's globs or the
-  auto-step1 survey cut — cannot reach S6. Check `all_files` first.
-- **Expect test-path drops.** S5 drops a finding on a test, mock, example, fixture or sample
-  path unless it is a secret or point-of-occurrence finding, such as a hard-coded credential.
-
-Also worth knowing: a `@tool` docstring becomes the JSON-schema `description` the model reads,
-so write it as instruction and state what an empty result means. `PluginContext.configuration`
-is always empty, so configure through your own constructor.
-
-## See also
-
-[The SDK README](../vvaharness/sdk/README.md) for the plugin-author walkthrough and the
-reference variant read line by line · [User Guide](USER_GUIDE.md#tls-and-private-gateways) for the `sdk:` transport ·
-[Architecture](architecture.md) for stage data flow · [Outputs](architecture.md#out) for report anatomy.
+The sandbox image needs no `semgrep` for this mode ([SBX](SBX.md#run-semgrep-in-the-sandbox)). From Python, or to edit the findings first, see [Bring your own findings](sdk.md#bring-your-own-findings); for the conversion rules, [What the conversion does and does not do](sdk.md#what-the-conversion-does-and-does-not-do).

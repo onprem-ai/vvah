@@ -40,7 +40,7 @@ def test_estimate_matches_scope_before_and_after_outputs(tmp_path, capsys, monke
     before = capsys.readouterr().out
     assert "in-scope files   : 3" in before
     assert "250," in before and "1,000," in before
-    for directory, name in ((".vvaharness/skills/lens", "probe.sh"),
+    for directory, name in ((".vvaharness/skills/lens", "SKILL.md"),
                             ("security-scan", "findings.json"),
                             ("security-remediation/case", "finding_case.json"),
                             ("node_modules/pkg", "index.js"),
@@ -118,3 +118,16 @@ def test_estimate_scope_walk_error_is_a_usage_error(tmp_path, monkeypatch, capsy
     monkeypatch.setattr(scope, "_walk_repo", failed_walk)
     assert _estimate(["--repo", str(repo), "--config", str(config)]) == 2
     assert "Traceback" not in capsys.readouterr().err
+
+
+def test_estimate_prints_the_session_caps_of_the_config(tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("VVAHARNESS_NO_LOCAL_CONFIG", "1")
+    monkeypatch.delenv("VVAHARNESS_ALLOW_CWD_CONFIG", raising=False)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "app.py").write_text("print('hello')")
+    config = tmp_path / "config.yaml"
+    config.write_text("step4:\n  max_model_calls: 7\n")
+    assert _estimate(["--repo", str(repo), "--config", str(config)]) == 0
+    s4 = [line for line in capsys.readouterr().out.splitlines() if line.strip().startswith("S4 ")]
+    assert len(s4) == 1 and "model calls 7," in s4[0]

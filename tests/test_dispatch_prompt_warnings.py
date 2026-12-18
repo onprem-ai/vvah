@@ -23,6 +23,7 @@ import pytest
 from langchain_core.tools import tool
 
 from vvaharness.backends.harness.deepagents.model_call_budget import ModelCallBudget
+from vvaharness.backends.llm import cli_mcp
 from vvaharness.backends.llm import deepagents as deep
 from vvaharness.pipeline.stages.replay import RecordTranscript, Transcript
 
@@ -194,7 +195,7 @@ def test_dispatch_agentic_warns_once_for_a_dropped_budget_but_not_a_lone_transcr
         cwd=str(tmp_path), parent_middleware=(budget,),
     )
     err = capsys.readouterr().err
-    assert "WARN [deepagents]:" in err and "ModelCallBudget" in err
+    assert "WARN [sdk]:" in err and "ModelCallBudget" in err
     # The tail must name what is actually true of a ModelCallBudget drop, not a
     # blanket "the evidence gate does not apply here" (no gate was ever built here).
     assert "max_turns" in err
@@ -208,14 +209,15 @@ def test_dispatch_agentic_warns_once_for_a_dropped_budget_but_not_a_lone_transcr
     assert capsys.readouterr().err == ""
 
 
-@pytest.mark.parametrize("via", ["openai", "sdk"])
+@pytest.mark.parametrize("via", ["openai", "sdk", "cli"])
 def test_dispatch_agentic_warns_once_per_stage_that_the_budget_is_not_metered_with_a_tool_stack(
     monkeypatch, tmp_path, capsys, via,
 ):
     """A tool stack meters EvidenceGate through the adapter's own hooks, but
     ModelCallBudget implements no such hook — it stays unmetered even with a
     tool stack. Today's WARN fires only on the no-stack leg, so this drop is
-    silent on sdk/openai whenever a stage builds a stack (s2, s4, s6)."""
+    silent on sdk/openai and on the cli MCP bridge whenever a stage builds a stack (s2, s4, s6)."""
+    monkeypatch.setattr(cli_mcp, "agentic_with_tools", lambda user_prompt, **kw: "bridged")
     monkeypatch.setattr(deep, "registry", _FakeRegistry())
     deep._WARNED_LEGACY_KW.clear()
 
@@ -226,7 +228,7 @@ def test_dispatch_agentic_warns_once_per_stage_that_the_budget_is_not_metered_wi
         parent_middleware=(budget,), tag="s2 threatmodel",
     )
     err = capsys.readouterr().err
-    assert "WARN [deepagents]:" in err
+    assert f"WARN [{via}]:" in err
     assert "ModelCallBudget" in err
     assert "max_turns" in err
 

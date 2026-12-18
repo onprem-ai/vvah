@@ -18,6 +18,7 @@ from __future__ import annotations
 from vvaharness.remediation_agent.select.pq import (
     band_score,
     drop_non_main_channel,
+    drop_policy_denied,
     select_top_by_cvss,
     select_top_logged,
 )
@@ -35,6 +36,7 @@ __all__ = [
     "band_score",
     "cfg_top_n_findings",
     "drop_non_main_channel",
+    "drop_policy_denied",
     "parse_top_arg",
     "resolve_top",
     "select_top_by_cvss",

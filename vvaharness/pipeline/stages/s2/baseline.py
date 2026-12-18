@@ -26,16 +26,24 @@ from vvaharness.rules.repo_kinds import BASELINES
 _BASELINE_EVIDENCE_RX = re.compile(r"baseline:\s*(BL-[A-Z]+-\w+)")
 
 
+def baseline_items(kinds: Collection[str]) -> list[tuple[str, str]]:
+    """The (id, text) items the repo kinds in *kinds* require, in sorted-kind order, each id once."""
+    items: dict[str, str] = {}
+    for k in sorted(kinds):
+        for bid, text in BASELINES.get(k, ()):
+            items.setdefault(bid, text)
+    return list(items.items())
+
+
 def _required_baselines(kinds: set[str]) -> set[str]:
     """Baseline ids every repo kind in `kinds` requires a disposal for."""
-    return {bid for k in kinds for bid, _ in BASELINES.get(k, ())}
+    return {bid for bid, _ in baseline_items(kinds)}
 
 
 def _baseline_audit(tm: ThreatModel, kinds: set[str]) -> set[str]:
     """Returns required baseline ids given neither a "baseline: <ID>" threat nor an open_questions entry."""
     required = _required_baselines(kinds)
-    as_threat = {m.group(1) for t in tm.threats
-                 if (m := _BASELINE_EVIDENCE_RX.match(t.evidence or ""))}
+    as_threat = {bid for t in tm.threats for bid in _BASELINE_EVIDENCE_RX.findall(t.evidence or "")}
     as_question = {q.split(":", 1)[0].strip() for q in tm.open_questions
                    if q.startswith("BL-")}
     return required - as_threat - as_question
@@ -44,9 +52,7 @@ def _baseline_audit(tm: ThreatModel, kinds: set[str]) -> set[str]:
 # Each id's BASELINES description doubles as its OWASP category label: no second taxonomy.
 # _COVERED_BY_ALIAS is NOT a second taxonomy either — it only lets a disposed id's OWN terms
 # join another id's candidate set; the stem rule below still applies only to a term's own baseline.
-_BASELINE_TEXT_BY_ID: dict[str, str] = {
-    bid: text for _entries in BASELINES.values() for bid, text in _entries
-}
+_BASELINE_TEXT_BY_ID: dict[str, str] = dict(baseline_items(BASELINES))
 
 #: An application-layer disposal of BL-WEB-A02 (crypto failures) also speaks to the IaC
 #: TLS/encryption half, but never the other half of BL-IAC-TLS ("unencrypted storage classes").

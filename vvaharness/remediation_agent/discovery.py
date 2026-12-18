@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import os
 import stat
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -27,11 +26,9 @@ from vvaharness.models.case import FindingCase
 from vvaharness.models.vocab import CaseState
 from vvaharness.orchestrator.artifacts import UnsafeArtifactDir, artifact_dir, contained
 from vvaharness.orchestrator.checkpoints import (
-    REPO_IDENTITY_STEP,
-    adopt_run_instance,
     contained_repo_path,
-    load_ckpt,
-    run_id_for,
+    repo_id_for,
+    scan_for,
 )
 from vvaharness.orchestrator.findings_json import (
     findings_json_path,
@@ -47,6 +44,7 @@ from vvaharness.remediation_agent.report_parser import (
 from vvaharness.remediation_agent.report_parser.locate import mtime_or_missing
 from vvaharness.remediation_agent.select import (
     drop_non_main_channel,
+    drop_policy_denied,
     select_top_logged,
 )
 from vvaharness.remediation_agent.target import RemediationTarget
@@ -68,61 +66,57 @@ def _mtime(path: Path) -> float | None:
 
 
 def _state_report(repo_path: Path) -> Path | None:
-    """Newest ``*_report.md`` among this repo's state artifacts instances, or None.
-
-    Instances are tried newest-first and an instance with no report falls through to
-    the next: a ``--stop-after s8`` run (or a crash) leaves one behind.
-    """
+    """Newest ``*_report.md`` among this repo's state artifacts scans, or None."""
+    # Scans are tried newest-first and a scan with no report falls through to
+    # the next: a ``--stop-after s8`` run (or a crash) leaves one behind.
     from vvaharness.orchestrator import store
     # The artifacts tree is container-writable and a report found here steers a HOST-side
-    # remediate, so every level is checked, not just the leaf: a minted instance name, and
+    # remediate, so every level is checked, not just the leaf: a minted scan_id name, and
     # nothing reached through a symlink or resolving outside the state root.
     state_root = store.state_root()
-    root = store.state_artifacts_root(run_id_for(repo_path))
+    root = store.state_artifacts_root(repo_id_for(repo_path))
     if root.is_symlink() or not store.within_state_root(root):
-        print(f"  [Remediation Agent] ignoring {root}: it is a symlink, or resolves "
-              f"outside the state root {state_root}", file=sys.stderr)
+        console.write(f"  [Remediation Agent] ignoring {root}: it is a symlink, or resolves "
+                      f"outside the state root {state_root}")
         return None
     if not root.is_dir():
         return None
-    instances, ignored = [], 0
+    scan_dirs, ignored = [], 0
     try:
         for d in root.iterdir():
-            if (store.is_known_instance_id(d.name) and not d.is_symlink() and d.is_dir()
+            if (store.is_scan_id(d.name) and not d.is_symlink() and d.is_dir()
                     and store.within_state_root(d)):
-                instances.append(d)
+                scan_dirs.append(d)
             elif d.is_dir() or d.is_symlink():
                 ignored += 1
     except OSError:
         return None
     if ignored:
-        print(f"  [Remediation Agent] ignoring {ignored} entry/entries under {root} that "
-              f"vvaharness could not have written", file=sys.stderr)
+        console.write(f"  [Remediation Agent] ignoring {ignored} entry/entries under {root} "
+                      f"that vvaharness could not have written")
     # Tolerant key: a concurrent `vvaharness gc` can rmtree these dirs mid-sort.
-    instances.sort(key=mtime_or_missing, reverse=True)
-    for instance in instances:
-        report = latest_report(instance)
+    scan_dirs.sort(key=mtime_or_missing, reverse=True)
+    for scan_dir in scan_dirs:
+        report = latest_report(scan_dir)
         if report is None:
             continue
-        # The chosen path is re-checked, not just the dir it came from: the instance dir is
+        # The chosen path is re-checked, not just the dir it came from: the scan dir is
         # container-writable, so it can become a link after the check above. This vets the
         # path only — the read itself (load_findings) re-opens it O_NOFOLLOW, because the
         # swap can also happen after this check.
         if report.is_symlink() or not store.within_state_root(report):
-            print(f"  [Remediation Agent] ignoring {report}: a scan report must be a "
-                  f"real file that resolves under the state root", file=sys.stderr)
+            console.write(f"  [Remediation Agent] ignoring {report}: a scan report must be a "
+                          f"real file that resolves under the state root")
             continue
         return report
     return None
 
 
 def locate_report(repo_path: Path) -> tuple[Path | None, int]:
-    """Find the newest scan report for *repo_path*, returning ``(None, exit_code)`` with the error already printed on failure.
-
-    Repo-local ``<repo>/security-scan/`` first (legacy layout, and where a manual copy
-    still wins), then the run's state artifacts dir, where a contained scan writes. A
-    repo-local ``security-scan`` that is unsafe to follow is refused, not skipped.
-    """
+    """Find the newest scan report for *repo_path*, returning ``(None, exit_code)`` with the error already printed on failure."""
+    # Repo-local ``<repo>/security-scan/`` first (legacy layout, and where a manual copy
+    # still wins), then the run's state artifacts dir, where a contained scan writes. A
+    # repo-local ``security-scan`` that is unsafe to follow is refused, not skipped.
     try:
         scan_dir = find_scan_dir(repo_path)
     except UnsafeArtifactDir as e:
@@ -156,6 +150,7 @@ class Findings:
 
     selected: list[RemediationTarget]
     discovered: list[RemediationTarget]
+    policy_skipped: int = 0
 
 
 def completed_case_ids(repo_path: Path, *,
@@ -180,25 +175,31 @@ def completed_case_ids(repo_path: Path, *,
 def _targets_from_typed(report: FinalReport,
                         done: set[str]) -> list[RemediationTarget]:
     """Adapter: the typed report's findings as remediation targets."""
+    # A carried-forward finding (reproduced from the reference scan, never re-examined
+    # this run) is skipped entirely -- never handed to the standalone `remediate`
+    # command either, same as scan.py's own in-scan S10 gate -- but the ordinal `i`
+    # still increments for it: `i` must match `to_markdown`'s own `### N` numbering,
+    # which numbers EVERY finding in `report.findings` (carried and posture alike)
+    # before any filtering.
     # Ordinals precede the posture drop, matching to_markdown ### N.; posture leaves discovered too
     targets = []
     for i, rf in enumerate(report.findings, 1):
+        if rf.carried_forward:
+            continue
         f = rf.finding
         f.severity = rf.severity
         t = RemediationTarget(finding=f, index=i)
-        t.done = t.case_id in done
+        t.done = t.is_done(done)
         targets.append(t)
     return drop_non_main_channel(targets, log_prefix="[Remediation Agent]")
 
 
 def _read_vetted_report(report: Path) -> str:
-    """Read *report* through an ``O_NOFOLLOW`` fd, refusing anything but a regular file.
-
-    ``locate_report`` vetted this path, but the instance dir holding it is
-    container-writable: a plain ``read_text`` here re-resolves the name and would hand an
-    arbitrary operator-readable host file to the remediation model if the report was
-    swapped for a link in between. The fd is stat'ed and read, so name and bytes match.
-    """
+    """Read *report* through an ``O_NOFOLLOW`` fd, refusing anything but a regular file."""
+    # ``locate_report`` vetted this path, but the scan dir holding it is
+    # container-writable: a plain ``read_text`` here re-resolves the name and would hand an
+    # arbitrary operator-readable host file to the remediation model if the report was
+    # swapped for a link in between. The fd is stat'ed and read, so name and bytes match.
     from vvaharness.orchestrator import store
     try:
         fd = os.open(report, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
@@ -225,8 +226,9 @@ def _findings_dir(report: Path | None) -> Path | None:
     return report.parent if report is not None and contained() else None
 
 
-def load_findings(repo_path: Path, report: Path, top: int | None) -> Findings:
-    """Targets for *repo_path*, narrowed to the N highest-CVSS when ``top`` is set."""
+def load_findings(repo_path: Path, report: Path, top: int | None,
+                  policy_ctx=None) -> Findings:
+    """Targets for *repo_path*, minus what *policy_ctx* never lets S10 patch, narrowed to the N highest-CVSS when ``top`` is set."""
     # Invalid findings.json raises InvalidFindingsJSON, no silent MD fallback; mtime gates done
     out_dir = _findings_dir(report)
     typed = read_findings_json(repo_path, out_dir=out_dir)
@@ -244,33 +246,39 @@ def load_findings(repo_path: Path, report: Path, top: int | None) -> Findings:
         # through an O_NOFOLLOW fd rather than re-resolved by name with read_text.
         discovered = parse_findings(_read_vetted_report(report))
         for t in discovered:
-            t.done = t.done or t.case_id in done
-    selected = select_top_logged(discovered, top, score_of=cvss_score_of,
+            t.done = t.done or t.is_done(done)
+    def repo_file(target: RemediationTarget) -> str:
+        target.bind_repo(repo_path)
+        return target.file
+
+    # Filtered BEFORE the top-N cap, so a finding policy never lets S10 patch cannot take a slot
+    eligible = drop_policy_denied(discovered, policy_ctx, log_prefix="[Remediation Agent]",
+                                  path_of=repo_file)
+    selected = select_top_logged(eligible, top, score_of=cvss_score_of,
                                  log_prefix="[Remediation Agent]")
-    return Findings(selected=selected, discovered=discovered)
+    return Findings(selected=selected, discovered=discovered,
+                    policy_skipped=len(discovered) - len(eligible))
 
 
 def verify_report_trust(repo_path: Path, mode: str, *,
                         report: Path | None = None) -> str | None:
-    """Refuse fix mode on a ``findings.json`` this host did not just produce for *repo_path* at its current HEAD; returns an error string or ``None`` to proceed.
-
-    Standalone ``remediate`` reads ``findings.json`` from inside the target it is
-    about to edit, so a repository that commits its own report supplies every
-    finding field AND the edit target. The in-scan path refuses when HEAD moved
-    since the report (``orchestrator.scan._remediate_preflight``), but that check
-    alone is not enough here: it trusts the report's own ``git_sha``, and that
-    field is exactly as attacker-controlled as the rest of a planted file — a
-    clone whose HEAD the attacker predicts (or a report regenerated post-clone)
-    forges a match for free. So this additionally requires a ``REPO_IDENTITY_STEP``
-    checkpoint row for THIS resolved path in the local state store that itself
-    records the current HEAD — proof this host actually ran
-    ``vvaharness scan`` here, not merely that a file claims to agree with it.
-
-    Only fix mode is gated: report-only never touches source, so a crafted
-    report cannot do more than a crafted scan report already could. Pass the *report*
-    ``locate_report`` chose, so this checks the same ``findings.json`` that
-    ``load_findings`` then reads.
-    """
+    """Refuse fix mode on a ``findings.json`` this host did not just produce for *repo_path* at its current HEAD; returns an error string or ``None`` to proceed."""
+    # Standalone ``remediate`` reads ``findings.json`` from inside the target it is
+    # about to edit, so a repository that commits its own report supplies every
+    # finding field AND the edit target. The in-scan path refuses when HEAD moved
+    # since the report (``orchestrator.scan._remediate_preflight``), but that check
+    # alone is not enough here: it trusts the report's own ``git_sha``, and that
+    # field is exactly as attacker-controlled as the rest of a planted file — a
+    # clone whose HEAD the attacker predicts (or a report regenerated post-clone)
+    # forges a match for free. So this additionally requires a checkpointed scan
+    # row for THIS resolved path in the local state store that itself
+    # records the current HEAD — proof this host actually ran
+    # ``vvaharness scan`` here, not merely that a file claims to agree with it.
+    #
+    # Only fix mode is gated: report-only never touches source, so a crafted
+    # report cannot do more than a crafted scan report already could. Pass the *report*
+    # ``locate_report`` chose, so this checks the same ``findings.json`` that
+    # ``load_findings`` then reads.
     if mode != "fix":
         return None
     # may raise InvalidFindingsJSON; let it propagate
@@ -278,7 +286,9 @@ def verify_report_trust(repo_path: Path, mode: str, *,
     if typed is None:
         return None  # legacy Markdown-only report carries no git_sha to check
 
-    from vvaharness.orchestrator.scan import _head_sha  # local: scan.py is heavy, cf. _remediate_preflight
+    from vvaharness.orchestrator.scan import (
+        _head_sha,  # local: the scan package is heavy, cf. _remediate_preflight
+    )
 
     cur = _head_sha(repo_path)
     shown = contained_repo_path(repo_path)  # the host path, also when contained
@@ -287,10 +297,11 @@ def verify_report_trust(repo_path: Path, mode: str, *,
                 f"this checkout's HEAD ({cur or 'unknown'}) — re-run "
                 f"`vvaharness scan --repo {shown}` here, or pass --mode report-only")
 
-    run_id = run_id_for(repo_path)
-    # The scan saved the row under its own instance; an unadopted process reads `legacy`
-    adopt_run_instance(run_id)
-    recorded_head = load_ckpt(repo_path, run_id, REPO_IDENTITY_STEP)
+    from vvaharness.orchestrator import store
+
+    repo_id = repo_id_for(repo_path)
+    scan_id = store.latest_scan(repo_id, with_checkpoints=True)
+    recorded_head = store.scan_head(scan_id) if scan_id else None
     if recorded_head != cur:
         return (f"no scan of {shown} at HEAD {cur[:8]} is recorded in this host's "
                 f"state store — run `vvaharness scan --repo {shown}` here first, or "
@@ -303,23 +314,15 @@ class Layout:
     """Resolved per-repo output + checkpoint locations for one remediation run."""
     rem_dir: Path
     ckpt_dir: Path
-    run_id: str
+    scan_id: str
 
 
 def prepare_layout(repo_path: Path) -> Layout:
-    """Resolve (and create) the per-repo remediation output dir; ``ckpt_dir`` is a layout field only, because checkpoints live in the state store.
-
-    Raises ``UnsafeArtifactDir`` (via ``artifact_dir``) rather than following a
-    committed symlink that would redirect remediation artefacts outside the repo.
-    """
+    """Resolve (and create) the per-repo remediation output dir (``ckpt_dir`` is a layout field only, since checkpoints live in the state store); raises ``UnsafeArtifactDir`` rather than following a committed symlink out of the repo."""
     rem_dir = artifact_dir(repo_path, REMEDIATION_DIR_NAME)
     rem_dir.mkdir(exist_ok=True)
-    run_id = run_id_for(repo_path)
-    # Standalone `remediate` mints no instance, so without this it reads and prunes the
-    # `legacy` bucket and cannot see the rows an in-scan S10 wrote.
-    adopt_run_instance(run_id)
     return Layout(
         rem_dir=rem_dir,
         ckpt_dir=repo_path / CHECKPOINTS_DIR_NAME,
-        run_id=run_id,
+        scan_id=scan_for(repo_path),
     )

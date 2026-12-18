@@ -58,6 +58,8 @@ import os
 
 # The cli backend resolves its binary before the first cli-route use and caches it per override value.
 os.environ["VVAHARNESS_CLAUDE_BINARY"] = "/usr/bin/false"
+# Pinned before any test patches HOME, so every test reads the one MITRE DB `vvaharness setup` built.
+os.environ.setdefault("VVAHARNESS_MITRE_DB", str(Path.home() / ".vvaharness" / "reference" / "mitre.db"))
 
 import pytest
 
@@ -65,11 +67,6 @@ import pytest
 #: this shell reaches, publish host ports, and reach the internet, so a plain `pytest` on a
 #: machine that happens to run Docker must not run them.
 LIVE_DOCKER_ENV = "VVAHARNESS_LIVE_DOCKER_TESTS"
-
-
-def pytest_configure(config):
-    config.addinivalue_line(
-        "markers", f"live_docker: drives a real Docker daemon; runs only with {LIVE_DOCKER_ENV}=1")
 
 
 def pytest_collection_modifyitems(config, items):
@@ -80,6 +77,30 @@ def pytest_collection_modifyitems(config, items):
     for item in items:
         if "live_docker" in item.keywords:
             item.add_marker(skip)
+
+
+def pytest_configure(config):
+    """Register the `live_docker` marker, then build the MITRE reference DB once.
+
+    The build runs on the controller, before any xdist worker starts.
+    """
+    config.addinivalue_line(
+        "markers", f"live_docker: drives a real Docker daemon; runs only with {LIVE_DOCKER_ENV}=1")
+    import sqlite3
+    import urllib.error
+    import zipfile
+    from xml.etree.ElementTree import ParseError
+
+    from vvaharness.orchestrator.store.reference import ensure_reference_db
+
+    if hasattr(config, "workerinput"):
+        return
+    try:
+        ensure_reference_db()
+    except (OSError, urllib.error.URLError, zipfile.BadZipFile, ParseError, sqlite3.Error) as exc:
+        config.issue_config_time_warning(pytest.PytestConfigWarning(
+            f"MITRE reference DB not built ({exc}); MITRE-backed tests will fail. Run "
+            "`vvaharness setup` or set VVAH_MITRE_CWE_ZIP / VVAH_MITRE_CAPEC_ZIP."), stacklevel=2)
 
 
 @pytest.fixture(autouse=True)
@@ -226,6 +247,19 @@ def _stub_static_seed(monkeypatch):
     from vvaharness.pipeline.stages import s0_seed
 
     monkeypatch.setattr(s0_seed, "run", lambda *a, **k: s0_seed.SeedPackage())
+
+
+@pytest.fixture(autouse=True)
+def _stub_chain_review(monkeypatch):
+    """Stub S8's chain review, a model session per window once step8.agent_chains is on.
+
+    Without it every test that runs S8 over related findings would dispatch a real model
+    session. Returning no window results keeps S8 at its rule chains, as before the review
+    existed. A test that wants the review re-patches ``s8_chain.judge_windows``.
+    """
+    from vvaharness.pipeline.stages import s8_chain
+
+    monkeypatch.setattr(s8_chain, "judge_windows", lambda *a, **k: [])
 
 
 @pytest.fixture(autouse=True)

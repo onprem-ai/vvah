@@ -22,7 +22,7 @@ import random
 import re
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from enum import StrEnum
 from math import ceil
 from typing import Any, Final, NamedTuple, NewType, Protocol, TypedDict, runtime_checkable
@@ -33,10 +33,15 @@ from vvaharness.backends.harness.provider_routing import (
     TRANSPORT_RESPONSES,
 )
 from vvaharness.report.redact import redact
+from vvaharness.util import console, logs
 from vvaharness.util.config import knob
 from vvaharness.util.counters import COUNTERS
+from vvaharness.util.events import Event
 from vvaharness.util.exceptions import exception_chain
 from vvaharness.util.tokens import TokenUsage
+from vvaharness.util.warn_once import warn_once
+
+_log = logs.get_logger(__name__)
 
 #: A backend module's import path, e.g. ``"vvaharness.backends.llm.cli"``.
 ModulePath = NewType("ModulePath", str)
@@ -56,12 +61,30 @@ SERVER_ERROR_STATUS: Final[frozenset[int]] = RETRYABLE_STATUS - {429}
 PARAM_REJECTION_STATUS: Final[frozenset[int]] = frozenset({400, 422})
 
 
+#: Error-envelope fields that hold the provider's or gateway's own words, never the request
+_ERROR_TEXT_KEYS: Final = ("message", "error", "detail", "type", "code", "param")
+
+#: Envelope levels read: the body, its `error`, and one gateway wrapper around that
+_ENVELOPE_DEPTH: Final = 3
+
+
+def _envelope_text(value: object, depth: int = 0) -> list[str]:
+    """The strings under *value*'s error-envelope keys, three levels deep; a string body as is."""
+    if isinstance(value, str):
+        return [value]
+    if not isinstance(value, Mapping) or depth >= _ENVELOPE_DEPTH:
+        return []
+    return [text for key in _ERROR_TEXT_KEYS for text in _envelope_text(value.get(key), depth + 1)]
+
+
 def rejection_text(exc: BaseException) -> str:
-    """The rejection body to match parameter names against, minus any echoed request."""
+    """The rejection's message plus its error body, minus any echoed request."""
     body = getattr(exc, "body", None)
     detail = body.get("detail") if isinstance(body, dict) else None
     if not isinstance(detail, list):
-        return str(getattr(exc, "message", None) or exc)
+        head = str(getattr(exc, "message", None) or exc)
+        parts = [head, *(t for t in _envelope_text(body) if t and t not in head)]
+        return "; ".join(dict.fromkeys(parts))
     # pydantic `input` echoes the whole request: drop only that key; dot `loc` to match API spelling
     parts: list[str] = []
     for entry in detail:
@@ -90,12 +113,7 @@ PARAM_REJECTION_ERROR_TYPES: Final[frozenset[str]] = frozenset(
 
 
 def is_gateway_wrapped_param_rejection(exc: BaseException) -> bool:
-    """True for a 200-status stream whose body is itself a parameter-rejection error.
-
-    A streamed call can still deliver an error mid-stream after a 200 handshake (an SSE `error`
-    event); `exc.type` is the SDK's own parse of that body, so a 200-wrapped transient
-    (overloaded/rate-limit) never matches this.
-    """
+    """True for a 200-status stream whose body is itself a parameter-rejection error."""
     return (getattr(exc, "status_code", None) == 200
             and getattr(exc, "type", None) in PARAM_REJECTION_ERROR_TYPES)
 
@@ -124,6 +142,64 @@ CLI_CONN_TRANSIENT_RX: Final[re.Pattern[str]] = re.compile(
     re.IGNORECASE,
 )
 
+#: Credential prose, bounded (not `.*`) so "invalid_request_error ... prompt is too long" is 400
+_AUTH_PROSE: Final = (
+    r"unauthorized|invalid[_ ]api[_ ]key|incorrect[_ ]api[_ ]key"
+    r"|invalid[^\n]{0,24}\btoken\b|\btoken\b[^\n]{0,24}(?:expired|invalid|revoked)"
+    r"|authentication[_ ]failed")
+
+#: Auth prose in a provider error body; `\btoken\b` keeps `max_tokens` cap rejections out
+AUTH_STATUS_RX: Final[re.Pattern[str]] = re.compile(_AUTH_PROSE, re.IGNORECASE)
+
+#: `cli` only: no status reaches the stderr text, so the bare 401 and "access denied" count too
+CLI_AUTH_TEXT_RX: Final[re.Pattern[str]] = re.compile(
+    rf"\b401\b|{_AUTH_PROSE}|access[_ ]denied", re.IGNORECASE)
+
+#: Statuses no retry can heal; prose may never promote one to transient
+UNAUTHORIZED_STATUS: Final = 401
+UNHEALABLE_STATUS: Final[frozenset[int]] = frozenset({UNAUTHORIZED_STATUS, 403})
+
+#: Fast auth retries absorb JWT clock skew only, then the call halts with VVAH-E001
+AUTH_MAX_RETRIES: Final = 3
+AUTH_BACKOFF: Final[tuple[int, ...]] = (2, 4, 8)
+
+#: Transient retries inside one agentic turn, and the wait ceiling between them
+AGENTIC_TRANSIENT_RETRIES: Final = 4
+_AGENTIC_TRANSIENT_STEP_SECONDS: Final = 20
+_AGENTIC_TRANSIENT_MAX_SECONDS: Final = 60
+
+#: Tool-loop turn cap when the caller passes no max_turns
+AGENTIC_DEFAULT_MAX_TURNS: Final = 40
+
+#: Retries the provider SDK client makes itself, under the wrapper's own ladder
+SDK_MAX_RETRIES: Final = 2
+
+
+def auth_failure(status: int | None, body: str) -> bool:
+    """Whether *status*/*body* is an unhealable credential failure; retryable status beats prose."""
+    return bool(status == UNAUTHORIZED_STATUS
+                or (AUTH_STATUS_RX.search(body) and status not in RETRYABLE_STATUS))
+
+
+def transient_status(status: int | None, body: str) -> bool:
+    """Whether *status*/*body* earns a resend: retryable status, or transient prose if healable."""
+    if status in RETRYABLE_STATUS:
+        return True
+    if status in UNHEALABLE_STATUS:
+        return False
+    return bool(RATE_LIMIT_TRANSIENT_RX.search(body) or SERVER_ERROR_TRANSIENT_RX.search(body))
+
+
+def auth_retry_wait(auth_attempt: int) -> int:
+    """The fast wait before auth retry *auth_attempt* (0-based)."""
+    return AUTH_BACKOFF[min(auth_attempt, len(AUTH_BACKOFF) - 1)]
+
+
+def agentic_backoff_seconds(transients: int) -> int:
+    """The un-jittered wait before the *transients*-th retry inside an agentic turn."""
+    return min(_AGENTIC_TRANSIENT_MAX_SECONDS, _AGENTIC_TRANSIENT_STEP_SECONDS * transients)
+
+
 #: Tools an agentic call gets when the caller names none. Read-only: `llm.tools` has no shell.
 DEFAULT_READ_TOOLS: Final[tuple[str, ...]] = ("Read", "Glob", "Grep")
 
@@ -139,9 +215,86 @@ RESPONSE_MODEL_TOOL_NAME: Final = "emit_structured_response"
 
 #: Repair re-asks per turn; shared by sdk/openai so one bad submit cannot eat the turn budget
 STRUCTURED_REASK_MAX: Final = 2
+#: Why a gate fails a session that would end on a raw submit after the ladder, or on plain text.
+STRUCTURED_REASK_GAVE_UP: Final = "the structured submit stayed malformed after every re-ask"
+ENDED_WITHOUT_SUBMIT: Final = "the session ended without submitting"
+RAN_OUT_OF_TURNS: Final = "the session ran out of turns"
+
+
+def unshipped_hold(guard: Callable[..., str | None] | None, why: str, *,
+                   can_continue: bool) -> str | None:
+    """The hold of *guard*'s owner for a reply that would end the session uncovered, else None."""
+    hold = getattr(getattr(guard, "__self__", None), "unshipped_guard", None)
+    return None if hold is None else hold(why=why, can_continue=can_continue)
+
+
+def prose_reask(guard: Callable[..., str | None] | None, *, can_continue: bool,
+                nudge: bool) -> str | None:
+    """What to say to a prose reply: a coverage hold, else the schema nudge, else None."""
+    held = unshipped_hold(guard, ENDED_WITHOUT_SUBMIT, can_continue=can_continue)
+    return held if held is not None else (STRUCTURED_PROSE_REASK if nudge else None)
+
+
+def rejected_submit_hold(guard: Callable[..., str | None] | None, rejects: int, *,
+                         can_continue: bool) -> str | None:
+    """Count one rejected submit; the hold that replaces the give-up once re-asks ran out."""
+    COUNTERS.bump("llm_structured_submit_rejected")
+    if rejects < STRUCTURED_REASK_MAX:
+        return None
+    return unshipped_hold(guard, STRUCTURED_REASK_GAVE_UP, can_continue=can_continue)
+
+
+def turn_cap_spent(guard: Callable[..., str | None] | None) -> None:
+    """Count a spent turn cap; a gate that must not let the forced final ship raises here."""
+    COUNTERS.bump("llm_turn_cap_exhausted")
+    unshipped_hold(guard, RAN_OUT_OF_TURNS, can_continue=False)
+
+
+def _dig(item: Any, path: str) -> Any:
+    """The attribute *path* (dotted) of *item*, or None when any step is missing."""
+    for part in path.split("."):
+        item = getattr(item, part, None)
+    return item
+
+
+def message_calls(callback: Callable[..., None] | None, items: Sequence[Any],
+                  path: str) -> Iterator[tuple[int, Any]]:
+    """`enumerate(items)`, telling *callback* which tools the message calls, and when it is done."""
+    # A callback with begin/end holds what a submit's sibling calls show until the submit is judged
+    begin = getattr(callback, "begin", None)
+    if begin is not None:
+        begin([n for n in (_dig(i, path) for i in items) if n])
+    try:
+        yield from enumerate(items)
+    finally:
+        end = getattr(callback, "end", None)
+        if end is not None:
+            end()
+
 
 #: CLI-published for json_schema output; cli_mcp's gate must allow it — never in allowed_tools
 CLI_STRUCTURED_OUTPUT_TOOL: Final = "StructuredOutput"
+
+
+def warn_max_budget_unenforced(registry: set[str], *, route: str, fn: str,
+                               max_budget_usd: float | None) -> None:
+    """One-time WARN that ``max_budget_usd`` is accepted but never enforced on *route*."""
+    if max_budget_usd is None:
+        return
+    warn_once(
+        registry, f"max_budget_usd:{fn}",
+        f"WARN [{route}]: max_budget_usd={max_budget_usd} is accepted by {fn}() "
+        f"but not enforced on this route -- no spend cap is applied here; "
+        f"max_turns is the bound that applies instead. Route this role "
+        f"via: cli for an enforced budget.")
+
+
+def plain_json_schema(response_model: type) -> dict[str, object]:
+    """*response_model*'s JSON schema, minus ``title`` and ``$schema``, for a json_schema kwarg."""
+    schema = dict(response_model.model_json_schema())
+    schema.pop("title", None)
+    schema.pop("$schema", None)
+    return schema
 
 
 def response_model_tool(response_model: type) -> dict:
@@ -201,6 +354,9 @@ ANTHROPIC_STOP_CONTEXT_WINDOW: Final = "model_context_window_exceeded"
 
 #: Anthropic ``stop_reason`` value for a refused reply: not prose a re-ask can turn into a submit.
 ANTHROPIC_STOP_REFUSAL: Final = "refusal"
+
+#: Subtype of the CLI system event that names why a reply was refused.
+MODEL_REFUSAL_EVENT: Final = "model_refusal_no_fallback"
 
 #: OpenAI Responses cutoff: no ``finish_reason`` at all; the signal is ``incomplete_details.reason``
 RESPONSES_INCOMPLETE_MAX_OUTPUT: Final = "max_output_tokens"
@@ -274,10 +430,10 @@ EFFORT_TIME_FACTOR: Final[dict[ClockKind, dict[EffortLevel, float]]] = {
 
 def effort_scaled_seconds(seconds: int | float | None, effort: str | None, *,
                           kind: ClockKind) -> int | float | None:
-    """*seconds* scaled by EFFORT_TIME_FACTOR[kind]; unchanged when disabled or unscalable."""
+    """*seconds* scaled by EFFORT_TIME_FACTOR[kind]; None (no clock) when unset or non-positive."""
     # `kind` is keyword-only and required so no seam can silently pick the wrong table.
     if seconds is None or seconds <= 0:
-        return seconds
+        return None
     tier = EffortLevel.parse(effort)
     if tier is None:
         return seconds
@@ -285,8 +441,9 @@ def effort_scaled_seconds(seconds: int | float | None, effort: str | None, *,
     return ceil(scaled) if isinstance(seconds, int) else scaled
 
 
-#: Per-HTTP-request hang-stop sdk.py/openai.py use when no stage timeout was threaded.
-DEFAULT_REQUEST_TIMEOUT_SECONDS: Final = 900
+#: Per-HTTP-request socket timeout when no stage timeout was threaded: it detects a dead
+#: connection, and never ends a streamed reply that is still arriving
+DEFAULT_REQUEST_TIMEOUT_SECONDS: Final = 1800
 
 #: How long a graceful stop (SIGINT / `interrupt()`) may run before the hard kill.
 TIMEOUT_STOP_GRACE_SECONDS: Final = 20
@@ -346,9 +503,54 @@ def call_timeout_error(*, stage: str, route: str, budget_s: float | None, effort
     return CallTimeoutError(cause_text, stage=stage, route=route, budget_s=budget_s, effort=effort)
 
 
+def within_deadline(stream: Any, *, deadline: float, route: str, stage: str | None,
+                    effort: str | None, budget_s: float | None) -> Iterator[Any]:
+    """Yield *stream*'s events; the first one past *deadline* closes it and raises VVAH-E008."""
+    for ev in stream:
+        if time.monotonic() >= deadline:
+            stream.close()
+            raise call_timeout_error(
+                stage=stage or "", route=route, budget_s=budget_s, effort=effort,
+                cause_text=f"{route} stream exceeded its {budget_s:g}s wall-clock budget")
+        yield ev
+
+
+def check_session_clock(session_t0: float, session_budget: float | None, *, route: str,
+                        stage: str | None, effort: str | None, turn: int) -> None:
+    """Raise VVAH-E008 when the session clock is already spent before *turn* starts."""
+    if session_budget and time.monotonic() - session_t0 >= session_budget:
+        raise call_timeout_error(
+            stage=stage or "", route=route, budget_s=session_budget, effort=effort,
+            cause_text=f"session clock exceeded {session_budget:g}s before turn {turn}")
+
+
+def withdraw_exhausted(base_kw: dict, withdrawn: frozenset[str],
+                       exhausted_tools: Callable[[], frozenset[str]] | None, *,
+                       name_of: Callable[[dict], str | None], route: str,
+                       tag_sfx: str) -> frozenset[str]:
+    """Drop newly exhausted tools from ``base_kw["tools"]``, returning the grown withdrawn set."""
+    if exhausted_tools is None:
+        return withdrawn
+    newly = exhausted_tools() - withdrawn
+    if not newly:
+        return withdrawn
+    withdrawn = withdrawn | newly
+    base_kw["tools"] = [t for t in base_kw["tools"] if name_of(t) not in withdrawn]
+    console.write(f"    [{route}] withdrawing exhausted tool(s) "
+                  f"{sorted(newly)} for the remaining turns{tag_sfx}")
+    return withdrawn
+
+
+def note_structured_reask(*, route: str, model: str, tool: str, tag: str | None) -> None:
+    """Count and log the once-only re-ask sent when a structured reply came back as prose."""
+    COUNTERS.bump("llm_structured_prose_reask")
+    _log.warning(Event.STRUCTURED_PROSE_REASK, route=route, model=model, tool=tool,
+                 tag=tag or None)
+
+
 def note_budget_use(elapsed: float, budget_s: float | None, effort: str | None) -> None:
     """Bump the near-budget counter for a COMPLETED xhigh/max call that used most of its budget."""
-    if not budget_s or budget_s <= 0:
+    if budget_s is None or budget_s <= 0:
         return
     if EffortLevel.parse(effort) not in _BUDGET_NEAR_TIERS:
         return
@@ -510,8 +712,8 @@ REFUSAL_RETRY_RECOVERED_COUNTER: Final = "llm_refusal_retry_recovered"
 def refusal_resend_allowed(cfg: object, model_cfg: object) -> bool:
     """Whether a refused call on *model_cfg* may be re-sent: ``refusal_retries`` on, Anthropic."""
     # Anthropic only: an OpenAI-compatible gateway's cyber filter can revoke the whole org's
-    # access, so flagged content is never re-sent there.
-    if int(knob(cfg, "refusal_retries", 1)) <= 0:
+    # access, so the same call is never re-sent there. The S4 unit split is the one exception.
+    if int(knob(cfg, "refusal_retries")) <= 0:
         return False
     from vvaharness.backends.llm.registry import (  # noqa: PLC0415 — lazy: registry imports us
         provider_of,
@@ -553,6 +755,16 @@ def refusal_category(meta: Mapping[str, Any]) -> str | None:
     # stop_details may be a dict or an object.
     category = _get(meta.get("stop_details"), "category")
     return category if isinstance(category, str) else None
+
+
+def refusal_event_category(event: object) -> str | None:
+    """The category a refusal system event names, in either key spelling; None when absent."""
+    # The SDK hands over snake_case keys; the raw CLI stream has also been seen with camelCase.
+    for key in ("api_refusal_category", "apiRefusalCategory"):
+        value = _get(event, key)
+        if isinstance(value, str) and value:
+            return value
+    return None
 
 
 def ai_message_refused(message: object) -> tuple[bool, str | None]:
@@ -651,25 +863,8 @@ def _is_value_list_rejection_text(text: str) -> bool:
                 or "unsupported value" in text)
 
 
-def _is_tier_rejection_text(text: str) -> bool:
-    """Whether *text* names a value list, an invalid/unsupported value, or a quoted tier."""
-    return _is_value_list_rejection_text(text) or bool(_TIER_VALUE_RX.search(text))
-
-
 def _effort_rejection_class(text: str) -> str:
-    """Sort an already-confirmed effort-rejection *text* into its class.
-
-    Order matters: a genuine value list, or an invalid/unsupported value, is tested FIRST,
-    because the endpoint naming one means it supports reasoning and only rejected this value —
-    the ladder applies even when the same body also mentions "tools" in passing (seen when
-    tools narrow which values are legal). A bare "tools" mention is tested next: its body also
-    contains "not supported", which the field arm below would otherwise swallow as a drop — and
-    the dropped request is the one that keeps failing. Only once BOTH of those fail does a
-    quoted tier with no value list behind it (the gateway's own suggested value, named without
-    enumerating the rest) mean "tier" too. A bare field-rejection phrase with none of those means
-    the endpoint rejects the parameter itself, so stepping down cannot help. Anything matching
-    none of those is ambiguous and defaults to the tier ladder, never a field-wide drop.
-    """
+    """Sort a confirmed effort-rejection *text* into tier, tools_conflict, or field."""
     if _is_value_list_rejection_text(text):
         return "tier"
     if re.search(r"\btools?\b", text):
@@ -683,10 +878,7 @@ def _effort_rejection_class(text: str) -> str:
 
 
 def classify_effort_rejection(exc: BaseException) -> str | None:
-    """Sort a reasoning_effort rejection into ``"tools_conflict"``, ``"field"`` or ``"tier"``.
-
-    None when *exc* is not a reasoning_effort rejection at all.
-    """
+    """Sort a reasoning_effort rejection into tools_conflict, field, or tier; None if not one."""
     # A refusal never earns a resend: it would re-send the refused content.
     if is_model_refusal_rejection(exc):
         return None
@@ -694,21 +886,14 @@ def classify_effort_rejection(exc: BaseException) -> str | None:
     return None if text is None else _effort_rejection_class(text)
 
 
-def is_reasoning_effort_rejection(exc: BaseException) -> bool:
-    """Whether *exc* is a reasoning_effort rejection of any class."""
-    return classify_effort_rejection(exc) is not None
-
-
 #: A rejected tier steps down to the next rung; an off-ladder tier enters below it.
-REASONING_EFFORT_LADDER: Final[tuple[str, ...]] = ("max", "high", "low")
-
 _LADDER_NEXT: Final[dict[str, str | None]] = {
     "max": "high", "xhigh": "high", "high": "low", "medium": "low", "none": "low", "low": None,
 }
 
 
 def next_effort_tier(tier: str | None) -> str | None:
-    """The next rung below *tier* on REASONING_EFFORT_LADDER; None once the field itself drops."""
+    """The next rung below *tier* in _LADDER_NEXT; None once the field itself drops."""
     return _LADDER_NEXT.get(tier) if tier is not None else None
 
 
@@ -732,13 +917,7 @@ _QUOTED_TOKEN_RX: Final[re.Pattern[str]] = re.compile(r"['\"]([a-zA-Z]+)")
 
 
 def _listed_tiers(text: str) -> list[str]:
-    """Known tier names quoted in *text*; a truncated prefix counts only inside a genuine list.
-
-    An exact quoted tier name always counts. A truncated prefix (pydantic's "'me...") counts
-    only when *text* itself enumerates a value list or names an invalid value — otherwise an
-    unrelated quoted token (a param name, a truncated id) that happens to uniquely prefix a tier
-    name would read as a gateway-offered value it never actually listed.
-    """
+    """Known tier names quoted in *text*; a truncated prefix counts only in a genuine value list."""
     found = []
     allow_prefix = _is_value_list_rejection_text(text)
     for token in _QUOTED_TOKEN_RX.findall(text.lower()):
@@ -761,14 +940,7 @@ def _tiers_key(model: str, tier: str, transport: str) -> tuple:
 def step_down(
     model: str, sent: str, exc: BaseException, transport: str = TRANSPORT_CHAT,
 ) -> str | None:
-    """The highest value in *exc*'s list below *sent*, else the next ladder rung.
-
-    Records the rejection (and, when a value is found, the direct step) in EFFORT_REJECTIONS so a
-    later call for the same (model, tier, transport) jumps straight there instead of re-deriving
-    it. Remembered per *transport*: a tier rejected on Responses must not retire it on Chat.
-    'none' never reaches the Responses leg: a gateway that reasons there must stay silenced-off,
-    so a listed 'none' is skipped on that transport and the ladder (never 'none') decides instead.
-    """
+    """The highest listed value below *sent*, else the next rung; 'none' never on Responses."""
     EFFORT_REJECTIONS.tiers.add(_tiers_key(model, sent, transport))
     text = _effort_rejection_text(exc) or ""
     sent_rank = _TIER_RANK.get(sent, -1)
@@ -784,11 +956,7 @@ def step_down(
 def effort_after_rejections(
     model: str, tier: str | None, transport: str = TRANSPORT_CHAT,
 ) -> str | None:
-    """*tier* stepped down past every rejection already learned for *model* on *transport*.
-
-    A learned ``step_to`` entry (the highest listed value) is taken directly, in one hop; absent
-    one, a plain ``.tiers`` membership falls back to the blunt ladder, exactly as before.
-    """
+    """*tier* stepped past every rejection learned for *model* on *transport*."""
     while tier is not None:
         learned = EFFORT_REJECTIONS.step_to.get((model, transport, tier))
         if learned is not None:
@@ -884,12 +1052,7 @@ TRANSPORT_MEMORY: Final = _TransportMemory()
 
 def turn_timeout(session_t0: float, session_budget: float | None,
                  request_timeout: float) -> float:
-    """Per-send timeout bounded by the session clock: never past what the session has left.
-
-    `request_timeout` alone (today's behaviour) when no session budget is set; otherwise the
-    smaller of that and the remaining session time, floored at 1.0s so a send already past
-    its session deadline still gets one short-lived try instead of a non-positive timeout.
-    """
+    """Per-send timeout bounded by the session's remaining time, floored at 1.0s."""
     if session_budget is None:
         return request_timeout
     remaining = session_budget - (time.monotonic() - session_t0)
@@ -951,11 +1114,17 @@ class LlmBackend(Protocol):
 
 
 __all__ = [
+    "AGENTIC_DEFAULT_MAX_TURNS",
     "AGENTIC_MAX_TOKENS",
+    "AGENTIC_TRANSIENT_RETRIES",
     "ANTHROPIC_STOP_CONTEXT_WINDOW",
     "ANTHROPIC_STOP_MAX_TOKENS",
     "ANTHROPIC_STOP_REFUSAL",
+    "AUTH_BACKOFF",
+    "AUTH_MAX_RETRIES",
+    "AUTH_STATUS_RX",
     "BUDGET_NEAR_RATIO",
+    "CLI_AUTH_TEXT_RX",
     "CLI_CONN_TRANSIENT_RX",
     "CLI_CONTINUED_REPLIES_COUNTER",
     "CLI_RETRYABLE_STATUS",
@@ -967,16 +1136,18 @@ __all__ = [
     "DEFAULT_REQUEST_TIMEOUT_SECONDS",
     "EFFORT_REJECTIONS",
     "EFFORT_TIME_FACTOR",
+    "ENDED_WITHOUT_SUBMIT",
     "LLM_CALL_BUDGET_NEAR_COUNTER",
     "LLM_CALL_TIMEOUTS_COUNTER",
     "LLM_MODEL_REFUSALS_COUNTER",
     "LLM_TRUNCATED_BELOW_BUDGET_COUNTER",
+    "MODEL_REFUSAL_EVENT",
     "OPENAI_FINISH_LENGTH",
     "PARAM_REJECTION_ERROR_TYPES",
     "PARAM_REJECTION_STATUS",
     "PROXY_CAUSE_RX",
+    "RAN_OUT_OF_TURNS",
     "RATE_LIMIT_TRANSIENT_RX",
-    "REASONING_EFFORT_LADDER",
     "REASONING_OFF",
     "REFUSAL_RETRY_ATTEMPTED_COUNTER",
     "REFUSAL_RETRY_RECOVERED_COUNTER",
@@ -985,9 +1156,11 @@ __all__ = [
     "RESPONSE_MODEL_VIAS",
     "RETRYABLE_STATUS",
     "RETRY_JITTER_SPREAD",
+    "SDK_MAX_RETRIES",
     "SERVER_ERROR_STATUS",
     "SERVER_ERROR_TRANSIENT_RX",
     "STRUCTURED_PROSE_REASK",
+    "STRUCTURED_REASK_GAVE_UP",
     "STRUCTURED_REASK_MAX",
     "TIMEOUT_MAX_RETRIES",
     "TIMEOUT_STOP_GRACE_SECONDS",
@@ -998,6 +1171,8 @@ __all__ = [
     "TRUNCATED_RETRY_ATTEMPTED_COUNTER",
     "TRUNCATED_RETRY_RECOVERED_COUNTER",
     "TRUNCATION_RETRY_MULTIPLIER",
+    "UNAUTHORIZED_STATUS",
+    "UNHEALABLE_STATUS",
     "ClockKind",
     "GuardrailBlocked",
     "LlmBackend",
@@ -1005,9 +1180,13 @@ __all__ = [
     "ModelRefusal",
     "ModulePath",
     "ResolvedModel",
+    "agentic_backoff_seconds",
     "ai_message_refused",
+    "auth_failure",
+    "auth_retry_wait",
     "call_timeout_error",
     "cause_chain",
+    "check_session_clock",
     "classify_effort_rejection",
     "effort_after_rejections",
     "effort_scaled_seconds",
@@ -1016,25 +1195,33 @@ __all__ = [
     "is_gateway_wrapped_param_rejection",
     "is_model_refusal_rejection",
     "is_param_rejection",
-    "is_reasoning_effort_rejection",
     "is_responses_shape_rejection",
     "jittered_delay",
+    "message_calls",
     "model_refusal",
     "model_refusal_from",
     "next_effort_tier",
     "note_budget_use",
+    "note_structured_reask",
+    "plain_json_schema",
     "proxy_detail",
     "proxy_error",
     "refusal_category",
+    "refusal_event_category",
     "refusal_resend_allowed",
     "rejection_text",
     "reply_finish",
     "response_model_tool",
     "step_down",
+    "transient_status",
     "truncation_retry_max",
     "turn_options",
     "turn_timeout",
+    "unshipped_hold",
     "validate_detection_tools",
     "wait_overrun",
+    "warn_max_budget_unenforced",
     "with_submit_instruction",
+    "withdraw_exhausted",
+    "within_deadline",
 ]

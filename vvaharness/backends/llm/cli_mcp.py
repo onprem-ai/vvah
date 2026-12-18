@@ -32,44 +32,68 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+from vvaharness.backends.harness.middleware_hooks import (
+    hold_credits,
+    hold_for_verdict,
+    hold_unshipped,
+    note_tool_result,
+    report_evidence_degradation,
+)
 from vvaharness.backends.harness.models import (
     AuthenticationError,
+    CoverageUnmetError,
     ProxyError,
 )
 from vvaharness.backends.llm import cli as _cli
+from vvaharness.backends.llm._tool_wire import materialize, serialize, tool_schema
 from vvaharness.backends.llm.models import (
     ANTHROPIC_STOP_REFUSAL,
+    CLI_AUTH_TEXT_RX,
     CLI_STRUCTURED_OUTPUT_TOOL,
     CLI_TOKEN_CAP_RX,
+    ENDED_WITHOUT_SUBMIT,
+    MODEL_REFUSAL_EVENT,
     TIMEOUT_STOP_GRACE_SECONDS,
     TRUNCATED_RETRY_RECOVERED_COUNTER,
+    UNAUTHORIZED_STATUS,
     ClockKind,
     call_timeout_error,
     effort_scaled_seconds,
     model_refusal,
     note_budget_use,
+    plain_json_schema,
+    refusal_event_category,
 )
+from vvaharness.backends.llm.tool_adapter import precheck, record_call
+from vvaharness.backends.llm.tools import cap_tool_result
 from vvaharness.report.redact import redact
 from vvaharness.util import console
 from vvaharness.util.counters import COUNTERS
 from vvaharness.util.git_paths import fold_name
 from vvaharness.util.response_quality import check_response_quality
 from vvaharness.util.scan_progress import is_stage_only
-from vvaharness.util.tokens import TOKENS, TokenUsage
 from vvaharness.util.warn_once import warn_once
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from claude_agent_sdk.types import HookJSONOutput
+
 #: Names reach the model as ``mcp__vvah_facts__X``; permissions.py's MCP_TOOL_PREFIX admits them
 SERVER_NAME = "vvah_facts"
 TOOL_PREFIX = f"mcp__{SERVER_NAME}__"
 
-#: One entry per distinct degradation already reported, so stderr is not flooded.
-_WARNED: set[str] = set()
-
 #: Never called a graph tool despite `require_graph`; out of loop this counter + WARN is all
 EVIDENCE_UNENFORCED_COUNTER = "cli_mcp_evidence_gate_unenforced"
+
+#: One entry per distinct structured-output warning already reported, so stderr is not flooded.
+_WARNED: set[str] = set()
+
+#: Tools the CLI runs itself; only a PostToolUse hook sees their results.
+_NATIVE_RESULT_TOOLS = frozenset({"Read", "Grep"})
+
+#: Keys of a native `tool_response` that carry its text, in the order tried.
+_RESPONSE_TEXT_KEYS = ("text", "content", "file", "filenames")
 
 
 def available() -> bool:
@@ -86,67 +110,6 @@ def mcp_name(bare: str) -> str:
     return TOOL_PREFIX + bare
 
 
-# ── tool materialisation ─────────────────────────────────────────────────────
-
-def _materialize(tool_builder, *, model: str, cwd: str,
-                 fact_tools: Sequence[str]) -> list[Any]:
-    """Run the caller's ``ToolBuilder`` and keep only its fact tools."""
-    # ``allowed_tools=()`` drops readers (the CLI has natives); the name filter is the belt
-    from vvaharness.backends.harness import StreamingOptions  # noqa: PLC0415 — lazy
-
-    wanted = set(fact_tools)
-    if not wanted:
-        return []
-    options = StreamingOptions(model=model, cwd=Path(cwd),
-                               fact_tools=tuple(fact_tools))
-    built = tool_builder(options, allowed_tools=()) or []
-    return [t for t in built if getattr(t, "name", None) in wanted]
-
-
-def _tool_schema(langchain_tool: Any) -> dict[str, Any]:
-    """The JSON-schema dict for a langchain tool's arguments."""
-    args = dict(getattr(langchain_tool, "args", None) or {})
-    required = [
-        name for name, spec in args.items()
-        if isinstance(spec, dict) and "default" not in spec
-    ]
-    return {"type": "object", "properties": args, "required": required}
-
-
-def _budget_refusal(parent_middleware: Sequence[Any], name: str) -> str | None:
-    """Refusal text when the caller's own ToolCallBudget has no allowance left."""
-    for mw in parent_middleware or ():
-        refusal = getattr(mw, "refusal_for", None)
-        if refusal is None:
-            continue
-        text = refusal(name)
-        if text:
-            return text
-    return None
-
-
-def _required_fact_tools(parent_middleware: Sequence[Any]) -> frozenset[str]:
-    """Tool names the caller's EvidenceGate would have demanded before a verdict."""
-    required: set[str] = set()
-    for mw in parent_middleware or ():
-        names = getattr(mw, "required_tools", None)
-        if names:
-            required |= set(names)
-    return frozenset(required)
-
-
-def _submit_guard(parent_middleware: Sequence[Any]) -> str | None:
-    """Text to deny the forced ``StructuredOutput`` submit with, or ``None`` to allow it."""
-    for mw in parent_middleware or ():
-        hold = getattr(mw, "hold_for_verdict", None)
-        if hold is None:
-            continue
-        text = hold()
-        if text:
-            return text
-    return None
-
-
 def _log_tool_call(name: str, payload: dict[str, Any], tag_sfx: str) -> None:
     """One stderr line per successful bridged tool call, in the sdk/deepagents line shape."""
     # NAME and SIZE only: content is never logged
@@ -154,6 +117,58 @@ def _log_tool_call(name: str, payload: dict[str, Any], tag_sfx: str) -> None:
         return
     size = len(payload["content"][0]["text"])
     console.write(f"      [cli-mcp] tool {name} -> {size} chars{tag_sfx}")
+
+
+def _note_payload(parent_middleware: Sequence[Any], name: str, args: dict[str, Any],
+                  payload: dict[str, Any]) -> None:
+    """Hand the text of a finished bridged call, exactly as the model sees it, to the middleware."""
+    note_tool_result(parent_middleware, name, dict(args), payload["content"][0]["text"],
+                     is_error=bool(payload.get("is_error")))
+
+
+def _response_text(response: object) -> str:
+    """The text of a native tool's ``tool_response``: a str, content blocks, or a Read/Grep dict."""
+    if isinstance(response, dict):
+        picked = next(filter(None, map(response.get, _RESPONSE_TEXT_KEYS)), response)
+        if picked is not response:
+            return _response_text(picked)
+    if isinstance(response, list):
+        return "\n".join(map(_response_text, response))
+    return response if isinstance(response, str) else json.dumps(response, default=str)
+
+
+def _response_is_error(response: object) -> bool:
+    """Whether a native tool's ``tool_response`` reports a failure."""
+    return isinstance(response, dict) and bool(
+        response.get("is_error") or response.get("type") == "error")
+
+
+def _native_result_hooks(parent_middleware: Sequence[Any],
+                         post_tool_use: Sequence[Any]) -> dict[str, list[Any]]:
+    """A PostToolUse entry handing native Read/Grep results to the middleware; {} if none."""
+    if not parent_middleware:
+        return {}
+    from claude_agent_sdk import HookMatcher  # noqa: PLC0415 — lazy: SDK stays optional
+
+    async def _note_result(event, tool_use_id, context) -> HookJSONOutput:  # noqa: ANN001, ARG001
+        # Always returns {}: this hook only observes, and must never disturb the session
+        try:
+            tool_name = (event or {}).get("tool_name")
+            response = (event or {}).get("tool_response")
+            if tool_name in _NATIVE_RESULT_TOOLS and response is not None:
+                note_tool_result(parent_middleware, tool_name,
+                                 dict(event.get("tool_input") or {}),
+                                 _response_text(response),
+                                 is_error=_response_is_error(response))
+        except Exception as exc:
+            COUNTERS.bump("cli_mcp_note_result_error")
+            warn_once(_WARNED, "note_result",
+                      f"WARN [cli-mcp]: handing a native tool result to the caller's gates failed "
+                      f"({type(exc).__name__}); their coverage may be incomplete. Counted under "
+                      f"`cli_mcp_note_result_error`.")
+        return {}
+
+    return {"PostToolUse": [*post_tool_use, HookMatcher(hooks=[_note_result])]}
 
 
 def _to_sdk_tools(langchain_tools: Sequence[Any], *,
@@ -169,49 +184,35 @@ def _to_sdk_tools(langchain_tools: Sequence[Any], *,
         def _make(bound_tool=lc_tool, bound_name=lc_tool.name,
                   bound_desc=(lc_tool.description or "").strip()):
             @sdk_tool(bound_name, bound_desc or bound_name,
-                      _tool_schema(bound_tool))
+                      tool_schema(bound_tool))
             async def _handler(args: dict[str, Any]) -> dict[str, Any]:
-                refusal = _budget_refusal(parent_middleware, bound_name)
+                invalid, refusal = precheck(bound_tool, bound_name, args, parent_middleware)
+                if invalid is not None:
+                    COUNTERS.bump(f"cli_mcp_tool_error_{bound_name}")
+                    return _content(
+                        f"ERROR: {type(invalid).__name__}: {redact(str(invalid))}",
+                        is_error=True)
                 if refusal is not None:
                     return _content(refusal, is_error=True)
-                called.add(bound_name)
-                for mw in parent_middleware or ():
-                    note = getattr(mw, "note_call", None)
-                    if note is not None:
-                        note(bound_name)
+                record_call(called, parent_middleware, bound_name)
                 try:
                     # Off-loop: a slow sync query must not stall the loop draining the CLI stream
                     result = await asyncio.to_thread(bound_tool.invoke, dict(args))
                 except Exception as exc:  # noqa: BLE001 — a tool fault must not kill the loop
                     COUNTERS.bump(f"cli_mcp_tool_error_{bound_name}")
-                    return _content(
+                    payload = _content(
                         f"{type(exc).__name__}: {redact(str(exc))}", is_error=True)
-                payload = _content(_serialize(result))
+                    _note_payload(parent_middleware, bound_name, args, payload)
+                    return payload
+                payload = _content(cap_tool_result(serialize(result)))
                 _log_tool_call(bound_name, payload, tag_sfx)
+                _note_payload(parent_middleware, bound_name, args, payload)
                 return payload
 
             return _handler
 
         out.append(_make())
     return out
-
-
-def _schema_for(response_model: type) -> dict[str, object]:
-    """Lower a pydantic ``response_model`` to a plain schema dict for ``output_format``."""
-    schema = dict(response_model.model_json_schema())
-    schema.pop("title", None)
-    schema.pop("$schema", None)
-    return schema
-
-
-def _serialize(result: object) -> str:
-    """Render a tool result as text, JSON when it is structured."""
-    if isinstance(result, str):
-        return result
-    try:
-        return json.dumps(result, default=str)
-    except (TypeError, ValueError):
-        return str(result)
 
 
 def _content(text: str, *, is_error: bool = False) -> dict[str, Any]:
@@ -242,6 +243,19 @@ def _session_env(extra_env: dict[str, str] | None, tier: str | None) -> dict[str
     return {**_bridge_env(), **(extra_env or {}), **_cli._session_pins(tier)}
 
 
+def _gate_failure(exc: Exception, unmet: list[CoverageUnmetError] | None) -> dict:
+    """On a gate error: keep an unmet coverage gate in *unmet* and allow; deny anything else."""
+    from vvaharness.backends.llm.agent_sdk import (  # noqa: PLC0415 — as in _build_options
+        gate_error_reason,
+        pre_tool_deny,
+    )
+    # Denying would loop the session to max turns; the session raises it after the loop instead
+    if isinstance(exc, CoverageUnmetError) and unmet is not None:
+        unmet.append(exc)
+        return {}
+    return pre_tool_deny(gate_error_reason(exc))
+
+
 def _build_options(*, model: str, system_prompt: str | None,
                    allowed_tools: Sequence[str] | None, cwd: str,
                    mcp_tool_names: Sequence[str],
@@ -249,8 +263,9 @@ def _build_options(*, model: str, system_prompt: str | None,
                    effort: str | None, allow_shell: bool, server: Any,
                    response_model: type | None = None,
                    parent_middleware: Sequence[Any] = (),
-                   extra_env: dict[str, str] | None = None) -> Any:
-    """Compose ClaudeAgentOptions for one bridged detection session."""
+                   extra_env: dict[str, str] | None = None,
+                   unmet: list[CoverageUnmetError] | None = None) -> Any:
+    """Compose ClaudeAgentOptions for one bridged session; an unmet gate error goes to *unmet*."""
     try:
         from claude_agent_sdk import (  # noqa: PLC0415 — lazy: SDK stays optional
             ClaudeAgentOptions,
@@ -268,7 +283,6 @@ def _build_options(*, model: str, system_prompt: str | None,
         _build_redaction_hooks,
         _read_refusal,
         _ReadJudge,
-        gate_error_reason,
         pre_tool_deny,
     )
 
@@ -313,7 +327,11 @@ def _build_options(*, model: str, system_prompt: str | None,
                     return pre_tool_deny(f"{tool_name} is not permitted — this session has "
                                          f"no response_model configured.")
                 # No mid-loop seam: this denial is how the EvidenceGate nudge reaches the model
-                hold_text = _submit_guard(parent_middleware)
+                # Bridged tools by the bare names the gates record, plus the granted native ones
+                hold_text = hold_for_verdict(
+                    parent_middleware, tool_input,
+                    offered=frozenset(n.removeprefix(TOOL_PREFIX) for n in mcp_tool_names)
+                    | granted)
                 if hold_text is not None:
                     return pre_tool_deny(hold_text)
                 return {}
@@ -327,11 +345,12 @@ def _build_options(*, model: str, system_prompt: str | None,
                 return pre_tool_deny(reason)
             return {}
         except Exception as exc:  # noqa: BLE001 — a gate must fail closed, not open
-            return pre_tool_deny(gate_error_reason(exc))
+            return _gate_failure(exc, unmet)
 
     # Masks NATIVE tool output (MCP results in `_content`); best-effort: an old SDK returns None
     redaction_hooks = _build_redaction_hooks() or {}
-    hooks = {**redaction_hooks, "PreToolUse": [HookMatcher(hooks=[_pre_tool_use_gate])]}
+    hooks = {**redaction_hooks, "PreToolUse": [HookMatcher(hooks=[_pre_tool_use_gate])],
+             **_native_result_hooks(parent_middleware, redaction_hooks.get("PostToolUse", []))}
 
     # Unset effort inherits the scan-pinned `cli.effort`, never the operator's interactive default
     tier = _cli._effective_effort(effort)
@@ -373,7 +392,7 @@ def _build_options(*, model: str, system_prompt: str | None,
     if tier:
         opts.effort = tier
     if response_model is not None:
-        opts.output_format = {"type": "json_schema", "schema": _schema_for(response_model)}
+        opts.output_format = {"type": "json_schema", "schema": plain_json_schema(response_model)}
     return opts
 
 
@@ -389,8 +408,31 @@ class _SessionResultError(Exception):
     # Deliberately NOT RuntimeError: it must reach the generic arm so _reraise_transport types it
 
 
+def _hold_siblings(message: Any, parent_middleware: Sequence[Any]) -> None:
+    """A message pairing the structured submit with other tools: its siblings credit after it."""
+    content = getattr(message, "content", None)
+    names = [n for n in (getattr(b, "name", None) for b in content) if n] \
+        if isinstance(content, list) else []
+    if len(names) > 1 and CLI_STRUCTURED_OUTPUT_TOOL in names:
+        hold_credits(parent_middleware)
+
+
+def _noting_refusal_category(on_message: Any, sink: list[str],
+                             parent_middleware: Sequence[Any] = ()) -> Any:
+    """*on_message*, also recording the refusal category and holding a submit's sibling credits."""
+    # Duck-typed: the SDK stays a lazy import, and only this one event subtype carries the key.
+    def _tap(message: Any) -> None:
+        _hold_siblings(message, parent_middleware)
+        on_message(message)
+        if getattr(message, "subtype", None) == MODEL_REFUSAL_EVENT:
+            category = refusal_event_category(getattr(message, "data", None) or {})
+            if category:
+                sink.append(category)
+    return _tap
+
+
 async def _run(*, user_prompt: str, opts: Any, timeout: float | None = None,
-               tag: str | None = None, effort: str | None = None) -> str:
+               tag: str | None = None, parent_middleware: Sequence[Any] = ()) -> str:
     """Stream one bridged session to completion and return its final text."""
     # Trust-check the terminal ResultMessage: an errored/cut-off session returns text as complete
     from claude_agent_sdk import (  # noqa: PLC0415 — lazy: SDK stays optional
@@ -399,9 +441,13 @@ async def _run(*, user_prompt: str, opts: Any, timeout: float | None = None,
         TextBlock,
     )
 
-    from vvaharness.backends.llm.agent_sdk import drain_until_result  # noqa: PLC0415 — shared drain
+    from vvaharness.backends.llm.agent_sdk import (  # noqa: PLC0415 — shared drain
+        bank_result,
+        drain_until_result,
+    )
 
     parts: list[str] = []
+    refusal_categories: list[str] = []
 
     def _on_message(message: Any) -> None:
         if _cli.aborted():
@@ -420,26 +466,24 @@ async def _run(*, user_prompt: str, opts: Any, timeout: float | None = None,
     started = time.monotonic()
     async with ClaudeSDKClient(options=opts) as client:
         await client.query(user_prompt)
-        drained = await drain_until_result(client, on_message=_on_message, timeout=timeout,
-                                           grace=TIMEOUT_STOP_GRACE_SECONDS)
+        drained = await drain_until_result(
+            client, on_message=_noting_refusal_category(
+                _on_message, refusal_categories, parent_middleware),
+            timeout=timeout, grace=TIMEOUT_STOP_GRACE_SECONDS)
     elapsed = time.monotonic() - started
 
     result = drained.result
-    usage = cast("dict | None", result.usage) if result is not None else None
-    usd = result.total_cost_usd if result is not None else None
-    turns = result.num_turns if result is not None else None
-    # Unconditional: a usage-less session is still one call, and None (not 0) means "unreported"
-    TOKENS.add(cast("TokenUsage", usage), usd=usd, turns=turns)
+    bank_result(result)
 
     if drained.timed_out:
         raise call_timeout_error(
-            stage=tag or "", route="cli-mcp", budget_s=timeout, effort=effort,
+            stage=tag or "", route="cli-mcp", budget_s=timeout, effort=opts.effort,
             cause_text=f"cli MCP bridge session exceeded {timeout:g}s")
 
-    note_budget_use(elapsed, timeout, effort)
+    note_budget_use(elapsed, timeout, opts.effort)
     stop_reason = result.stop_reason if result is not None else None
     if stop_reason:
-        console.write(f"    [cli-mcp] usage: stop_reason={stop_reason}")
+        console.write(f"    [cli-mcp] usage: stop_reason={stop_reason}{f' [{tag}]' if tag else ''}")
     result_text = result.result if result is not None else None
     _check_terminal_result(
         stop_reason=stop_reason,
@@ -447,19 +491,23 @@ async def _run(*, user_prompt: str, opts: Any, timeout: float | None = None,
         subtype=result.subtype if result is not None else None,
         api_error_status=result.api_error_status if result is not None else None,
         errors=result.errors if result is not None else None,
-        result_text=result_text, tag=tag)
+        result_text=result_text, tag=tag,
+        refusal_category=refusal_categories[-1] if refusal_categories else None)
     structured = result.structured_output if result is not None else None
-    _note_structured_miss(opts, structured)
+    _note_structured_miss(opts, structured, parent_middleware)
     structured_text = _cli._structured_text({"structured_output": structured})
     return (structured_text or result_text or "".join(parts)).strip()
 
 
-def _note_structured_miss(opts: Any, structured: object) -> None:
-    """Count and announce a structured session that ended with no ``structured_output``."""
-    # Not a raise: dispatch_or_retry_unforced would re-run the whole session for it, and the
-    # stage's own JSON parse/repair of the text reply is the cheaper recovery.
+def _note_structured_miss(opts: Any, structured: object,
+                          parent_middleware: Sequence[Any] = ()) -> None:
+    """Fail an unmet coverage gate (VVAH-E010), else count a missing structured_output."""
+    # The ended session cannot take a hold, so an open gate raises; otherwise not a raise:
+    # dispatch_or_retry_unforced would re-run the whole session, and the stage's own JSON
+    # parse/repair of the text reply is the cheaper recovery.
     if opts.output_format is None or structured is not None:
         return
+    hold_unshipped(parent_middleware, why=ENDED_WITHOUT_SUBMIT, can_continue=False)
     COUNTERS.bump("cli_mcp_structured_output_missing")
     warn_once(_WARNED, f"structured_missing:{opts.model}",
               f"WARN [cli-mcp]: a structured session on {opts.model} ended without a "
@@ -470,11 +518,12 @@ def _note_structured_miss(opts: Any, structured: object) -> None:
 def _check_terminal_result(*, stop_reason: str | None, is_error: bool,
                            subtype: str | None, api_error_status: int | None,
                            errors: list | None, result_text: str | None,
-                           tag: str | None = None) -> None:
+                           tag: str | None = None,
+                           refusal_category: str | None = None) -> None:
     """Raise unless the terminal ``ResultMessage`` is a complete, trustworthy reply."""
     # Refusal first (usage already banked): it may also report is_error, hiding it as untyped
     if stop_reason == ANTHROPIC_STOP_REFUSAL:
-        raise model_refusal(route="cli-mcp", stage=tag or "", category=None)
+        raise model_refusal(route="cli-mcp", stage=tag or "", category=refusal_category)
     # ``max_tokens`` next: a truncated submit can also carry ``is_error`` on some CLI builds
     if stop_reason == _cli.ANTHROPIC_STOP_MAX_TOKENS:
         raise _SessionTruncatedError(stop_reason)
@@ -498,8 +547,8 @@ def _reraise_transport(exc: Exception, *, tag: str) -> None:
         raise ProxyError(
             text, status_code=407 if re.search(r"\b407\b", text) else None,
             backend="cli") from exc
-    if _cli._AUTH_FAILURE.search(text):
-        raise AuthenticationError(text, status_code=401, backend="cli") from exc
+    if CLI_AUTH_TEXT_RX.search(text):
+        raise AuthenticationError(text, status_code=UNAUTHORIZED_STATUS, backend="cli") from exc
     raise RuntimeError(f"cli MCP bridge failed [{tag}]: {text}") from exc
 
 
@@ -558,7 +607,7 @@ def agentic_with_tools(
     if _cli.aborted():
         raise RuntimeError("aborted by user (Ctrl-C)")
 
-    lc_tools = _materialize(tool_builder, model=model, cwd=cwd,
+    lc_tools = materialize(tool_builder, model=model, cwd=cwd,
                             fact_tools=fact_tools)
     if not lc_tools:
         # Nothing to bridge: fail loudly rather than run a silently tool-less session
@@ -585,18 +634,21 @@ def agentic_with_tools(
 
     # VVAH-E005: one doubled-budget retry then raise; only this loop sees _SessionTruncatedError
     trunc_retried = 0
+    unmet: list[CoverageUnmetError] = []
     extra_env = {"CLAUDE_CODE_MAX_OUTPUT_TOKENS": str(max_tokens)} if max_tokens else None
     while True:
+        unmet.clear()
         opts = _build_options(
             model=model, system_prompt=system_prompt, allowed_tools=allowed_tools,
             cwd=cwd, mcp_tool_names=wire_names, max_turns=max_turns,
             max_budget_usd=max_budget_usd, effort=tier, allow_shell=allow_shell,
             server=server, response_model=response_model,
-            parent_middleware=parent_middleware, extra_env=extra_env,
+            parent_middleware=parent_middleware, extra_env=extra_env, unmet=unmet,
         )
         try:
             text = asyncio.run(_run(user_prompt=user_prompt, opts=opts,
-                                    timeout=scaled_timeout, tag=tag, effort=tier))
+                                    timeout=scaled_timeout, tag=tag,
+                                    parent_middleware=parent_middleware))
         except _SessionTruncatedError:
             requested, retry_at = _truncation_retry_budget(
                 trunc_retried, tag=tag, max_tokens=max_tokens)
@@ -606,7 +658,8 @@ def agentic_with_tools(
                 continue
             raise _cli._truncation_error(requested=requested, retried=trunc_retried,
                                          tag=tag, retry_at=retry_at) from None
-        except (AuthenticationError, ProxyError, RuntimeError, TimeoutError):
+        except (AuthenticationError, ProxyError, RuntimeError, TimeoutError,
+                CoverageUnmetError):
             raise
         except Exception as exc:  # noqa: BLE001 — SDK raises a wide, versioned family
             _reraise_transport(exc, tag=tag or "")
@@ -614,6 +667,9 @@ def agentic_with_tools(
         if trunc_retried:
             COUNTERS.bump(TRUNCATED_RETRY_RECOVERED_COUNTER)
         break
+
+    if unmet:
+        raise unmet[0]
 
     _report_evidence_degradation(parent_middleware, called, tag=tag or "")
     check_response_quality(text, stage=tag or "")
@@ -623,18 +679,8 @@ def agentic_with_tools(
 def _report_evidence_degradation(parent_middleware: Sequence[Any],
                                  called: set[str], *, tag: str) -> None:
     """Count and announce a verdict that shipped without ever consulting a required tool."""
-    # _submit_guard already relented after max_rejections; residual telemetry, not a skipped gate
-    required = _required_fact_tools(parent_middleware)
-    if not required or (required & called):
-        return
-    COUNTERS.bump(EVIDENCE_UNENFORCED_COUNTER)
-    warn_once(
-        _WARNED, f"evidence-gate:{tag}",
-        f"WARN [cli-mcp]: {tag or 'this stage'} requires graph evidence, but the "
-        f"session called none of {sorted(required)}. The forced structured-output "
-        f"submit was already denied and re-asked up to max_rejections times before "
-        f"being let through. The reply was accepted as-is and counted under "
-        f"`{EVIDENCE_UNENFORCED_COUNTER}` in Pipeline Diagnostics.")
+    report_evidence_degradation(parent_middleware, called, tag=tag, label="cli-mcp",
+                                counter=EVIDENCE_UNENFORCED_COUNTER)
 
 
 __all__ = [

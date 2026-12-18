@@ -43,6 +43,8 @@ from vvaharness.backends.harness.deepagents.limits import MODEL_MAX_OUTPUT_TOKEN
 from vvaharness.backends.harness.models import TruncatedResponseError
 from vvaharness.backends.llm import models as llm_models
 from vvaharness.backends.llm import sdk
+from vvaharness.backends.llm import tools as localtools
+from vvaharness.backends.llm.models import AUTH_STATUS_RX
 from vvaharness.util import errlog as _errlog
 from vvaharness.util.counters import COUNTERS
 from vvaharness.util.response_quality import (
@@ -494,7 +496,7 @@ def test_prompt_returns_stripped_text(monkeypatch, _fake_anthropic_exc):
 
 
 def test_prompt_request_timeout_scales_with_effort(monkeypatch, _fake_anthropic_exc):
-    """REQUEST clock: factor 1.0 at high (900s default), x1.1 at xhigh, x1.2 at max."""
+    """REQUEST clock: factor 1.0 at high (1800s default), x1.1 at xhigh, x1.2 at max."""
     msg = _FakeMessage([_FakeBlock("text", "a" * 200)])
 
     class _Client:
@@ -510,14 +512,14 @@ def test_prompt_request_timeout_scales_with_effort(monkeypatch, _fake_anthropic_
     monkeypatch.setattr(sdk, "_get_client", lambda: client)
 
     sdk.prompt("hi", model="opus-4-6", effort="max")
-    assert client.with_options_calls[-1]["timeout"] == pytest.approx(1080.0)
+    assert client.with_options_calls[-1]["timeout"] == pytest.approx(2160.0)
 
     sdk.prompt("hi", model="opus-4-6", timeout=1800, effort="xhigh")
     # ceil(1800*1.1), int seconds; approx -- the session clock clamps a hair under it
     assert client.with_options_calls[-1]["timeout"] == pytest.approx(1981.0)
 
     sdk.prompt("hi", model="opus-4-6")
-    assert client.with_options_calls[-1]["timeout"] == pytest.approx(900.0)
+    assert client.with_options_calls[-1]["timeout"] == pytest.approx(1800.0)
     # An unclamped first send keeps the SDK's own retries.
     assert not any("max_retries" in kw for kw in client.with_options_calls)
 
@@ -636,6 +638,7 @@ def test_prompt_closes_the_stream_past_the_wall_clock_deadline(monkeypatch):
     with pytest.raises(CallTimeoutError):
         sdk.prompt("hi", model="model-a", timeout=5)
     assert closed["yes"]
+
 
 
 def test_prompt_max_budget_usd_warns_unenforced(monkeypatch, capsys,
@@ -1160,7 +1163,7 @@ def test_prompt_in_band_auth_and_transient_prose_reaches_auth_path(
     Deciding auth first must surface it on the first send."""
     from vvaharness.backends.harness.models import AuthenticationError
 
-    monkeypatch.setattr(sdk, "_AUTH_MAX_RETRIES_SDK", 0)  # no backoff sleeps
+    monkeypatch.setattr(sdk, "AUTH_MAX_RETRIES", 0)  # no backoff sleeps
     calls = {"n": 0}
     err = _fake_anthropic_exc.APIStatusError(
         "unauthorized: token expired. Service temporarily unavailable. "
@@ -1206,7 +1209,7 @@ def test_prompt_auth_status_with_transient_prose_takes_auth_path(
     transient ladder first."""
     from vvaharness.backends.harness.models import AuthenticationError
 
-    monkeypatch.setattr(sdk, "_AUTH_MAX_RETRIES_SDK", 0)  # no backoff sleeps
+    monkeypatch.setattr(sdk, "AUTH_MAX_RETRIES", 0)  # no backoff sleeps
     calls = {"n": 0}
     err = _fake_anthropic_exc.APIStatusError(body, status_code=status)
 
@@ -1315,7 +1318,7 @@ def test_auth_error_redacts_full_body_before_truncation(monkeypatch,
     *_errors.jsonl). The order must be redact-then-truncate."""
     from vvaharness.backends.harness.models import AuthenticationError
 
-    monkeypatch.setattr(sdk, "_AUTH_MAX_RETRIES_SDK", 0)  # no backoff sleeps
+    monkeypatch.setattr(sdk, "AUTH_MAX_RETRIES", 0)  # no backoff sleeps
     seen = _spy_redact(monkeypatch)
 
     body = ("gateway rejected the request; " * 20)[:299] + "presented " + _JWT
@@ -1524,7 +1527,7 @@ def test_agentic_extra_dispatch_defers_to_localtools(monkeypatch):
     # extra_dispatch returns None → the name is a localtools tool, executed with cwd.
     calls = []
     monkeypatch.setattr(sdk._localtools, "execute",
-                        lambda name, args, *, cwd: calls.append((name, cwd)) or "FILE")
+                        lambda name, args, *, cwd, dirs=None: calls.append((name, cwd)) or "FILE")
     rec = _seq_client(monkeypatch, [
         _FakeMessage([_ToolUseBlock("t1", "Read", {"path": "app.py"})], stop_reason="tool_use"),
         _FakeMessage([_FakeBlock("text", "ok")], stop_reason="end_turn"),
@@ -1945,7 +1948,7 @@ def test_agentic_forced_final_is_unforced_for_a_memoised_model(monkeypatch):
     """The forced-final call sends no tool_choice only for a model memoised as rejecting
     forcing; thinking stays on."""
     sdk._NO_TOOL_CHOICE_MODELS.add("m")
-    monkeypatch.setattr(sdk._localtools, "execute", lambda name, args, *, cwd: "contents")
+    monkeypatch.setattr(sdk._localtools, "execute", lambda name, args, *, cwd, dirs=None: "contents")
     rec = _seq_client(monkeypatch, [
         _FakeMessage([_ToolUseBlock("t", "Read", {"path": "a.py"})], stop_reason="tool_use"),
         _FakeMessage([_ToolUseBlock("t1", sdk._RESPONSE_MODEL_TOOL_NAME, {"verdict": "final"})],
@@ -1961,7 +1964,7 @@ def test_agentic_forced_final_is_unforced_for_a_memoised_model(monkeypatch):
 def test_agentic_forced_final_unforces_a_rejected_tool_choice_and_retries(
         monkeypatch, _fake_anthropic_exc):
     """A rejected forced `tool` choice memoises the model and resends unforced, same tools."""
-    monkeypatch.setattr(sdk._localtools, "execute", lambda name, args, *, cwd: "contents")
+    monkeypatch.setattr(sdk._localtools, "execute", lambda name, args, *, cwd, dirs=None: "contents")
     text = 'tool_choice: type "tool" and "any" are not supported for this model.'
     err = _fake_anthropic_exc.APIStatusError(
         text, status_code=200,
@@ -2188,7 +2191,7 @@ def test_agentic_submit_guard_holds_a_valid_submit_then_relents(monkeypatch):
     ])
     holds = []
 
-    def _guard():
+    def _guard(response=None):
         holds.append(1)
         return "HOLD: call a graph tool first" if len(holds) == 1 else None
 
@@ -2201,9 +2204,30 @@ def test_agentic_submit_guard_holds_a_valid_submit_then_relents(monkeypatch):
     assert any("HOLD" in r.get("content", "") for r in results)
 
 
+def test_submit_reask_console_lines_name_the_unit_tag(monkeypatch, capsys):
+    submit = sdk._RESPONSE_MODEL_TOOL_NAME
+    _seq_client(monkeypatch, [
+        _FakeMessage([_ToolUseBlock("t1", submit, {})], stop_reason="tool_use"),
+        _FakeMessage([_ToolUseBlock("t2", submit, {"verdict": "fixed"})], stop_reason="tool_use"),
+        _FakeMessage([_ToolUseBlock("t3", submit, {"verdict": "fixed"})], stop_reason="tool_use"),
+    ])
+    holds = []
+
+    def _guard(response=None):
+        holds.append(1)
+        return "HOLD" if len(holds) == 1 else None
+
+    sdk.agentic("go", model="m", allowed_tools=[], cwd=".", response_model=_Verdict,
+                submit_guard=_guard, tag="s6 f-7")
+
+    lines = capsys.readouterr().err.splitlines()
+    for text in ("rejected (ValidationError)", "evidence-gated", "agentic done"):
+        assert next(ln for ln in lines if text in ln).rstrip().endswith("[s6 f-7]")
+
+
 def test_agentic_response_model_after_exploring_with_read(monkeypatch):
     monkeypatch.setattr(sdk._localtools, "execute",
-                        lambda name, args, *, cwd: "file contents")
+                        lambda name, args, *, cwd, dirs=None: "file contents")
     rec = _seq_client(monkeypatch, [
         _FakeMessage([_ToolUseBlock("t1", "Read", {"path": "app.py"})],
                      stop_reason="tool_use"),
@@ -2228,7 +2252,7 @@ def test_agentic_response_model_forces_response_tool_at_turn_budget(monkeypatch)
                                     {"verdict": "forced"})]),
     ])
     monkeypatch.setattr(sdk._localtools, "execute",
-                        lambda name, args, *, cwd: "ignored")
+                        lambda name, args, *, cwd, dirs=None: "ignored")
     out = sdk.agentic("go", model="m", allowed_tools=[], cwd=".",
                       response_model=_Verdict, max_turns=1)
     assert json.loads(out) == {"verdict": "forced"}
@@ -2550,7 +2574,7 @@ def test_agentic_main_loop_retry_that_lands_on_a_tool_call_dispatches_it(monkeyp
     (submit tool included, via its own name check), so it must, rather than
     raise and lose the unit."""
     monkeypatch.setattr(sdk._localtools, "execute",
-                        lambda name, args, *, cwd: "file contents")
+                        lambda name, args, *, cwd, dirs=None: "file contents")
     rec = _seq_client(monkeypatch, [
         _FakeMessage([_FakeBlock("text", "half a verdi")], stop_reason="max_tokens"),
         _FakeMessage([_ToolUseBlock("t", "Read", {"path": "a.py"})],
@@ -2572,7 +2596,7 @@ def test_agentic_forced_final_retry_that_unexpectedly_requests_a_tool_call_raise
     from vvaharness.backends.harness.models import TruncatedResponseError
 
     monkeypatch.setattr(sdk._localtools, "execute",
-                        lambda name, args, *, cwd: "contents")
+                        lambda name, args, *, cwd, dirs=None: "contents")
     _seq_client(monkeypatch, [
         _FakeMessage([_ToolUseBlock("t", "Read", {"path": "a.py"})],
                      stop_reason="tool_use"),
@@ -2613,7 +2637,7 @@ def test_agentic_forced_final_response_model_truncation_retry_completes(monkeypa
         return _FakeMessage([_ToolUseBlock("t", "Read", {"path": "a.py"})],
                             stop_reason="tool_use")
     monkeypatch.setattr(sdk._localtools, "execute",
-                        lambda name, args, *, cwd: "contents")
+                        lambda name, args, *, cwd, dirs=None: "contents")
     block = _ToolUseBlock("t1", sdk._RESPONSE_MODEL_TOOL_NAME, {"verdict": "final"})
     rec = _seq_client(monkeypatch, [
         tool_turn(),
@@ -2667,7 +2691,7 @@ def test_agentic_forced_final_truncation_also_raises(monkeypatch):
     from vvaharness.backends.harness.models import TruncatedResponseError
 
     monkeypatch.setattr(sdk._localtools, "execute",
-                        lambda name, args, *, cwd: "contents")
+                        lambda name, args, *, cwd, dirs=None: "contents")
     rec = _seq_client(monkeypatch, [
         _FakeMessage([_ToolUseBlock("t", "Read", {"path": "a.py"})],
                      stop_reason="tool_use"),
@@ -2682,7 +2706,7 @@ def test_agentic_forced_final_truncation_also_raises(monkeypatch):
 
 def test_agentic_forced_final_truncation_retries_once_then_succeeds(monkeypatch):
     monkeypatch.setattr(sdk._localtools, "execute",
-                        lambda name, args, *, cwd: "contents")
+                        lambda name, args, *, cwd, dirs=None: "contents")
     _seq_client(monkeypatch, [
         _FakeMessage([_ToolUseBlock("t", "Read", {"path": "a.py"})],
                      stop_reason="tool_use"),
@@ -2699,7 +2723,7 @@ def test_agentic_hitting_max_turns_bumps_the_turn_cap_counter(monkeypatch):
     even when the forced-final call itself succeeds — the counter fires on
     reaching the cap, not on the outcome that follows."""
     monkeypatch.setattr(sdk._localtools, "execute",
-                        lambda name, args, *, cwd: "contents")
+                        lambda name, args, *, cwd, dirs=None: "contents")
     _seq_client(monkeypatch, [
         _FakeMessage([_ToolUseBlock("t", "Read", {"path": "a.py"})],
                      stop_reason="tool_use"),
@@ -2743,7 +2767,7 @@ def test_agentic_caps_an_oversized_localtool_result(monkeypatch):
     from vvaharness.backends.llm import tools as localtools
 
     monkeypatch.setattr(sdk._localtools, "execute",
-                        lambda name, args, *, cwd: "y" * 200_000)
+                        lambda name, args, *, cwd, dirs=None: "y" * 200_000)
     rec = _seq_client(monkeypatch, [
         _FakeMessage([_ToolUseBlock("t", "Read", {"path": "big.py"})],
                      stop_reason="tool_use"),
@@ -2766,9 +2790,9 @@ def test_shrink_history_evicts_the_oldest_oversized_tool_result():
             {"type": "tool_result", "tool_use_id": "b", "content": "B" * 5000}]},
     ]
     assert sdk._shrink_history(msgs) is True
-    assert msgs[1]["content"][0]["content"].endswith(sdk._EVICTED_MARK)
+    assert msgs[1]["content"][0]["content"].endswith(localtools.EVICTED_MARK)
     assert sdk._shrink_history(msgs) is True          # ADVANCES, not re-picks
-    assert msgs[2]["content"][0]["content"].endswith(sdk._EVICTED_MARK)
+    assert msgs[2]["content"][0]["content"].endswith(localtools.EVICTED_MARK)
     assert sdk._shrink_history(msgs) is False         # nothing left to evict
 
 
@@ -2782,7 +2806,7 @@ def test_shrink_history_ignores_small_results_and_plain_turns():
 def test_agentic_recovers_from_a_context_overflow_400(monkeypatch, capsys,
                                                        _fake_anthropic_exc):
     monkeypatch.setattr(sdk._localtools, "execute",
-                        lambda name, args, *, cwd: "Z" * 5000)
+                        lambda name, args, *, cwd, dirs=None: "Z" * 5000)
     overflow = _fake_anthropic_exc.APIStatusError(
         "prompt is too long: 250000 tokens > 200000 maximum", status_code=400)
     recorder: list = []
@@ -2812,7 +2836,7 @@ def test_agentic_recovers_from_a_context_overflow_400(monkeypatch, capsys,
     assert out == "recovered"
     assert "context overflow" in capsys.readouterr().err
     # The retry carried the EVICTED history, not the original.
-    assert sdk._EVICTED_MARK in recorder[2]["messages"][-1]["content"][0]["content"]
+    assert localtools.EVICTED_MARK in recorder[2]["messages"][-1]["content"][0]["content"]
 
 
 # `prompt()` honours a per-call `effort` through the SAME effort mapping as
@@ -3069,7 +3093,7 @@ def test_agentic_never_executes_a_tool_it_did_not_advertise(monkeypatch):
     """A localtool the caller did not grant never runs, whatever name the model emits."""
     executed: list = []
     monkeypatch.setattr(sdk._localtools, "execute",
-                        lambda name, args, *, cwd: executed.append(name) or "ran")
+                        lambda name, args, *, cwd, dirs=None: executed.append(name) or "ran")
     rec = _seq_client(monkeypatch, [
         _FakeMessage([_ToolUseBlock("t1", "Read", {"file_path": "x"})], stop_reason="tool_use"),
         _FakeMessage([_FakeBlock("text", "done")]),
@@ -3121,10 +3145,33 @@ def test_sdk_prompt_permanent_422_echoing_api_key_prose_is_not_vvah_e001(monkeyp
     "Invalid value for max_tokens: must be <= 32768",
 ])
 def test_sdk_auth_regex_ignores_max_tokens_rejections(body):
-    assert sdk._AUTH_STATUS_RX.search(body) is None
+    assert AUTH_STATUS_RX.search(body) is None
 
 
 @pytest.mark.parametrize("phrase", ["invalid token", "token expired", "invalid bearer token",
                                     "access token is invalid", "unauthorized", "invalid api key"])
 def test_sdk_auth_regex_keeps_auth_phrases(phrase):
-    assert sdk._AUTH_STATUS_RX.search(phrase)
+    assert AUTH_STATUS_RX.search(phrase)
+
+
+def test_httpx_client_is_constructed_inside_the_no_proxy_scope(monkeypatch):
+    seen = {}
+
+    class _FakeHttpx:
+        def __init__(self, **kw):
+            seen["at_httpx"] = os.environ.get("no_proxy")
+
+    class _FakeAnthropic:
+        def __init__(self, **kw):
+            seen["at_client"] = os.environ.get("no_proxy")
+
+    monkeypatch.setattr(sdk, "anthropic", types.SimpleNamespace(
+        DefaultHttpxClient=_FakeHttpx, Anthropic=_FakeAnthropic))
+    monkeypatch.setenv("ANTHROPIC_SDK_API_KEY", "sk-ant-EXAMPLE")
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    sdk._cfg["verify_ssl"] = False
+    sdk._cfg["no_proxy"] = "gw.internal"
+    sdk._get_client()
+    assert seen == {"at_httpx": "gw.internal", "at_client": "gw.internal"}
+    assert "no_proxy" not in os.environ

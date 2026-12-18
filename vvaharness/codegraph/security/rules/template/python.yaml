@@ -1,0 +1,38 @@
+# Copyright 2026 Visa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+rules:
+- id: py.template.autoescape-disabled
+  kind: sink
+  family: template
+  query: |
+    (keyword_argument name: (identifier) @k (#eq? @k "autoescape") value: (false)) @call
+  show: autoescape=False
+  says: template auto-escaping is turned off for the whole environment
+  cite: https://jinja.palletsprojects.com/en/stable/api/#autoescaping
+  cwe: CWE-79
+- id: py.template.html-built-by-formatting
+  kind: sink
+  family: template
+  file_requires: (?i)http\.server|BaseHTTPRequestHandler|wsgi|flask|django|aiohttp|tornado|bottle|cherrypy|fastapi|starlette
+  query: |
+    [(binary_operator left: (string) @arg operator: "%") @call
+     (call function: (attribute object: (string) @arg attribute: (identifier) @m (#eq? @m "format"))) @call
+     (string (interpolation)) @arg @call]
+  call_requires: (?i)<\s*(td|tr|div|span|p|b|i|li|a|h[1-6]|table|pre|body|html|script|img|input|form|textarea|option|meta)\b[^'"]*?(%s|%r|%\(|\{\}|\{[a-z_]\w*\}|\{[^}]*\})
+  unless: (?i)\bescape\(|html\.escape|cgi\.escape|markupsafe|bleach|quote\(
+  show: HTML built by string formatting
+  says: HTML is assembled by formatting values into markup with no escaping at the build
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/Cross_Site_Scripting_Prevention_Cheat_Sheet.html
+  cwe: CWE-79

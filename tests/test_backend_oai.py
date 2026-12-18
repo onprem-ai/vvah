@@ -35,13 +35,16 @@ from fixtures.gateway_errors import (
 
 from vvaharness.backends.harness.models import TruncatedResponseError
 from vvaharness.backends.llm import openai as oai
+from vvaharness.backends.llm import tools as localtools
 from vvaharness.backends.llm.models import (
+    AUTH_STATUS_RX,
     EFFORT_REJECTIONS,
     TRANSPORT_MEMORY,
     classify_effort_rejection,
 )
 from vvaharness.util import errlog as _errlog
 from vvaharness.util.counters import COUNTERS
+from vvaharness.util.warn_once import tag_stage
 
 _LAZY_PROBE = (
     "import importlib, sys\n"
@@ -664,14 +667,14 @@ def test_prompt_normal_stop_finish_reason_is_unchanged(monkeypatch):
 
 
 def test_cap_tool_result_truncates_oversized():
-    out = oai._cap_tool_result("x" * 100000)
-    assert len(out) < oai._TOOL_RESULT_CAP + 200
+    out = localtools.cap_tool_result("x" * 100000)
+    assert len(out) < localtools.TOOL_RESULT_CAP + 200
     assert "truncated" in out
 
 
 def test_cap_tool_result_passthrough_small():
-    assert oai._cap_tool_result("hello") == "hello"
-    assert oai._cap_tool_result("") == ""
+    assert localtools.cap_tool_result("hello") == "hello"
+    assert localtools.cap_tool_result("") == ""
 
 
 def test_shrink_history_evicts_oldest_large_tool_message():
@@ -696,8 +699,8 @@ def test_shrink_history_advances_across_repeated_calls():
             {"role": "tool", "content": "b" * 5000}]
     assert oai._shrink_history(msgs) is True          # evicts #0
     assert oai._shrink_history(msgs) is True          # ADVANCES to #1
-    assert msgs[0]["content"].endswith(oai._EVICTED_MARK)
-    assert msgs[1]["content"].endswith(oai._EVICTED_MARK)
+    assert msgs[0]["content"].endswith(localtools.EVICTED_MARK)
+    assert msgs[1]["content"].endswith(localtools.EVICTED_MARK)
     assert oai._shrink_history(msgs) is False         # nothing left to evict
 
 
@@ -930,7 +933,7 @@ def test_prompt_does_not_retry_terminal_404(monkeypatch):
     "context_length_exceeded",
 ])
 def test_ctx_overflow_regex_matches_all_observed_shapes(msg):
-    assert oai._CTX_OVERFLOW_RX.search(msg.lower())
+    assert localtools.CTX_OVERFLOW_RX.search(msg.lower())
 
 
 # Redaction ordering: redact() must see the FULL error text BEFORE any [:400]
@@ -968,7 +971,7 @@ def test_auth_error_redacts_full_body_before_truncation(monkeypatch):
         APIConnectionError=APIConnectionError, APIError=_FakeAPIError))
     monkeypatch.setattr(oai, "_NO_TEMP_MODELS", set())
     monkeypatch.setattr(oai, "_USE_LEGACY_MAXTOK", set())
-    monkeypatch.setattr(oai, "_AUTH_MAX_RETRIES_OAI", 0)  # no backoff sleeps
+    monkeypatch.setattr(oai, "AUTH_MAX_RETRIES", 0)  # no backoff sleeps
 
     seen: list[str] = []
     real_redact = oai.redact
@@ -1079,7 +1082,7 @@ def _client_for(completions):
 
 
 def test_prompt_request_timeout_scales_with_effort(monkeypatch):
-    """REQUEST clock: factor 1.0 at high (900s default), x1.1 at xhigh, x1.2 at max."""
+    """REQUEST clock: factor 1.0 at high (1800s default), x1.1 at xhigh, x1.2 at max."""
     with_options_calls: list[dict] = []
 
     class _Completions:
@@ -1096,14 +1099,14 @@ def test_prompt_request_timeout_scales_with_effort(monkeypatch):
     monkeypatch.setattr(oai, "_get_client", lambda: _Client())
 
     oai.prompt("hi", model="gpt-x", effort="max")
-    assert with_options_calls[-1]["timeout"] == pytest.approx(1080.0)
+    assert with_options_calls[-1]["timeout"] == pytest.approx(2160.0)
 
     oai.prompt("hi", model="gpt-x", timeout=1800, effort="xhigh")
     # ceil(1800*1.1), int seconds; approx -- the session clock clamps a hair under it
     assert with_options_calls[-1]["timeout"] == pytest.approx(1981.0)
 
     oai.prompt("hi", model="gpt-x")
-    assert with_options_calls[-1]["timeout"] == pytest.approx(900.0)
+    assert with_options_calls[-1]["timeout"] == pytest.approx(1800.0)
     # An unclamped first send keeps the SDK's own retries.
     assert not any("max_retries" in kw for kw in with_options_calls)
 
@@ -1571,7 +1574,7 @@ def test_agentic_withdraws_an_exhausted_tool_between_turns(monkeypatch):
 
 def test_agentic_extra_dispatch_defers_to_localtools(monkeypatch):
     monkeypatch.setattr(oai._localtools, "execute",
-                        lambda name, args, *, cwd: f"FILE:{name}")
+                        lambda name, args, *, cwd, dirs=None: f"FILE:{name}")
     rec = _seq_oai_client(monkeypatch, [
         _ARsp(_AMsg(tool_calls=[_ATC("t1", "Read", _json.dumps({"path": "app.py"}))])),
         _ARsp(_AMsg(content="ok")),
@@ -1728,7 +1731,7 @@ def _record_agentic_jitter(monkeypatch, exc_attr):
 @pytest.mark.parametrize("exc_attr", ["APIStatusError", "APIConnectionError"])
 def test_agentic_main_loop_transient_waits_are_jittered(monkeypatch, exc_attr):
     """S4/S6 run many agentic() sessions in one ThreadPoolExecutor, so the main
-    tool-calling loop's flat 10s/20s ladder must go through jittered_delay or every
+    tool-calling loop's flat 20s/40s ladder must go through jittered_delay or every
     worker that hit the same 429 wakes and re-bursts in the same instant."""
     requested, slept, _Err = _record_agentic_jitter(monkeypatch, exc_attr)
     _seq_oai_client(monkeypatch, [_Err(), _Err(), _ARsp(_AMsg(content="DONE"))])
@@ -1736,8 +1739,8 @@ def test_agentic_main_loop_transient_waits_are_jittered(monkeypatch, exc_attr):
                       extra_tools=[_probe_anthropic_schema()],
                       extra_dispatch=lambda _n, _a: "R", max_turns=2)
     assert out == "DONE"
-    assert requested == [10, 20]          # the flat pre-jitter ladder
-    assert slept == [10.5, 20.5]          # what was actually slept is the jittered value
+    assert requested == [20, 40]          # the flat pre-jitter ladder
+    assert slept == [20.5, 40.5]          # what was actually slept is the jittered value
 
 
 @pytest.mark.parametrize("exc_attr", ["APIStatusError", "APIConnectionError"])
@@ -1754,8 +1757,8 @@ def test_agentic_forced_final_transient_waits_are_jittered(monkeypatch, exc_attr
                       extra_tools=[_probe_anthropic_schema()],
                       extra_dispatch=lambda _n, _a: "R", max_turns=1)
     assert out == "FORCED"
-    assert requested == [10, 20]
-    assert slept == [10.5, 20.5]
+    assert requested == [20, 40]
+    assert slept == [20.5, 40.5]
 
 
 def test_agentic_ladder_stops_at_its_session_clock(monkeypatch):
@@ -2219,7 +2222,7 @@ def test_agentic_main_loop_retry_that_lands_on_a_tool_call_dispatches_it(monkeyp
     (submit tool included, via its own name check), so it must, rather than
     raise and lose the unit."""
     monkeypatch.setattr(oai._localtools, "execute",
-                        lambda name, args, *, cwd: "file contents")
+                        lambda name, args, *, cwd, dirs=None: "file contents")
     rec = _seq_oai_client(monkeypatch, [
         _len_rsp("half a verdi"),
         _ARsp(_AMsg(content=None, tool_calls=[_ATC("t", "Read", "{}")])),
@@ -2359,15 +2362,6 @@ def test_the_urllib3_warning_filter_is_gone():
     assert sys.modules.get("vvaharness.backends.llm.openai") is oai
 
 
-def test_tool_result_cap_is_the_shared_helper():
-    """One definition, so sdk.agentic, openai.agentic and the in-process tool
-    adapter cannot drift on the per-result context budget."""
-    from vvaharness.backends.llm import tools as localtools
-
-    assert oai._cap_tool_result is localtools.cap_tool_result
-    assert oai._TOOL_RESULT_CAP == localtools.TOOL_RESULT_CAP
-
-
 # Strict mode: `strict` is not a flag that can be applied to any schema.
 
 def test_strict_ready_accepts_a_qualifying_schema():
@@ -2408,10 +2402,10 @@ def test_strict_ready_walks_nested_defs_and_items():
 def test_a_real_shipped_response_model_is_not_strict_ready():
     """The evidence behind the predicate: pydantic's default output does NOT qualify, so
     sending strict: true unconditionally would 400 on exactly the structured-output stages."""
-    from vvaharness.backends.llm.deepagents import _json_schema_of
-    from vvaharness.pipeline.stages.s7.outcomes import DedupDecisions
+    from vvaharness.backends.llm.models import plain_json_schema
+    from vvaharness.pipeline.stages.s6.outcomes import VerificationOutcomes
 
-    assert oai._strict_ready(_json_schema_of(DedupDecisions)) is False
+    assert oai._strict_ready(plain_json_schema(VerificationOutcomes)) is False
 
 
 def test_a_non_strict_ready_schema_is_still_sent_with_strict_false(monkeypatch, capsys):
@@ -2434,6 +2428,25 @@ def test_a_non_strict_ready_schema_is_still_sent_with_strict_false(monkeypatch, 
     err = capsys.readouterr().err
     assert "does not ENFORCE it" in err
     assert 'extra="forbid"' in err
+
+
+def test_non_strict_schema_warns_once_per_stage_not_per_unit_tag(monkeypatch, capsys):
+    monkeypatch.setattr(oai, "_WARNED_DROPS", set(), raising=False)
+    loose = {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]}
+
+    class _Completions:
+        def create(self, **kw):
+            return iter([_Ev('{"a": "x"}', usage=None)])
+
+    monkeypatch.setattr(oai, "_get_client", lambda: _client_for(_Completions()))
+    for tag in ("s4 u1 json-repair", "s4 u2 replay"):
+        oai.prompt("hi", model="gpt-x", json_schema=loose, tag=tag)
+    err = capsys.readouterr().err
+    assert err.count("does not ENFORCE it") == 1
+    assert "s4's response schema" in err
+    oai.prompt("hi", model="gpt-x", json_schema=loose, tag="s7 dedup")
+    assert capsys.readouterr().err.count("does not ENFORCE it") == 1
+    assert tag_stage(" ") == ""
 
 
 def test_a_strict_ready_schema_is_sent_strict_and_silently(monkeypatch, capsys):
@@ -2611,7 +2624,7 @@ def test_agentic_submit_guard_holds_a_valid_submit_then_relents(monkeypatch):
     ])
     holds = []
 
-    def _guard():
+    def _guard(response=None):
         holds.append(1)
         return "HOLD: call a graph tool first" if len(holds) == 1 else None
 
@@ -2624,10 +2637,30 @@ def test_agentic_submit_guard_holds_a_valid_submit_then_relents(monkeypatch):
     assert any("HOLD" in m.get("content", "") for m in tool_msgs)
 
 
+def test_submit_reask_console_lines_name_the_unit_tag(monkeypatch, capsys):
+    _seq_oai_client(monkeypatch, [
+        _ARsp(_AMsg(tool_calls=[_submit_tc("s1", {"score": "not-an-int"})])),
+        _ARsp(_AMsg(tool_calls=[_submit_tc("s2", {"verdict": "fixed"})])),
+        _ARsp(_AMsg(tool_calls=[_submit_tc("s3", {"verdict": "fixed"})])),
+    ])
+    holds = []
+
+    def _guard(response=None):
+        holds.append(1)
+        return "HOLD" if len(holds) == 1 else None
+
+    oai.agentic("go", model="m", allowed_tools=[], cwd=".", response_model=_Outcome,
+                submit_guard=_guard, tag="s6 f-7")
+
+    lines = capsys.readouterr().err.splitlines()
+    for text in ("rejected (ValidationError)", "evidence-gated", "agentic done"):
+        assert next(ln for ln in lines if text in ln).rstrip().endswith("[s6 f-7]")
+
+
 def test_agentic_can_read_before_it_submits(monkeypatch):
     """The whole reason this is a tool and not a response_format."""
     monkeypatch.setattr(oai._localtools, "execute",
-                        lambda name, args, *, cwd: "FILEBODY")
+                        lambda name, args, *, cwd, dirs=None: "FILEBODY")
     rec = _seq_oai_client(monkeypatch, [
         _ARsp(_AMsg(tool_calls=[_ATC("t1", "Read", _json.dumps({"path": "a.py"}))])),
         _ARsp(_AMsg(tool_calls=[_submit_tc("s1", {"verdict": "after-read"})])),
@@ -2683,7 +2716,7 @@ def test_forced_final_keeps_and_requires_the_submit_tool(monkeypatch):
     """Out of turns is exactly when a prose reply used to lose the unit."""
     def tool_turn():
         return _ARsp(_AMsg(tool_calls=[_ATC("t", "Read", "{}")]))
-    monkeypatch.setattr(oai._localtools, "execute", lambda n, a, *, cwd: "X")
+    monkeypatch.setattr(oai._localtools, "execute", lambda n, a, *, cwd, dirs=None: "X")
     rec = _seq_oai_client(monkeypatch, [
         tool_turn(),
         _ARsp(_AMsg(tool_calls=[_submit_tc("s1", {"verdict": "at-budget"})])),
@@ -2963,7 +2996,7 @@ def test_agentic_fails_fast_on_a_tier_rejection_with_nothing_ever_sent(monkeypat
 def test_agentic_steps_the_tier_down_after_a_persistent_server_error(monkeypatch, expect_success):
     """A generic server error (no 400 body to classify) steps the ladder for the session; only
     a second recovery at the same tier retires the tier for the run."""
-    monkeypatch.setattr(oai, "_AGENTIC_TRANSIENT_RETRIES", 0)
+    monkeypatch.setattr(oai, "AGENTIC_TRANSIENT_RETRIES", 0)
     _fake_oai_excs(monkeypatch)
     server_error = oai.openai.APIStatusError("server error", status_code=500)
     if expect_success:
@@ -3019,7 +3052,7 @@ def test_server_error_probe_remembers_the_tier_per_transport(monkeypatch):
     """A tier retired by a persistent server error on Responses must not also retire it on
     Chat: the probe claim and the resulting record must key by (model, tier, transport), not
     a bare (model, tier) shared across both legs."""
-    monkeypatch.setattr(oai, "_AGENTIC_TRANSIENT_RETRIES", 0)
+    monkeypatch.setattr(oai, "AGENTIC_TRANSIENT_RETRIES", 0)
     _fake_oai_excs(monkeypatch)
     TRANSPORT_MEMORY.responses_proven.add("model-h")
     first = oai.openai.APIStatusError("server error", status_code=500)
@@ -3034,7 +3067,7 @@ def test_server_error_probe_remembers_the_tier_per_transport(monkeypatch):
 
 def test_agentic_does_not_probe_a_persistent_rate_limit(monkeypatch):
     """429 is a rate limit, not a server fault: no probe, no tier is retired for it."""
-    monkeypatch.setattr(oai, "_AGENTIC_TRANSIENT_RETRIES", 0)
+    monkeypatch.setattr(oai, "AGENTIC_TRANSIENT_RETRIES", 0)
     _fake_oai_excs(monkeypatch)
     rec = _seq_oai_client(
         monkeypatch, [oai.openai.APIStatusError("rate limited", status_code=429)])
@@ -3127,7 +3160,7 @@ def test_agentic_truncation_retry_over_provider_cap_is_typed_on_a_422(monkeypatc
 def test_forced_final_drops_a_rejected_tool_choice_on_a_422(monkeypatch):
     _fake_oai_excs(monkeypatch)
     monkeypatch.setattr(oai, "_NO_TOOL_CHOICE_MODELS", set())
-    monkeypatch.setattr(oai._localtools, "execute", lambda n, a, *, cwd: "X")
+    monkeypatch.setattr(oai._localtools, "execute", lambda n, a, *, cwd, dirs=None: "X")
     rec = _seq_oai_client(monkeypatch, [
         _ARsp(_AMsg(tool_calls=[_ATC("t", "Read", "{}")])),
         oai.openai.UnprocessableEntityError("tool_choice is not supported"),
@@ -3236,13 +3269,13 @@ def test_agentic_at_a_declared_cap_raises_without_its_own_errlog_record(monkeypa
     assert not [r for r in records if r.get("error_code") == "VVAH-E005"]
 
 
-# The SDK's `.message` is "Error code: N - {body}", and a pydantic body echoes the REQUEST in
-# `detail[].input`, so a prompt's own words reached the transient/auth prose classifiers.
+# A pydantic body echoes the REQUEST in `detail[].input`, and the SDK's `.message` may carry the
+# whole body, so a prompt's own words reached the transient/auth prose classifiers.
 
 @pytest.mark.parametrize("status", [400, 422])
 def test_is_transient_oai_ignores_prose_echoed_from_the_request(status):
     err = real_openai_error(status)
-    assert "invalid api key" in err.message and "Internal Server Error" in err.message
+    assert "invalid api key" in str(err.body) and "Internal Server Error" in str(err.body)
     assert oai._is_transient_oai(err) is False
     assert oai._auth_failure_oai(err) is False
     # Control: the same prose in the gateway's OWN msg still counts
@@ -3328,7 +3361,7 @@ def test_forced_final_auth_prose_under_422_is_vvah_e001(monkeypatch):
     from vvaharness.backends.harness.models import AuthenticationError
 
     _fake_oai_excs(monkeypatch)
-    monkeypatch.setattr(oai._localtools, "execute", lambda n, a, *, cwd: "X")
+    monkeypatch.setattr(oai._localtools, "execute", lambda n, a, *, cwd, dirs=None: "X")
     rec = _seq_oai_client(monkeypatch, [
         _ARsp(_AMsg(tool_calls=[_ATC("t", "Read", "{}")])),
         _upe(f"Error code: 422 - {_AUTH_PROSE}"),
@@ -3347,7 +3380,7 @@ def test_auth_regex_ignores_param_rejection_bodies(msg):
     """A cap rejection names tokens next to 'invalid'; now that 400/422 is auth-checked it must not
     read as a dead credential, or a plain parameter rejection would halt the batch."""
     err = real_openai_error(400, {"error": {"message": msg, "type": "invalid_request_error"}})
-    assert oai._AUTH_STATUS_RX_OAI.search(err.message) is None
+    assert AUTH_STATUS_RX.search(err.message) is None
     assert oai._auth_failure_oai(err) is False
 
 
@@ -3357,7 +3390,7 @@ def test_auth_regex_ignores_param_rejection_bodies(msg):
     "authentication_failed",
 ])
 def test_auth_regex_keeps_auth_phrases(phrase):
-    assert oai._AUTH_STATUS_RX_OAI.search(phrase)
+    assert AUTH_STATUS_RX.search(phrase)
 
 
 def test_prompt_second_cap_rejection_is_a_runtime_error_not_auth(monkeypatch):

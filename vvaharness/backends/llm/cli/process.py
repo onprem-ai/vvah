@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -35,7 +36,7 @@ log = logs.get_logger(__name__)
 
 
 def _run(cmd: list[str], *, input: str | None = None,
-         cwd: str | None = None, timeout: int = 600,
+         cwd: str | None = None, timeout: float | None = 600,
          env: dict | None = None,
          heartbeat_label: str | None = None,
          heartbeat_interval: int = 300,
@@ -52,7 +53,8 @@ def _run(cmd: list[str], *, input: str | None = None,
                               should_stop=should_stop)
 
     start = time.monotonic()
-    deadline = start + timeout
+    # None is no clock (effort_scaled_seconds maps 0 to it): the process runs until it exits
+    deadline = math.inf if timeout is None else start + timeout
     pending_input = input
 
     with subprocess.Popen(
@@ -109,7 +111,7 @@ def _run(cmd: list[str], *, input: str | None = None,
 
 
 def _run_streaming(cmd: list[str], *, input: str | None, cwd: str | None,
-                   timeout: int, proc_env: dict,
+                   timeout: float | None, proc_env: dict,
                    stream_cb,
                    should_stop=None) -> subprocess.CompletedProcess:
     """Run the CLI, forwarding each stdout line to *stream_cb* live, still capturing full output."""

@@ -83,9 +83,9 @@ def spy_static(monkeypatch):
     """Fake s6_verify.run that records the static bucket and 'verifies' it."""
     seen = {}
 
-    def fake(findings, ctx, cfg, run_id=""):
+    def fake(findings, ctx, cfg, repo_id=""):
         seen["bucket"] = list(findings)
-        seen["run_id"] = run_id
+        seen["repo_id"] = repo_id
         return list(findings), []
     monkeypatch.setattr(s6_verify, "run", fake)
     return seen
@@ -342,26 +342,26 @@ def test_host_posture_is_not_scored_high():
     assert R._CVSS_BY_SUBTYPE["cmd"] >= 9.0        # ...and RCE is not a 7.5
 
 
-def test_run_id_reaches_the_static_verifier(monkeypatch, spy_static):
+def test_repo_id_reaches_the_static_verifier(monkeypatch, spy_static):
     """Without this, S6's progress file falls back to the shared "current"
     namespace and concurrent EV-armed scans overwrite each other."""
-    R.run([_f()], _ctx(collection=False), _cfg(), run_id="rid-123")
-    assert spy_static["run_id"] == "rid-123"
+    R.run([_f()], _ctx(collection=False), _cfg(), repo_id="rid-123")
+    assert spy_static["repo_id"] == "rid-123"
 
 
-def test_run_id_reaches_static_on_the_main_path(monkeypatch, spy_static):
+def test_repo_id_reaches_static_on_the_main_path(monkeypatch, spy_static):
     """Same guarantee at the post-EV call site, not just the EV-off early-out."""
     _fake_map(monkeypatch, _MATCH)
     _fake_verify(monkeypatch, Verdict(status="NOT_CONFIRMED", subtype="sqli",
                                       evidence="no tell"))
-    R.run([_f()], _ctx(), _cfg(), run_id="rid-main")
-    assert spy_static["run_id"] == "rid-main"
+    R.run([_f()], _ctx(), _cfg(), repo_id="rid-main")
+    assert spy_static["repo_id"] == "rid-main"
 
 
 def test_no_collection_is_plain_static(monkeypatch):
     called = {}
 
-    def fake(findings, ctx, cfg, run_id=""):
+    def fake(findings, ctx, cfg, repo_id=""):
         called["yes"] = True
         return list(findings), []
     monkeypatch.setattr(s6_verify, "run", fake)
@@ -632,7 +632,7 @@ def test_fresh_credential_proceeds_normally(monkeypatch, spy_static):
 @pytest.mark.parametrize("knobs, want_reauth, want_skew", [
     ({"max_reauth": 0, "auth_expiry_skew_s": 0}, 0, 0.0),        # 0 is honoured, not defaulted
     ({"max_reauth": 5, "auth_expiry_skew_s": 30}, 5, 30.0),
-    ({"max_reauth": None, "auth_expiry_skew_s": None}, 3, 60.0),  # unset → the default
+    ({"max_reauth": None, "auth_expiry_skew_s": None}, 10, 60.0),  # unset → the default
 ])
 def test_auth_knobs_reach_the_provider_as_configured(monkeypatch, spy_static,
                                                      knobs, want_reauth, want_skew):
@@ -664,7 +664,7 @@ def test_ev_confirmed_finding_static_rejects_is_rescued(monkeypatch):
                                       evidence="SQL error", confidence="high",
                                       method="deterministic-backed"))
 
-    def fake_static(findings, ctx, cfg, run_id=""):
+    def fake_static(findings, ctx, cfg, repo_id=""):
         dropped = [DroppedFinding(file=f.file, line=f.line_start, vuln_class=f.vuln_class,
                                   title=f.title, chunk_id=f.chunk_id,
                                   reason="FALSE_POSITIVE", detail="looks benign to static")
@@ -689,7 +689,7 @@ def test_legacy_mode_does_not_rescue(monkeypatch):
     _fake_verify(monkeypatch, Verdict(status="CONFIRMED", subtype="sqli", evidence="judged",
                                       confidence="medium", method="agent-judged"))
 
-    def fake_static(findings, ctx, cfg, run_id=""):
+    def fake_static(findings, ctx, cfg, repo_id=""):
         return [], [DroppedFinding(file=f.file, line=f.line_start, vuln_class=f.vuln_class,
                                    title=f.title, chunk_id=f.chunk_id,
                                    reason="FALSE_POSITIVE", detail="x") for f in findings]
@@ -714,7 +714,7 @@ def test_ev_and_static_calls_land_in_separate_phase_buckets(monkeypatch):
         return Verdict(status="NOT_CONFIRMED", subtype="sqli", evidence="no tell")
     monkeypatch.setattr(R, "verify_candidate", fake_verify_candidate)
 
-    def fake_static(findings, ctx, cfg, run_id=""):
+    def fake_static(findings, ctx, cfg, repo_id=""):
         TOKENS.add({"input_tokens": 20, "output_tokens": 3})
         return list(findings), []
     monkeypatch.setattr(s6_verify, "run", fake_static)
@@ -738,7 +738,7 @@ def test_stand_down_bills_only_to_the_static_phase(monkeypatch):
     monkeypatch.setattr(R, "_ev_model", lambda cfg, purpose: None)   # no classify role
     _fake_map(monkeypatch, _MATCH)
 
-    def fake_static(findings, ctx, cfg, run_id=""):
+    def fake_static(findings, ctx, cfg, repo_id=""):
         TOKENS.add({"input_tokens": 7, "output_tokens": 1})
         return list(findings), []
     monkeypatch.setattr(s6_verify, "run", fake_static)
@@ -782,7 +782,7 @@ def test_probe_snippet_is_capped():
 def test_store_probes_flag_gates_persistence(monkeypatch, spy_static):
     calls = {"n": 0}
     monkeypatch.setattr("vvaharness.orchestrator.store.save_ev_probes",
-                        lambda run_id, rows: calls.__setitem__("n", calls["n"] + 1) or len(rows))
+                        lambda repo_id, rows: calls.__setitem__("n", calls["n"] + 1) or len(rows))
     monkeypatch.setattr("vvaharness.orchestrator.store.save_replays", lambda *a, **k: 0)
     _fake_map(monkeypatch, _MATCH)
     _fake_verify(monkeypatch, Verdict(status="NOT_CONFIRMED", subtype="sqli"))
@@ -892,9 +892,9 @@ def test_classify_knobs_reach_the_refinement(monkeypatch, spy_static):
 
     monkeypatch.setattr(R, "_ev_model", lambda cfg, purpose: "m")
     monkeypatch.setattr(ev_llm, "refine", spy_refine)
-    R.run([_f()], _ctx(), _cfg_llm(**{"classify.batch": 5,
-                                      "classify.parallel": 2}))
-    assert (seen["batch"], seen["parallel"]) == (5, 2)
+    R.run([_f()], _ctx(), _cfg_llm(**{"classify.parallel": 2}))
+    assert seen["parallel"] == 2
+    assert "batch" not in seen          # hardcoded in classify/llm.py
     # the triage output cap is NOT config — `batch` already bounds that output, so a
     # second dial could only be set out of step with the first.
     assert "max_tokens" not in seen
@@ -914,12 +914,7 @@ def test_mapper_knobs_reach_both_mapping_stages(monkeypatch, spy_static):
 
     monkeypatch.setattr(R, "build_index", spy_index)
     monkeypatch.setattr(R, "map_to_endpoints", spy_map)
-    R.run([_f()], _ctx(), _cfg_llm(**{
-        "mapper.max_turns": 7, "mapper.parallel": 2,
-        "mapper.endpoint_index.chunk": 3,
-        "mapper.finding_map.chunk": 2, "mapper.finding_map.max_endpoints": 1,
-    }))
-    # stage 1 takes its OWN chunk size; both stages share max_turns/parallel
-    assert (index_kw["chunk"], index_kw["max_turns"], index_kw["parallel"]) == (3, 7, 2)
-    assert (map_kw["chunk"], map_kw["max_turns"], map_kw["parallel"]) == (2, 7, 2)
-    assert map_kw["max_endpoints"] == 1
+    R.run([_f()], _ctx(), _cfg_llm(**{"mapper.parallel": 2}))
+    # parallel is the only mapper knob config still drives; chunk/turn caps are module constants
+    assert index_kw["parallel"] == map_kw["parallel"] == 2
+    assert not {"chunk", "max_turns", "max_endpoints"} & (set(index_kw) | set(map_kw))

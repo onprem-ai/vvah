@@ -36,7 +36,10 @@ from docker.utils import parse_host
 from requests.exceptions import ReadTimeout, RequestException
 
 from vvaharness.backends.sandbox.docker import egress, evnet, policy
-from vvaharness.backends.sandbox.models import SandboxUnavailableError
+from vvaharness.backends.sandbox.models import (
+    UPSTREAM_SETTING,
+    SandboxUnavailableError,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -44,6 +47,7 @@ if TYPE_CHECKING:
     from docker.models.images import Image
 
     from vvaharness.backends.sandbox.docker.models import RunPlan
+    from vvaharness.backends.sandbox.models import Upstream
 
 #: A registry behind an authenticating proxy answers a pull with this, while the daemon itself
 #: stays perfectly reachable -- so "docker is up" is not evidence the sandbox can run.
@@ -120,12 +124,10 @@ def local_daemon(host: str | None) -> bool:
 
 
 def _effective_daemon_host() -> str | None:
-    """The daemon endpoint `from_env` will use: `DOCKER_HOST`, else the current CLI context.
-
-    docker-py 7.2's `from_env(use_context=True)` resolves `DOCKER_CONTEXT` / `config.json`'s
-    `currentContext` when `DOCKER_HOST` is unset, so the env var alone under-reports: asking
-    docker-py's own resolver is what keeps this gate and the connection talking about one daemon.
-    """
+    """The daemon endpoint `from_env` will use: `DOCKER_HOST`, else the current CLI context."""
+    # docker-py 7.2's `from_env(use_context=True)` resolves `DOCKER_CONTEXT` / `config.json`'s
+    # `currentContext` when `DOCKER_HOST` is unset, so the env var alone under-reports: asking
+    # docker-py's own resolver is what keeps this gate and the connection talking about one daemon.
     host = os.environ.get(_DAEMON_HOST_ENV)
     if host:
         return host
@@ -140,16 +142,14 @@ def _effective_daemon_host() -> str | None:
 
 
 def _require_local_daemon(*, allow_remote: bool) -> None:
-    """Refuse a daemon on another machine unless the operator said it is the same one.
-
-    Every mount in the plan is a path on THIS host, and the boundary's whole premise is that
-    the container sees only what was mounted; against a remote daemon those paths either do not
-    exist or, worse, name something else entirely on that machine.
-
-    Raises:
-        SandboxUnavailableError: If `DOCKER_HOST` or the current CLI context names a non-local
-            daemon.
-    """
+    """Refuse a daemon on another machine unless the operator said it is the same one."""
+    # Every mount in the plan is a path on THIS host, and the boundary's whole premise is that
+    # the container sees only what was mounted; against a remote daemon those paths either do not
+    # exist or, worse, name something else entirely on that machine.
+    #
+    # Raises:
+    #     SandboxUnavailableError: If `DOCKER_HOST` or the current CLI context names a non-local
+    #         daemon.
     host = _effective_daemon_host()
     if allow_remote or local_daemon(host):
         return
@@ -164,11 +164,9 @@ def _require_local_daemon(*, allow_remote: bool) -> None:
 
 
 def connect(*, allow_remote: bool = False) -> docker.DockerClient:
-    """Connect to the local Docker daemon, or raise a clear, actionable error.
-
-    Raises:
-        SandboxUnavailableError: If the daemon is not local, or none answers.
-    """
+    """Connect to the local Docker daemon, or raise a clear, actionable error."""
+    # Raises:
+    #     SandboxUnavailableError: If the daemon is not local, or none answers.
     _require_local_daemon(allow_remote=allow_remote)
     client: docker.DockerClient | None = None
     try:
@@ -187,12 +185,10 @@ def connect(*, allow_remote: bool = False) -> docker.DockerClient:
 
 
 def warn_weak_isolation(client: docker.DockerClient) -> None:
-    """Say on stderr when this daemon or invoker confines the container less than documented.
-
-    A warning, not a refusal: a kernel without seccomp exists, and root invokers (CI,
-    Docker-in-Docker) are common. The hardening options the backend passes leave syscall
-    filtering to the daemon's default profile, so an unconfined daemon voids it silently.
-    """
+    """Say on stderr when this daemon or invoker confines the container less than documented."""
+    # A warning, not a refusal: a kernel without seccomp exists, and root invokers (CI,
+    # Docker-in-Docker) are common. The hardening options the backend passes leave syscall
+    # filtering to the daemon's default profile, so an unconfined daemon voids it silently.
     if hasattr(os, "getuid") and os.getuid() == 0:
         print("  WARN: sandbox: running as root, so the container runs as uid 0 and can read "
               "root-owned files in its mounts; run vvaharness as an unprivileged user.",
@@ -209,12 +205,37 @@ def warn_weak_isolation(client: docker.DockerClient) -> None:
               "profile.", file=sys.stderr)
 
 
-def _pull(client: docker.DockerClient, image: str) -> Image:
-    """Pull *image*, distinguishing a proxy's auth demand from a genuinely missing tag.
+#: What a Docker Desktop daemon reports as its `OperatingSystem`, on every host platform.
+_DOCKER_DESKTOP_OS: Final = "Docker Desktop"
 
-    Raises:
-        SandboxUnavailableError: If the pull fails, naming the likely cause.
-    """
+
+def is_docker_desktop(client: docker.DockerClient) -> bool:
+    """Whether *client*'s daemon is Docker Desktop's, the only one that serves its proxy."""
+    with contextlib.suppress(DockerException, RequestException):
+        return client.info().get("OperatingSystem") == _DOCKER_DESKTOP_OS
+    return False
+
+
+def require_docker_desktop(client: docker.DockerClient) -> None:
+    """Refuse `sandbox.upstream_proxy: docker-desktop` on a daemon that is not Docker Desktop's."""
+    # Elsewhere its proxy name resolves to nothing, or to whatever a resolver answers for it.
+    #
+    # Raises:
+    #     SandboxUnavailableError: If the daemon is not Docker Desktop's, or cannot say.
+    if is_docker_desktop(client):
+        return
+    msg = (
+        f"{UPSTREAM_SETTING}: docker-desktop sends the run through Docker Desktop's proxy, but "
+        f"this Docker daemon is not Docker Desktop's. Set {UPSTREAM_SETTING}: true to use the "
+        f"proxy HTTPS_PROXY names instead."
+    )
+    raise SandboxUnavailableError(msg)
+
+
+def _pull(client: docker.DockerClient, image: str) -> Image:
+    """Pull *image*, distinguishing a proxy's auth demand from a genuinely missing tag."""
+    # Raises:
+    #     SandboxUnavailableError: If the pull fails, naming the likely cause.
     try:
         client.images.pull(image)
         return client.images.get(image)
@@ -242,12 +263,10 @@ def _absent_image_msg(image: str) -> str:
 
 
 def _pinned(resolved: Image, image: str) -> str:
-    """The immutable id *image* resolved to, which is what the container is created from.
-
-    Raises:
-        SandboxUnavailableError: If the daemon reports no id. Returning the tag instead would
-            silently restore the double resolution the pin exists to remove.
-    """
+    """The immutable id *image* resolved to, which is what the container is created from."""
+    # Raises:
+    #     SandboxUnavailableError: If the daemon reports no id. Returning the tag instead would
+    #         silently restore the double resolution the pin exists to remove.
     image_id = str(resolved.id or "")
     if not image_id:
         msg = (
@@ -260,16 +279,14 @@ def _pinned(resolved: Image, image: str) -> str:
 
 
 def require_image(client: docker.DockerClient, image: str, *, allow_pull: bool = False) -> str:
-    """Ensure *image* exists locally and return the IMMUTABLE id it resolves to.
-
-    The id, not the tag, is what the container is then created from: a tag is mutable, and
-    re-resolving it at create time can yield a different image than the one checked here. The
-    default is no pull, which is also what `doctor` gets: a readiness check must report a
-    missing image, never acquire one as a side effect.
-
-    Raises:
-        SandboxUnavailableError: If the image is absent, or cannot be checked or pulled.
-    """
+    """Ensure *image* exists locally and return the IMMUTABLE id it resolves to."""
+    # The id, not the tag, is what the container is then created from: a tag is mutable, and
+    # re-resolving it at create time can yield a different image than the one checked here. The
+    # default is no pull, which is also what `doctor` gets: a readiness check must report a
+    # missing image, never acquire one as a side effect.
+    #
+    # Raises:
+    #     SandboxUnavailableError: If the image is absent, or cannot be checked or pulled.
     try:
         resolved = client.images.get(image)
     except ImageNotFound as exc:
@@ -287,11 +304,9 @@ SEMGREP_IMAGE_LABEL: Final = "org.vvaharness.semgrep"
 
 
 def warn_missing_semgrep(client: docker.DockerClient, image_id: str) -> None:
-    """Say on stderr, before the run, when the image *image_id* was built without `semgrep`.
-
-    A warning, not a refusal: a scan already continues without Semgrep evidence when `semgrep`
-    is missing. Read off the image's label, so no container has to start to find out.
-    """
+    """Say on stderr, before the run, when the image *image_id* was built without `semgrep`."""
+    # A warning, not a refusal: a scan already continues without Semgrep evidence when `semgrep`
+    # is missing. Read off the image's label, so no container has to start to find out.
     try:
         labels = client.images.get(image_id).labels or {}
     # Advisory only: an image that cannot describe itself still runs the scan it was asked to.
@@ -306,15 +321,13 @@ def warn_missing_semgrep(client: docker.DockerClient, image_id: str) -> None:
 
 
 def require_local_image(client: docker.DockerClient, image: str) -> str:
-    """The sidecar image's id, requiring it locally and NEVER pulling -- not even `allow_pull`.
-
-    This is the sidecar's image: it sees every model request in cleartext CONNECT form, so an
-    unpinned registry answer standing in for it is not a trade an operator knob may make, and
-    the id is what the sidecar is then created from for the same reason as the scan image.
-
-    Raises:
-        SandboxUnavailableError: If the image is absent or cannot be checked.
-    """
+    """The sidecar image's id, requiring it locally and NEVER pulling -- not even `allow_pull`."""
+    # This is the sidecar's image: it sees every model request in cleartext CONNECT form, so an
+    # unpinned registry answer standing in for it is not a trade an operator knob may make, and
+    # the id is what the sidecar is then created from for the same reason as the scan image.
+    #
+    # Raises:
+    #     SandboxUnavailableError: If the image is absent or cannot be checked.
     try:
         resolved = client.images.get(image)
     except ImageNotFound as exc:
@@ -332,11 +345,9 @@ def require_local_image(client: docker.DockerClient, image: str) -> str:
 
 @dataclass(slots=True)
 class Egress:
-    """The daemon-side halves of a mediated run, so teardown can release both.
-
-    `Any`, like `RunPlan.container_kwargs`: docker-py's model classes carry no stubs here, and
-    these are opaque handles whose only use is the daemon call that releases them.
-    """
+    """The daemon-side halves of a mediated run, so teardown can release both."""
+    # `Any`, like `RunPlan.container_kwargs`: docker-py's model classes carry no stubs here, and
+    # these are opaque handles whose only use is the daemon call that releases them.
 
     volume: Any = None
     proxy: Any = None
@@ -352,15 +363,44 @@ def _listening(container: Any, bridges: int = 1) -> bool:
     return False
 
 
-def _await_ready(container: Any, timeout: float | None = None, bridges: int = 1) -> None:
-    """Poll *container* until squid and every socat bridge report a listening socket.
+def _upstream_refused(container: Any) -> bool:
+    """Whether the sidecar's output says its start-up connection to the upstream proxy failed."""
+    with contextlib.suppress(DockerException, ReadTimeout):
+        out = container.logs(stdout=True, stderr=True)
+        text = out.decode("utf-8", "replace") if isinstance(out, bytes) else str(out)
+        return egress.UPSTREAM_UNREACHABLE_MARKER in text
+    return False
 
-    Daemon status `running` is not readiness: squid may still be parsing the generated config,
-    or have refused it, and a scan started then races its own first model call.
 
-    Raises:
-        SandboxUnavailableError: If it exits, or never reports the listener.
-    """
+def _upstream_msg(upstream: Upstream) -> str:
+    """Why a run stopped on an unreachable upstream proxy, and where to look."""
+    msg = (
+        f"the mediated-network egress proxy could not connect to the upstream proxy "
+        f"{upstream.describe()} that {UPSTREAM_SETTING} sends it through, so the scan would have "
+        f"run with no way out. Check the proxy is running and reachable from a container."
+    )
+    if upstream.via_host_gateway:
+        msg += (
+            " It listens on this machine's loopback, which a container reaches through Docker's "
+            "host gateway: on Linux the proxy must also listen on the Docker bridge address "
+            "(for example 172.17.0.1), not on 127.0.0.1 alone."
+        )
+    if upstream.docker_desktop:
+        msg += " Check Docker Desktop's proxy settings: Settings > Resources > Proxies."
+    return msg
+
+
+def _await_ready(
+    container: Any, timeout: float | None = None, bridges: int = 1,
+    upstream: Upstream | None = None,
+) -> None:
+    """Poll *container* until squid and every socat bridge report a listening socket."""
+    # Daemon status `running` is not readiness: squid may still be parsing the generated config,
+    # or have refused it, and a scan started then races its own first model call. With
+    # *upstream*, a sidecar that exited on its start-up check of that proxy is reported as such.
+    #
+    # Raises:
+    #     SandboxUnavailableError: If it exits, or never reports the listener.
     deadline = time.monotonic() + (_READY_TIMEOUT_SECONDS if timeout is None else timeout)
     while time.monotonic() < deadline:
         container.reload()
@@ -369,6 +409,8 @@ def _await_ready(container: Any, timeout: float | None = None, bridges: int = 1)
         if getattr(container, "status", "") in ("exited", "dead"):
             break
         time.sleep(_READY_POLL_SECONDS)
+    if upstream is not None and _upstream_refused(container):
+        raise SandboxUnavailableError(_upstream_msg(upstream))
     msg = (
         "the mediated-network egress proxy never reported a listening socket; the scan would "
         "have run with no reachable model endpoint. Check `docker logs` for the sidecar "
@@ -379,21 +421,20 @@ def _await_ready(container: Any, timeout: float | None = None, bridges: int = 1)
     raise SandboxUnavailableError(msg)
 
 
-def start_egress(
+def start_egress(  # noqa: PLR0913 -- keyword-only: the sidecar's names, bridges and proxy
     client: docker.DockerClient, plan: RunPlan, *, volume_name: str, proxy_name: str,
-    bridges: int = 1,
+    bridges: int = 1, upstream: Upstream | None = None,
 ) -> Egress:
-    """Create the socket volume and the proxy sidecar, and wait for the proxy to listen.
-
-    The volume is the only thing the sidecar and the scan container share: no network joins
-    them, so the scan container keeps loopback alone. The sidecar sits on the default bridge,
-    its outside leg. Its whole argument set comes from *plan* (`policy.derive_sidecar`), which
-    already mounts this volume, so the sidecar's hardening cannot drift from the scan
-    container's. *bridges* is how many sockets it serves: the proxy's, and one per forward.
-
-    Raises:
-        SandboxUnavailableError: If either half cannot be created or the proxy never listens.
-    """
+    """Create the socket volume and the proxy sidecar, and wait for the proxy to listen."""
+    # The volume is the only thing the sidecar and the scan container share: no network joins
+    # them, so the scan container keeps loopback alone. The sidecar sits on the default bridge,
+    # its outside leg. Its whole argument set comes from *plan* (`policy.derive_sidecar`), which
+    # already mounts this volume, so the sidecar's hardening cannot drift from the scan
+    # container's. *bridges* is how many sockets it serves: the proxy's, and one per forward.
+    # *upstream* is the proxy *plan* sends traffic through, named if the sidecar cannot reach it.
+    #
+    # Raises:
+    #     SandboxUnavailableError: If either half cannot be created or the proxy never listens.
     acquired = Egress()
     try:
         acquired.volume = client.volumes.create(
@@ -407,7 +448,7 @@ def start_egress(
             **plan.container_kwargs(),
         )
         acquired.proxy.start()
-        _await_ready(acquired.proxy, bridges=bridges)
+        _await_ready(acquired.proxy, bridges=bridges, upstream=upstream)
     # ReadTimeout is requests', not docker-py's, and any of these calls can raise it: uncaught
     # it escapes as a bare traceback AND leaks the volume and the sidecar.
     except (DockerException, ReadTimeout) as exc:
@@ -431,16 +472,14 @@ _ACCEPT_MARKER: Final = "accepting connection"
 
 
 def check_callback(acquired: Egress, host_port: int, timeout: float = 5.0) -> None:
-    """Prove the published callback port reaches the sidecar, before the scan relies on it.
-
-    The host leg only: the listener it ends at starts with exploit verification, long after
-    this, and its own self-test covers the container side. A connection accepted on the host
-    is not enough -- Docker Desktop's port forwarder accepts before it reaches anything -- so
-    the proof is socat in the sidecar logging the connection.
-
-    Raises:
-        SandboxUnavailableError: If the sidecar never sees the connection.
-    """
+    """Prove the published callback port reaches the sidecar, before the scan relies on it."""
+    # The host leg only: the listener it ends at starts with exploit verification, long after
+    # this, and its own self-test covers the container side. A connection accepted on the host
+    # is not enough -- Docker Desktop's port forwarder accepts before it reaches anything -- so
+    # the proof is socat in the sidecar logging the connection.
+    #
+    # Raises:
+    #     SandboxUnavailableError: If the sidecar never sees the connection.
     seen = _accepted(acquired.proxy)
     with contextlib.suppress(OSError), socket.create_connection(
         (evnet.HOST_LOOPBACK, host_port), timeout=timeout
@@ -470,11 +509,10 @@ def _accepted(container: Any) -> int:
 
 
 def stop_egress(acquired: Egress | None) -> None:
-    """Remove the sidecar and its socket volume, in that order; a partial acquisition is expected.
-
-    The volume goes last because Docker refuses to remove one a container still mounts; the
-    scan container is already gone by the time `teardown` reaches this.
-    """
+    """Remove the sidecar and its socket volume, in that order."""
+    # A partial acquisition is expected.
+    # The volume goes last because Docker refuses to remove one a container still mounts; the
+    # scan container is already gone by the time `teardown` reaches this.
     if acquired is None:
         return
     # Any requests error, a daemon gone mid-run included, not only a read timeout: one escaping
@@ -487,19 +525,20 @@ def stop_egress(acquired: Egress | None) -> None:
             acquired.volume.remove()
 
 
-def _owner_dead(labels: Mapping[str, str], host: str) -> bool:
-    """Whether *labels* name an owner process on THIS machine that no longer exists.
+#: A pid has at most nine digits on every supported platform, so `int` and `os.kill` accept it
+_PID_DIGITS = 9
 
-    Every unclear case reads as alive, so a sweep can leave something behind but never remove
-    a run that is still being watched: another machine's owner, an unreadable or non-positive
-    pid (`kill(0)` and `kill(-1)` address process groups), a process this user may not signal
-    (someone else's, alive), and Windows, where `os.kill` terminates rather than probes.
-    """
+
+def _owner_dead(labels: Mapping[str, str], host: str) -> bool:
+    """Whether *labels* name an owner process on THIS machine that no longer exists."""
+    # Every unclear case reads as alive, so a sweep can leave something behind but never remove
+    # a run that is still being watched: another machine's owner, an unreadable or non-positive
+    # pid (`kill(0)` and `kill(-1)` address process groups), a process this user may not signal
+    # (someone else's, alive), and Windows, where `os.kill` terminates rather than probes.
     pid = labels.get(policy.OWNER_PID_LABEL, "")
-    # `isdigit` refuses a sign, so a negative pid never reaches `kill`; zero is refused by name.
-    if os.name == "nt" or labels.get(policy.OWNER_HOST_LABEL) != host or not pid.isdigit() or (
-        int(pid) == 0
-    ):
+    # No sign and no superscript reach `int`; zero is refused by name
+    usable = pid.isdecimal() and len(pid) <= _PID_DIGITS and int(pid) != 0
+    if os.name == "nt" or labels.get(policy.OWNER_HOST_LABEL) != host or not usable:
         return False
     try:
         os.kill(int(pid), 0)
@@ -511,10 +550,8 @@ def _owner_dead(labels: Mapping[str, str], host: str) -> bool:
 
 
 def _conf_dirs(container: Any) -> list[Path]:
-    """The generated-config directories bound into a sidecar, and nothing else.
-
-    Only a directory with the egress prefix directly inside this machine's temp directory.
-    """
+    """The generated-config directories bound into a sidecar, and nothing else."""
+    # Only a directory with the egress prefix directly inside this machine's temp directory.
     tmp = Path(tempfile.gettempdir()).resolve()
     binds = (container.attrs.get("HostConfig") or {}).get("Binds") or []
     sources = (Path(bind.split(":", 1)[0]) for bind in binds)
@@ -535,14 +572,12 @@ def _remove_orphan(container: Any) -> None:
 
 
 def sweep_orphans(client: docker.DockerClient) -> None:
-    """Remove the containers, socket volumes and config dirs of a run whose owner died.
-
-    Teardown runs on every exit Python sees, SIGTERM included, but not on SIGKILL or a crash:
-    then the scan container goes on running the scan unwatched, and the sidecar and its volume
-    stay up for good. Containers first, since a volume a container mounts cannot be removed.
-    Best effort, item by item: what the daemon cannot list or remove now is found again by the
-    next contained run.
-    """
+    """Remove the containers, socket volumes and config dirs of a run whose owner died."""
+    # Teardown runs on every exit Python sees, SIGTERM included, but not on SIGKILL or a crash:
+    # then the scan container goes on running the scan unwatched, and the sidecar and its volume
+    # stay up for good. Containers first, since a volume a container mounts cannot be removed.
+    # Best effort, item by item: what the daemon cannot list or remove now is found again by the
+    # next contained run.
     host = socket.gethostname()
     owned = {"label": f"{policy.OWNER_HOST_LABEL}={host}"}
     with contextlib.suppress(DockerException, ReadTimeout):

@@ -212,19 +212,15 @@ def _switch(value):
 
 
 def test_may_run_is_false_for_a_plain_scan():
-    assert options.may_run(_switch("auto"), _env()) is False
-
-
-def test_may_run_is_true_once_a_collection_is_given():
-    assert options.may_run(_switch("auto"), _env("/tmp/c.json")) is True
-
-
-def test_a_bare_resume_does_not_demand_ev_credentials():
     """EV may still run on a resume from a checkpointed collection — but whether one was
     stored is not knowable at preflight, and answering "yes" would make an ordinary SAST
     resume fail for want of a credential its stages never use. Answering "no" only costs
     the early warning: EV degrades on an unavailable model anyway."""
     assert options.may_run(_switch("auto"), _env()) is False
+
+
+def test_may_run_is_true_once_a_collection_is_given():
+    assert options.may_run(_switch("auto"), _env("/tmp/c.json")) is True
 
 
 def test_may_run_is_true_whenever_ev_is_required():
@@ -257,6 +253,20 @@ def test_required_is_satisfied_by_a_collection_or_a_resume():
     """A resume may carry the collection in its checkpoint, so it is not a violation."""
     assert options.resolution_error(_switch("true"), _run_args(), _env("/tmp/c.json")) is None
     assert options.resolution_error(_switch("true"), _run_args(resume=True), _env()) is None
+
+
+def test_required_is_refused_outright_for_a_batch():
+    """A batch never verifies, so nothing can satisfy `true` there. One refusal up
+    front, before any spend, instead of a "requires a collection" error raised per repo."""
+    for env, resume in ((_env(), False), (_env(), True), (_env("/tmp/c.json"), False)):
+        args = SimpleNamespace(resume=resume, repo_file="repos.txt")
+        err = options.resolution_error(_switch("true"), args, env)
+        assert err and "single-repo only" in err and "enabled: auto" in err
+
+
+def test_a_batch_with_optional_ev_is_not_refused():
+    args = SimpleNamespace(resume=True, repo_file="repos.txt")
+    assert options.resolution_error(_switch("auto"), args, _env()) is None
 
 
 def test_a_vetoed_collection_aborts():
@@ -366,6 +376,7 @@ def _usable_pair():
 
 
 def test_model_preflight_passes_on_the_minimum(monkeypatch):
+    """`mapper` falls back to `classify`; `attacker` absent costs only the loop."""
     monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/claude")
     assert options.model_preflight(_models(**_usable_pair())) is None
 
@@ -383,12 +394,6 @@ def test_the_indispensable_roles_must_be_declared(present, missing):
     assert "cannot run without" in err
 
 
-def test_the_optional_roles_may_simply_be_absent(monkeypatch):
-    """`mapper` falls back to `classify`; `attacker` absent costs only the loop."""
-    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/claude")
-    assert options.model_preflight(_models(**_usable_pair())) is None
-
-
 def test_a_declared_attacker_off_sdk_is_refused(monkeypatch):
     """Declared-and-unusable is a misconfiguration. The message says both ways out, so a
     reader is not left guessing which they wanted."""
@@ -396,6 +401,20 @@ def test_a_declared_attacker_off_sdk_is_refused(monkeypatch):
     err = options.model_preflight(_models(attacker=_cli(), **_usable_pair()))
     assert err and "must be via:sdk" in err
     assert "remove the role" in err
+
+
+def test_a_contained_cli_ev_role_names_the_image_not_the_path(monkeypatch):
+    """A resumed run whose collection is checkpointed is unarmed at the containment gate, so
+    only this check sees its cli roles; inside the container it must name the image."""
+    from vvaharness.backends.sandbox.models import SANDBOX_EGRESS_ENV
+
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    monkeypatch.delenv(SANDBOX_EGRESS_ENV, raising=False)
+    err = options.model_preflight(_models(**_usable_pair()))
+    assert err == "models.exploit_verification.classify via:cli — `claude` CLI not on PATH"
+    monkeypatch.setenv(SANDBOX_EGRESS_ENV, "mediated")
+    err = options.model_preflight(_models(**_usable_pair()))
+    assert err and "models.exploit_verification.classify (via: cli) cannot run in the sandbox" in err
 
 
 def test_a_missing_credential_is_reported_per_role(monkeypatch):
@@ -407,7 +426,8 @@ def test_a_missing_credential_is_reported_per_role(monkeypatch):
     assert err and "exploit_verification.attacker via:sdk" in err
 
 
-def test_a_malformed_node_is_surfaced_not_swallowed():
+def test_a_malformed_node_is_surfaced_not_swallowed(monkeypatch):
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/claude")
     err = options.model_preflight(_models(judge={"via": "cli"},      # no `id`
                                           classify=_cli()))
     assert err and "not a usable model" in err

@@ -26,13 +26,11 @@ REPORT_GLOB = "*_report.md"
 
 
 def mtime_or_missing(path: Path) -> float:
-    """*path*'s mtime, or ``-1.0`` when it cannot be stat'ed.
-
-    A sort key has to tolerate an entry that vanished mid-sort: a concurrent
-    ``vvaharness gc`` rmtrees exactly the state-artifacts dirs being ranked here, and a
-    ``stat`` inside ``sorted`` sits outside any caller's ``try`` — the escaping
-    ``FileNotFoundError`` surfaced as a bare traceback out of ``remediate``.
-    """
+    """*path*'s mtime, or ``-1.0`` when it cannot be stat'ed."""
+    # A sort key has to tolerate an entry that vanished mid-sort: a concurrent
+    # ``vvaharness gc`` rmtrees exactly the state-artifacts dirs being ranked here, and a
+    # ``stat`` inside ``sorted`` sits outside any caller's ``try`` — the escaping
+    # ``FileNotFoundError`` surfaced as a bare traceback out of ``remediate``.
     try:
         return path.stat().st_mtime
     except OSError:
@@ -40,14 +38,12 @@ def mtime_or_missing(path: Path) -> float:
 
 
 def find_scan_dir(repo: Path) -> Path | None:
-    """Return ``<repo>/security-scan`` if it exists, else None.
-
-    Validated through ``artifact_dir``: a symlinked ``security-scan``
-    would otherwise let a planted link redirect the report/findings.json read
-    anywhere on disk, the same way an unguarded write would (``artifacts.py``).
-    Raises ``UnsafeArtifactDir`` on a symlink or an escape; the caller decides
-    how to surface that.
-    """
+    """Return ``<repo>/security-scan`` if it exists, else None."""
+    # Validated through ``artifact_dir``: a symlinked ``security-scan``
+    # would otherwise let a planted link redirect the report/findings.json read
+    # anywhere on disk, the same way an unguarded write would (``artifacts.py``).
+    # Raises ``UnsafeArtifactDir`` on a symlink or an escape; the caller decides
+    # how to surface that.
     scan_dir = artifact_dir(repo, SCAN_DIR_NAME)
     return scan_dir if scan_dir.is_dir() else None
 

@@ -23,7 +23,8 @@ import shutil
 import threading
 import time
 import uuid
-from collections.abc import Iterable
+from collections import Counter
+from collections.abc import Iterable, Sequence
 from contextlib import suppress
 from pathlib import Path
 from types import TracebackType
@@ -47,6 +48,7 @@ from vvaharness.context_graph_sdk.errors import (
     WorkspaceLockedError,
 )
 from vvaharness.context_graph_sdk.extractors import analysis_components
+from vvaharness.context_graph_sdk.extractors.records import FileDiagnostic
 from vvaharness.context_graph_sdk.graph import build_structural_snapshot
 from vvaharness.context_graph_sdk.identity import ProjectId, SnapshotId
 from vvaharness.context_graph_sdk.ingestion import run_builtin_ingestion
@@ -100,6 +102,34 @@ from vvaharness.context_graph_sdk.workspace.locking import WorkspaceFileLock
 _CONCURRENT_CLOSE_WAIT_SECONDS = 75.0
 _ANALYSIS_STEP_COUNT = 8
 _LOGGER = logging.getLogger(__name__)
+#: Failed files named in the warning, each cut to this many characters of its reason.
+_FAILED_FILES_SHOWN = 3
+_FAILURE_REASON_LIMIT = 120
+
+
+def _report_extraction_failures(
+    diagnostics: Sequence[FileDiagnostic], language_of: dict[str, str]
+) -> None:
+    """Warn that files failed extraction: they stay in the graph as files, with no symbols."""
+    if not diagnostics:
+        return
+    by_language = Counter(language_of.get(item.file_path, "unknown") for item in diagnostics)
+    summary = ", ".join(f"{language}={count}" for language, count in sorted(by_language.items()))
+    # repr: a file name is repository content, and a newline or escape in it must not start a line
+    shown = "; ".join(
+        f"{item.file_path!r} ({item.reason[:_FAILURE_REASON_LIMIT]!r})"
+        for item in diagnostics[:_FAILED_FILES_SHOWN]
+    )
+    hidden = len(diagnostics) - _FAILED_FILES_SHOWN
+    _LOGGER.warning(
+        "%d file(s) could not be parsed and have no symbols in the code graph (%s): %s%s",
+        len(diagnostics),
+        summary,
+        shown,
+        f"; and {hidden} more" if hidden > 0 else "",
+    )
+    for item in diagnostics:
+        _LOGGER.debug("extraction failed for %r: %r", item.file_path, item.reason)
 
 
 def _emit_progress(
@@ -303,6 +333,9 @@ class Workspace:
             and (content := read_documentation_text(walk.root, file.relative_path))
         }
         extraction = ingestion.extraction
+        _report_extraction_failures(
+            extraction.diagnostics, {file.relative_path: file.language for file in walk.files}
+        )
         _emit_progress(progress, AnalysisPhase.RESOLUTION, "Resolving relationships", 4)
         resolution = resolve_project(
             [(file.relative_path, file.language) for file in walk.files],
@@ -518,7 +551,8 @@ class Workspace:
                     separators=(",", ":"),
                     sort_keys=True,
                 )
-                + "\n"
+                + "\n",
+                encoding="utf-8",
             )
             final_path.parent.mkdir(parents=True, exist_ok=True)
             _replace_with_windows_lock_retry(candidate_path, final_path)
@@ -724,7 +758,9 @@ def _sdk_version() -> str:
 
 def _read_snapshot_integrity(database_path: str) -> tuple[str, int, int]:
     try:
-        content = (Path(database_path) / ".context-graph-sdk-fingerprint").read_text()
+        content = (Path(database_path) / ".context-graph-sdk-fingerprint").read_text(
+            encoding="utf-8"
+        )
         parsed: object = json.loads(content)
         if not isinstance(parsed, dict):
             raise ValueError("integrity sidecar is not an object")

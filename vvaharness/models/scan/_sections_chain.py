@@ -22,15 +22,19 @@ from vvaharness.models.scan._render import (
     _escape_angles,
     _md_cell,
 )
-from vvaharness.models.scan.findings import Chain
+from vvaharness.models.scan.findings import (
+    CHAIN_PROVEN,
+    CHAIN_REJECTED,
+    CHAIN_UNPROVEN,
+    Chain,
+    chain_partition,
+)
 from vvaharness.models.scan.threat import ThreatModel
 
 if TYPE_CHECKING:
     from vvaharness.models.scan.report import FinalReport
 
 log = logging.getLogger(__name__)
-
-_UNPROMOTED_SHOWN = 20
 
 
 def _chain_lines(report, n: int, c: Chain) -> list[str]:
@@ -40,11 +44,11 @@ def _chain_lines(report, n: int, c: Chain) -> list[str]:
         for idx in c.steps
     )
     blocked = (
-        f"  \n**Blocked by:** "
+        f"  \n**Blocked if present:** "
         f"{', '.join(_md_cell(x) for x in c.blocked_by_controls)}"
         if c.blocked_by_controls else ""
     )
-    # "Requires" and "Blocked by" are opposites and must NEVER share a label (reads as mitigated)
+    # "Requires" and "Blocked if present" are opposites and must NEVER share a label
     requires = (
         f"  \n**Requires:** "
         f"{', '.join(_md_cell(x) for x in c.preconditions)}"
@@ -70,18 +74,11 @@ def _chain_lines(report, n: int, c: Chain) -> list[str]:
             loc = (f" (`{_md_cell(ln.file).replace(chr(96), chr(0x2CB))}"
                    f":{ln.line}`)" if ln.file and ln.line else "")
             out.append(f"- {ln.from_id} → {ln.to_id}{mech}{loc}")
-    # Read straight off `severity_decision`: re-deriving from one bool words both edges wrong
-    _decision_note = {
-        "lift_withheld": ("severity not raised to the strongest "
-                          "constituent finding"),
-        "self_raise_capped": ("severity capped at the strongest "
-                              "constituent finding"),
-    }
     meta: list[str] = []
     if c.link_coverage:
         meta.append(f"Link coverage: {_md_cell(c.link_coverage)}")
-    if note := _decision_note.get(c.severity_decision):
-        meta.append(note)
+    if c.severity_decision == "lift_withheld":
+        meta.append("severity not raised to the strongest constituent finding")
     meta.extend(_md_cell(a) for a in c.quality_notes)
     meta.extend(_md_cell(a) for a in c.disclosures)
     if meta:
@@ -93,84 +90,87 @@ def _chain_lines(report, n: int, c: Chain) -> list[str]:
     ])
     return out
 
-def _unpromoted_pairs_text(report: FinalReport) -> str:
-    """The unpromoted (owner, target) pairs as `#N → #M`, capped at _UNPROMOTED_SHOWN."""
-    pairs = report.unpromoted_links
-    shown = ", ".join(f"#{o + 1} → #{t + 1}" for o, t in pairs[:_UNPROMOTED_SHOWN])
-    more = len(pairs) - _UNPROMOTED_SHOWN
-    return f"{shown} (+{more} more)" if more > 0 else shown
-
-def _unpromoted_link_leadin(report: FinalReport) -> list[str]:
-    """One italic note for feeds links no shipped chain carries; empty when there are none."""
-    n = len(report.unpromoted_links)
-    if not n:
-        return []
-    return [(f"_The chain pass marked {n} link(s) between findings as chain potential that "
-             f"no chain below carries in order: {_unpromoted_pairs_text(report)}. Disclosed, "
-             "not promoted: a chain needs link evidence, a marked link does not._"), ""]
-
 def _chain_removal_leadins(report: FinalReport) -> list[str]:
-    """Notes for chains removed before rendering, shown even when other chains survive."""
+    """Notes for proposed chains the code checks removed, shown even when other chains survive."""
     return [line for note, n in (
-        (f"_{report.chains_dropped} further proposed chain(s) were "
-         "removed: their steps did not resolve to two or more "
-         "distinct findings in this report._", report.chains_dropped),
-        (f"_{report.chains_deduped} further proposed chain(s) were "
-         "identical to a chain already shown and were collapsed._",
-         report.chains_deduped),
-        ((f"_{report.chains_invalid} further proposed chain(s) were removed: the reply "
-          "wrote them in a shape this report could not read (a required field missing "
-          "or unreadable)._"), report.chains_invalid),
+        ((f"_{report.chains_dropped} chain(s) the chain review proposed were removed: their "
+          "steps did not resolve to two or more distinct findings, or the review judged them "
+          "infeasible._"), report.chains_dropped),
+        ((f"_{report.chains_deduped} chain(s) the chain review proposed repeated a chain "
+          "already shown, or part of one, and were collapsed._"), report.chains_deduped),
+        ((f"_{report.chains_invalid} chain(s) the chain review returned were removed: "
+          "their steps were not two to four distinct findings of their window named by id, "
+          "a step had no judgement, or a rule chain's number did not match its steps._"),
+         report.chains_invalid),
     ) if n for line in (note, "")]
 
 def _terminal_diversity_leadin(report: FinalReport) -> list[str]:
     """One italic note when several chains end at one place; empty when every chain ends apart."""
     # Keyed on the terminal LOCATION, not the index, so two copies of one sink count once
-    n = len(report.chains)
-    m = len({(f.file, f.line_start)
-             for f in (report.findings[c.steps[-1]].finding for c in report.chains if c.steps)})
+    proven = [c for c in report.chains if chain_partition(c) == CHAIN_PROVEN]
+    n = len(proven)
+    m = len({report.findings[c.steps[-1]].finding.location() for c in proven if c.steps})
     if n <= m:
         return []
     return [(f"_{n} chain(s) below end at {m} distinct final step(s); a count of chains "
              "is not a count of distinct sinks._"), ""]
 
-def _summary_reconciliation_note(report: FinalReport) -> list[str]:
-    """One italic note under the summary when chains were removed; the summary is unparsed."""
-    n = report.chains_dropped + report.chains_invalid
-    if not n:
-        return []
-    return [(f"_{n} proposed chain(s) were removed before this report: their steps did not "
-             "resolve to two or more distinct findings in this report, or the entry was "
-             "written in a shape this report could not read; the summary above may still "
-             "describe them._"), ""]
-
-def _empty_chain_section_copy(report: FinalReport) -> list[str]:
-    """Empty-section copy for no surviving chain; states only what reached this report."""
-    clauses = [note for note, n in (
-        (f"{report.chains_dropped} proposed chain(s) were removed "
-         "because their steps did not resolve to two or more distinct "
-         "findings in this report.", report.chains_dropped),
-        (f"{report.chains_deduped} proposed chain(s) were identical to "
-         "another and were collapsed.", report.chains_deduped),
-        ((f"{report.chains_invalid} proposed chain(s) were written in a shape this report "
-          "could not read and were removed."), report.chains_invalid),
-        ((f"{len(report.unpromoted_links)} link(s) between findings were marked as chain "
-          f"potential ({_unpromoted_pairs_text(report)}) but no surviving chain carries "
-          "them."), len(report.unpromoted_links)),
-    ) if n]
-    if clauses:
-        return [f"No exploit chains are reported — {' '.join(clauses)}", ""]
-    return [("No exploit chains were identified — no chain entry combining findings "
-             "reached this report."), ""]
+_EMPTY_CHAIN_COPY = [("No exploit chains were identified — no chain entry combining findings "
+                      "reached this report."), ""]
 
 def _chain_pass_caveat(report: FinalReport) -> list[str]:
-    """The fixed caveat under every chain section a pass produced: the prose above is unparsed."""
-    # No findings, no pass: the zero-findings report is built without one
+    """The fixed caveat under every chain section: the rules and the review bound what is shown."""
+    # No findings, no chain building: the zero-findings report is built without it
     if not report.findings:
         return []
-    return [("_Only chain entries the chain pass submitted are checked; a path the summary "
-             "or a finding's Exploitability note above describes without one has not been "
-             "checked._"), ""]
+    return [("_Chains come from fixed linking rules over the verified findings and, when "
+             "the chain review runs, from chains it proposed; a proposed chain with a step "
+             "link the code could not check is listed as lower-confidence, and the summary "
+             "says how many windows the review covered. A path neither finds is not shown here; "
+             "that does not mean it cannot exist. Chains never appear in SARIF or change a "
+             "finding's own severity._"), ""]
+
+_LOWER_LEADIN = ("_These chains rest on a step link the scan could not check in code, or did "
+                 "not clear two or more of the deterministic quality checks noted on each; "
+                 "they are shown in full and keep their chain numbers, but weigh those notes "
+                 "before relying on them._")
+_REJECTED_LEADIN = ("_The chain review judged these rule chains infeasible: a step's "
+                    "precondition fails or two steps need contradicting conditions. Each keeps "
+                    "its reason, and none raises a finding's rank._")
+_LOWER_NOTES = 2
+
+
+def _block(report: FinalReport, heading: str, leadin: str,
+           numbered: list[tuple[int, Chain]]) -> list[str]:
+    """One sub-section of chains under its heading and lead-in; empty when it has none."""
+    if not numbered:
+        return []
+    return [heading, "", leadin, "", *(line for n, c in numbered
+                                       for line in _chain_lines(report, n, c))]
+
+
+def _render_chains(report: FinalReport) -> list[str]:
+    """The Exploit Chains section: proven chains, lower-confidence ones, then rejected paths."""
+    if not report.chains:
+        if report.enrichment_unavailable:
+            return []
+        return ["## Exploit Chains", "", *_EMPTY_CHAIN_COPY, *_chain_removal_leadins(report),
+                *_chain_pass_caveat(report)]
+    # Ordinals span the FULL list so "Chain N" resolves; an unchecked link or two quality
+    # notes price the lower block, an infeasible verdict the rejected one
+    numbered = list(enumerate(report.chains, 1))
+    part = {n: chain_partition(c) for n, c in numbered}
+    lower = [(n, c) for n, c in numbered if part[n] == CHAIN_UNPROVEN
+             or (part[n] == CHAIN_PROVEN and len(c.quality_notes) >= _LOWER_NOTES)]
+    shown = {n for n, _ in lower}
+    return ["## Exploit Chains", "", *_terminal_diversity_leadin(report),
+            *_chain_pass_caveat(report), *_chain_removal_leadins(report),
+            *(line for n, c in numbered if part[n] == CHAIN_PROVEN and n not in shown
+              for line in _chain_lines(report, n, c)),
+            *_block(report, "### Lower-confidence chains", _LOWER_LEADIN, lower),
+            *_block(report, "### Rejected paths", _REJECTED_LEADIN,
+                    [(n, c) for n, c in numbered if part[n] == CHAIN_REJECTED])]
+
 
 def _render_unreachable_appendix(report) -> list[str]:
     """Appendix listing the files named by no investigation unit, capped per `cap`."""

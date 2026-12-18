@@ -37,16 +37,16 @@ STAGE_IDS: tuple[str, ...] = ("s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7",
 PHASE_MAP: dict[str, tuple[str, str | None]] = {
     "s0-seed": ("s0", None),
     "s1-autoexclude": ("s1", "autoexclude"),
-    "s1-preprocess": ("s1", "preprocess"),
+    "s1-preprocess": ("s1", None),
     "s2-threatmodel": ("s2", "threatmodel"),
-    "s3-decompose": ("s3", "decompose"),
+    "s3-decompose": ("s3", None),
     "s4-deepdive": ("s4", "deepdive"),
-    "s5-prefilter": ("s5", "dedup"),
+    "s5-prefilter": ("s5", None),
     "s6-verify": ("s6", "verify"),
     # One phase for all four EV roles, costed at the attacker's model (else judge, mapper,
     # classify: the attacker is optional); ev-replay has no manifest
     "s6-ev": ("s6", "exploit_verification.attacker"),
-    "s7-dedup": ("s7", "dedup"),
+    "s7-dedup": ("s7", None),
     "s8-chain": ("s8", "chain"),
     "s10-remediate": ("s10", "remediate"),
     "remediation-agent-remediate": ("s10", "remediate"),
@@ -55,13 +55,13 @@ PHASE_MAP: dict[str, tuple[str, str | None]] = {
 
 STAGE_ROLES: dict[str, str | None] = {
     "s0": None,
-    "s1": "preprocess",
+    "s1": "autoexclude",
     "s2": "threatmodel",
-    "s3": "decompose",
+    "s3": None,
     "s4": "deepdive",
-    "s5": "dedup",
+    "s5": None,
     "s6": "verify",
-    "s7": "dedup",
+    "s7": None,
     "s8": "chain",
     "s9": None,
     "s10": "remediate",
@@ -73,6 +73,8 @@ ESTIMATED_COST_STAGES: frozenset[str] = frozenset({"s11"})
 ESTIMATED_COST_ROLES: frozenset[str] = frozenset({"exploit_verification.attacker"})
 # The attacker is optional, but EV's other roles still spend under its phase: price at the next
 _ROLE_FALLBACKS: dict[str, tuple[str, ...]] = {
+    # S8 runs on models.verify when models.chain is unset
+    "chain": ("verify",),
     "exploit_verification.attacker": ("exploit_verification.judge",
                                       "exploit_verification.mapper",
                                       "exploit_verification.classify"),
@@ -104,14 +106,7 @@ class TokenSnapshot(TypedDict, total=False):
 
 
 class UnattributedTokens(TypedDict):
-    """Tokens from phases that map to no stage.
-
-    Key parity with the per-stage token rows is deliberate and load-bearing:
-    the manifest's reconciliation identity is ``Σ stages + unattributed =
-    totals`` for EVERY token key. An unmapped phase with cache traffic (the
-    preflight cache probe) must land here under every key, or the manifest
-    cannot reconcile with itself.
-    """
+    """Tokens from phases that map to no stage, with every per-stage token key so stages plus unattributed always equal the totals."""
 
     prompt: int
     completion: int

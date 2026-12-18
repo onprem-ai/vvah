@@ -12,11 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Whole-invocation sandbox family: contain `scan`/`remediate`/`validate` in one container.
-
-The family's public surface: import from `vvaharness.backends.sandbox` rather than reaching
-into a submodule, so a later reshuffle inside the family cannot break `cli.py`.
-"""
+"""Whole-invocation sandbox family: contain `scan`/`remediate`/`validate` in one container."""
+# The family's public surface: import from `vvaharness.backends.sandbox` rather than reaching
+# into a submodule, so a later reshuffle inside the family cannot break `cli.py`.
 
 from vvaharness.backends.sandbox.capability import assert_supports
 from vvaharness.backends.sandbox.entry import (

@@ -52,11 +52,9 @@ def maybe_contain(args: list[str], log_flags: Sequence[str] = ()) -> tuple[list[
 
 
 def _note_contained_state(stripped: list[str]) -> None:
-    """Say so when a host follow-up's target has state that only a contained command can see.
-
-    A contained run keeps its target's state in its own subtree, which a host `--resume`,
-    `remediate`, `validate` or `ev-replay` never reads; without this line it just finds nothing.
-    """
+    """Say so when a host follow-up's target has state that only a contained command can see."""
+    # A contained run keeps its target's state in its own subtree, which a host `--resume`,
+    # `remediate`, `validate` or `ev-replay` never reads; without this line it just finds nothing.
     import os
 
     from vvaharness.backends.sandbox.models import IN_SANDBOX_ENV, SANDBOXED_COMMANDS
@@ -69,24 +67,22 @@ def _note_contained_state(stripped: list[str]) -> None:
     if not repo:
         return
     from vvaharness.orchestrator import store
-    from vvaharness.orchestrator.checkpoints import run_id_for
+    from vvaharness.orchestrator.checkpoints import repo_id_for
 
-    if store.contained_state_location(run_id_for(repo)).is_dir():
+    if store.contained_state_location(repo_id_for(repo)).is_dir():
         print(f"NOTE: {repo} also has state from a contained run, which only a command run "
               f"with the same sandbox profile can see.", file=sys.stderr)
 
 
 def _gate(args: list[str], log_flags: Sequence[str]) -> tuple[list[str], int | None]:
-    """Run *args* inside a sandbox if ``sandbox:`` is configured.
-
-    Returns the arguments with ``--no-sandbox`` consumed (it must never reach the inner parser)
-    and either the contained run's exit code or ``None`` to carry on here. A missing config falls
-    through to an uncontained run: there is no profile to ask for containment. A policy-refused
-    or unloadable one fails closed: whether it requests containment is unknowable, and a second
-    load of the same file in the inner command must not be what decides that the run escapes
-    the sandbox. A profile that DOES ask for containment and cannot get it fails too. *log_flags*
-    are the logging tokens ``_configure_logging`` already consumed, forwarded into the container.
-    """
+    """Run *args* inside a sandbox if ``sandbox:`` is configured."""
+    # Returns the arguments with ``--no-sandbox`` consumed (it must never reach the inner parser)
+    # and either the contained run's exit code or ``None`` to carry on here. A missing config falls
+    # through to an uncontained run: there is no profile to ask for containment. A policy-refused
+    # or unloadable one fails closed: whether it requests containment is unknowable, and a second
+    # load of the same file in the inner command must not be what decides that the run escapes
+    # the sandbox. A profile that DOES ask for containment and cannot get it fails too. *log_flags*
+    # are the logging tokens ``_configure_logging`` already consumed, forwarded into the container.
     import yaml
 
     from vvaharness import config as config_mod
@@ -167,10 +163,8 @@ def _gate(args: list[str], log_flags: Sequence[str]) -> tuple[list[str], int | N
 
 
 def _will_contain(cfg: object) -> bool:
-    """Whether *cfg*'s `sandbox:` block asks for containment; False when it cannot be read.
-
-    An unreadable block is reported (and refused) by the gate itself, right after.
-    """
+    """Whether *cfg*'s `sandbox:` block asks for containment; False when it cannot be read."""
+    # An unreadable block is reported (and refused) by the gate itself, right after.
     from vvaharness.backends.sandbox import SandboxError
     from vvaharness.backends.sandbox.config import load_sandbox_config, requested
 

@@ -18,7 +18,9 @@ import os
 
 import pytest
 
+import vvaharness.config as config_mod
 from vvaharness.config import (
+    _STAGE_CLOCKS,
     Config,
     ConfigPathError,
     ConfigPolicyError,
@@ -30,6 +32,7 @@ from vvaharness.config import (
     load,
 )
 from vvaharness.config.constants import is_secret_var_name
+from vvaharness.util.config import knob, registered_default
 
 
 # _expand : ${VAR} and ${VAR:-default}
@@ -147,6 +150,146 @@ def test_load_basic(tmp_path, monkeypatch):
     assert isinstance(c, Config)
     assert c.models.deepdive == "defmodel"
     assert c.n == 5
+
+
+def test_a_retired_key_warns_once_per_config_path(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(config_mod, "_WARNED_RETIRED", set())
+    p = tmp_path / "config.yaml"
+    p.write_text("step2:\n  max_config_rep_chars: 0\n", encoding="utf-8")
+    load(p)
+    load(p)
+    assert capsys.readouterr().err.count("step2.max_config_rep_chars") == 1
+    assert len(config_mod._RETIRED_KEYS) == 85
+
+
+def test_the_removed_coverage_gate_caps_warn_instead_of_failing(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(config_mod, "_WARNED_RETIRED", set())
+    p = tmp_path / "config.yaml"
+    p.write_text("step2:\n  file_coverage_max_inject_total_chars: 1\n"
+                 "  sink_coverage_max_rejections: 3\n"
+                 "  file_coverage_max_inject_chars: 40000\n", encoding="utf-8")
+    load(p)
+    err = capsys.readouterr().err
+    assert "step2.file_coverage_max_inject_total_chars" in err
+    assert "step2.sink_coverage_max_rejections" in err
+    assert "step2.file_coverage_max_inject_chars" in err
+
+
+def test_the_removed_cross_scan_dedup_knobs_warn_instead_of_failing(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(config_mod, "_WARNED_RETIRED", set())
+    p = tmp_path / "config.yaml"
+    p.write_text("dedup:\n  semantic_match: true\n  recall: true\nstep6_verify:\n"
+                 "  cross_scan_dedup: true\n  max_discoveries: 4\n", encoding="utf-8")
+    load(p)
+    err = capsys.readouterr().err
+    for key in ("dedup.semantic_match", "dedup.recall", "step6_verify.cross_scan_dedup",
+                "step6_verify.max_discoveries"):
+        assert key in err
+
+
+@pytest.mark.parametrize("value", ["0", "-3", "abc", "true"])
+def test_a_stage_turn_limit_must_be_a_positive_integer(tmp_path, value):
+    p = tmp_path / "config.yaml"
+    p.write_text(f"step4:\n  max_turns: {value}\n", encoding="utf-8")
+    with pytest.raises(ConfigPolicyError, match="step4.max_turns"):
+        load(p)
+    p.write_text("step4:\n  max_turns: 25\n", encoding="utf-8")
+    assert load(p).step4.max_turns == 25
+
+
+@pytest.mark.parametrize("section", ["step2", "step4", "step6_verify"])
+def test_a_stage_model_call_cap_must_not_be_negative(tmp_path, section):
+    p = tmp_path / "config.yaml"
+    p.write_text(f"{section}:\n  max_model_calls: -1\n", encoding="utf-8")
+    with pytest.raises(ConfigPolicyError, match=f"{section}.max_model_calls"):
+        load(p)
+    p.write_text(f"{section}:\n  max_model_calls: 0\n", encoding="utf-8")
+    assert getattr(load(p), section).max_model_calls == 0
+
+
+@pytest.mark.parametrize(("section", "key"), [
+    ("step2", "graph_tool_budget"), ("step4", "graph_tool_budget"),
+    ("step4", "cwe_tool_budget"), ("step6_verify", "graph_tool_budget")])
+def test_a_tool_budget_must_be_a_positive_integer(tmp_path, section, key):
+    p = tmp_path / "config.yaml"
+    p.write_text(f"{section}:\n  {key}: 0\n", encoding="utf-8")
+    with pytest.raises(ConfigPolicyError, match=f"{section}.{key}"):
+        load(p)
+    p.write_text(f"{section}:\n  {key}: 45\n", encoding="utf-8")
+    assert getattr(getattr(load(p), section), key) == 45
+
+
+@pytest.mark.parametrize(("section", "key"), _STAGE_CLOCKS)
+def test_a_stage_clock_refuses_zero_and_keeps_its_default_for_null(tmp_path, section, key):
+    """No stage clock may be off: 0 or below fails to load and names the key, null keeps the
+    default, and a positive whole number of seconds loads as given."""
+    p = tmp_path / "config.yaml"
+    for value in ("0", "-1", "2.5"):
+        p.write_text(f"{section}:\n  {key}: {value}\n", encoding="utf-8")
+        with pytest.raises(ConfigPolicyError, match=rf"{section}\.{key} .*cannot be turned off"):
+            load(p)
+    p.write_text(f"{section}:\n  {key}: null\n", encoding="utf-8")
+    # The stages read each clock through knob(), which reads null as the registered default
+    assert knob(load(p), f"{section}.{key}") == registered_default(f"{section}.{key}") > 0
+    p.write_text(f"{section}:\n  {key}: 45\n", encoding="utf-8")
+    assert getattr(getattr(load(p), section), key) == 45
+
+
+@pytest.mark.parametrize(("key", "value"), [("window_findings", 1), ("window_findings", 0),
+                                          ("title_chars", 0), ("detail_chars", "x")])
+def test_s8_window_and_widths_refuse_values_below_their_floor(tmp_path, key, value):
+    p = tmp_path / "config.yaml"
+    p.write_text(f"step8:\n  {key}: {value}\n", encoding="utf-8")
+    with pytest.raises(ConfigPolicyError, match=f"step8.{key}"):
+        load(p)
+
+
+@pytest.mark.parametrize("tools", ["[Read, Bash]", "[Edit]", "[Write]", "[Read, Glob]", "[]", "Read"])
+def test_s8_tool_list_refuses_execute_and_edit(tmp_path, tools):
+    p = tmp_path / "config.yaml"
+    p.write_text(f"step8:\n  allowed_tools: {tools}\n", encoding="utf-8")
+    with pytest.raises(ConfigPolicyError, match="step8.allowed_tools"):
+        load(p)
+    p.write_text("step8:\n  allowed_tools: [Read, Grep]\n", encoding="utf-8")
+    assert list(load(p).step8.allowed_tools) == ["Read", "Grep"]
+
+
+@pytest.mark.parametrize("matrix", ["[[critical, high, info]] * 4", "[[high, high]]", "high"])
+def test_s8_severity_matrix_refuses_a_bad_table(tmp_path, matrix):
+    p = tmp_path / "config.yaml"
+    rows = ("[[critical, high, info], [high, medium, low], [medium, low, low], [low, low, low]]"
+            if "info" in matrix else matrix)
+    p.write_text(f"step8:\n  severity_matrix: {rows}\n", encoding="utf-8")
+    with pytest.raises(ConfigPolicyError, match="step8.severity_matrix"):
+        load(p)
+
+
+@pytest.mark.parametrize(("where", "turns", "warns"),
+                         [("config", 2, True), ("overlay", 2, True), ("config", 3, False)])
+def test_a_short_s8_round_limit_warns_once_and_names_its_file(tmp_path, monkeypatch, capsys,
+                                                              where, turns, warns):
+    monkeypatch.setattr(config_mod, "_WARNED_S8_TURNS", set())
+    monkeypatch.delenv(config_mod.NO_LOCAL_CONFIG_ENV, raising=False)
+    base, local = tmp_path / "config.yaml", tmp_path / "config.local.yaml"
+    base.write_text(f"step8:\n  max_turns: {turns if where == 'config' else 10}\n", encoding="utf-8")
+    if where == "overlay":
+        local.write_text(f"step8:\n  max_turns: {turns}\n", encoding="utf-8")
+    load(base)
+    load(base)
+    err = capsys.readouterr().err
+    named = local if where == "overlay" else base
+    assert err.count(f"step8.max_turns is {turns}:") == (1 if warns else 0)
+    assert (f"Set in {named};" in err) == warns
+
+
+def test_a_retired_key_in_the_local_overlay_names_the_overlay(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(config_mod, "_WARNED_RETIRED", set())
+    base = tmp_path / "config.yaml"
+    base.write_text("flag: 1\n", encoding="utf-8")
+    local = tmp_path / "config.local.yaml"
+    local.write_text("step2:\n  max_tokens: 9000\n", encoding="utf-8")
+    load(base)
+    assert f"{local} sets 1 key(s)" in capsys.readouterr().err
 
 
 def test_load_local_override(tmp_path):
@@ -603,3 +746,19 @@ def test_apply_step1_overlay_oversized_file_raises_clear_error(tmp_path):
                  encoding="utf-8")
     with pytest.raises(ValueError, match="exceeding the .*-byte limit"):
         apply_step1_overlay(c, f)
+
+
+# step1.auto_exclude_warn_keep_ratio is a share of files, not a percentage
+@pytest.mark.parametrize("ratio", ["'10%'", "true", "1.5", "-0.1"])
+def test_warn_keep_ratio_that_is_not_a_fraction_is_refused(tmp_path, ratio):
+    p = tmp_path / "config.yaml"
+    p.write_text(f"step1:\n  auto_exclude_warn_keep_ratio: {ratio}\n", encoding="utf-8")
+    with pytest.raises(ConfigPolicyError, match="auto_exclude_warn_keep_ratio"):
+        load(p)
+
+
+@pytest.mark.parametrize("ratio", ["0", "0.5", "1", "null"])
+def test_warn_keep_ratio_fraction_or_null_is_accepted(tmp_path, ratio):
+    p = tmp_path / "config.yaml"
+    p.write_text(f"step1:\n  auto_exclude_warn_keep_ratio: {ratio}\n", encoding="utf-8")
+    load(p)

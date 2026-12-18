@@ -1,6 +1,9 @@
 ---
 name: "iac"
-description: "Find infrastructure-as-code and deployment misconfiguration in Terraform, Dockerfiles, Kubernetes/Helm, compose, CloudFormation, Ansible, and CI pipelines: over-permissive IAM, exposed services, container escape, secrets in manifests, unpinned supply chain, disabled controls. Ships probe.sh, which inventories the platforms present and greps each one's known-bad directives."
+description: "Find infrastructure-as-code and deployment misconfiguration in Terraform, Dockerfiles, Kubernetes/Helm, compose, CloudFormation, Ansible, and CI pipelines: over-permissive IAM, exposed services, container escape, secrets in manifests, unpinned supply chain, disabled controls."
+metadata:
+  kind: detection
+  cwes: "CWE-250 CWE-732 CWE-1104 CWE-1395 CWE-1188"
 ---
 
 <!--
@@ -30,28 +33,24 @@ network isolation, supply-chain integrity, or secret hygiene. A best-practice
 item with no concrete attack path is LOW. Vendor-default settings that match
 the platform baseline are NOT findings.
 
-## Probe first
+## Inventory first
 
-`sh .vvaharness/skills/iac/probe.sh [root]` — a MANIFEST INVENTORY naming which
-platforms actually exist here, then labelled `file:line` sections of known-bad
-directives per platform, plus cross-cutting TLS and credential literals.
+List which platforms actually exist here (Dockerfiles, compose, Terraform, Kubernetes/Helm,
+CloudFormation, Ansible, CI workflows) before judging any of them. An absent platform is not a
+finding — do not report Kubernetes hardening for a repo with no manifests.
 
-Read the inventory first. An absent platform is not a finding — do not report
-Kubernetes hardening for a repo with no manifests.
+## Polarity: some controls are findings when ABSENT
 
-## Polarity: some sections are findings when EMPTY
+Search for these deliberately — no hit is the finding, not a clean result:
 
-The probe lists presence for controls whose *absence* is the defect. Invert
-these deliberately — `(none)` here is the finding, not a clean result:
-
-- **`every USER directive`** — no image drops root.
+- **A `USER` directive** — no image drops root.
 - **`securityContext` / `readOnlyRootFilesystem`** — containers run unconstrained.
 - **`NetworkPolicy`** — flat pod network; one compromised pod reaches every service.
-- **`audit / logging config`** — no trail exists to detect abuse.
-- **`cross-account trust`** — hits *without* a matching `ExternalId` in the same
-  policy are the confused-deputy case.
+- **Audit / logging config** — no trail exists to detect abuse.
+- **Cross-account trust** — a trust policy *without* a matching `ExternalId` in the same
+  policy is the confused-deputy case.
 
-## Judgement the grep cannot make
+## Judgement calls
 
 - **CI trust boundary is a conjunction.** `pull_request_target` alone is fine.
   It is RCE with repo secrets only when the workflow *also* checks out the PR
@@ -61,8 +60,7 @@ these deliberately — `(none)` here is the finding, not a clean result:
   messages, bodies. `${{ github.event.* }}` inside `run:` is shell injection;
   the same expression in an `if:`, or passed via `env:` and quoted, is not.
 - **A `secrets.*` reference is not a finding.** Every workflow that deploys
-  anything reads one, so `secrets reaching a step` is the sweep's
-  highest-volume label. It becomes a finding on one of two conditions: the step
+  anything reads one, so it is CI's highest-volume label. It becomes a finding on one of two conditions: the step
   it reaches executes untrusted code, or the secret is written into `env:` /
   `outputs` where a later step logs it. A secret passed straight to a
   SHA-pinned action is neither.
@@ -78,7 +76,8 @@ these deliberately — `(none)` here is the finding, not a clean result:
 - **Ansible Vault is only as good as where the key lives.** `$ANSIBLE_VAULT;`
   material in the repo is correct practice — it is a credential exposure when
   the vault password or key file is committed alongside it, since anyone with
-  the repo can then decrypt. Check both probe labels together.
+  the repo can then decrypt. Look for both: the vault material and a committed
+  `vault_password_file`, `.vault_pass` or key file.
 - **Base-image pinning.** Judge each `FROM`: a digest is pinned, `:latest` or a
   bare name is not, a moving minor tag is a prod-only supply-chain risk.
 - **Kubernetes `data:` is base64, not encryption.** Material under `data:` or

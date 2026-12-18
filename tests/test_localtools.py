@@ -19,7 +19,6 @@ root so prompt-injected paths cannot exfiltrate sibling files. These tests
 build a tmp_path repo with a sibling SECRET file and assert it is never
 reachable. Fully offline/deterministic: no network, no LLM, no subprocess.
 """
-from pathlib import Path
 
 import pytest
 
@@ -58,46 +57,15 @@ def test_post_scan_execute_refuses_earlier_remediation_cases(repo):
              ("Grep", {"pattern": "prior-case-text"}))
 
     for name, args in calls:
-        refused = lt.execute_post_scan(name, args, cwd=str(repo))
+        refused = lt.execute(name, args, cwd=str(repo), dirs=lt._POST_SCAN_EXCLUDED_DIRS)
         assert "prior-case-text" not in refused
 
-    globbed = lt.execute_post_scan(
-        "Glob", {"pattern": "security-remediation/**/*.json"}, cwd=str(repo))
+    globbed = lt.execute("Glob", {"pattern": "security-remediation/**/*.json"},
+                         cwd=str(repo), dirs=lt._POST_SCAN_EXCLUDED_DIRS)
     assert "triage.json" not in globbed
     assert "prior-case-text" in lt.execute("Read", calls[0][1], cwd=str(repo))
-    assert "needle here" in lt.execute_post_scan("Read", {"path": "a.txt"}, cwd=str(repo))
-
-
-# _jail
-
-def test_jail_accepts_in_root_relative(repo):
-    got = lt._jail(repo, "a.txt")
-    assert got == (repo / "a.txt").resolve()
-
-
-def test_jail_accepts_in_root_subdir(repo):
-    got = lt._jail(repo, "sub/b.java")
-    assert got == (repo / "sub" / "b.java").resolve()
-
-
-def test_jail_rejects_dotdot_escape(repo):
-    # ../secret.txt resolves to the sibling secret -> must be rejected.
-    assert lt._jail(repo, "../secret.txt") is None
-
-
-def test_jail_rejects_deep_dotdot_escape(repo):
-    assert lt._jail(repo, "sub/../../secret.txt") is None
-
-
-def test_jail_rejects_absolute_path_outside_root(repo):
-    outside = repo.parent / "secret.txt"
-    assert lt._jail(repo, str(outside)) is None
-
-
-def test_jail_accepts_absolute_path_inside_root(repo):
-    inside = repo / "a.txt"
-    got = lt._jail(repo, str(inside))
-    assert got == inside.resolve()
+    assert "needle here" in lt.execute("Read", {"path": "a.txt"}, cwd=str(repo),
+                                       dirs=lt._POST_SCAN_EXCLUDED_DIRS)
 
 
 # _read

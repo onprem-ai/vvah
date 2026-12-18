@@ -24,6 +24,7 @@ from vvaharness.cli._paths import (
     _config_path_from_explicit,
     _load_and_configure,
     _repo_from,
+    _target_namespace,
 )
 from vvaharness.util import console
 from vvaharness.util.events import Event
@@ -70,7 +71,8 @@ def _doctor(rest: list[str]) -> int:
     if n_blocking:
         print("  [probe] skipped — fix the blocking item(s) above first")
         return 1
-    rc = 0 if probe_backends(cfg) else 1
+    # A stage that will not run calls none of its models, so probing them could only fail a healthy setup
+    rc = 0 if probe_backends(cfg, skip_roles=env.idle_roles(cfg)) else 1
     # tls_check() cannot see an OS-store CA a via:cli Node child trusts, so reconcile its WARN
     tls = next((c for c in checks if c.name == "TLS / CA cert"), None)
     if rc == 0 and tls is not None and tls.status != env.OK:
@@ -145,58 +147,97 @@ def _estimate(rest: list[str]) -> int:
     print("  and exploit verification are extra. No model calls were made.")
     print("  Scope is before config dedup and optional auto-exclusions; use")
     print("  --stop-after s3 for the final inventory. Cost depends on model pricing.")
+    _print_session_caps(cfg)
     return 0
 
+
+def _print_session_caps(cfg) -> None:
+    """The per-session turn, model-call and graph-call caps of S2, S4 and S6 under *cfg*."""
+    from vvaharness.util.config import knob
+
+    print("  per-session caps (this config):")
+    for label, stage, per in (("S2", "step2", ""), ("S4", "step4", ""),
+                              ("S6", "step6_verify", " per finding")):
+        calls = knob(cfg, f"{stage}.max_model_calls")
+        print(f"    {label}  turns {knob(cfg, f'{stage}.max_turns')}, model calls "
+              f"{calls or 'unmetered'}, graph calls {knob(cfg, f'{stage}.graph_tool_budget')}{per}")
+    print("  S2 turns and model calls grow with repository size; coverage gates raise")
+    print("  the S2 turns, model calls and graph calls.")
+    print("  Model calls bind on via: deepagents; other routes are bounded by turns.")
+
+
+def _name_pre_upgrade_copies() -> None:
+    """Name each pre-upgrade copy of the state DB, which gc never deletes, with its size, age, contents and removal command."""
+    import os
+    import shlex
+    import time
+
+    from vvaharness.orchestrator import store
+    for copy, size, written in store.pre_upgrade_copies():
+        days = int((time.time() - written) // 86400)
+        age = "today" if days <= 0 else f"{days} day(s) ago"
+        remove = f'del "{copy}"' if os.name == "nt" else f"rm -- {shlex.quote(str(copy))}"
+        print(f"  gc: kept the pre-upgrade copy {copy} ({size / 1_048_576:.1f} MB, written {age}). "
+              f"It holds the findings and source snippets of every scan recorded before the "
+              f"store upgrade, for every repo, and gc never deletes it. Remove it by hand when "
+              f"you no longer need to go back to the earlier release: {remove}")
+
+
 def _gc(rest: list[str]) -> int:
-    """Delete old run records from the SQLite state DB and their code-graph workspaces, keeping reports under security-scan/ untouched."""
+    """Delete old scans from the SQLite state DB, except each repo's newest recorded scan and the scans a kept scan resumed from, and the graphs and auto-step1 overlay of repos left with none; name the pre-upgrade copy of the DB, which it never deletes; keep reports under security-scan/ untouched."""
     import argparse
     import contextlib
 
-    from vvaharness.orchestrator.checkpoints import prune_checkpoints, run_id_for
+    from vvaharness.orchestrator.checkpoints import prune_checkpoints, repo_id_for
     ap = argparse.ArgumentParser(prog="vvaharness gc")
     ap.add_argument("--keep-runs", type=int, default=100,
-                    help="retain the N most-recent run_ids (default: 100)")
+                    help="retain the N most-recent scans (default: 100); each repo's newest "
+                         "recorded scan and the scans a kept scan resumed from always stay")
     ap.add_argument("--max-age-days", type=int, default=5,
-                    help="delete runs older than D days (default: 5)")
-    ap.add_argument("--run", metavar="PATH",
-                    help="fully evict the run for this repo PATH (its run_id is "
-                         "derived from the path) instead of age/count pruning")
+                    help="delete scans older than D days (default: 5), except each repo's "
+                         "newest recorded scan and the scans a kept scan resumed from")
+    ap.add_argument("--repo", "--run", dest="repo", metavar="PATH",
+                    help="fully evict this repo PATH and every scan of it (its repo_id is "
+                         "derived from the path) instead of age/count pruning; --run is a "
+                         "deprecated alias")
     ap.add_argument("--dry-run", action="store_true",
                     help="show what would be deleted; touch nothing")
     a = ap.parse_args(rest)
     from vvaharness.orchestrator import store
 
-    if a.run:
-        rid = run_id_for(a.run)
+    if "--run" in rest:
+        console.write("  gc: --run is deprecated; use --repo")
+    if a.repo:
+        rid = repo_id_for(a.repo)
         if a.dry_run:
             try:
-                exists = store.run_exists(rid)
+                exists = store.repo_exists(rid)
             except store.StoreError as error:
                 log.error(Event.STORE_UNUSABLE, detail=str(error))
                 return 2
             if exists:
-                print(f"  [dry-run] gc: would evict run {rid} for {a.run}")
+                print(f"  [dry-run] gc: would evict repo {rid} for {a.repo}")
             else:
-                print(f"  [dry-run] gc: no run recorded for {a.run} (run_id {rid}); nothing to do")
+                print(f"  [dry-run] gc: no repo recorded for {a.repo} (repo_id {rid}); nothing to do")
             if store.contained_state_location(rid).is_dir():
-                print(f"  [dry-run] gc: would remove the contained-run state for {a.run}")
+                print(f"  [dry-run] gc: would remove the contained-run state for {a.repo}")
+            _name_pre_upgrade_copies()
             return 0
-        # Held across all three, as the age prune does: a scan or contained command against
-        # this target is using the rows, artifacts and contained state being deleted. With no
-        # state root nothing holds it, and taking it would create the root gc must not.
+        # A contained command against this target holds this lock on the host while it uses the
+        # contained state deleted below. With no state root nothing holds it, and taking it would
+        # create the root gc must not.
         lock = (store.run_lock(rid) if store.state_root().exists()
                 else contextlib.nullcontext(True))
         try:
             with lock as acquired:
                 if not acquired:
-                    console.mark("fail", f"gc: a command is using {a.run} (run_id {rid[:12]}…); "
+                    console.mark("fail", f"gc: a command is using {a.repo} (repo_id {rid[:12]}…); "
                                          f"nothing was removed, retry when it completes")
                     return 2
                 # Purge the relocated artifact trees FIRST so the eviction message can report
-                # how many were removed (the real count, before delete_run drops the rows they
-                # key off).
-                removed = store.purge_run_artifacts(rid)
-                ok = store.delete_run(rid)
+                # how many were removed (the real count, before delete_repo removes them too).
+                removed = store.purge_repo_artifacts(rid)
+                ok = store.delete_repo(rid)
                 contained = store.purge_contained_state(rid)
         except store.StoreError as e:
             log.error(Event.STORE_UNUSABLE, detail=str(e))
@@ -207,12 +248,13 @@ def _gc(rest: list[str]) -> int:
             log.error(Event.STORE_UNUSABLE, detail=str(e))
             return 2
         if ok:
-            print(f"  gc: evicted {a.run} (run_id {rid}) — "
+            print(f"  gc: evicted {a.repo} (repo_id {rid}) — "
                   f"{removed} artifact dir(s)")
         else:
-            print(f"  gc: no run found for {a.run} (run_id {rid})")
+            print(f"  gc: no repo found for {a.repo} (repo_id {rid})")
         if contained:
-            print(f"  gc: removed the contained-run state for {a.run}")
+            print(f"  gc: removed the contained-run state for {a.repo}")
+        _name_pre_upgrade_copies()
         return 0
 
     try:
@@ -220,7 +262,8 @@ def _gc(rest: list[str]) -> int:
                               max_age_days=a.max_age_days,
                               dry_run=a.dry_run)
         contained, _ = store.prune_contained_states(a.max_age_days, dry_run=a.dry_run)
-    except store.StoreError as e:
+    except (store.StoreError, OSError) as e:
+        # OSError: an unusable locks/ dir reaches run_lock bare, as on the --repo path
         log.error(Event.STORE_UNUSABLE, detail=str(e))
         return 2
     tag = "[dry-run] " if a.dry_run else ""
@@ -228,13 +271,22 @@ def _gc(rest: list[str]) -> int:
         print(f"  gc: no state database at {r['root']}; nothing to do")
     else:
         print(f"  gc: {r['root']}")
-    print(f"  {tag}kept {r['kept']} run(s), "
+    print(f"  {tag}kept {r['kept']} scan(s), "
           f"{'would delete' if a.dry_run else 'deleted'} {len(r['deleted'])}")
-    for rid in r["deleted"]:
-        print(f"    - {rid if store.is_run_id(rid) else repr(rid)}")
+    for scan_id in r["deleted"]:
+        print(f"    - {scan_id}")
+    for key, reason in (
+            ("kept_baseline", ("each is its repo's newest recorded scan, which "
+                               "`vvaharness dedup` compares against")),
+            ("kept_resumed", "a kept scan resumed from each, and --resume reads its stages")):
+        if r[key]:
+            print(f"  {tag}kept {len(r[key])} older scan(s): {reason}")
+            for scan_id in r[key]:
+                print(f"    + {scan_id}")
     if contained:
         print(f"  {tag}{'would delete' if a.dry_run else 'deleted'} {len(contained)} "
               f"contained-run state dir(s) older than {a.max_age_days} day(s)")
+    _name_pre_upgrade_copies()
     return 0
 
 def _validate(rest: list[str]) -> int:
@@ -292,7 +344,7 @@ def _remediate(rest: list[str]) -> int:
         return remediate(repo, rest, cfg)
     except store.StateIntegrityError as e:
         # A value read back from the state DB that this code could not have written (a planted
-        # instance id): name the refusal at the CLI boundary and exit non-zero, not a traceback.
+        # scan id): name the refusal at the CLI boundary and exit non-zero, not a traceback.
         console.write(f"remediate: {e}")
         return 1
     except store.StoreError:
@@ -334,7 +386,7 @@ def _ev_replay(rest: list[str]) -> int:
         return replay_run(repo, rest, cfg)
     except store.StateIntegrityError as e:
         # A value read back from the state DB that this code could not have written (a planted
-        # instance id): name the refusal at the CLI boundary and exit non-zero, not a traceback.
+        # scan id): name the refusal at the CLI boundary and exit non-zero, not a traceback.
         console.write(f"ev-replay: {e}")
         return 1
     except store.StoreError:
@@ -346,3 +398,78 @@ def _ev_replay(rest: list[str]) -> int:
         # report that at the CLI boundary, not as a traceback.
         console.write(f"ev-replay: {e}")
         return 1
+
+def _dedup(rest: list[str]) -> int:
+    """Judge one recorded scan's prior window against the current code in one agentic session."""
+    if "--help" in rest or "-h" in rest:
+        print(
+            "usage: vvaharness dedup --repo <path> [--config PATH]\n"
+            "                        [--scan-id ID] [--against prev|all|SCAN_ID]\n"
+            "                        [--out PATH]\n"
+            "\n"
+            "Read-only. Compares the target scan with the older complete scans of this\n"
+            "repo: every threat/finding they reported ends up matched to a target-scan\n"
+            "item, resolved, still present but missed, or unproven. Code settles what it\n"
+            "can first (same scan identity, a threat's unique site, a statement's content\n"
+            "id, a nearby line of a related CWE, an item the target dropped, a file git\n"
+            "shows unchanged); one agentic session judges the rest, and each of its\n"
+            "verdicts cites a file, line and verbatim quote, checked against the file.\n"
+            "Writes the SARIF only; the state DB is never modified.\n"
+            "\n"
+            "  --repo <path>       target repo whose recorded scans are compared. Required.\n"
+            "  --config <file>     config profile path; else ./config.yaml, else the\n"
+            "                      packaged default.yaml.\n"
+            "  --scan-id <id>      the scan to compare; else the repo's newest complete scan.\n"
+            "  --against <window>  prev (default): the newest complete scan that started\n"
+            "                      before the target.\n"
+            "                      all: every complete scan that started before it.\n"
+            "                      <scan_id>: one such scan.\n"
+            "  --out <path>        SARIF output path; else <repo>/security-scan/dedup.sarif\n"
+        )
+        return 0
+    from vvaharness import config as config_mod
+    from vvaharness.dedup import sarif as dedup_sarif
+    from vvaharness.dedup.standalone import DedupTargetError, run_dedup
+    from vvaharness.orchestrator import trusted_config
+    from vvaharness.orchestrator.artifacts import UnsafeArtifactDir
+    repo = _repo_from(rest)
+    if not repo:
+        console.write("usage: vvaharness dedup --repo <path>")
+        return 2
+    cfg_path, explicit = _config_path_from_explicit(rest)
+    try:
+        cfg_path = trusted_config(cfg_path, repo, explicit=explicit)
+    except config_mod.ConfigPolicyError as e:
+        console.write(f"dedup: {e}")
+        return 2
+    cfg = _load_and_configure(cfg_path, "dedup")
+    if cfg is None:
+        return 2
+    ns = _target_namespace(rest, "--scan-id", "--against", "--out")
+    if ns is None:
+        console.write("usage: vvaharness dedup --repo <path> [--scan-id ID] "
+                      "[--against prev|all|SCAN_ID] [--out PATH]")
+        return 2
+    from vvaharness.orchestrator import store
+    try:
+        out = dedup_sarif.resolve_out(repo, ns.out)
+        report = run_dedup(repo, cfg, scan_id=ns.scan_id,
+                           against="prev" if ns.against is None else ns.against)
+    except (DedupTargetError, UnsafeArtifactDir) as e:
+        console.write(f"dedup: {e}")
+        return 2
+    except store.StateIntegrityError as e:
+        console.write(f"dedup: {e}")
+        return 1
+    except store.StoreError:
+        raise
+    except Exception as e:  # noqa: BLE001
+        console.write(f"dedup: {e}")
+        return 1
+    dedup_sarif.print_summary(report)
+    try:
+        dedup_sarif.write_sarif(report, out)
+    except OSError as e:
+        console.write(f"dedup: cannot write {out}: {e}")
+        return 1
+    return 0

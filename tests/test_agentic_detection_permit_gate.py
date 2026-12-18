@@ -26,11 +26,13 @@ with a synthetic ``status="error"`` ToolMessage and never execute — while a
 GRANTED read tool must keep working, because breaking legitimate S1/S2
 operation would be as bad as the leak.
 
-Also pinned here: the S10 remediation and S11 validation option builders pass
-NO permitted set (``permitted_tool_calls`` stays ``None`` all the way into
-``_create_agent``), so the frozen fix/validation paths install no gate — inert
-by construction, not by argument. A future edit that silently starts gating
-remediation fails these pins loudly.
+Also pinned here: the S10 remediation option builder passes NO permitted set
+(``permitted_tool_calls`` stays ``None`` all the way into ``_create_agent``), so
+the frozen fix path installs no gate — inert by construction, not by argument.
+A future edit that silently starts gating remediation fails that pin loudly.
+S11's persona sessions are top-level read-only agents like the detection ones,
+so they ARE gated: exactly their granted read natives, so neither ``task`` nor a
+write tool can run even though deepagents always registers them.
 
 Fake-model technique follows tests/test_deepagents_tool_exposure.py; all
 filesystem targets live inside ``tmp_path`` (the harness roots its virtual
@@ -49,6 +51,12 @@ import vvaharness.backends.harness.deepagents.options.streaming as _da_streaming
 from fixtures.deepagents_scaffolding import HEALTHY_TEXT, REFUSED, patch_models
 from vvaharness.backends.harness import StreamingOptions
 from vvaharness.backends.harness.models import LOGICAL_TO_NATIVE, NATIVE_IMPLIED_READS
+from vvaharness.backends.harness.deepagents.options.streaming import build_streaming_agent
+from vvaharness.remediation_agent import plugin_runner
+from vvaharness.validation.config import load_config
+from vvaharness.validation.constants.tools import FACT_TOOLS
+from vvaharness.validation.models import Manifest
+from vvaharness.validation.session.launcher import _personas, build_persona_options
 
 # HEALTHY_TEXT (long enough to clear the VVAH-E003 degenerate-response floor),
 # the PermitTools REFUSED marker, and patch_models are shared scaffolding from
@@ -339,7 +347,7 @@ def test_permitted_set_tracks_the_granted_read_tools(tmp_path, monkeypatch):
     assert none.permitted_tool_calls == frozenset()
 
 
-# ── S10 / S11 neutrality: the frozen builders pass NO permitted set ───────────
+# ── S10 neutrality (no permitted set) and S11 persona gating ─────────────────
 
 
 def _spy_create_agent(monkeypatch) -> list:
@@ -355,40 +363,27 @@ def _spy_create_agent(monkeypatch) -> list:
     return captured
 
 
-def test_s11_validation_builder_passes_no_permitted_set(tmp_path, monkeypatch):
-    """The real S11 option builder sets no permitted set, down into _create_agent."""
-    from vvaharness.backends.harness.deepagents.options.streaming import (
-        build_streaming_agent,
-    )
-    from vvaharness.validation.config import load_config
-    from vvaharness.validation.models import Manifest
-    from vvaharness.validation.session.launcher import build_validation_options
+def test_s11_persona_sessions_permit_only_their_read_tools(tmp_path, monkeypatch):
+    """Each real S11 persona session is gated to its reads (+ its own fact tools)."""
+    config = load_config()
+    for persona in _personas(config):
+        options = build_persona_options(
+            config, Manifest(jira_key="TEST-1", session_id="s1"), tmp_path,
+            tmp_path / "out", persona)
+        assert options.permitted_tool_calls == frozenset({"read_file", "grep", "glob", "ls"})
 
-    options = build_validation_options(
-        config=load_config(),
-        manifest=Manifest(jira_key="TEST-1", session_id="s1"),
-        workspace=tmp_path,
-        output_dir=tmp_path / "out",
-        system_prompt=None,
-    )
-    assert options.permitted_tool_calls is None
-
-    patch_models(monkeypatch, _scripted_model([], []))
-    captured = _spy_create_agent(monkeypatch)
-    build_streaming_agent(options)
-    assert captured == [None], (
-        f"S11 validation graph was built with a permitted set: {captured} — "
-        f"the frozen S11 path must install NO PermitTools gate"
-    )
+        patch_models(monkeypatch, _scripted_model([], []))
+        captured = _spy_create_agent(monkeypatch)
+        build_streaming_agent(options)
+        assert len(captured) == 1
+        permitted = captured[0]
+        # The session's fact tools are added at build time; nothing that dispatches or writes.
+        assert permitted == frozenset({"read_file", "grep", "glob", "ls", *FACT_TOOLS})
+        assert not permitted & {"task", "write_file", "edit_file", "execute"}
 
 
 def test_s10_remediation_builder_passes_no_permitted_set(tmp_path, monkeypatch):
     """The real S10 fix-mode invoker sets no permitted set, down into _create_agent."""
-    from vvaharness.backends.harness.deepagents.options.streaming import (
-        build_streaming_agent,
-    )
-    from vvaharness.remediation_agent import plugin_runner
-
     captured_options: list[StreamingOptions] = []
 
     async def capture(user, options, *, verbose):  # noqa: ANN001
@@ -408,7 +403,6 @@ def test_s10_remediation_builder_passes_no_permitted_set(tmp_path, monkeypatch):
         model_id="claude-test",
         repo=tmp_path,
         mode="fix",
-        sr=cfg.step_remediate,
         cfg=cfg,
         verbose=False,
         provider=None,

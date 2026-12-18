@@ -51,6 +51,7 @@ from vvaharness.util.events import Event
 from vvaharness.util.git_paths import dir_spellings, git_dir_spellings, non_ascii_fold_spellings
 from vvaharness.util.tokens import TOKENS
 from vvaharness.util.warn_once import warn_once
+from vvaharness.util.write_jail import hook_settings as _write_jail_settings
 
 log = logs.get_logger(__name__)
 
@@ -96,12 +97,7 @@ _POST_SCAN_EXTRA_READ_DENY_RULES: Final[tuple[str, ...]] = (f"Read(./{_POST_SCAN
 
 @cache
 def _post_scan_non_ascii_read_deny_rules() -> tuple[str, ...]:
-    """Every `Read(./{spelling}/**)` deny rule for a non-ASCII fold of a post-scan deny name.
-
-    Only U+017F (folds to "s") and U+212A (folds to "k") fold to a letter in these names.
-    `non_ascii_fold_spellings` derives them by scanning Unicode, so the scan runs here, on the
-    one route that needs it, not at import.
-    """
+    """Every `Read(./{spelling}/**)` deny rule for a non-ASCII fold of a post-scan deny name."""
     return tuple(
         f"Read(./{spelling}/**)"
         for d in (*_READ_DENY_DIRS, _POST_SCAN_CASE_DIR)
@@ -109,10 +105,7 @@ def _post_scan_non_ascii_read_deny_rules() -> tuple[str, ...]:
 
 
 def post_scan_read_deny_rules() -> tuple[str, ...]:
-    """The S10 `via: cli` deny rules beyond the scan set: earlier cases and non-ASCII folds.
-
-    S10 `via: cli` has no hook, so these rules are its only post-scan layer.
-    """
+    """The S10 `via: cli` deny rules beyond the scan set: earlier cases, non-ASCII folds."""
     return (*_POST_SCAN_EXTRA_READ_DENY_RULES, *_post_scan_non_ascii_read_deny_rules())
 
 
@@ -124,7 +117,7 @@ _GIT_WRITE_DENY_RULES: Final[tuple[str, ...]] = tuple(
     for where in ("./", "**/")
     for tail in ("", "/**"))
 
-#: Fallback wall clock only: hardcoding it made `step2.timeout` never apply on this branch
+#: Wall clock for a session whose caller passes no timeout; an explicit 0 or None is no limit
 _AGENTIC_TIMEOUT: Final = 3600
 
 
@@ -185,16 +178,12 @@ _FINAL_ANSWER_INSTRUCTION = (
 
 
 def _finalize_via_resume(session_id: str, *, model: str, cwd: str,
-                         timeout: int, tag: str | None,
+                         timeout: float | None, tag: str | None,
                          env: dict | None = None,
                          json_schema: dict | None = None,
                          instruction: str = _FINAL_ANSWER_INSTRUCTION,
                          fail_detail: dict | None = None) -> str | None:
-    """Ask the killed session for its final answer, or None when that is not possible.
-
-    *fail_detail*, when given, is filled in with the failure cause (rc/stderr, or the
-    exception type) so a caller's diagnostic can say why the resume did not work.
-    """
+    """Ask the killed session for its final answer, or None; records the cause in *fail_detail*."""
     if fail_detail is None:
         fail_detail = {}
     cmd = [*_discovery.claude_cmd(), "-p", "--resume", session_id, "--model", model,
@@ -279,9 +268,8 @@ def resume_agentic(session_id: str, instruction: str, *, timeout: float | None,
     if not pin.exited.wait(_RESUME_EXIT_GRACE_S):
         raise SessionNotResumableError(
             f"cli session {session_id!r} has not exited yet; refusing to resume it")
-    # 0/None is "no clock"; unlike effort_scaled_seconds(0), the fallback is not an instant kill.
-    raw = timeout if (timeout is not None and timeout > 0) else _AGENTIC_TIMEOUT
-    budget = effort_scaled_seconds(raw, pin.tier, kind=ClockKind.SESSION)
+    # 0/None scales to None: no clock, never an instant kill
+    budget = effort_scaled_seconds(timeout, pin.tier, kind=ClockKind.SESSION)
     live_id = pin.cmd[pin.cmd.index("--session-id") + 1]
     fail_detail: dict = {}
     final = _finalize_via_resume(live_id, model=pin.model, cwd=pin.cwd, timeout=budget,
@@ -356,7 +344,20 @@ def _confinement_argv(*, allowed_tools, disallowed_tools,
     return argv
 
 
-def agentic(
+def _write_jail_argv(write_root: str | None) -> list[str]:
+    """The `--settings` argv that confines every Edit/Write to *write_root*; none when unset."""
+    if write_root is None:
+        return []
+    # --restricted confines writes by path, so a write through an in-repo symlink escapes
+    if not _discovery._cli_capabilities().get("settings"):
+        raise RuntimeError(
+            "this `claude` build does not advertise --settings, which carries the write "
+            "jail that keeps fix-mode edits inside the repository; refusing to grant "
+            "Edit/Write without it. Upgrade the CLI.")
+    return ["--settings", _write_jail_settings(write_root)]
+
+
+def agentic(  # noqa: PLR0913 -- the keywords are every backend's shared agentic() contract
     user_prompt: str,
     *,
     model: str,
@@ -367,7 +368,7 @@ def agentic(
     max_tokens: int | None = None,
     permission_mode: str = "auto",
     max_turns: int | None = None,  # native flag if advertised, else the turn watchdog.
-    timeout: int | None = None,    # wall clock for the whole loop; None => _AGENTIC_TIMEOUT.
+    timeout: int | None = _AGENTIC_TIMEOUT,    # wall clock for the whole loop; 0/None is no limit.
     tag: str | None = None,
     stream_cb=None,                # optional: raw stream-json callback, live (--verbose trace).
     json_schema: dict | None = None,   # force schema-valid JSON (probe-gated), as prompt() does
@@ -378,6 +379,7 @@ def agentic(
     # the guard below) and rejects them loudly.
     effort: str | None = None,     # per-call tier; None => the global cli.effort
     session_id: str = "",          # the STAGE's session id; "" => no stage owns the resume
+    write_root: str | None = None,  # set => every Edit/Write must resolve inside it (write jail)
 ) -> str:
     """Agentic mode — Claude gets tools to explore the repo (reads files, greps, etc.)."""
     # Confinement flags are HARD-ON by design; no caller tool can ride this route, so fail early
@@ -406,9 +408,10 @@ def agentic(
                       "  [cli] WARN: this `claude` build does not advertise "
                       "--json-schema; the agentic reply is not schema-validated "
                       "and the caller must salvage it from free text.")
-    cmd += _confinement_argv(allowed_tools=allowed_tools,
-                             disallowed_tools=disallowed_tools,
-                             permission_prompts=permission_prompts)
+    cmd += [*_confinement_argv(allowed_tools=allowed_tools,
+                               disallowed_tools=disallowed_tools,
+                               permission_prompts=permission_prompts),
+            *_write_jail_argv(write_root)]
     # Forward the spend cap only when the CLI advertises --max-budget-usd (probe-gated).
     if max_budget_usd and _discovery._cli_capabilities().get("max_budget"):
         cmd += ["--max-budget-usd", str(max_budget_usd)]
@@ -420,19 +423,19 @@ def agentic(
     cmd += ["--output-format", "stream-json", "--verbose"]
 
     tier = _env._effective_effort(effort)
-    raw_wall_clock = int(timeout) if timeout else _AGENTIC_TIMEOUT
+    raw_wall_clock = int(timeout) if timeout else None
     wall_clock = effort_scaled_seconds(raw_wall_clock, tier, kind=ClockKind.SESSION)
     # Armed only when a cap was asked for and the binary cannot enforce it
     watchdog_cap = int(max_turns) if (max_turns and not native_turn_cap) else None
     # None is unrestricted; only an explicit zero-tool session counts turns by message.id
     by_message = allowed_tools is not None and not _bare_tool_names(allowed_tools)
 
-    _factor = wall_clock / raw_wall_clock
+    _factor = wall_clock / raw_wall_clock if raw_wall_clock else 1.0
     _factor_sfx = f" (effort={tier} ×{_factor:g})" if _factor != 1.0 else ""
 
     tag_sfx = f" [{tag}]" if tag else ""
     console.write(f"    [cli] agentic mode -> {model}{tag_sfx}, cwd={cwd}, "
-                  f"timeout={wall_clock}s{_factor_sfx}"
+                  f"timeout={f'{wall_clock}s' if wall_clock else 'none'}{_factor_sfx}"
                   f"{f', turn watchdog at {watchdog_cap}' if watchdog_cap else ''}"
                   f"{f', max_tokens={max_tokens}' if max_tokens else ''}")
 
@@ -527,8 +530,8 @@ def agentic(
                     pin.exited.clear()
             try:
                 final = _finalize_via_resume(session_id_live, model=model, cwd=cwd,
-                                             timeout=min(300, wall_clock), tag=tag,
-                                             env=env, json_schema=json_schema)
+                                             timeout=min(300, wall_clock) if wall_clock else None,
+                                             tag=tag, env=env, json_schema=json_schema)
             finally:
                 if session_id:
                     with _PINNED_CLI_LOCK:
@@ -586,7 +589,7 @@ def agentic(
                                     len(_retry._PENDING_BACKOFF) - 1)]
         console.write(
             f"    [cli] agentic returned pending output; retrying in {wait}s "
-            f"({pending_attempt}/{_retry._PENDING_MAX_RETRIES})"
+            f"({pending_attempt}/{_retry._PENDING_MAX_RETRIES}){tag_sfx}"
         )
         slept = 0
         while slept < wait:

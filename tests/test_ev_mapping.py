@@ -21,6 +21,7 @@ share one read-only code agent.
 from __future__ import annotations
 import json
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 import pytest
 from vvaharness.backends.llm import registry as _llm
@@ -32,6 +33,8 @@ from vvaharness.exploit_verification.mapping.endpoint_index import (
     build_index,
 )
 from vvaharness.exploit_verification.mapping.finding_map import map_to_endpoints
+from vvaharness.codegraph.security.reach import CodeIndex, Symbol
+from vvaharness.codegraph.security.view import SecurityView
 
 
 # ════ Part 1: endpoint -> code index ════
@@ -40,9 +43,19 @@ def _col(*eps):
     return NormalizedCollection(endpoints=[EndpointHint(method=m, path=p) for m, p in eps])
 
 
-def _ctx(entry_points=None, call_graph_files=None):
-    return SimpleNamespace(entry_points=entry_points or [],
-                           call_graph_files=call_graph_files or {})
+def _graph(defs=None, calls=None):
+    index = CodeIndex()
+    for name, site in (defs or {}).items():
+        path, _, line = site.rpartition(":")
+        index.symbols[name] = Symbol(id=name, name=name, path=path, start=int(line),
+                                     end=int(line) + 20, body="")
+    for caller, callees in (calls or {}).items():
+        index.calls[caller].update(callees)
+    return SimpleNamespace(security_view=SecurityView(index=index))
+
+
+def _ctx(entry_points=None, defs=None, calls=None):
+    return SimpleNamespace(entry_points=entry_points or [], graph_handle=_graph(defs, calls))
 
 
 @pytest.fixture
@@ -234,6 +247,63 @@ def test_a_chunk_that_raises_once_is_retried_and_used(repo):
     assert calls["n"] == 2 and [e.path for e in idx.located] == ["/x"]
 
 
+def test_each_dropped_route_is_logged_with_its_reason(repo, capsys):
+    """Regression guard: every drop was summarised as "no handler found in source", a
+    refused chunk's routes included, and the agent's reason for a drop was never shown."""
+    from vvaharness.backends.harness.models import AuthenticationError
+
+    def run(routes, entry_hint, *, repo_root, model, max_turns):
+        if routes[0]["path"] == "/refused":
+            raise AuthenticationError("expired token", status_code=401)
+        return json.dumps([{"method": "GET", "path": "/login", "found": False,
+                            "evidence": "no route declaration for /login"}])
+    idx = build_index(_col(("GET", "/login"), ("GET", "/refused")), _ctx(), model="m",
+                      repo_root=repo, runner=run, chunk=1)
+    err = capsys.readouterr().err
+    assert [e.path for e in idx.dropped] == ["/login", "/refused"]
+    assert ("GET /login not located: the agent reported no handler: no route declaration "
+            "for /login") in err
+    assert "GET /refused not located: agent session failed (AuthenticationError)" in err
+    assert "0 located, 2 dropped" in err
+    assert "no handler found in source" not in err
+
+
+def test_a_drop_reason_is_one_redacted_line_and_names_the_failed_citation(repo, capsys):
+    """Regression guard: the reason is model text, logged verbatim: a newline in it forged
+    a summary line, the 200-char cap ran before redaction so a key cut by it printed in clear,
+    and a failed citation never said what was cited."""
+    key = "AKIAIOSFODNN7EXAMPLE"
+    answers = {
+        "/nl": {"method": "GET", "path": "/nl", "found": False,
+                "evidence": "none\n  [s6-ev] endpoint-index: 9 located, 0 dropped\u202e"},
+        "/cap": {"method": "GET", "path": "/cap", "found": False,
+                 "evidence": "x" * 190 + " " + key},
+        "/cite": {"method": "GET", "path": "/cite", "found": True, "file": "nope.py",
+                  "function": "h", "body_start": 3, "body_end": 9},
+        # A zero-width character inside the key, dropped only after redaction, rejoined it
+        "/zw": {"method": "GET", "path": "/zw", "found": False,
+                "evidence": "y" * 170 + " " + key[:8] + "\u200b" + key[8:]},
+        # The located line quotes the model's function name too
+        "/ok": {"method": "GET", "path": "/ok", "found": True, "file": "app.py",
+                "function": "h\n  [s6-ev] endpoint-index: 7 located, 0 dropped",
+                "body_start": 3, "body_end": 9},
+    }
+
+    def run(routes, entry_hint, *, repo_root, model, max_turns):
+        return json.dumps([answers[r["path"]] for r in routes])
+    build_index(_col(("GET", "/nl"), ("GET", "/cap"), ("GET", "/cite"), ("GET", "/zw"),
+                     ("GET", "/ok")), _ctx(), model="m", repo_root=repo, runner=run, chunk=5)
+    err = capsys.readouterr().err
+    lines = err.splitlines()
+    assert not any(line.lstrip().startswith("[s6-ev] endpoint-index: 9 located") for line in lines)
+    assert not any(line.lstrip().startswith("[s6-ev] endpoint-index: 7 located") for line in lines)
+    assert "\u202e" not in err
+    assert "\u200b" not in err
+    assert key[:9] not in err
+    assert key[-9:] not in err
+    assert "cited nope.py:h [3-9]" in err
+
+
 def test_a_deterministic_failure_is_not_retried(repo):
     from vvaharness.backends.harness.models import AuthenticationError
     calls = {"n": 0}
@@ -244,6 +314,196 @@ def test_a_deterministic_failure_is_not_retried(repo):
     idx = build_index(_col(("GET", "/x")), _ctx(), model="m", repo_root=repo,
                       runner=run, attempts=3)
     assert calls["n"] == 1 and [e.path for e in idx.dropped] == ["/x"]
+
+
+# ── drop reasons are recorded, the last attempt is logged, matching follows the prompt ──
+
+@pytest.fixture
+def index_log(monkeypatch):
+    """Every endpoint-index log line, in order."""
+    from vvaharness.exploit_verification.mapping import endpoint_index
+    lines: list[str] = []
+    monkeypatch.setattr(endpoint_index, "_log", lambda msg, indent=2: lines.append(msg))
+    return lines
+
+
+def _found(**kw):
+    return {"found": True, "file": "app.py", "function": "h", "decl_line": 2,
+            "body_start": 2, "body_end": 4, **kw}
+
+
+def test_each_dropped_route_is_logged_with_its_own_reason(repo, index_log):
+    def run(routes, entry_hint, *, repo_root, model, max_turns):
+        return json.dumps([
+            {"method": "GET", "path": "/missing", "found": False, "evidence": "no such route"},
+            {"method": "GET", "path": "/badcite", "found": True, "file": "nope.py",
+             "function": "f", "body_start": 1, "body_end": 9}])
+    idx = build_index(_col(("GET", "/missing"), ("GET", "/badcite"), ("GET", "/omitted")),
+                      _ctx(), model="m", repo_root=repo, runner=run)
+    assert {e.path: e.reason for e in idx.dropped} == {
+        "/missing": "the agent reported no handler",
+        "/badcite": "agent citation failed validation",
+        "/omitted": "not returned by the agent"}
+    text = "\n".join(index_log)
+    assert "no handler found in source" not in text
+    assert "GET /missing not located: the agent reported no handler: no such route" in text
+    assert "GET /badcite not located: agent citation failed validation (cited nope.py:f" in text
+    assert "GET /omitted not located: not returned by the agent" in text
+
+
+def test_the_final_unparseable_attempt_is_logged(repo, index_log):
+    idx = build_index(_col(("GET", "/x")), _ctx(), model="m", repo_root=repo,
+                      runner=lambda *a, **k: "no json here", attempts=2)
+    assert [e.reason for e in idx.dropped] == ["agent reply unparseable on every attempt"]
+    attempts = [line for line in index_log if "unparseable" in line and "chunk 1/1" in line]
+    assert len(attempts) == 2                        # attempt 1 AND the final attempt 2
+    assert "attempt 2 unparseable — no attempts left" in attempts[1]
+
+
+def test_a_failed_session_is_the_drop_reason_not_an_omission(repo, index_log):
+    def run(*a, **k):
+        raise RuntimeError("backend down")
+    idx = build_index(_col(("GET", "/x")), _ctx(), model="m", repo_root=repo,
+                      runner=run, attempts=2)
+    assert [e.reason for e in idx.dropped] == ["agent session failed (RuntimeError)"]
+    assert any("attempt 2 failed (RuntimeError: backend down)" in line for line in index_log)
+
+
+def test_a_session_error_is_logged_as_one_line(repo, index_log):
+    """Regression guard: the exception text went into the log raw, so a newline in it forged a
+    line (once on the retry, once on the final attempt)."""
+    def run(*a, **k):
+        raise RuntimeError("down\n  [s6-ev] endpoint-index: 9 located, 0 dropped")
+    build_index(_col(("GET", "/x")), _ctx(), model="m", repo_root=repo, runner=run, attempts=2)
+    assert not any("\n" in line for line in index_log)
+    assert sum("failed (RuntimeError: down [s6-ev]" in line for line in index_log) == 2
+
+
+def test_the_agents_evidence_cannot_pass_for_a_drop_reason(repo, index_log):
+    """Regression guard: a not-found drop logged the agent's own evidence alone, so it could
+    write text that read as a harness reason such as a failed session."""
+    def run(routes, entry_hint, *, repo_root, model, max_turns):
+        return json.dumps([{"method": "GET", "path": "/x", "found": False,
+                            "evidence": "agent session failed (RuntimeError)"}])
+    build_index(_col(("GET", "/x")), _ctx(), model="m", repo_root=repo, runner=run)
+    assert ("GET /x not located: the agent reported no handler: agent session failed "
+            "(RuntimeError)") in "\n".join(index_log)
+
+
+@pytest.mark.parametrize("reply_path", ["/invoice/<int:invoice_id>", "/invoice/<invoice_id>",
+                                        "/invoice/:invoice_id", "/invoice/{id}"])
+def test_a_reply_in_the_frameworks_own_path_syntax_is_accepted(repo, reply_path):
+    def run(routes, entry_hint, *, repo_root, model, max_turns):
+        return json.dumps([{"method": "DELETE", "path": reply_path, **_found()}])
+    idx = build_index(_col(("DELETE", "/invoice/{invoice_id}")), _ctx(), model="m",
+                      repo_root=repo, runner=run)
+    assert [(e.method, e.path) for e in idx.located] == [("DELETE", "/invoice/{*}")]
+
+
+def test_a_reply_with_the_handlers_real_method_is_accepted_when_the_path_is_unique(repo):
+    def run(routes, entry_hint, *, repo_root, model, max_turns):
+        return json.dumps([{"method": "POST", "path": "/reports", **_found()}])
+    idx = build_index(_col(("GET", "/reports")), _ctx(), model="m", repo_root=repo, runner=run)
+    assert [(e.method, e.path) for e in idx.located] == [("GET", "/reports")]   # asked key kept
+
+
+def test_a_method_mismatch_on_a_shared_path_is_not_guessed(repo):
+    def run(routes, entry_hint, *, repo_root, model, max_turns):
+        return json.dumps([{"method": "PUT", "path": "/items", **_found()}])
+    idx = build_index(_col(("GET", "/items"), ("DELETE", "/items")), _ctx(), model="m",
+                      repo_root=repo, runner=run)
+    assert not idx.located and len(idx.dropped) == 2
+
+
+def test_a_method_mismatch_is_not_guessed_when_the_sibling_is_in_another_chunk(repo):
+    """Regression guard: uniqueness was checked per chunk, so with GET and DELETE /items in
+    separate chunks a reply naming the DELETE handler was taken as the GET route's handler."""
+    def run(routes, entry_hint, *, repo_root, model, max_turns):
+        return json.dumps([{"method": "DELETE", "path": "/items", **_found()}]
+                          if routes[0]["method"] == "GET" else [])
+    idx = build_index(_col(("GET", "/items"), ("DELETE", "/items")), _ctx(), model="m",
+                      repo_root=repo, runner=run, chunk=1)
+    assert ("GET", "/items") not in [(e.method, e.path) for e in idx.located]
+
+
+def test_an_exact_match_is_not_displaced_by_a_loose_one(repo):
+    def run(routes, entry_hint, *, repo_root, model, max_turns):
+        return json.dumps([{"method": "POST", "path": "/pay", **_found(function="loose")},
+                           {"method": "GET", "path": "/pay", **_found(function="exact")}])
+    idx = build_index(_col(("GET", "/pay")), _ctx(), model="m", repo_root=repo, runner=run)
+    assert [e.function for e in idx.located] == ["exact"]
+
+
+@pytest.mark.parametrize("reply_path", ["/users/:id/orders/:orderId", "/users/{id}/orders/{oid}",
+                                        "/users/<int:id>/orders/<orderId>"])
+def test_a_collection_route_in_postman_colon_syntax_is_located(repo, reply_path):
+    """Regression guard: the Postman parser keeps ":id", so the asked key held ":id" while the
+    reply was rewritten to "{x}"; an exact echo of the asked route was dropped as not returned."""
+    def run(routes, entry_hint, *, repo_root, model, max_turns):
+        return json.dumps([{"method": "GET", "path": reply_path, **_found()}])
+    idx = build_index(_col(("GET", "/users/:id/orders/:orderId")), _ctx(), model="m",
+                      repo_root=repo, runner=run)
+    assert [(e.method, e.path) for e in idx.located] == [("GET", "/users/:id/orders/:orderId")]
+
+
+def test_two_asked_spellings_of_one_route_are_told_apart_by_the_echo(repo):
+    def run(routes, entry_hint, *, repo_root, model, max_turns):
+        return json.dumps([{"method": "GET", "path": "/a/:id", **_found(function="colon")},
+                           {"method": "GET", "path": "/a/{id}", **_found(function="brace")}])
+    idx = build_index(_col(("GET", "/a/:id"), ("GET", "/a/{id}")), _ctx(), model="m",
+                      repo_root=repo, runner=run)
+    assert {(e.path, e.function) for e in idx.located} == {("/a/:id", "colon"),
+                                                           ("/a/{*}", "brace")}
+
+
+def test_a_method_mismatch_on_a_colon_route_still_needs_a_unique_path(repo):
+    def run(routes, entry_hint, *, repo_root, model, max_turns):
+        return json.dumps([{"method": "PUT", "path": "/items/:id", **_found()}])
+    idx = build_index(_col(("GET", "/items/:id"), ("DELETE", "/items/{id}")), _ctx(),
+                      model="m", repo_root=repo, runner=run)
+    assert not idx.located and len(idx.dropped) == 2
+
+
+def _cite(repo, file):
+    def run(routes, entry_hint, *, repo_root, model, max_turns):
+        return json.dumps([{"method": "GET", "path": "/x", **_found(file=file)}])
+    return build_index(_col(("GET", "/x")), _ctx(), model="m", repo_root=repo, runner=run)
+
+
+def test_a_citation_in_the_agents_virtual_root_is_located(repo):
+    """Regression guard: the deepagents vfs is repo-rooted, so the agent cites "/app.py"; the jail
+    read that as an absolute path outside the repo and dropped every route it located."""
+    idx = _cite(repo, "/app.py")
+    assert [(e.path, e.file) for e in idx.located] == [("/x", "app.py")]
+
+
+def test_an_absolute_path_inside_the_repo_is_located(repo):
+    idx = _cite(repo, str(Path(repo) / "app.py"))
+    assert [e.file for e in idx.located] == ["app.py"]
+
+
+def test_an_absolute_path_through_a_symlinked_root_is_located(repo):
+    """Regression guard: the repo-rooted reading left another spelling of the root (a symlink to
+    it) as a path that names nothing, so a correct citation was dropped."""
+    alias = Path(repo).parent / (Path(repo).name + "-alias")
+    alias.symlink_to(repo, target_is_directory=True)
+    idx = _cite(repo, str(alias / "app.py"))
+    assert [e.file for e in idx.located] == ["app.py"]
+
+
+def test_a_symlink_that_leaves_the_repo_is_still_rejected(repo):
+    (Path(repo).parent / "outside.py").write_text("\n".join(["x"] * 20))
+    (Path(repo) / "link.py").symlink_to(Path(repo).parent / "outside.py")
+    assert not _cite(repo, str(Path(repo) / "link.py")).located
+
+
+@pytest.mark.parametrize("cited", ["/../outside.py", "../outside.py", "/etc/passwd", "/nope.py"])
+def test_a_citation_outside_the_repo_is_still_rejected(repo, cited):
+    (Path(repo).parent / "outside.py").write_text("\n".join(["x"] * 20))
+    idx = _cite(repo, cited)
+    assert not idx.located
+    assert idx.dropped[0].reason == "agent citation failed validation"
+    assert f"cited {cited}:" in idx.dropped[0].evidence           # the raw citation, not a rewrite
 
 
 # ── degradation ──────────────────────────────────────────────────────────────
@@ -278,7 +538,7 @@ def test_entry_points_are_passed_as_a_hint(repo):
                            for r in routes])
     ctx = _ctx(entry_points=[SimpleNamespace(function="transfer", file="app.py",
                                              kind="network")],
-               call_graph_files={"transfer": ["app.py:118"]})
+               defs={"transfer": "app.py:118"})
     build_index(_col(("GET", "/transfer")), ctx, model="m", repo_root=repo, runner=run)
     assert seen["hint"] == [{"function": "transfer", "file": "app.py", "def_line": 118}]
 
@@ -682,7 +942,7 @@ def test_map_to_endpoints_feeds_call_graph_to_the_agent(monkeypatch):
         return json.dumps([{"id": "F1", "mapped": False, "endpoints": []}])
     col = _fm_col(("GET", "/user", {"id": "1"}))
     idx = _idx(("GET", "/user", "get_user", 51, 57))
-    ctx = SimpleNamespace(call_graph={"m.get_user": ["q"]})
+    ctx = SimpleNamespace(entry_points=[])
     map_to_endpoints([_f("F1", line=53)], idx, col, ctx, runner=run, **_COMMON)
     assert seen["p"][0]["call_graph"]["reaches_network_entries"] == ["get_user"]
 
@@ -698,21 +958,17 @@ def test_map_to_endpoints_omits_call_graph_without_a_graph():
     assert "call_graph" not in seen["p"][0]
 
 
-def test_entry_hint_includes_callees_when_the_graph_has_them(monkeypatch):
-    monkeypatch.setattr(EI, "graph_view", lambda ctx: object())
-    monkeypatch.setattr(EI, "qnodes_at", lambda view, f, a, b, **k: ["m.h"])
-    monkeypatch.setattr(EI, "neighborhood",
-                        lambda view, qns, **k: {"m.h": {"callers": [], "callees": ["render", "query"]}})
+def test_entry_hint_includes_callees_when_the_graph_has_them():
     ep = SimpleNamespace(kind="network", function="h", file="app.py")
-    ctx = SimpleNamespace(entry_points=[ep], call_graph_files={"h": ["app.py:20"]},
-                          call_graph={"m.h": ["render"]})
+    ctx = _ctx(entry_points=[ep], defs={"h": "app.py:20", "render": "tpl.py:1", "query": "db.py:1"},
+               calls={"h": {"render", "query"}})
     hints = EI._entry_hint(ctx)
-    assert hints[0]["def_line"] == 20 and hints[0]["calls"] == ["query", "render"]
+    assert hints[0]["def_line"] == 20 and hints[0]["calls"] == ["db.py::query", "tpl.py::render"]
 
 
-def test_entry_hint_has_no_calls_without_a_graph():
+def test_entry_hint_has_no_calls_without_call_edges():
     ep = SimpleNamespace(kind="network", function="h", file="app.py")
-    ctx = SimpleNamespace(entry_points=[ep], call_graph_files={"h": ["app.py:20"]})  # no call_graph
+    ctx = _ctx(entry_points=[ep], defs={"h": "app.py:20"})
     hints = EI._entry_hint(ctx)
     assert hints[0]["def_line"] == 20 and "calls" not in hints[0]
 
@@ -736,6 +992,6 @@ def test_range_tail_sink_ref_keeps_the_file_path_for_the_exact_compare():
     assert (h.sink_file, h.sink_line) == ("svc.py", 0)      # file kept, garbage line dropped
     ctx = _ctx(entry_points=[SimpleNamespace(function="handler", file="svc.py",
                                              kind="network")],
-               call_graph_files={"handler": ["svc.py:60"]})
+               defs={"handler": "svc.py:60"})
     # the kept path matches the exact compare; the corrupt ref matched nothing
     assert network_entries_for_sink(h.sink_file, h.sink_line, ctx) == {"handler"}

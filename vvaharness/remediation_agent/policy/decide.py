@@ -38,10 +38,10 @@ class PreResult:
 
 
 def pre_decision(ctx: PolicyContext, target: RemediationTarget) -> PreResult:
-    """Decide whether *target* may be patched and, if so, resolve its strategy, from the finding's typed CWE and path."""
+    """Decide whether *target* may be patched and, if so, resolve its strategy, from the finding's typed CWE, its tag CWEs and path."""
     cwe = target.finding.cwe
-    file_path = target.finding.file
-    decision = ctx.gate.decide(cwe, file_path)
+    file_path = target.file
+    decision = ctx.gate.decide_finding(cwe, target.finding.tags, file_path)
     strategy = None
     if decision.may_generate_patch:
         lang = language_for(file_path)

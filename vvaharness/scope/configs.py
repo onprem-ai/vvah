@@ -22,7 +22,7 @@ import re
 from collections import defaultdict
 from pathlib import Path
 
-from vvaharness.scope.walk import _DEDUP_DEFAULTS, _INSECURE_RX, _SECRET_RX
+from vvaharness.scope.walk import _INSECURE_RX, _SECRET_RX, effective_dedup
 from vvaharness.util import console, logs
 
 log = logs.get_logger(__name__)
@@ -122,12 +122,7 @@ def _rep_score(rel: str, size: int) -> tuple:
 
 
 def _dedup_configs(files: list[str], repo_root: Path, cfg) -> tuple[list[str], dict]:
-    dd = dict(_DEDUP_DEFAULTS)
-    user = getattr(getattr(cfg, "step1", None), "config_dedup", None)
-    if user is not None:
-        raw = (user if isinstance(user, dict)
-               else getattr(user, "_data", None) or vars(user))
-        dd.update({k: v for k, v in raw.items() if v is not None})
+    dd = effective_dedup(cfg)
     if not dd["enabled"]:
         return files, {"enabled": False}
 

@@ -24,7 +24,6 @@ from vvaharness.validation.constants.artifacts import (
     DEFAULT_MAX_BUDGET_USD,
     DEFAULT_MAX_TURNS,
     DEFAULT_MODEL,
-    DEFAULT_ORCHESTRATOR_MAX_MODEL_CALLS,
     DEFAULT_PERSONA_MAX_MODEL_CALLS,
     DEFAULT_TIMEOUT_S,
     DEFAULT_VALIDATION_VIA,
@@ -41,13 +40,12 @@ class AgentConfig(BaseModel):
     model: str = DEFAULT_MODEL
     max_turns: int = DEFAULT_MAX_TURNS
     max_budget_usd: float | None = DEFAULT_MAX_BUDGET_USD
-    effort: EffortLevel = DEFAULT_EFFORT
-    #: Whole-session wall clock, seconds; a falsy value falls back to DEFAULT_TIMEOUT_S.
+    effort: EffortLevel | None = DEFAULT_EFFORT
+    #: Whole-session wall clock, seconds; load_config turns a falsy value into DEFAULT_TIMEOUT_S,
+    #: so S11 never runs unbounded.
     timeout: int = DEFAULT_TIMEOUT_S
     #: Model calls per reviewer persona before its forced final report turn (deepagents only).
     max_model_calls: int = DEFAULT_PERSONA_MAX_MODEL_CALLS
-    #: Model calls for the orchestrator before its forced final report turn (deepagents only).
-    orchestrator_max_model_calls: int = DEFAULT_ORCHESTRATOR_MAX_MODEL_CALLS
     via: str = DEFAULT_VALIDATION_VIA
     provider: str | None = None  # deepagents backend: openai|anthropic; None → infer
     # OpenAI-branch transport override for deepagents; None resolves (learned, then Responses).

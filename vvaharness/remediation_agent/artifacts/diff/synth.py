@@ -20,7 +20,12 @@ from pathlib import Path
 
 from vvaharness.remediation_agent.artifacts.diff.paths import (
     _norm_path,
-    _safe_repo_path,
+    _resolve_ref,
+)
+from vvaharness.remediation_agent.artifacts.diff.snapshot import (
+    TreeSnapshot,
+    created_since_tree,
+    read_snapshot_text,
 )
 from vvaharness.util import logs
 
@@ -31,23 +36,40 @@ log = logs.get_logger(__name__)
 SYNTH_HEADER = "# (synthesized diff — target is not a git repository)\n"
 
 
+def _is_utf8(text: str) -> bool:
+    """False for snapshot text holding non-UTF-8 bytes (lone surrogates from the snapshot codec)."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def synth_unified_diff(repo: Path, before: dict[str, str | None],
                        extra_files: list[str] | None = None) -> str | None:
     """Synthesize a git-style unified diff for a **non-git** target."""
     # extra_files paths have no snapshot baseline, so they render as newly added; never raises
     repo = Path(repo)
     before = before or {}
+    created: list[str] = []
+    if isinstance(before, TreeSnapshot):
+        # the whole pre-edit tree: a file the run created is in the diff even if unreported
+        created = created_since_tree(repo, before)
+        extra_files = [*(extra_files or []), *created]
     # extra_files refs are LLM-controlled: an abs/../symlink escape must NOT enter the diff (CWE-22)
     paths: list[str] = []
     safe: dict[str, Path] = {}
     for ref in list(before.keys()) + list(extra_files or []):
-        rel = _norm_path(ref)
-        if not rel or rel in safe:
+        if not _norm_path(ref):
             continue
-        p = _safe_repo_path(repo, ref)
-        if p is None:
+        resolved = _resolve_ref(repo, ref)
+        if resolved is None:
             log.warning("synth diff: refusing out-of-repo file reference %r "
                         "(escapes %s)", ref, repo)
+            continue
+        # The label, not the reference: ``/app.py`` and ``app.py`` are one file and one diff header.
+        rel, p = resolved
+        if rel in safe:
             continue
         safe[rel] = p
         paths.append(rel)
@@ -57,14 +79,25 @@ def synth_unified_diff(repo: Path, before: dict[str, str | None],
     chunks: list[str] = []
     for rel in paths:
         old = before.get(rel)
+        if old is not None and not _is_utf8(old):
+            continue  # a non-UTF-8 baseline is binary here, as non-UTF-8 new content is below
         old_text = "" if old is None else old
         p = safe[rel]
         try:
-            new_text = p.read_text(encoding="utf-8") if p.is_file() else ""
-        except Exception:  # noqa: BLE001 — binary/unreadable → skip this file
+            # the snapshot's own codec, so CRLF on both sides compares equal
+            new_text = read_snapshot_text(p) or ""
+        except Exception:  # noqa: BLE001 — unreadable → skip this file
             continue
+        if not _is_utf8(new_text):
+            continue  # binary
 
         if old_text == new_text:
+            if rel in created:
+                # an empty new file has no line to diff, only its header
+                chunks.append(f"diff --git a/{rel} b/{rel}\nnew file mode 100644\n")
+            elif old is not None and not p.is_file():
+                # nor has an empty file the fixer deleted
+                chunks.append(f"diff --git a/{rel} b/{rel}\ndeleted file mode 100644\n")
             continue
         from_label = "/dev/null" if old is None else f"a/{rel}"
         to_label = f"b/{rel}" if new_text != "" else "/dev/null"

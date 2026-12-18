@@ -19,9 +19,6 @@ from langchain_core.tools import BaseTool, tool
 
 from vvaharness.codegraph.tools import GraphToolContext
 
-_MAX_ROWS = 25
-_MAX_TRACE_STEPS = 40
-
 _FINDINGS_FOR_FILE = """
 MATCH (subject)-[:FLAGGED_BY]->(f:SemgrepFinding)-[:DETECTED_BY]->(r:SemgrepRule)
 WHERE f.filePath = $file

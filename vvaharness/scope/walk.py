@@ -19,13 +19,15 @@ import fnmatch
 import os
 import re
 import stat
-from collections.abc import Collection, Iterator
+from collections.abc import Collection, Iterator, Mapping
 from pathlib import Path
 from types import SimpleNamespace
 
+from vvaharness.config.constants import CONFIG_DEDUP_DEFAULTS
 from vvaharness.scope.git_listing import GitListingError, list_git_files
 from vvaharness.util import console, logs
 from vvaharness.util import errlog as _errlog
+from vvaharness.util.config import knob
 from vvaharness.util.git_paths import fold_name
 
 log = logs.get_logger(__name__)
@@ -35,6 +37,16 @@ class EmptyScopeError(RuntimeError):
 
 
 # Deterministic repo walk: s3/s4 see every source file regardless of what the agent explored
+# "spec"/"specs" are NOT test dirs here (UI component folders)
+TEST_EXCLUDE_DIRS: frozenset[str] = frozenset({
+    "test", "tests", "__tests__", "__test__", "e2e", "testdata",
+    "fixtures", "__fixtures__", "mocks", "__mocks__", "stubs", "__snapshots__",
+})
+# Our own output dirs, never scanned
+OUTPUT_DIRS: frozenset[str] = frozenset({
+    "checkpoints", "security-scan", "security-remediation", ".vvaharness",
+})
+# `target` excluded only with a build marker; IaC/CI dirs are KEPT in scope (only .terraform excluded)
 _DEFAULT_EXCLUDE_DIRS = {
     ".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv",
     "dist", "build", ".idea", ".vscode", "target", "vendor", ".terraform",
@@ -44,12 +56,7 @@ _DEFAULT_EXCLUDE_DIRS = {
     ".turbo", "bower_components", ".bundle", "third_party", "third-party", "thirdparty",
     # Build output only beside a build file (_BUILD_OUTPUT_MARKERS)
     "bin", "obj", "out", "pods", "artifacts", "cache",
-    # `target` excluded only with a build marker; "spec"/"specs" NOT here (UI component folders)
-    "test", "tests", "__tests__", "__test__", "e2e", "testdata",
-    "fixtures", "__fixtures__", "mocks", "__mocks__", "stubs", "__snapshots__",
-    # IaC/CI dirs are KEPT in scope (only .terraform excluded); below: harness output (checkpoints: 1.0.0 only)
-    "checkpoints", "security-scan", "security-remediation", ".vvaharness",
-}
+} | TEST_EXCLUDE_DIRS | OUTPUT_DIRS
 _DEFAULT_EXCLUDE_EXTS = {
     ".png", ".jpg", ".jpeg", ".gif", ".ico", ".svg", ".pdf", ".zip", ".gz",
     ".tar", ".7z", ".jar", ".war", ".class", ".exe", ".dll", ".so", ".dylib",
@@ -110,11 +117,16 @@ def _is_source_dir(parent: Path, name: str) -> bool:
 def _exclusion_sets(cfg) -> tuple[set[str], set[str], list[str]]:
     """Resolve (dirs, exts, globs) once — built-in defaults + config.yaml step1.* appends."""
     excl_dirs = {fold_name(d) for d in
-                 _DEFAULT_EXCLUDE_DIRS | set(getattr(cfg.step1, "exclude_dirs", None) or [])}
-    excl_exts = _DEFAULT_EXCLUDE_EXTS | set(getattr(cfg.step1, "exclude_exts", None) or [])
-    excl_globs = list(_DEFAULT_EXCLUDE_GLOBS) + list(
-        getattr(cfg.step1, "exclude_globs", None) or [])
+                 _DEFAULT_EXCLUDE_DIRS | set(knob(cfg, "step1.exclude_dirs", ()))}
+    excl_exts = _DEFAULT_EXCLUDE_EXTS | set(knob(cfg, "step1.exclude_exts", ()))
+    excl_globs = list(_DEFAULT_EXCLUDE_GLOBS) + list(knob(cfg, "step1.exclude_globs", ()))
     return excl_dirs, excl_exts, excl_globs
+def ext_hit(name: str, exts) -> str | None:
+    """Return the first of *exts* that file *name* ends with, case-folding the name, else None."""
+    low = name.lower()
+    return next((e for e in exts if low.endswith(e)), None)
+
+
 def glob_hit(rel: str, globs) -> str | None:
     """Return the first glob that excludes the repo-relative posix path `rel`, else None."""
     name = rel.rsplit("/", 1)[-1]
@@ -188,8 +200,7 @@ def scope_after(repo_root: str, cfg, *, dirs=(), exts=(), globs=(),
         exclude_exts=sorted(base_exts | set(exts)),
         exclude_globs=list(base_globs) + list(globs),
         max_file_kb=(max_file_kb if max_file_kb is not None
-                     else getattr(cfg.step1, "max_file_kb", 1024)),
-        follow_symlinks=False,
+                     else knob(cfg, "step1.max_file_kb")),
     ))
     return _walk_repo(repo_root, shadow)[0]
 
@@ -239,10 +250,8 @@ _FolderSpelling = dict[str, tuple[Path, frozenset[str], dict[str, str]]]
 
 
 def _disk_spelling(top: Path, entry: str, folders: _FolderSpelling) -> Path:
-    """*entry* under *top* as spelled on disk, which the rest of the scan uses.
-
-    On a case-insensitive filesystem git's spelling of a folder can differ from the disk's.
-    """
+    """*entry* under *top* as spelled on disk, which the rest of the scan uses."""
+    # On a case-insensitive filesystem git's spelling of a folder can differ from the disk's.
     folder, _, name = entry.rpartition("/")
     path, exact, folded = _spelled_folder(top, folder, folders)
     return path / (name if name in exact else folded.get(name.casefold(), name))
@@ -264,10 +273,8 @@ def _spelled_folder(top: Path, folder: str,
 
 
 def _disk_files(top: Path, root: Path, excl_dirs: set[str]) -> Iterator[Path]:
-    """Paths under *top* on disk; a nested repository outside an excluded folder goes to its git.
-
-    Excluded folders are still walked so their files are counted as excluded.
-    """
+    """Paths under *top* on disk; a nested repository outside an excluded folder goes to its git."""
+    # Excluded folders are still walked so their files are counted as excluded.
     in_excluded: set[Path] = set()
     for dirpath, dirnames, filenames in os.walk(top):
         current = Path(dirpath)
@@ -320,13 +327,8 @@ def _walk_repo(repo_root: str, cfg) -> tuple[list[str], dict]:
     root = Path(repo_root)
     root_resolved = root.resolve()
     excl_dirs, excl_exts, excl_globs = _exclusion_sets(cfg)
-    max_kb = getattr(cfg.step1, "max_file_kb", 1024)
-    # Off-root symlinks are dropped UNCONDITIONALLY (host-file exfil); follow_symlinks only warns
-    follow_symlinks = bool(getattr(cfg.step1, "follow_symlinks", False))
-    if follow_symlinks:
-        console.write("  [s1] NOTE: step1.follow_symlinks is set, but symlinks whose "
-                      "target resolves outside the repo are still dropped (host-file "
-                      "disclosure guard); only in-tree symlinks are followed.")
+    max_kb = knob(cfg, "step1.max_file_kb")
+    # Off-root symlinks are dropped unconditionally (host-file exfil); in-tree ones are followed
 
     out: list[str] = []
     skipped_dirs: dict[str, int] = {}
@@ -354,9 +356,7 @@ def _walk_repo(repo_root: str, cfg) -> tuple[list[str], dict]:
             None)
         if hit_idx is not None:
             return skipped_dirs, "/".join(parts[:hit_idx + 1])
-        name = parts[-1].lower()
-        hit_ext = next((e for e in excl_exts
-                        if Path(name).suffix == e or name.endswith(e)), None)
+        hit_ext = ext_hit(parts[-1], excl_exts)
         if hit_ext:
             return skipped_exts, hit_ext
         hit_glob = glob_hit(r, excl_globs)
@@ -420,18 +420,28 @@ def _walk_repo(repo_root: str, cfg) -> tuple[list[str], dict]:
     return sorted(out), excluded
 
 
-# Collapses many per-env config copies to one per shape-cluster; only if the secret regex clears
+def excluded_total(excluded: Mapping) -> int:
+    """How many files the walk and config dedup left out, counted per file and not per key."""
+    # This module owns the dict shape: dirs, exts, globs, symlinks and symlink_targets map a reason
+    # to a file count, oversize is a count, and oversize_files only lists those same files
+    mapped = sum(sum((excluded.get(key) or {}).values())
+                 for key in ("dirs", "exts", "globs", "symlinks", "symlink_targets"))
+    return (mapped + (excluded.get("oversize") or 0)
+            + ((excluded.get("config_dedup") or {}).get("dropped") or 0))
 
-_DEDUP_DEFAULTS = {
-    "enabled": True,
-    "exts": (".yml", ".yaml", ".json", ".toml", ".ini",
-             ".properties", ".conf", ".cfg", ".env"),
-    "min_cluster_size": 3,
-    "keep_per_top_dir": True,
-    "promote_on_secret_hit": True,
-    "promote_on_insecure_value": True,
-    "max_file_kb": 512,
-}
+
+_DEDUP_DEFAULTS = CONFIG_DEDUP_DEFAULTS
+
+def effective_dedup(cfg) -> dict:
+    """``_DEDUP_DEFAULTS`` overlaid with the set keys of ``step1.config_dedup``."""
+    dd = dict(_DEDUP_DEFAULTS)
+    user = knob(cfg, "step1.config_dedup", None)
+    if user is not None:
+        raw = (user if isinstance(user, dict)
+               else getattr(user, "_data", None) or vars(user))
+        dd.update({k: v for k, v in raw.items() if v is not None})
+    return dd
+
 
 # Layer-2 net: real credential material must never be dropped; lookahead skips templated refs
 _SECRET_RX = re.compile(

@@ -1,0 +1,39 @@
+# Copyright 2026 Visa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+rules:
+- id: py.xxe.lxml-parse
+  kind: sink
+  family: xxe
+  file_requires: lxml
+  query: |
+    (call
+      function: (attribute object: (_) @o (#match? @o "(^|\\.)etree$")
+                           attribute: (identifier) @m (#match? @m "^(parse|fromstring|XML)$"))
+      arguments: (argument_list . (_) @arg)) @call
+  when:
+  - symbol: resolve_entities\s*=\s*False|no_network\s*=\s*True
+    says: a hardened XMLParser is in scope -- confirm resolve_entities/no_network actually gate this call
+  says: parses XML with no hardened XMLParser visible in this function
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/XML_External_Entity_Prevention_Cheat_Sheet.html#python
+  cwe: CWE-611
+- id: py.xxe.lxml-entity-parser
+  kind: sink
+  family: xxe
+  query: |
+    (call function: [(identifier) @f (attribute attribute: (identifier) @f)] (#eq? @f "XMLParser")
+          arguments: (argument_list) @args (#match? @args "(resolve_entities|load_dtd|huge_tree)\\s*=\\s*True|no_network\\s*=\\s*False")) @call
+  says: an XML parser is built with entity resolution or DTD loading switched on
+  cite: https://lxml.de/api/lxml.etree.XMLParser-class.html
+  cwe: CWE-611

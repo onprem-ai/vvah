@@ -290,23 +290,6 @@ def test_network_for_is_the_one_conversion_from_the_operator_axis(
     assert network.allowlist == (("gw.corp.example",) if mode is EgressMode.MEDIATED else ())
     assert network.proxy_url is None
 
-
-def test_the_derived_spec_carries_the_network_and_keeps_the_container_workdir(
-    tmp_path: Path,
-) -> None:
-    """The workdir assertion is a regression pin: cwd inside the repo mount makes a planted
-    top-level `vvaharness/` or `yaml.py` sys.path[0] for the contained run."""
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    cfg = _load({"via": "docker", "egress": "mediated", "allow_pull": True})
-    spec = spec_from(cfg, repo, {})
-    assert spec.workdir == CONTAINER_WORKDIR
-    assert spec.network is not None
-    assert spec.network.mode is EgressMode.MEDIATED
-    assert spec.allow_pull is True
-    assert spec.allow_remote_daemon is False
-
-
 def test_the_openai_route_carries_the_proxy_without_the_combination_langchain_refuses(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

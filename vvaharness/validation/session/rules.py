@@ -12,45 +12,36 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Read the bundled validation rules as prompt text."""
-
-# ``.claude/rules/`` is injected only for cli/sdk backends; others get the same files inlined.
+"""Read the bundled persona rules as prompt text, for every route."""
 
 from __future__ import annotations
 
 import re
 
+from vvaharness.validation.session import config_inject
+
 # The rules files open with an HTML licence comment that must not reach the model.
 _LICENCE_COMMENT = re.compile(r"\A\s*<!--.*?-->\s*", re.DOTALL)
 
-SCORING_RULES = "scoring-matrix.md"
 ADVERSARIAL_RULES = "adversarial-review.md"
+GATE_CRITERIA = "gate-criteria.md"
 
 
 def _rules_text(filename: str) -> str:
     """Return the body of a bundled rules file, licence comment stripped."""
-    # Imported lazily: config_inject pulls in the launcher, which imports this module.
-    from vvaharness.validation.session import config_inject
-
     path = config_inject.CLAUDE_CONFIG_SOURCE / "rules" / filename
     if not path.is_file():
         raise FileNotFoundError(f"required claude_config rule missing at {path}")
     return _LICENCE_COMMENT.sub("", path.read_text(encoding="utf-8")).strip()
 
 
-def orchestrator_rules_text() -> str:
-    """Both rules files, for the orchestrator's system prompt."""
-    return f"{_rules_text(SCORING_RULES)}\n\n{_rules_text(ADVERSARIAL_RULES)}"
-
-
 def persona_rules_text() -> str:
-    """The adversarial-review rules, for each persona's prompt."""
-    return _rules_text(ADVERSARIAL_RULES)
+    """The adversarial-review rules and the gate criteria, for each persona's prompt."""
+    return f"{_rules_text(ADVERSARIAL_RULES)}\n\n{_rules_text(GATE_CRITERIA)}"
 
 
 __all__ = [
     "ADVERSARIAL_RULES",
-    "SCORING_RULES",
-    "orchestrator_rules_text",
+    "GATE_CRITERIA",
     "persona_rules_text",
 ]

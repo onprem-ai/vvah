@@ -16,18 +16,23 @@
 from __future__ import annotations
 
 from vvaharness.remediation_agent.artifacts.diff import (
+    TREE_SNAPSHOT_MAX_BYTES,
+    TREE_SNAPSHOT_MAX_FILES,
+    TreeSnapshot,
     _safe_repo_path,
     capture_git_diff,
     changed_files_whole_tree,
     changed_since_snapshot,
     derive_diff,
     snapshot_files,
+    snapshot_tree,
     synth_unified_diff,
 )
 from vvaharness.remediation_agent.artifacts.layout import (
     DIFF_PATCH,
     EVIDENCE_DIR,
     FINDING_CASE_JSON,
+    REJECTED_PATCH,
     SUMMARY_MD,
     TRIAGE_JSON,
 )
@@ -39,8 +44,12 @@ __all__ = [
     "DIFF_PATCH",
     "EVIDENCE_DIR",
     "FINDING_CASE_JSON",
+    "REJECTED_PATCH",
     "SUMMARY_MD",
+    "TREE_SNAPSHOT_MAX_BYTES",
+    "TREE_SNAPSHOT_MAX_FILES",
     "TRIAGE_JSON",
+    "TreeSnapshot",
     "_safe_repo_path",
     "build_report",
     "capture_git_diff",
@@ -49,6 +58,7 @@ __all__ = [
     "derive_diff",
     "render_summary",
     "snapshot_files",
+    "snapshot_tree",
     "synth_unified_diff",
     "write_case",
 ]

@@ -15,6 +15,7 @@
 """ThreatEvidence -> prompt-ready text blocks."""
 from __future__ import annotations
 
+from vvaharness.codegraph.security.categories import CATEGORIES
 from vvaharness.evidence.gather import ThreatEvidence
 
 
@@ -45,24 +46,43 @@ def render_inventory_block(ev: ThreatEvidence) -> str:
 
 def render_modules_block(ev: ThreatEvidence) -> str:
     """s1-mapped modules as asset candidates."""
-    block = "\n".join(
+    return "\n".join(
         f"  - {name}  ({loc} LOC) — {purpose}" for name, purpose, loc in ev.modules
     ) or "  (s1 emitted no modules)"
-    if ev.modules_truncated:
-        block += "\n  …(truncated)"
-    return block
 
 
 def render_entry_points_block(ev: ThreatEvidence, stride_by_kind: dict[str, str]) -> str:
     """s1-mapped entry points as trust boundaries, with a caller-supplied STRIDE hint per kind."""
-    block = "\n".join(
+    return "\n".join(
         f"  - [{kind:<14}] {'UNAUTH' if unauth else 'auth  '}  "
         f"STRIDE:{stride_by_kind.get(kind, 'T I')}  {file}::{func}"
         for kind, unauth, file, func in ev.entry_points
     ) or "  (s1 emitted no entry points)"
-    if ev.entry_points_truncated:
+
+
+def render_known_sinks_block(ev: ThreatEvidence) -> str:
+    """Graph-sourced sites, one block per category with what to do with its sites."""
+    groups = []
+    for c in CATEGORIES:
+        rows = [f"  - [{cwe:<9}] {file}:{line}::{callee}"
+                for category, cwe, file, line, callee in ev.sinks if category == c.name]
+        if rows:
+            groups.append(f"{c.title} ({c.question} Report at {c.report_at}.) — {c.triage}\n"
+                          + "\n".join(rows))
+    block = "\n\n".join(groups) or "  (none)"
+    if ev.sinks_truncated:
         block += "\n  …(truncated)"
     return block
+
+
+def render_known_chains_block(ev: ThreatEvidence) -> str:
+    """Graph-confirmed source->sink chains -- a strong lead to verify, never a settled fact."""
+    return "\n".join(
+        f"  - {source_name} ({source_file}:{source_line}) -> {sink_file}:{sink_line}::"
+        f"{sink_callee}" + (f" [{cwe}]" if cwe else "")
+        for source_name, source_file, source_line, sink_file, sink_line, sink_callee, cwe
+        in ev.chains
+    ) or "  (none)"
 
 
 def render_config_reps_block(ev: ThreatEvidence) -> str:

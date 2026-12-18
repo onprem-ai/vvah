@@ -1,0 +1,42 @@
+# Copyright 2026 Visa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+rules:
+- id: text.headers.xss-protection-disabled
+  kind: sink
+  family: security-headers
+  path_requires: (?i)\.(py|js|ts|mjs|cjs|java|go|conf|json|ya?ml|toml|ini)$|(^|/)\.htaccess$
+  pattern: (?i)x-xss-protection['"]?\]?\s*[:,=]\s*['"]?0\b
+  show: X-XSS-Protection disabled
+  says: the browser XSS filter header is explicitly turned off
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/HTTP_Headers_Cheat_Sheet.html#x-xss-protection
+  cwe: CWE-693
+- id: text.headers.weak-csp
+  kind: sink
+  family: security-headers
+  path_requires: (?i)\.(py|js|ts|mjs|cjs|java|go|conf|json|ya?ml|toml|ini|html?)$
+  pattern: (?i)(content-security-policy|contentSecurityPolicy|CSP_DEFAULT_SRC|CSP_SCRIPT_SRC)[^\n]{0,200}?('unsafe-inline'|'unsafe-eval'|(default|script)-src\s+\*)
+  show: Content-Security-Policy allows inline or any-origin script
+  says: the Content-Security-Policy permits unsafe-inline, unsafe-eval or any origin
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/Content_Security_Policy_Cheat_Sheet.html
+  cwe: CWE-693
+- id: text.headers.frame-options-allowall
+  kind: sink
+  family: security-headers
+  path_requires: (?i)\.(py|js|ts|mjs|cjs|java|go|conf|json|ya?ml|toml|ini)$
+  pattern: (?i)(x-frame-options|X_FRAME_OPTIONS)['"]?\]?\s*[:,=]\s*['"](ALLOWALL|ALLOW-FROM\s+\*)
+  show: X-Frame-Options allows framing
+  says: any site may frame these pages
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/Clickjacking_Defense_Cheat_Sheet.html
+  cwe: CWE-1021

@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 
@@ -26,6 +27,7 @@ import yaml
 from vvaharness.backends.sandbox import register_sandbox
 from vvaharness.backends.sandbox.entry import (
     CONTAINED_FLAG,
+    _calls,
     maybe_contain,
     record_provenance,
     strip_contained_flag,
@@ -187,6 +189,20 @@ def test_record_provenance_clears_an_ambient_marker(monkeypatch: pytest.MonkeyPa
     assert os.environ[IN_SANDBOX_ENV] == _NONCE
 
 
+def test_record_provenance_clears_an_ambient_egress_marker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression guard: a stray host `VVAHARNESS_SANDBOX_EGRESS=none` must not make a host run act
+    as a contained `egress: none` one (egress text in its errors, S1 survey skipped)."""
+    from vvaharness.backends.sandbox.models import (
+        SANDBOX_EGRESS_ENV,
+        contained_without_egress,
+    )
+
+    monkeypatch.setenv(SANDBOX_EGRESS_ENV, "none")
+    record_provenance(None)
+    assert SANDBOX_EGRESS_ENV not in os.environ
+    assert contained_without_egress() is False
+
+
 @pytest.mark.parametrize("nonce", ["", "ab12", "a" * 31, "A" * 32, "g" * 32, "a" * 33])
 def test_a_malformed_nonce_is_refused_rather_than_recorded(
     nonce: str, monkeypatch: pytest.MonkeyPatch
@@ -300,6 +316,249 @@ def test_a_repo_file_batch_alone_gets_the_batch_refusal(tmp_path: Path) -> None:
     repos.write_text(f"{tmp_path}\n", encoding="utf-8")
     with pytest.raises(SandboxUnavailableError, match="--repo-file cannot be combined"):
         maybe_contain(["scan", "--repo-file", str(repos)], _config(), None)
+
+
+# ── model routes the image cannot run ─────────────────────────────────────────
+
+_CLI = {"id": "claude-opus-4-7", "via": "cli"}
+_DEEPAGENTS = {"id": "claude-opus-4-7", "via": "deepagents", "provider": "anthropic"}
+
+
+def _routed(models: Mapping[str, object], **steps: object) -> Config:
+    """`_config()` with *models* and step knobs, as a `config.local.yaml` overlay would add."""
+    data = dict(_config()._data)
+    return Config({**data, "models": dict(models), **steps})
+
+
+@pytest.fixture
+def _no_ev(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No EV collection in the environment, so the EV roles are idle unless a test arms them."""
+    monkeypatch.delenv("EV_API_COLLECTION", raising=False)
+
+
+@pytest.mark.usefixtures("_no_ev")
+def test_a_scan_calling_a_cli_role_is_refused_before_any_container(tmp_path: Path) -> None:
+    """Regression guard: the gate let this through, and only the contained preflight failed, with
+    an install hint the image cannot take. The gate must refuse first, naming the role."""
+    cfg = _routed({"deepdive": _CLI, "verify": _DEEPAGENTS})
+    with pytest.raises(SandboxUnavailableError, match=r"models\.deepdive \(via: cli\)") as exc:
+        maybe_contain(["scan", "--repo", str(tmp_path), "--stop-after", "s0"], cfg, tmp_path)
+    assert "--no-sandbox" in str(exc.value)
+    assert "models.verify" not in str(exc.value)
+    assert _Recorder.calls == []
+
+
+@pytest.mark.usefixtures("_no_ev")
+def test_a_role_naming_no_via_is_refused_as_a_cli_role(tmp_path: Path) -> None:
+    cfg = _routed({"deepdive": {"id": "claude-opus-4-7"}})
+    with pytest.raises(SandboxUnavailableError, match=r"models\.deepdive \(no via:, so cli\)"):
+        maybe_contain(["scan", "--repo", str(tmp_path)], cfg, tmp_path)
+    assert _Recorder.calls == []
+
+
+@pytest.mark.usefixtures("_no_ev")
+def test_a_scan_stopping_after_ev_is_not_refused(tmp_path: Path) -> None:
+    """`--stop-after ev` returns before the graph build and every model stage."""
+    cfg = _routed({"deepdive": _CLI})
+    assert maybe_contain(["scan", "--repo", str(tmp_path), "--stop-after=ev"], cfg, tmp_path) == 0
+    assert "run" in _Recorder.calls
+
+
+@pytest.mark.usefixtures("_no_ev")
+def test_skip_preflight_does_not_let_a_reached_role_through(tmp_path: Path) -> None:
+    """Regression guard: past `--skip-preflight` the run reaches S4 and the cli deep-dive fails
+    there, inside the container, where the scan records it as recovered and exits 0 with no
+    findings. The gate must refuse it like any other run that calls the role."""
+    cfg = _routed({"deepdive": _CLI})
+    with pytest.raises(SandboxUnavailableError, match=r"models\.deepdive \(via: cli\)"):
+        maybe_contain(["scan", "--repo", str(tmp_path), "--skip-preflight"], cfg, tmp_path)
+    assert _Recorder.calls == []
+
+
+@pytest.mark.usefixtures("_no_ev")
+def test_skip_preflight_lets_a_run_that_stops_first_through(tmp_path: Path) -> None:
+    """A no-model run past preflight (how `egress: none` is used) is not refused for a role
+    whose stage it never reaches."""
+    cfg = _routed({"deepdive": _CLI})
+    argv = ["scan", "--repo", str(tmp_path), "--skip-preflight", "--stop-after", "s1"]
+    assert maybe_contain(argv, cfg, tmp_path) == 0
+    assert "run" in _Recorder.calls
+
+
+@pytest.mark.usefixtures("_no_ev")
+@pytest.mark.parametrize(("role", "last_unreached", "first_reached"), [
+    ("threatmodel", "s1", "s2"), ("deepdive", "s3", "s4"), ("verify", "s5", "s6"),
+])
+def test_skip_preflight_refuses_from_the_step_that_calls_the_role(
+    role: str, last_unreached: str, first_reached: str,
+) -> None:
+    cfg = _routed({role: _CLI})
+    base = ["scan", "--repo", "/r", "--skip-preflight", "--stop-after"]
+    assert _calls([*base, last_unreached], cfg, role) is False
+    assert _calls([*base, first_reached], cfg, role) is True
+    assert _calls(["scan", "--repo", "/r", "--skip-preflight"], cfg, role) is True
+
+
+@pytest.mark.usefixtures("_no_ev")
+def test_skip_preflight_reaches_s8_s10_and_s11_only_when_they_are_on() -> None:
+    models = {"chain": _CLI, "remediate": _CLI, "validate": {"orchestrator": _CLI}}
+    full = ["scan", "--repo", "/r", "--skip-preflight"]
+    on = _routed(models, step8={"agent_chains": True}, step_remediate={"enabled": True},
+                 step_validate={"enabled": True})
+    assert [_calls(full, on, r) for r in ("chain", "remediate", "validate")] == [True] * 3
+    assert _calls([*full, "--stop-after", "s7"], on, "chain") is False
+    assert _calls([*full, "--stop-after", "s9"], on, "remediate") is False
+    assert _calls([*full, "--stop-after", "s10"], on, "validate") is False
+    off = _routed(models, step8={"agent_chains": False}, step_remediate={"enabled": False},
+                  step_validate={"enabled": False})
+    assert [_calls(full, off, r) for r in ("chain", "remediate", "validate")] == [False] * 3
+
+
+def test_skip_preflight_reaches_an_ev_role_at_s6_only_when_ev_is_armed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = _routed({"exploit_verification": {"judge": _CLI}})
+    base = ["scan", "--repo", "/r", "--skip-preflight", "--stop-after"]
+    monkeypatch.delenv("EV_API_COLLECTION", raising=False)
+    assert _calls([*base, "s6"], cfg, "exploit_verification.judge") is False
+    monkeypatch.setenv("EV_API_COLLECTION", "/collection.json")
+    assert _calls([*base, "s6"], cfg, "exploit_verification.judge") is True
+
+
+@pytest.mark.parametrize("stop", [["--stop-after", "ev"], ["--skip-preflight", "--stop-after", "s0"],
+                                  ["--skip-preflight", "--stop-after", "s5"]])
+@pytest.mark.parametrize("purpose", ["judge", "classify", "mapper", "attacker"])
+def test_an_armed_run_calls_every_ev_role_before_s1(
+    monkeypatch: pytest.MonkeyPatch, stop: list[str], purpose: str,
+) -> None:
+    """Regression guard: EV's own pre-S1 check (`ev_bridge._ev_prep` -> `model_preflight`) runs
+    every EV role's route at any stop, `ev` included, and past `--skip-preflight`; the gate let
+    these through and the run failed inside the container, both containers up."""
+    cfg = _routed({"exploit_verification": {purpose: _CLI}})
+    argv = ["scan", "--repo", "/r", *stop]
+    monkeypatch.setenv("EV_API_COLLECTION", "/collection.json")
+    assert _calls(argv, cfg, f"exploit_verification.{purpose}") is True
+    monkeypatch.delenv("EV_API_COLLECTION")
+    assert _calls(argv, cfg, f"exploit_verification.{purpose}") is False
+
+
+@pytest.mark.usefixtures("_no_ev")
+def test_skip_preflight_with_a_semgrep_report_reaches_no_s2_or_s4_model() -> None:
+    """The report's findings are seeded as S2-S4, so those stages call no model; S6 still does."""
+    cfg = _routed({"threatmodel": _CLI, "deepdive": _CLI, "verify": _CLI})
+    argv = ["scan", "--repo", "/r", "--skip-preflight", "--semgrep-report", "/report.json"]
+    assert [_calls(argv, cfg, r) for r in ("threatmodel", "deepdive", "verify")] == [
+        False, False, True]
+
+
+@pytest.mark.usefixtures("_no_ev")
+@pytest.mark.parametrize(("extra", "steps", "egress", "reached"), [
+    ([], {"step1": {"auto_exclude": True}}, "open", True),
+    (["--auto-step1"], {}, "open", True),
+    ([], {"step1": {"auto_exclude": False}}, "open", False),
+    (["--no-auto-step1"], {"step1": {"auto_exclude": True}}, "open", False),
+    (["--step1-config", "/s1.yaml"], {"step1": {"auto_exclude": True}}, "open", False),
+    ([], {"step1": {"auto_exclude": True}}, "none", False),
+])
+def test_skip_preflight_reaches_the_auto_exclude_survey_as_the_scan_resolves_it(
+    extra: list[str], steps: dict[str, object], egress: str, reached: bool,
+) -> None:
+    """The survey runs before S0, so no `--stop-after` keeps it from being called; the flags,
+    the profile's knob, `--step1-config` and `egress: none` decide whether it runs at all."""
+    data = dict(_config(egress=egress)._data)
+    cfg = Config({**data, "models": {"autoexclude": _CLI}, **steps})
+    argv = ["scan", "--repo", "/r", "--skip-preflight", "--stop-after", "s0", *extra]
+    assert _calls(argv, cfg, "autoexclude") is reached
+
+
+@pytest.mark.usefixtures("_no_ev")
+@pytest.mark.parametrize("stop", ["s0", "s1"])
+def test_without_skip_preflight_an_early_stop_is_still_refused(stop: str) -> None:
+    """Preflight checks every role the run does not leave off, whatever the stop, so the run
+    would fail at start: the gate refuses it before any container instead."""
+    cfg = _routed({"deepdive": _CLI})
+    assert _calls(["scan", "--repo", "/r", "--stop-after", stop], cfg, "deepdive") is True
+
+
+@pytest.mark.usefixtures("_no_ev")
+@pytest.mark.parametrize("extra", [["--stop-after", "clone"], ["--stop-after=clone"]])
+def test_stop_after_clone_is_refused_as_the_full_run_it_is(
+    tmp_path: Path, extra: list[str],
+) -> None:
+    """Regression guard: `clone` stops only a batch run, and the sandbox refuses batch runs, so a
+    contained scan given it runs every stage. The gate read it as a stop and let the role
+    through; its stage then failed inside the container."""
+    cfg = _routed({"deepdive": _CLI})
+    with pytest.raises(SandboxUnavailableError, match=r"models\.deepdive \(via: cli\)"):
+        maybe_contain(["scan", "--repo", str(tmp_path), *extra], cfg, tmp_path)
+    assert _Recorder.calls == []
+
+
+@pytest.mark.usefixtures("_no_ev")
+def test_stop_after_clone_reaches_an_enabled_post_scan_stage(tmp_path: Path) -> None:
+    """Like a run with no `--stop-after`, a contained `clone` run reaches S10 when it is on."""
+    cfg = _routed({"deepdive": _DEEPAGENTS, "remediate": _CLI},
+                  step_remediate={"enabled": True})
+    with pytest.raises(SandboxUnavailableError, match=r"models\.remediate"):
+        maybe_contain(["scan", "--repo", str(tmp_path), "--stop-after", "clone"], cfg, tmp_path)
+
+
+@pytest.mark.usefixtures("_no_ev")
+def test_an_idle_stage_on_a_cli_route_is_not_refused(tmp_path: Path) -> None:
+    """S10 and S11 off, S8 chains off and EV unarmed: those roles are never called."""
+    cfg = _routed({
+        "deepdive": _DEEPAGENTS, "remediate": _CLI, "chain": _CLI,
+        "validate": {"orchestrator": _CLI},
+        "exploit_verification": {"judge": _CLI},
+    }, step_remediate={"enabled": False}, step_validate={"enabled": False},
+        step8={"agent_chains": False})
+    assert maybe_contain(["scan", "--repo", str(tmp_path)], cfg, tmp_path) == 0
+
+
+@pytest.mark.usefixtures("_no_ev")
+def test_an_enabled_post_scan_stage_on_a_cli_route_is_refused(tmp_path: Path) -> None:
+    """Preflight would only warn and skip S10/S11, but contained they can never run, so a
+    stage the operator turned on is refused rather than silently dropped."""
+    cfg = _routed({"deepdive": _DEEPAGENTS, "remediate": _CLI},
+                  step_remediate={"enabled": False})
+    argv = ["scan", "--repo", str(tmp_path)]
+    with pytest.raises(SandboxUnavailableError, match=r"models\.remediate"):
+        maybe_contain([*argv, "--remediate"], cfg, tmp_path)
+    # A run that stops before S10 never calls it
+    assert maybe_contain([*argv, "--remediate", "--stop-after", "s9"], cfg, tmp_path) == 0
+
+
+@pytest.mark.usefixtures("_no_ev")
+def test_s11_on_sdk_is_refused_when_enabled(tmp_path: Path) -> None:
+    cfg = _routed({"deepdive": _DEEPAGENTS,
+                   "validate": {"orchestrator": {"id": "claude-opus-4-7", "via": "sdk"}}},
+                  step_validate={"enabled": True})
+    with pytest.raises(SandboxUnavailableError, match=r"models\.validate \(via: sdk\)"):
+        maybe_contain(["scan", "--repo", str(tmp_path)], cfg, tmp_path)
+
+
+@pytest.mark.usefixtures("_no_ev")
+@pytest.mark.parametrize(("command", "role", "models"), [
+    ("remediate", "remediate", {"remediate": _CLI}),
+    ("validate", "validate", {"validate": {"orchestrator": _CLI}}),
+    ("s11", "validate", {"validate": {"orchestrator": {"id": "claude-opus-4-7", "via": "sdk"}}}),
+    ("ev-replay", "exploit_verification.judge", {"exploit_verification": {"judge": _CLI}}),
+])
+def test_each_contained_command_refuses_the_role_it_calls(
+    tmp_path: Path, command: str, role: str, models: dict[str, object],
+) -> None:
+    cfg = _routed({"deepdive": _DEEPAGENTS, **models})
+    with pytest.raises(SandboxUnavailableError, match=rf"models\.{re.escape(role)} "):
+        maybe_contain([command, "--repo", str(tmp_path)], cfg, tmp_path)
+    assert _Recorder.calls == []
+
+
+@pytest.mark.usefixtures("_no_ev")
+@pytest.mark.parametrize("command", ["remediate", "validate", "ev-replay"])
+def test_a_command_is_not_refused_for_a_role_it_never_calls(tmp_path: Path, command: str) -> None:
+    """Only `scan` calls models.deepdive."""
+    cfg = _routed({"deepdive": _CLI})
+    assert maybe_contain([command, "--repo", str(tmp_path)], cfg, tmp_path) == 0
 
 
 def test_a_refused_run_leaves_no_empty_contained_state_behind(
@@ -583,8 +842,18 @@ def test_ev_replay_help_prints_usage_and_sends_nothing(
     assert "usage: vvaharness ev-replay" in capsys.readouterr().out
 
 
-def test_a_help_flag_after_the_separator_is_an_argument_not_a_request(tmp_path: Path) -> None:
+def test_a_help_flag_after_the_first_separator_is_still_a_request(tmp_path: Path) -> None:
+    """The command parser drops the first bare `--` before dispatch, so `scan -- --help` prints
+    help: it started both containers and took the run lock only to print it."""
     assert maybe_contain(["scan", "--repo", str(tmp_path), "--", "--help"], _config(),
+                         tmp_path) is None
+    assert _Recorder.calls == []
+
+
+def test_a_help_flag_after_a_second_separator_is_an_argument_not_a_request(
+    tmp_path: Path,
+) -> None:
+    assert maybe_contain(["scan", "--repo", str(tmp_path), "--", "--", "--help"], _config(),
                          tmp_path) == 0
     assert _Recorder.calls == ["preflight", "run", "teardown"]
 
@@ -1031,3 +1300,114 @@ def test_cli_renders_an_unusable_state_dir_as_exit_2_not_a_traceback(
     assert code == 2
     assert "ERROR: refusing to use state directory" in capsys.readouterr().err
     assert _Recorder.calls == []
+
+
+def _mitre_db(path: Path) -> Path:
+    """A file the gate accepts as the MITRE reference DB: SQLite, with every reference table."""
+    import sqlite3
+    from contextlib import closing
+
+    from vvaharness.orchestrator.store.reference import TABLES
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path)) as con:
+        for name in (*(name for name, _ in TABLES), "meta"):
+            con.execute(f"CREATE TABLE {name} (x TEXT)")
+        con.commit()
+    return path
+
+
+@pytest.mark.parametrize("command", ["scan", "remediate", "validate", "ev-replay"])
+def test_every_contained_command_reads_the_mitre_db_copy_it_is_pointed_at(
+    command: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Forced like the state dir, since unset the contained run looks under its tmpfs HOME;
+    and the copy exists for exactly as long as the run does."""
+    import tempfile
+
+    from vvaharness.backends.sandbox.config import REFERENCE_TARGET
+
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    monkeypatch.setenv("VVAHARNESS_MITRE_DB", str(_mitre_db(tmp_path / "ref" / "mitre.db")))
+    seen: list[list[Path]] = []
+    real_run = _Recorder.run
+
+    def run(self: _Recorder, argv: Sequence[str], env: Mapping[str, str],
+            timeout: float | None) -> int:
+        seen.append(list(scratch.glob("vvaharness-reference-*/mitre.db")))
+        return real_run(self, argv, env, timeout)
+
+    monkeypatch.setattr(_Recorder, "run", run)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    maybe_contain([command, "--repo", str(repo)], _config(), repo)
+    assert _Recorder.env["VVAHARNESS_MITRE_DB"] == str(REFERENCE_TARGET)
+    assert len(seen) == 1
+    assert len(seen[0]) == 1
+    assert list(scratch.iterdir()) == []
+
+
+def test_the_mitre_db_copy_is_deleted_when_the_contained_run_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tempfile
+
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    monkeypatch.setenv("VVAHARNESS_MITRE_DB", str(_mitre_db(tmp_path / "ref" / "mitre.db")))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _Recorder.fail = True
+    with pytest.raises(RuntimeError, match="boom"):
+        maybe_contain(["scan", "--repo", str(repo)], _config(), repo)
+    assert list(scratch.iterdir()) == []
+
+
+def test_the_mitre_db_copy_is_deleted_on_sigterm_during_preflight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The copy exists from before resolve; SIGTERM there used to end the process on the spot."""
+    import os
+    import signal
+    import tempfile
+
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    monkeypatch.setenv("VVAHARNESS_MITRE_DB", str(_mitre_db(tmp_path / "ref" / "mitre.db")))
+
+    def preflight(self: _Recorder, spec: SandboxSpec) -> None:
+        assert list(scratch.glob("vvaharness-reference-*/mitre.db"))
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    monkeypatch.setattr(_Recorder, "preflight", preflight)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    with pytest.raises(SystemExit) as exc:
+        maybe_contain(["scan", "--repo", str(repo)], _config(), repo)
+    assert exc.value.code == 128 + signal.SIGTERM
+    assert list(scratch.iterdir()) == []
+    assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
+
+
+def test_without_a_host_mitre_db_nothing_is_forced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vvaharness.backends.sandbox.config import REFERENCE_TARGET
+
+    monkeypatch.setenv("VVAHARNESS_MITRE_DB", str(tmp_path / "absent.db"))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    maybe_contain(["scan", "--repo", str(repo)], _config(), repo)
+    assert _Recorder.env.get("VVAHARNESS_MITRE_DB") != str(REFERENCE_TARGET)
+
+
+def test_the_forced_mitre_db_variable_is_the_one_the_store_reads() -> None:
+    """The gate names it as a literal, so importing the gate does not import the store."""
+    from vvaharness.backends.sandbox import entry
+    from vvaharness.orchestrator.store.reference import REFERENCE_DB_ENV
+
+    assert entry._REFERENCE_DB_ENV == REFERENCE_DB_ENV

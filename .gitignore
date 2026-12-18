@@ -130,3 +130,5 @@ livetest/
 # ── Local service logs
 log/
 analysis-out/
+
+*.db

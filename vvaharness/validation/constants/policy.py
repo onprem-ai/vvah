@@ -24,10 +24,11 @@ from vvaharness.validation.constants.artifacts import (
     VALIDATION_REPORT_FILENAME,
 )
 
-# No Write: the agent returns structured output; the host persists artifacts and scores them.
+# Read-only, no shell, no subagent dispatch: each persona returns its report as structured
+# output, and the host persists artifacts and scores them.
 VALIDATION_POLICY = ToolPolicy(
-    allowed_tools=("Read", "Grep", "Glob", "Agent"),
-    disallowed_tools=("Write", "Edit", "NotebookEdit", "Bash"),
+    allowed_tools=("Read", "Grep", "Glob"),
+    disallowed_tools=("Write", "Edit", "NotebookEdit", "Bash", "Agent", "Task"),
 )
 
 # Defence in depth: if a future adapter exposes Write, these are the only files it could target.

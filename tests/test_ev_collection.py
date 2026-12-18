@@ -27,11 +27,11 @@ import pytest
 
 from vvaharness.exploit_verification.errors import EVInputError
 from vvaharness.exploit_verification.collection import _formats, parsers
-from vvaharness.models import ContextPackage, Finding, VulnClass
+from vvaharness.models import Finding, VulnClass
 from vvaharness.orchestrator import scan, store
 from vvaharness.orchestrator.checkpoints import (EV_COLLECTION_STEP, load_ckpt,
-                                                 run_id_for, save_ckpt)
-from vvaharness.pipeline.stages import s7_dedup
+                                                 repo_id_for, save_ckpt)
+from vvaharness.pipeline.stages.s5 import dedup
 from test_ev_config import ev_config
 
 
@@ -61,6 +61,45 @@ def test_postman_parse_folders_auth_body_and_path_params(tmp_path):
     assert "/api/users/{usersId}" in by_path
     assert by_path["/api/users/{usersId}"].path_params == {"usersId": "123"}
     assert by_path["/api/login"].body_template == {"u": "a"}
+
+
+def test_postman_path_variables_become_params_seeded_from_url_variable(tmp_path):
+    """Postman's `:name` path variables were sent literally (`/api/accounts/:account_id`), so
+    every such route probed as dead and its findings fell to static."""
+    pm = {"info": {"name": "x"}, "variable": [{"key": "acct", "value": "42"}], "item": [
+        {"name": "a", "request": {"method": "GET", "url": {
+            "raw": "{{base}}/api/accounts/:account_id/notes",
+            "path": ["api", "accounts", ":account_id", "notes"],
+            "variable": [{"key": "account_id", "value": "{{acct}}"}]}}},
+        {"name": "b", "request": {"method": "GET", "url": "{{base}}/api/products/:product_id"}},
+        {"name": "c", "request": {"method": "POST", "url": "{{base}}/v1/items:batchGet"}},
+        {"name": "d", "request": {"method": "GET", "url": {
+            "raw": "{{base}}/api/users/:user_id/orders/7",
+            "variable": [{"key": "user_id", "value": "5"}]}}},
+    ]}
+    by_path = {e.path: e for e in parsers.parse(_write(tmp_path, "pm.json", pm)).endpoints}
+    # the value comes from url.variable, collection variables resolved
+    assert by_path["/api/accounts/{account_id}/notes"].path_params == {"account_id": "42"}
+    # no url.variable (a string url): the same "1" an unseeded placeholder is filled with
+    assert by_path["/api/products/{product_id}"].path_params == {"product_id": "1"}
+    # only a whole `:name` segment is a variable; a custom method keeps its colon
+    assert "/v1/items:batchGet" in by_path
+    # named and hard-coded id segments together
+    assert by_path["/api/users/{user_id}/orders/{ordersId}"].path_params == {
+        "user_id": "5", "ordersId": "7"}
+
+
+@pytest.mark.parametrize(("value", "seed"), [
+    ("{{undefined}}", "1"),      # a variable nothing defines: never sent verbatim
+    (0, "0"),                    # a falsy number is still a value
+    ("a/b", "a%2Fb"),            # a slash cannot move the route
+    ("", "1"),
+])
+def test_postman_path_variable_values_are_safe_to_place(tmp_path, value, seed):
+    pm = {"info": {"name": "x"}, "item": [{"name": "a", "request": {"method": "GET", "url": {
+        "raw": "{{base}}/api/items/:item_id", "variable": [{"key": "item_id", "value": value}]}}}]}
+    ep = parsers.parse(_write(tmp_path, "pm.json", pm)).endpoints[0]
+    assert ep.path == "/api/items/{item_id}" and ep.path_params == {"item_id": seed}
 
 
 # ── raw bodies: parse what is sendable, refuse to invent the rest ────────────
@@ -428,9 +467,9 @@ def _repo(tmp_path):
     return r
 
 
-def _args(resume=False, stop_after=None):
+def _args(resume=False, stop_after=None, repo_file=None):
     """What argv still supplies; the collection comes from EV_API_COLLECTION."""
-    return SimpleNamespace(resume=resume, stop_after=stop_after)
+    return SimpleNamespace(resume=resume, stop_after=stop_after, repo_file=repo_file)
 
 
 def _set_collection(monkeypatch, path="pm.json"):
@@ -448,6 +487,7 @@ def _cfg_ev(enabled="auto"):
     these tests never invoke — the probe and the model calls are stubbed.
     """
     return ev_config({
+        "diff_scan": {},
         "models": {"exploit_verification": {
             "judge":    {"id": "claude-sonnet-4-6", "via": "cli"},
             "classify": {"id": "claude-sonnet-4-6", "via": "cli"},
@@ -478,9 +518,9 @@ def test_collection_round_trips_through_the_checkpoint_store(tmp_path, state_dir
 
 def test_resume_without_a_path_reuses_the_checkpointed_collection(tmp_path, state_dir):
     repo = _repo(tmp_path)
-    run_id = run_id_for(repo)
-    save_ckpt(state_dir, run_id, EV_COLLECTION_STEP, _col(tmp_path))
-    col, resumed = scan._ev_collection_in(repo, _args(resume=True), state_dir, run_id)
+    repo_id = repo_id_for(repo)
+    save_ckpt(state_dir, repo_id, EV_COLLECTION_STEP, _col(tmp_path))
+    col, resumed = scan._ev_collection_in(repo, _args(resume=True), state_dir, repo_id)
     assert resumed is True
     assert [e.path for e in col.endpoints] == ["/api/thing"]
 
@@ -489,29 +529,29 @@ def test_a_fresh_run_without_a_path_never_picks_up_the_checkpoint(tmp_path, stat
     # EV sends live payloads, so only an explicit --resume may re-enable it from
     # stored state — a plain scan that never mentioned EV must stay SAST-only.
     repo = _repo(tmp_path)
-    run_id = run_id_for(repo)
-    save_ckpt(state_dir, run_id, EV_COLLECTION_STEP, _col(tmp_path))
-    assert scan._ev_collection_in(repo, _args(), state_dir, run_id) == (None, False)
+    repo_id = repo_id_for(repo)
+    save_ckpt(state_dir, repo_id, EV_COLLECTION_STEP, _col(tmp_path))
+    assert scan._ev_collection_in(repo, _args(), state_dir, repo_id) == (None, False)
 
 
 def test_resume_with_no_checkpointed_collection_leaves_ev_off(tmp_path, state_dir):
     repo = _repo(tmp_path)
-    run_id = run_id_for(repo)
-    assert scan._ev_collection_in(repo, _args(resume=True), state_dir, run_id) == (None, False)
+    repo_id = repo_id_for(repo)
+    assert scan._ev_collection_in(repo, _args(resume=True), state_dir, repo_id) == (None, False)
 
 
 def test_a_supplied_path_wins_over_the_checkpoint(tmp_path, state_dir, monkeypatch):
     # The gate handed over the freshly-parsed collection in memory; it is used, and
     # `resumed` is False so the caller overwrites the stale checkpoint row.
     repo = _repo(tmp_path)
-    run_id = run_id_for(repo)
-    save_ckpt(state_dir, run_id, EV_COLLECTION_STEP,
+    repo_id = repo_id_for(repo)
+    save_ckpt(state_dir, repo_id, EV_COLLECTION_STEP,
               _col(tmp_path, path="/stale", name="old.json"))
     fresh = _col(tmp_path, path="/fresh")
 
     _set_collection(monkeypatch)
     col, resumed = scan._ev_collection_in(repo, _args(resume=True),
-                                         state_dir, run_id, fresh)
+                                         state_dir, repo_id, fresh)
     assert resumed is False
     assert [e.path for e in col.endpoints] == ["/fresh"]
 
@@ -521,44 +561,47 @@ def test_a_path_with_no_handed_over_collection_skips_ev(tmp_path, state_dir, mon
     # scan_repo call that skipped the gate). Nothing to verify against → EV off.
     _set_collection(monkeypatch)
     repo = _repo(tmp_path)
-    run_id = run_id_for(repo)
+    repo_id = repo_id_for(repo)
     assert scan._ev_collection_in(repo, _args(),
-                                  state_dir, run_id, None) == (None, False)
+                                  state_dir, repo_id, None) == (None, False)
 
 
-def test_a_fresh_scan_reset_drops_the_collection_row(tmp_path, state_dir):
-    # reset_run() is what makes "fresh scan" mean an empty slate — the collection is
-    # an input row, but it is not exempt, which is why the test above holds.
-    save_ckpt(state_dir, "run1", EV_COLLECTION_STEP, _col(tmp_path))
-    store.reset_run("run1")
-    assert load_ckpt(state_dir, "run1", EV_COLLECTION_STEP) is None
+def test_a_fresh_scan_starts_without_the_earlier_scans_collection(tmp_path, state_dir):
+    # A fresh scan is a new scan_id that inherits nothing, so the collection an earlier
+    # scan stored stays with that scan and is invisible to the new one.
+    repo_id = repo_id_for(_repo(tmp_path))
+    earlier = store.start_scan(repo_id)
+    save_ckpt(state_dir, earlier, EV_COLLECTION_STEP, _col(tmp_path))
+    fresh = store.start_scan(repo_id)
+    assert load_ckpt(state_dir, fresh, EV_COLLECTION_STEP) is None
+    assert load_ckpt(state_dir, earlier, EV_COLLECTION_STEP) is not None
 
 
 def test_a_corrupt_checkpoint_row_leaves_ev_off(tmp_path, state_dir):
     # A row written by an incompatible version — or tampered with — fails the
     # validate-on-load gate, so EV degrades to off instead of failing the scan.
     repo = _repo(tmp_path)
-    run_id = run_id_for(repo)
-    save_ckpt(state_dir, run_id, EV_COLLECTION_STEP, _col(tmp_path))
+    repo_id = repo_id_for(repo)
+    save_ckpt(state_dir, repo_id, EV_COLLECTION_STEP, _col(tmp_path))
     con = store.connect()
     with con:
-        con.execute("UPDATE checkpoints SET payload = ? WHERE run_id = ? AND step = ?",
-                    (b'{"endpoints": "not-a-list"}', run_id, EV_COLLECTION_STEP))
+        con.execute("UPDATE checkpoints SET payload = ? WHERE scan_id = ? AND stage = ?",
+                    (b'{"endpoints": "not-a-list"}', repo_id, EV_COLLECTION_STEP))
     con.close()
     assert scan._ev_collection_in(repo, _args(resume=True),
-                                  state_dir, run_id) == (None, False)
+                                  state_dir, repo_id) == (None, False)
 
 
 def test_stop_after_ev_on_a_resume_with_no_row_says_why(tmp_path, state_dir, capsys):
     # Without this the combination is a silent no-op: the run stops before S1 having
     # printed nothing at all.
     repo = _repo(tmp_path)
-    run_id = run_id_for(repo)
-    scan._ev_collection_in(repo, _args(resume=True, stop_after="ev"), state_dir, run_id)
+    repo_id = repo_id_for(repo)
+    scan._ev_collection_in(repo, _args(resume=True, stop_after="ev"), state_dir, repo_id)
     assert "EV_API_COLLECTION" in capsys.readouterr().err
 
     # ...while an ordinary SAST-only resume stays quiet about EV entirely.
-    scan._ev_collection_in(repo, _args(resume=True), state_dir, run_id)
+    scan._ev_collection_in(repo, _args(resume=True), state_dir, repo_id)
     assert capsys.readouterr().err == ""
 
 
@@ -567,111 +610,101 @@ def test_stop_after_ev_on_a_resume_with_no_row_says_why(tmp_path, state_dir, cap
 def test_a_supplied_collection_is_checkpointed_for_a_later_resume(tmp_path, state_dir,
                                                                  monkeypatch):
     repo = _repo(tmp_path)
-    run_id = run_id_for(repo)
+    repo_id = repo_id_for(repo)
     _stub_probe(monkeypatch)
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/claude")
 
     # The gate hands the parsed collection over in memory; _ev_prep persists it.
     _set_collection(monkeypatch)
     out = scan._ev_prep(repo, _args(), _cfg_ev(),
-                        ckpt_dir=state_dir, run_id=run_id, collection_in=_col(tmp_path))
+                        ckpt_dir=state_dir, scan_id=repo_id, collection_in=_col(tmp_path))
     assert out is not None                          # EV ran for this scan
-    stored = load_ckpt(state_dir, run_id, EV_COLLECTION_STEP)
+    stored = load_ckpt(state_dir, repo_id, EV_COLLECTION_STEP)
     assert [e.path for e in stored.endpoints] == ["/api/thing"]
     # the parsed INPUT is what persists — reachability belongs to one deployment, and
     # the resumed run re-probes, so the probe's annotation must not be in the row
     assert stored.reachability == {}
 
 
-# ── --stop-after ev must not destroy a prior run's checkpoints ────────────────
+# ── no scan touches another scan's checkpoints ────────────────────────────────
 #
-# `--stop-after ev` is a PREFLIGHT: it parses and probes the collection, then returns
-# before S1. A fresh (non-`--resume`) scan clears the run's checkpoint rows so a later
-# `--resume` cannot load state this scan never reached — correct for a real scan, but
-# wrong here: it clears a completed run's s1..s9 checkpoints just to preflight one
-# collection, and does so even when the probe then fails, leaving the state cleared with
-# nothing gained.
+# Every invocation is its own scan_id, so neither a `--stop-after ev` preflight nor a fresh
+# scan can clear an earlier scan's s1..s9 rows; the fresh scan simply inherits none of them.
 
 class _StopHere(Exception):
-    """Sentinel: abort scan_repo right after the reset decision, so these tests
-    isolate that decision without running any pipeline stage."""
+    """Sentinel: abort scan_repo once its scan is open, so these tests isolate what opening a scan does."""
 
 
-def _seed_checkpoints(run_id, *steps):
-    con = store.connect()
-    try:
-        with con:
-            con.execute("INSERT OR REPLACE INTO runs(run_id, repo_root) VALUES (?, '')",
-                        (run_id,))
-            for step in steps:
-                blob = b"{}"
-                con.execute("INSERT OR REPLACE INTO checkpoints(run_id, step, payload, size)"
-                            " VALUES (?, ?, ?, ?)", (run_id, step, blob, len(blob)))
-    finally:
-        con.close()
-
-
-def _steps(run_id):
+def _stages(scan_id):
     con = store.connect()
     try:
         return sorted(r[0] for r in con.execute(
-            "SELECT step FROM checkpoints WHERE run_id = ?", (run_id,)))
+            "SELECT stage FROM checkpoints WHERE scan_id = ?", (scan_id,)))
     finally:
         con.close()
 
 
-def _instance_steps(run_id, instance_id):
-    con = store.connect()
-    try:
-        return sorted(r[0] for r in con.execute(
-            "SELECT step FROM checkpoints WHERE run_id = ? AND instance_id = ?",
-            (run_id, instance_id)))
-    finally:
-        con.close()
-
-
-def _scan_to_the_reset(tmp_path, monkeypatch, stop_after):
-    """Run scan_repo far enough to make the reset decision, then abort."""
+def _scan_until_ev(tmp_path, monkeypatch, stop_after):
+    """Seed an earlier scan, run scan_repo until it reaches EV prep, then abort; returns both scan ids."""
     repo = _repo(tmp_path)
-    run_id = run_id_for(repo)
-    _seed_checkpoints(run_id, "s1", "s2", "s3", "s4", "s7", "s8", "s9")
+    earlier = store.start_scan(repo_id_for(repo))
+    for step in ("s1", "s2", "s3", "s9"):
+        _raw_ckpt(earlier, step)
     monkeypatch.setattr(scan, "_ev_prep",
                         lambda *a, **kw: (_ for _ in ()).throw(_StopHere()))
     args = SimpleNamespace(resume=False, stop_after=stop_after, auto_step1=False)
     with pytest.raises(_StopHere):
         scan.scan_repo(repo, "repo", None, args, _cfg_ev())
-    return run_id
+    return earlier, store.latest_scan(repo_id_for(repo))
 
 
-def test_stop_after_ev_keeps_a_prior_runs_checkpoints(tmp_path, state_dir, monkeypatch):
-    run_id = _scan_to_the_reset(tmp_path, monkeypatch, stop_after="ev")
-    assert _steps(run_id) == ["s1", "s2", "s3", "s4", "s7", "s8", "s9"]
+def _raw_ckpt(scan_id, step):
+    con = store.connect()
+    try:
+        with con:
+            con.execute("INSERT INTO checkpoints(scan_id, stage, payload, size) VALUES (?, ?, ?, ?)",
+                        (scan_id, step, b"{}", 2))
+    finally:
+        con.close()
 
 
-def test_a_normal_fresh_scan_still_resets(tmp_path, state_dir, monkeypatch):
-    """The other half: a fresh scan must neither SEE nor leave a prior invocation's
-    rows. It pins a fresh instance whose step set starts empty, and the reset purges
-    every OTHER instance of this run — RED before the fix, where reset_run ran after
-    the mint and deleted only the new, empty instance."""
-    run_id = _scan_to_the_reset(tmp_path, monkeypatch, stop_after=None)
-    mine = store.current_instance_id()
-    assert mine != store.LEGACY_INSTANCE_ID
-    assert _instance_steps(run_id, mine) == []
-    assert _steps(run_id) == []
+@pytest.mark.parametrize("stop_after", ["ev", None])
+def test_a_new_scan_keeps_the_earlier_scans_checkpoints(tmp_path, state_dir, monkeypatch,
+                                                        stop_after):
+    earlier, current = _scan_until_ev(tmp_path, monkeypatch, stop_after)
+    assert current != earlier
+    assert _stages(earlier) == ["s1", "s2", "s3", "s9"]
+    assert _stages(current) == []
+
+
+@pytest.mark.parametrize(("stop_after", "linked"), [("ev", True), (None, False)])
+def test_stop_after_ev_links_the_scan_a_later_resume_reads(tmp_path, state_dir, monkeypatch,
+                                                          stop_after, linked):
+    """`--stop-after ev` writes only ev_collection, and a later --resume reads the newest scan
+    holding checkpoints: unlinked, that resume would lose the earlier scan's s1..s9."""
+    earlier, current = _scan_until_ev(tmp_path, monkeypatch, stop_after)
+    con = store.connect()
+    try:
+        resumed_from = con.execute("SELECT resumed_from FROM scans WHERE scan_id = ?",
+                                   (current,)).fetchone()[0]
+    finally:
+        con.close()
+    assert resumed_from == (earlier if linked else None)
 
 
 @pytest.mark.usefixtures("sandbox_image_marker")
-def test_register_run_records_the_host_repo_root_under_containment(tmp_path, state_dir,
-                                                                   monkeypatch):
-    """Regression guard: register_run recorded str(repo.resolve()) — the constant /workspace
-    mount path under containment — while run_id_for hashed the host path, so the audit
+def test_register_repo_records_the_host_repo_root_under_containment(tmp_path, state_dir,
+                                                                    monkeypatch):
+    """Regression guard: the repo row recorded str(repo.resolve()) — the constant /workspace
+    mount path under containment — while repo_id_for hashed the host path, so the audit
     column disagreed with the key derived from it."""
     monkeypatch.setenv("VVAHARNESS_IN_SANDBOX", "a" * 32)
     monkeypatch.setenv("VVAHARNESS_REPO_HOST_PATH", "/h/appA/service-foo")
-    run_id = _scan_to_the_reset(tmp_path, monkeypatch, stop_after="ev")
+    _, current = _scan_until_ev(tmp_path, monkeypatch, stop_after="ev")
     con = store.connect()
     try:
-        root = con.execute("SELECT repo_root FROM runs WHERE run_id = ?",
-                           (run_id,)).fetchone()[0]
+        root = con.execute("SELECT r.repo_root FROM repos r JOIN scans s ON s.repo_id = r.repo_id "
+                           "WHERE s.scan_id = ?", (current,)).fetchone()[0]
     finally:
         con.close()
     assert root == "/h/appA/service-foo"
@@ -691,20 +724,38 @@ def test_stop_after_ev_returns_a_scanoutcome_not_a_bare_tuple(tmp_path, state_di
     assert out.exit_code == 0
 
 
+def test_a_failure_before_the_stage_loop_releases_the_graph(tmp_path, state_dir, monkeypatch):
+    repo = _repo(tmp_path)
+    graph_dir = tmp_path / "graph"
+    graph_dir.mkdir()
+    closed = []
+    handle = SimpleNamespace(close=lambda: closed.append(True))
+    monkeypatch.setattr(scan, "_ev_prep", lambda *a, **kw: None)
+    monkeypatch.setattr(scan.core, "run_graph_build", lambda *a: (handle, graph_dir))
+    monkeypatch.setattr(scan.ScanProgress, "from_cfg",
+                        staticmethod(lambda *a, **kw: (_ for _ in ()).throw(_StopHere())))
+    args = SimpleNamespace(resume=False, stop_after=None, auto_step1=False,
+                           config=str(tmp_path / "c.yaml"))
+    with pytest.raises(_StopHere):
+        scan.scan_repo(repo, "repo", None, args, _cfg_ev())
+    assert closed == [True]
+    assert not graph_dir.exists()
+
+
 def test_ev_switched_off_in_the_profile_resolves_nothing(tmp_path, state_dir, monkeypatch):
     # `enabled: false` must short-circuit before any collection is looked for: that
     # search reads from disk and logs, neither of which a disabled stage should do.
     repo = _repo(tmp_path)
-    run_id = run_id_for(repo)
+    repo_id = repo_id_for(repo)
     _stub_probe(monkeypatch)
     monkeypatch.setattr(scan, "_ev_collection_in",
                         lambda *a, **kw: pytest.fail("looked for a collection with EV off"))
 
     _set_collection(monkeypatch)
     assert scan._ev_prep(repo, _args(), _cfg_ev("false"),
-                         ckpt_dir=state_dir, run_id=run_id,
+                         ckpt_dir=state_dir, scan_id=repo_id,
                          collection_in=_col(tmp_path)) is None
-    assert load_ckpt(state_dir, run_id, EV_COLLECTION_STEP) is None      # nothing written
+    assert load_ckpt(state_dir, repo_id, EV_COLLECTION_STEP) is None      # nothing written
 
 
 # ════ dedup survival ════
@@ -717,21 +768,13 @@ def _f(line_start, **kw):
     return Finding(**base)
 
 
-def _cfg():
-    return SimpleNamespace(step7_dedup=SimpleNamespace(line_tolerance=10, semantic=False))
-
-
 def test_ev_confirmed_survives_dedup_over_plain_duplicate():
     confirmed = _f(10, ev_status="CONFIRMED", ev_evidence="SQL error",
                    ev_method="deterministic", ev_confidence="high",
                    verdict="TRUE_POSITIVE", verdict_confidence=10)
-    plain = _f(12)                        # same file/vuln_class, within tolerance → duplicate
-    # `ctx` is a required precondition of the stage (it roots the semantic pass's
-    # filesystem and feeds root-cause grouping); `semantic=False` above keeps this on the
-    # deterministic path, so a bare repo_root is all it needs.
-    canonical, dropped = s7_dedup.run([confirmed, plain], _cfg(),
-                                      ctx=ContextPackage(repo_root="/tmp/repo",
-                                                         language="python"))
+    plain = _f(10, line_end=14)           # same weakness, same line → duplicate
+    # The one wide dedup pass runs at S5; s7_dedup.run() merges only findings that S6 judged one control.
+    canonical, dropped = dedup.prefilter([confirmed, plain])
     assert len(canonical) == 1 and len(dropped) == 1
     assert canonical[0].ev_status == "CONFIRMED"        # the verified one survives
     assert canonical[0].ev_method == "deterministic"
@@ -765,7 +808,7 @@ def test_required_with_an_empty_checkpoint_fails_instead_of_skipping(tmp_path, s
     _stub_probe(monkeypatch)
     with pytest.raises(EVInputError) as exc:
         scan._ev_prep(repo, _args(resume=True), _cfg_models(enabled="true"),
-                      ckpt_dir=state_dir, run_id=run_id_for(repo))
+                      ckpt_dir=state_dir, scan_id=repo_id_for(repo))
     assert "requires a collection" in str(exc.value)
     assert "enabled: auto" in str(exc.value)            # names the way out
 
@@ -775,7 +818,7 @@ def test_optional_with_an_empty_checkpoint_stays_quiet(tmp_path, state_dir, monk
     repo = _repo(tmp_path)
     _stub_probe(monkeypatch)
     assert scan._ev_prep(repo, _args(resume=True), _cfg_models(enabled="auto"),
-                         ckpt_dir=state_dir, run_id=run_id_for(repo)) is None
+                         ckpt_dir=state_dir, scan_id=repo_id_for(repo)) is None
 
 
 def test_a_resumed_run_still_checks_its_models(tmp_path, state_dir, monkeypatch):
@@ -783,14 +826,14 @@ def test_a_resumed_run_still_checks_its_models(tmp_path, state_dir, monkeypatch)
     so the models are verified here. An `attacker` declared on a backend it cannot use is
     a misconfiguration, and this is where it surfaces."""
     repo = _repo(tmp_path)
-    run_id = run_id_for(repo)
-    save_ckpt(state_dir, run_id, EV_COLLECTION_STEP, _col(tmp_path))   # a prior run's
+    repo_id = repo_id_for(repo)
+    save_ckpt(state_dir, repo_id, EV_COLLECTION_STEP, _col(tmp_path))   # a prior run's
     _stub_probe(monkeypatch)
     monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/claude")
 
     with pytest.raises(EVInputError) as exc:
         scan._ev_prep(repo, _args(resume=True), _cfg_models(attacker="cli"),
-                      ckpt_dir=state_dir, run_id=run_id)
+                      ckpt_dir=state_dir, scan_id=repo_id)
     assert "must be via:sdk" in str(exc.value)
 
 
@@ -801,8 +844,8 @@ def test_a_resumed_run_with_usable_models_proceeds(tmp_path, state_dir, monkeypa
     target env has to be present here as it would be for any real EV run.
     """
     repo = _repo(tmp_path)
-    run_id = run_id_for(repo)
-    save_ckpt(state_dir, run_id, EV_COLLECTION_STEP, _col(tmp_path))
+    repo_id = repo_id_for(repo)
+    save_ckpt(state_dir, repo_id, EV_COLLECTION_STEP, _col(tmp_path))
     _stub_probe(monkeypatch)
     monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/claude")
     monkeypatch.setenv("EV_TARGET_URL", "http://127.0.0.1:5000")
@@ -813,5 +856,116 @@ def test_a_resumed_run_with_usable_models_proceeds(tmp_path, state_dir, monkeypa
     monkeypatch.setenv("EV_AUTH_TOKEN", "t")
 
     out = scan._ev_prep(repo, _args(resume=True), _cfg_models(),
-                        ckpt_dir=state_dir, run_id=run_id)
+                        ckpt_dir=state_dir, scan_id=repo_id)
     assert out is not None                              # EV ran off the checkpoint
+
+
+# ── a batch never re-arms EV; a run names the collection EV used ──────────────
+#
+# A batch entry can share its run id with an earlier single-repo EV scan of the same
+# local path, so `--repo-file … --resume` found that scan's checkpoint and sent live
+# traffic although a batch is documented never to. And the manifest read only
+# EV_API_COLLECTION, so a resumed EV run recorded no collection at all.
+
+def _resume_env(monkeypatch):
+    """What a resumed EV run needs: the offline gate re-runs on the checkpoint."""
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/claude")
+    monkeypatch.setenv("EV_TARGET_URL", "http://127.0.0.1:5000")
+    monkeypatch.setenv("EV_AUTH_STRATEGY", "bearer")
+    monkeypatch.setenv("EV_AUTH_TOKEN", "t")
+
+
+def _ev_counters():
+    from vvaharness.util.counters import COUNTERS
+    return {k: v for k, v in COUNTERS.snapshot().items() if k.startswith("ev_collection_")}
+
+
+def test_a_batch_resume_never_reuses_the_checkpointed_collection(tmp_path, state_dir):
+    repo = _repo(tmp_path)
+    repo_id = repo_id_for(repo)
+    save_ckpt(state_dir, repo_id, EV_COLLECTION_STEP, _col(tmp_path))   # a single-repo run's
+    assert scan._ev_collection_in(repo, _args(resume=True, repo_file="repos.txt"),
+                                  state_dir, repo_id) == (None, False)
+
+
+@pytest.mark.parametrize("enabled", ["auto", "true"])
+def test_a_resumed_batch_entry_sends_no_traffic_and_records_nothing(tmp_path, state_dir,
+                                                                   monkeypatch, enabled):
+    """The whole bug: a checkpoint exists, the target is set, and still nothing is probed.
+    `enabled: true` included — a batch is EV-off, not "missing a collection" per repo."""
+    repo = _repo(tmp_path)
+    repo_id = repo_id_for(repo)
+    save_ckpt(state_dir, repo_id, EV_COLLECTION_STEP, _col(tmp_path))
+    _resume_env(monkeypatch)
+    monkeypatch.setattr("vvaharness.exploit_verification.probe.run_probe",
+                        lambda *a, **kw: pytest.fail("a batch entry probed the live target"))
+    assert scan._ev_prep(repo, _args(resume=True, repo_file="repos.txt"),
+                         _cfg_models(enabled=enabled),
+                         ckpt_dir=state_dir, scan_id=repo_id) is None
+    assert _ev_counters() == {}
+
+
+def test_a_batch_entry_ignores_a_collection_handed_to_it(tmp_path, state_dir, monkeypatch):
+    """The env path is covered the same way: nothing probed, nothing checkpointed."""
+    repo = _repo(tmp_path)
+    repo_id = repo_id_for(repo)
+    _set_collection(monkeypatch)
+    monkeypatch.setattr("vvaharness.exploit_verification.probe.run_probe",
+                        lambda *a, **kw: pytest.fail("a batch entry probed the live target"))
+    assert scan._ev_prep(repo, _args(repo_file="repos.txt"), _cfg_ev(),
+                         ckpt_dir=state_dir, scan_id=repo_id,
+                         collection_in=_col(tmp_path)) is None
+    assert load_ckpt(state_dir, repo_id, EV_COLLECTION_STEP) is None
+
+
+def test_a_resumed_run_names_the_collection_it_used_and_matches_its_origin(tmp_path, state_dir,
+                                                                         monkeypatch):
+    """The manifest copies every counter, so these three are its provenance for a resumed run;
+    the hash is the parsed collection's, so the resume is linked to the run that stored it."""
+    from vvaharness.util.counters import COUNTERS
+    repo = _repo(tmp_path)
+    repo_id = repo_id_for(repo)
+    _stub_probe(monkeypatch)
+    _resume_env(monkeypatch)
+
+    _set_collection(monkeypatch)                          # the original run: EV_API_COLLECTION
+    assert scan._ev_prep(repo, _args(), _cfg_ev(), ckpt_dir=state_dir, scan_id=repo_id,
+                         collection_in=_col(tmp_path)) is not None
+    origin = _ev_counters()
+    assert origin["ev_collection_source"] == "env"
+    assert origin["ev_collection_endpoints"] == 1
+    assert len(origin["ev_collection_parsed_sha256"]) == 64
+
+    COUNTERS.reset_all()                                  # a later invocation …
+    monkeypatch.delenv("EV_API_COLLECTION")               # … that names no collection
+    assert scan._ev_prep(repo, _args(resume=True), _cfg_ev(), ckpt_dir=state_dir,
+                         scan_id=repo_id) is not None
+    resumed = _ev_counters()
+    assert resumed["ev_collection_source"] == "checkpoint"
+    assert resumed["ev_collection_endpoints"] == 1
+    assert resumed["ev_collection_parsed_sha256"] == origin["ev_collection_parsed_sha256"]
+
+
+def test_a_run_without_ev_records_no_collection(tmp_path, state_dir, monkeypatch):
+    repo = _repo(tmp_path)
+    _stub_probe(monkeypatch)
+    assert scan._ev_prep(repo, _args(), _cfg_ev(), ckpt_dir=state_dir,
+                         scan_id=repo_id_for(repo)) is None
+    assert _ev_counters() == {}
+
+
+def test_the_collection_counters_reach_the_manifest(tmp_path):
+    """No new manifest field: the existing `counters` block carries them, unredacted."""
+    from vvaharness import manifest
+    from vvaharness.orchestrator.scan import ev_bridge
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("models: {}\n")
+    with manifest.capture(cfg, ["scan"], out=tmp_path / "m.json") as m:
+        ev_bridge._record_ev_input(_col(tmp_path), resumed=True)
+        m["exit_code"] = 0
+    written = json.loads((tmp_path / "m.json").read_text(encoding="utf-8"))
+    assert written["ev_api_collection"] is None                  # nothing configured …
+    assert written["counters"]["ev_collection_source"] == "checkpoint"   # … yet it is named
+    assert written["counters"]["ev_collection_endpoints"] == 1
+    assert len(written["counters"]["ev_collection_parsed_sha256"]) == 64
+    assert "ev_collection_sha256" not in written["counters"]     # never mistaken for the file hash

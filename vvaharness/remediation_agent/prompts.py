@@ -20,6 +20,16 @@ from vvaharness.remediation_agent.render import render_finding_md
 from vvaharness.remediation_agent.target import RemediationTarget
 
 
+#: One text for both prompts: a confirmed location was verified on its own, an "Also at" one was not.
+_INSTANCE_COVERAGE = """\
+  - INSTANCE COVERAGE: the finding's "Also confirmed at" locations were each
+    verified on their own and judged the same control as this finding: fix
+    every one. Its "Also at" locations were merged into it before verification
+    and were not verified on their own. Check each one: fix it where the same
+    weakness is present, and leave it unchanged where it is not. Note any
+    sibling instances you spot."""
+
+
 def build_system() -> str:
     """SYSTEM prompt with the structured-output JSON schema embedded, so every backend is told the exact output shape."""
     return f"""\
@@ -45,8 +55,7 @@ REMEDIATION RULES (authoritative):
     section, follow it exactly — do NOT invent an alternative approach.
   - POLICY: when the user prompt includes a "Remediation policy" section, never
     edit files matching its do-not-edit globs.
-  - INSTANCE COVERAGE: fix every instance of the same root cause the finding
-    references; note any sibling instances you spot.
+{_INSTANCE_COVERAGE}
   - NO NEW VULNERABILITIES: do not introduce new issues; use the framework's
     standard secure idiom.
   - CODE-LEVEL SIGNALS ONLY: do not rely on or recommend operational controls
@@ -55,6 +64,13 @@ REMEDIATION RULES (authoritative):
     redact as XX***YY (≤4 contiguous original chars). For hardcoded-secret
     findings, move the value to a config/env/secret-manager read and note that
     rotation is required.
+  - REDACTION MARKERS: your reads may show a value as a marker such as
+    [REDACTED-SECRET]. A marker masks text you cannot see; it is NOT file
+    content. Never write one into a file, as code or as a default value, and
+    never rewrite a whole file you read with markers in it: that replaces
+    every real value with its marker. An edit whose old text contains a marker
+    cannot match the file. When a fix needs text you see only as a marker,
+    make no edit and report Not Fixed, naming the file:line.
   - SNIPPETS: quote at most ~20 lines of code in your output.
   - WORKFLOW PINS: never invent a commit SHA or write a placeholder SHA. Pin a
     remote reusable workflow only to an exact commit already evidenced in the
@@ -96,6 +112,10 @@ RULES:
 - Return status `tool_error` only for a transient tool failure. Set `retryable`
   true only when repeating the same operation could succeed without a new plan.
 - Never echo raw credentials, tokens, or secrets in your reply.
+- Your instructions may quote a marker such as [REDACTED-SECRET]: it masks a
+  value your orchestrator could not see and is NOT file content. Match the
+  real code you read at that location, and never write a marker into a file.
+  If the edit cannot be made without one, return status `not_applied`.
 - Never invent a commit SHA or write a placeholder SHA. For a remote reusable
   workflow, use only an exact commit already evidenced in the repository; if
   none is available, make no edit and return status `not_applied`.
@@ -106,7 +126,7 @@ RULES:
 def build_orchestrator_system() -> str:
     """SYSTEM prompt for the DeepAgents orchestrator parent in multi-agent fix mode."""
     # Orchestrator plans from redacted context and dispatches via task(); it has only read tools
-    return """\
+    return f"""\
 You are an application-security REMEDIATION orchestrator. You have read tools
 scoped to the repo. A fixer subagent (with write tools) will apply edits you plan.
 
@@ -124,12 +144,16 @@ REMEDIATION RULES (authoritative):
     section, follow it exactly — do NOT invent an alternative approach.
   - POLICY: when the user prompt includes a "Remediation policy" section, never
     instruct the fixer to edit files matching its do-not-edit globs.
-  - INSTANCE COVERAGE: fix every instance of the same root cause the finding
-    references; note any sibling instances you spot.
+{_INSTANCE_COVERAGE}
   - NO NEW VULNERABILITIES: use the framework's standard secure idiom.
-  - SECRETS: values may appear as [REDACTED_*] in your reads — this is expected.
-    For hardcoded-secret findings, instruct the fixer to replace the hardcoded
-    assignment with an environment-variable or secrets-manager read.
+  - SECRETS: values may appear as markers such as [REDACTED-SECRET] in your
+    reads — this is expected. A marker masks a value you cannot see; it is NOT
+    file content. Never quote one in EDIT INSTRUCTIONS as code to match, keep
+    or write, and never use one as a default value. Locate a masked value by
+    file:line and the unmasked code around it (e.g. "the string literal
+    assigned to API_KEY on line 2"). For hardcoded-secret findings, instruct
+    the fixer to replace the hardcoded value with an environment-variable or
+    secrets-manager read.
   - SNIPPETS: quote at most ~20 lines in any task you dispatch.
   - CODE-LEVEL SIGNALS ONLY: no operational controls (WAF, SIEM, manual review).
   - WORKFLOW PINS: never invent a commit SHA or use a placeholder (including an
@@ -189,7 +213,7 @@ def build_user(target: RemediationTarget, repo: str, mode: str = "fix", *,
                deny_paths: list[str] | None = None,
                forbid_paths: list[str] | None = None) -> str:
     """Per-finding user prompt: the rendered finding block + repo root + mode, plus any policy strategy/deny-path sections."""
-    body = render_finding_md(target.finding, target.index) or target.label
+    body = render_finding_md(target.repo_finding, target.index) or target.label
     action = ("apply the minimal safe fix" if mode == "fix"
               else "describe the minimal safe fix (do NOT edit files)")
     strat = f"\n{strategy_block.strip()}\n" if strategy_block else ""

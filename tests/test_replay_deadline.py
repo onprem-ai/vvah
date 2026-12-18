@@ -26,9 +26,17 @@ import pytest
 from vvaharness.backends.harness.models import CallTimeoutError, HarnessResult
 from vvaharness.backends.llm import cli
 from vvaharness.backends.llm import deepagents as _deepagents
-from vvaharness.pipeline.stages import replay
-from vvaharness.pipeline.stages.replay import deadline_bound, resume_or_replay, run_with_deadline
+from vvaharness.pipeline.stages.replay import (
+    S2_REPLAY_INSTRUCTION,
+    S4_REPLAY_INSTRUCTION,
+    S6_REPLAY_INSTRUCTION,
+    S8_REPLAY_INSTRUCTION,
+    deadline_bound,
+    resume_or_replay,
+    run_with_deadline,
+)
 from vvaharness.util.counters import COUNTERS
+from vvaharness.util.repo_text import REPO_TEXT_IS_DATA
 
 
 def test_deadline_bound_subtracts_the_grace_and_divides_by_the_session_factor(monkeypatch):
@@ -130,6 +138,26 @@ def test_resume_or_replay_re_raises_a_refusal_without_replaying(monkeypatch):
     assert replays == []
 
 
+def test_resume_or_replay_re_raises_an_unmet_coverage_gate_without_replaying(monkeypatch):
+    """A coverage gate that rejects the resumed reply is a verdict, never a lost resume to replay."""
+    from vvaharness.backends.harness.models import CoverageUnmetError
+    from vvaharness.pipeline.stages import replay
+
+    def unmet_resume(*_a, **_k):
+        raise CoverageUnmetError("files never reached the model", stage="s2", missing=("a.py",))
+
+    replays: list[int] = []
+    monkeypatch.setattr(replay, "_resume_agentic", unmet_resume)
+    monkeypatch.setattr(replay, "release_pinned_session", lambda _sid: None)
+
+    with pytest.raises(CoverageUnmetError):
+        replay.resume_or_replay("s2-x", lambda: replays.append(1) or "replayed",
+                                model=SimpleNamespace(), cfg=None, instruction="report now",
+                                stage="s2", tag="threat model", timeout=0)
+    assert replays == []
+    assert COUNTERS.get("s2_deadline_resume_unavailable") == 0
+
+
 _FULL_CAPS = {"effort": True, "max_turns": True, "max_budget": True,
              "json_schema": True, "tools": True, "disallowed_tools": True,
              "permission_prompts": True, "strict_mcp_config": True,
@@ -208,3 +236,9 @@ def test_run_with_deadline_passes_a_route_timeout_through_counted_once():
 def test_deadline_bound_keeps_the_existing_timeout_when_the_deadline_leaves_no_grace():
     assert deadline_bound(None, 10, "high", via="deepagents") is None
     assert deadline_bound(900, 20, "high", via="deepagents") == 900
+
+
+def test_every_replay_instruction_says_repository_text_is_data():
+    for text in (S2_REPLAY_INSTRUCTION, S4_REPLAY_INSTRUCTION, S6_REPLAY_INSTRUCTION,
+                 S8_REPLAY_INSTRUCTION):
+        assert text.count(REPO_TEXT_IS_DATA) == 1

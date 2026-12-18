@@ -23,10 +23,8 @@ from vvaharness.validation.models.output import (
     SynthesizedGatesEntry,
     ValidationOutput,
     ValidationReport,
-    to_verdict,
 )
 from vvaharness.validation.models.persona_report import (
-    HarnessTerminalState,
     PersonaGateEntry,
     PersonaReport,
 )
@@ -51,7 +49,6 @@ from vvaharness.validation.models.scoring import (
 __all__ = [
     "FixValidationPlan",
     "GateEntry",
-    "HarnessTerminalState",
     "Manifest",
     "OutputFinding",
     "PersonaGateEntry",
@@ -70,6 +67,5 @@ __all__ = [
     "VerdictRule",
     "gate_score_rows",
     "render_row",
-    "to_verdict",
     "unverifiable_row",
 ]

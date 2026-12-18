@@ -540,7 +540,8 @@ def _rss_bytes(pid: int | None) -> int | None:
     status = Path(f"/proc/{pid}/status")
     try:
         if status.exists():
-            for line in status.read_text().splitlines():
+            # Only the VmRSS line is read; a process name that is not UTF-8 must not lose it
+            for line in status.read_text(encoding="utf-8", errors="replace").splitlines():
                 if line.startswith("VmRSS:"):
                     return int(line.split()[1]) * 1024
         result = subprocess.run(

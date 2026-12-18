@@ -1,0 +1,31 @@
+# Copyright 2026 Visa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+rules:
+- id: java.xxe.parser-factory
+  kind: sink
+  family: xxe
+  query: |
+    [(method_invocation
+       object: (identifier) @o
+       (#match? @o "^(DocumentBuilderFactory|SAXParserFactory|XMLInputFactory|TransformerFactory|SchemaFactory|SAXTransformerFactory)$")
+       name: (identifier) @m (#match? @m "^(newInstance|newFactory|newDefaultInstance)$")) @call
+     (object_creation_expression
+       type: (type_identifier) @t (#match? @t "^(SAXReader|SAXBuilder)$")) @call]
+  when:
+  - symbol: disallow-doctype-decl|external-general-entities|ACCESS_EXTERNAL_DTD|ACCESS_EXTERNAL_SCHEMA|SUPPORT_DTD|IS_SUPPORTING_EXTERNAL_ENTITIES|FEATURE_SECURE_PROCESSING|setExpandEntityReferences
+    says: DTD or entity hardening seen in this method
+  says: no DTD or entity hardening seen in this method
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/XML_External_Entity_Prevention_Cheat_Sheet.html#java
+  cwe: CWE-611

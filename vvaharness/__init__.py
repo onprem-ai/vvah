@@ -44,7 +44,7 @@ try:
     # Single source of truth: pyproject `version`, so the CLI banner can't drift from it.
     __version__ = _pkg_version("vvaharness")
 except PackageNotFoundError:  # running from a source tree that isn't pip-installed
-    __version__ = "1.6.0"
+    __version__ = "1.7.0"
 
 
 def __getattr__(name: str):

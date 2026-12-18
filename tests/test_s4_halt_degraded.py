@@ -59,11 +59,12 @@ from vvaharness.pipeline.stages.s4 import session as s4_session
 
 
 @pytest.fixture(autouse=True)
-def _isolate():
+def _isolate(monkeypatch):
     # cli._ABORT is a process-global Event; the halt-fail-fast path calls
     # cli.abort() for real, same as the existing guardrail-fail-fast path --
     # clear it before and after every test, or it poisons every later test
     # in the full-suite run (same convention as test_s6_verify.py).
+    monkeypatch.setattr(s4, "_BATCH_SIZE", 1)
     cli.reset_abort()
     yield
     cli.reset_abort()
@@ -86,7 +87,7 @@ def _ctx() -> ContextPackage:
 
 def _serial_cfg() -> SimpleNamespace:
     return SimpleNamespace(
-        step4=SimpleNamespace(parallel=1, batch_size=1),
+        step4=SimpleNamespace(parallel=1),
         models=SimpleNamespace(deepdive=SimpleNamespace(id="claude-test", via="sdk")),
         _scan_progress=None,
     )
@@ -94,7 +95,7 @@ def _serial_cfg() -> SimpleNamespace:
 
 def _parallel_cfg(parallel: int = 3) -> SimpleNamespace:
     return SimpleNamespace(
-        step4=SimpleNamespace(parallel=parallel, batch_size=1),
+        step4=SimpleNamespace(parallel=parallel),
         models=SimpleNamespace(deepdive=SimpleNamespace(id="claude-test", via="sdk")),
         _scan_progress=None,
     )

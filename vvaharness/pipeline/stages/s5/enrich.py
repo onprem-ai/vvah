@@ -18,13 +18,22 @@ from __future__ import annotations
 import stat
 from pathlib import Path
 
-from vvaharness.detect.matcher import split_lines
 from vvaharness.models import Finding, VulnClass
-from vvaharness.pipeline.callgraph_consumer import best_source_from_seed
-from vvaharness.util.counters import COUNTERS
+from vvaharness.util.config import knob, registered_default
+from vvaharness.util.paths import within_repo
+from vvaharness.util.textlines import split_lines
 
 # Capped: s4 spans whole handlers, and the snippet rides in the checkpoint and s6's prompt.
 MAX_SNIPPET_LINES = 40
+
+
+def _small_regular_file(path: Path, max_bytes: int) -> bool:
+    """Whether *path* is a regular file of at most *max_bytes*, judged by stat so a FIFO never blocks."""
+    try:
+        st = path.stat()
+    except (OSError, ValueError):
+        return False
+    return stat.S_ISREG(st.st_mode) and st.st_size <= max_bytes
 
 
 def _read_lines(path: Path | None) -> list[str] | None:
@@ -32,7 +41,7 @@ def _read_lines(path: Path | None) -> list[str] | None:
     if path is None:
         return None
     try:
-        return split_lines(path.read_text(errors="replace"))
+        return split_lines(path.read_text(encoding="utf-8", errors="replace"))
     # MemoryError: _safe_path's cap is stat-based, so a file growing between stat and read is caught
     except (OSError, ValueError, MemoryError):
         return None
@@ -41,25 +50,21 @@ def _read_lines(path: Path | None) -> list[str] | None:
 class FileCache:
     """Repo files read at most once each, since many findings share a file."""
 
-    def __init__(self, repo_root: str | Path, max_kb: int = 1024):
+    def __init__(self, repo_root: str | Path, max_kb: int | None = None):
         self.root = Path(repo_root)
-        self._resolved_root = self.root.resolve()
-        self._max_bytes = max(1, int(max_kb)) * 1024
+        kb = registered_default("step1.max_file_kb") if max_kb is None else max_kb
+        self._max_bytes = max(1, int(kb)) * 1024
         self._lines: dict[str, list[str] | None] = {}
+
+    @classmethod
+    def for_scan(cls, repo_root: str | Path, cfg) -> FileCache:
+        """The cache S5 and S6 both read through, capped at step1.max_file_kb."""
+        return cls(repo_root, max_kb=int(knob(cfg, "step1.max_file_kb")))
 
     def _safe_path(self, rel: str) -> Path | None:
         """*rel* resolved for reading, or None unless it is safely contained."""
-        try:
-            if Path(rel).is_absolute():
-                return None
-            target = (self.root / rel).resolve()
-            target.relative_to(self._resolved_root)
-            st = target.stat()  # stat first: opening a FIFO would block
-            if not stat.S_ISREG(st.st_mode) or st.st_size > self._max_bytes:
-                return None
-            return target
-        except (OSError, ValueError, RuntimeError):
-            return None
+        target = None if Path(rel).is_absolute() else within_repo(self.root, rel)
+        return target if target is not None and _small_regular_file(target, self._max_bytes) else None
 
     def lines(self, rel: str) -> list[str] | None:
         """*rel*'s lines, or None when it cannot be read; cached either way."""
@@ -89,25 +94,23 @@ def _sink_ref(f: Finding) -> str:
     return (f.sink_ref or "").strip() or f"{f.file}:{max(1, int(f.line_start))}"
 
 
-def _origin_ref(f: Finding, sink: str, anchors: dict[str, list[int]],
-                seeds: dict[str, list[list[str]]]) -> str:
-    """*f*'s own origin ref, else the nearest entry anchor, else a seed taint path."""
+def _origin_ref(f: Finding, sink: str, anchors: dict[str, list[int]]) -> str:
+    """*f*'s own origin ref, else the nearest entry anchor, else empty."""
     own = (f.source_ref or "").strip()
     if own:
         return own
     if f.vuln_class == VulnClass.INFO_LEAK:
         return sink
     near = anchors.get(f.file) or ()
-    if near:
-        return f"{f.file}:{min(near, key=lambda ln: abs(ln - int(f.line_start)))}"
-    return best_source_from_seed(seeds.get(f.file, ())) or ""
+    if not near:
+        return ""
+    return f"{f.file}:{min(near, key=lambda ln: abs(ln - int(f.line_start)))}"
 
 
-def refs(f: Finding, anchors: dict[str, list[int]],
-         seeds: dict[str, list[list[str]]]) -> dict:
+def refs(f: Finding, anchors: dict[str, list[int]]) -> dict:
     """The evidence-ref update for *f*, with provenance for whatever was synthesized."""
     sink = _sink_ref(f)
-    origin = _origin_ref(f, sink, anchors, seeds)
+    origin = _origin_ref(f, sink, anchors)
     empty = [name for name, own in (("sink_ref", f.sink_ref), ("source_ref", f.source_ref))
              if not (own or "").strip()]
     new = {"sink_ref": sink or None, "source_ref": origin or None}
@@ -120,7 +123,7 @@ def refs(f: Finding, anchors: dict[str, list[int]],
 
 
 def enrich(f: Finding, cache: FileCache, anchors: dict[str, list[int]],
-           seeds: dict[str, list[list[str]]], reanchorer=None) -> Finding:
+           reanchorer=None) -> Finding:
     """*f* with its snippet and evidence refs filled in."""
     if reanchorer is not None:
         f = reanchorer.apply(f)
@@ -130,8 +133,5 @@ def enrich(f: Finding, cache: FileCache, anchors: dict[str, list[int]],
         body = snippet(f, lines)
         if body:
             update["code_snippet"] = body
-            COUNTERS.bump("s5_snippet_filled")
-    update.update(refs(f, anchors, seeds))
-    if "backfilled_refs" in update:
-        COUNTERS.bump("s5_refs_backfilled")
+    update.update(refs(f, anchors))
     return f.model_copy(update=update) if update else f

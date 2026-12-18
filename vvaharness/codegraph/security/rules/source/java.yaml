@@ -1,0 +1,30 @@
+# Copyright 2026 Visa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+rules:
+- id: java.source.spring-request-binding
+  kind: source
+  query: |
+    (formal_parameter (modifiers (marker_annotation name: (identifier) @a (#match? @a "^(RequestParam|PathVariable|RequestBody|RequestHeader|CookieValue|ModelAttribute)$")))) @source
+  cite: https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-controller/ann-methods/arguments.html
+- id: java.source.spring-request-binding-args
+  kind: source
+  query: |
+    (formal_parameter (modifiers (annotation name: (identifier) @a (#match? @a "^(RequestParam|PathVariable|RequestBody|RequestHeader|CookieValue|ModelAttribute)$")))) @source
+  cite: https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-controller/ann-methods/arguments.html
+- id: java.source.servlet-parameter
+  kind: source
+  query: |
+    (method_invocation name: (identifier) @m (#match? @m "^(getParameter|getParameterValues|getParameterMap|getHeader|getHeaders|getCookies|getQueryString|getInputStream|getReader|getPathInfo|getRequestURI)$")) @source
+  cite: https://jakarta.ee/specifications/servlet/6.0/apidocs/jakarta.servlet/jakarta/servlet/servletrequest

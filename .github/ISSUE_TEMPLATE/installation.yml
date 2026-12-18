@@ -31,7 +31,7 @@ body:
     id: profile
     attributes:
       label: Profile in use
-      options: ["default.yaml", "sdk.yaml", "taint.yaml", "full.yaml", "semgrep.yaml", "sandbox.yaml", "custom", "not sure"]
+      options: ["default.yaml", "semgrep.yaml", "advanced.yaml", "sandbox.yaml", "custom", "not sure"]
   - type: dropdown
     id: backend
     attributes:
@@ -43,7 +43,7 @@ body:
     id: command
     attributes:
       label: Command that fails
-      options: ["setup", "doctor", "scan", "remediate", "validate", "ev-replay", "estimate", "install step", "other"]
+      options: ["setup", "doctor", "scan", "dedup", "remediate", "validate", "ev-replay", "estimate", "gc", "install step", "other"]
     validations:
       required: true
   - type: textarea

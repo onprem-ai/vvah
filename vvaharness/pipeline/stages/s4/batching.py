@@ -17,22 +17,28 @@
 from __future__ import annotations
 
 from vvaharness.models import InvestigationUnit, UnitSize
+from vvaharness.pipeline.stages.s3.claims import unit_class
 
 
-def _overlap(a: InvestigationUnit, b: InvestigationUnit) -> int:
-    """How many files the two units have in common."""
-    return len(set(a.files) & set(b.files))
+def _class_of(unit: InvestigationUnit) -> str:
+    """The unit's weakness class; a unit with no CWE is a class of its own, since it may ask about any."""
+    return unit_class(unit) or f"unit:{unit.id}"
 
 
-def _best_partner(seed: list[InvestigationUnit],
-                  pool: list[InvestigationUnit]) -> InvestigationUnit:
-    """The pooled unit sharing most files with *seed*; ties break on risk then id."""
+def _best_partner(seed: list[InvestigationUnit], pool: list[InvestigationUnit],
+                  max_classes: int) -> InvestigationUnit | None:
+    """The pooled unit sharing most files with *seed*, a same-class one first under a class cap; None when none fits the cap."""
+    classes = {_class_of(u) for u in seed}
+    fits = [u for u in pool if not max_classes or len(classes | {_class_of(u)}) <= max_classes]
     seed_files = {f for u in seed for f in u.files}
-    return min(pool, key=lambda u: (-len(seed_files & set(u.files)), u.risk_rank, u.id))
+    return min(fits, key=lambda u: (bool(max_classes) and _class_of(u) not in classes,
+                                    -len(seed_files & set(u.files)), u.risk_rank, u.id),
+               default=None)
 
 
-def plan_batches(units: list[InvestigationUnit], size: int) -> list[list[InvestigationUnit]]:
-    """Partition *units* into batches of at most *size*, co-locating file-sharing units."""
+def plan_batches(units: list[InvestigationUnit], size: int,
+                 max_classes: int = 0) -> list[list[InvestigationUnit]]:
+    """Partition *units* into batches of at most *size*, co-locating file-sharing units and holding each batch to *max_classes* weakness classes (0 = no cap)."""
     if size <= 1:
         return [[u] for u in units]
     ordered = sorted(units, key=lambda u: (u.risk_rank, u.id))
@@ -43,6 +49,9 @@ def plan_batches(units: list[InvestigationUnit], size: int) -> list[list[Investi
     while pool:
         batch = [pool.pop(0)]
         while pool and len(batch) < size:
-            batch.append(pool.pop(pool.index(_best_partner(batch, pool))))
+            partner = _best_partner(batch, pool, max_classes)
+            if partner is None:
+                break
+            batch.append(pool.pop(pool.index(partner)))
         batches.append(batch)
     return batches + large

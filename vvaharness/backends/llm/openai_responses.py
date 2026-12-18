@@ -12,14 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Pure Chat <-> Responses API translation for the openai route.
-
-No I/O, no client, no logging: every function here is a plain dict-in,
-dict-out mapping so the openai route can replay the same Chat-shaped
-transcript over either wire. Private keys on the canonical transcript
-(`_reasoning_items` on an assistant entry, `_item_id` inside a tool call)
-carry Responses-only replay state and never reach the Chat wire.
-"""
+"""Pure, I/O-free Chat <-> Responses translation, replaying one transcript on either wire."""
 from __future__ import annotations
 
 from typing import Any, Final
@@ -221,12 +214,7 @@ def _responses_only_kwargs(base_kw: dict, *, include_encrypted: bool) -> dict:
 def to_responses_request(
     messages: list[dict], base_kw: dict, *, include_encrypted: bool,
 ) -> dict:
-    """Map a Chat `base_kw` call (plus its transcript) to a Responses `create` payload.
-
-    Reads only the keys Responses understands, so Chat-only keys (`stream`,
-    `stream_options`, `messages`, `response_format`, `temperature`) are dropped
-    by omission rather than by an explicit pop.
-    """
+    """Map a Chat `base_kw` call to a Responses `create` payload, dropping Chat-only keys."""
     request: dict = {"model": base_kw["model"], "input": to_responses_input(messages)}
     request.update(_tool_kwargs(base_kw))
     request.update(_responses_only_kwargs(base_kw, include_encrypted=include_encrypted))

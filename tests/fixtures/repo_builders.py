@@ -103,7 +103,7 @@ def build_repo_symlink_escape(tmp_path: Path) -> SimpleNamespace:
     a symlinked ``ARCHITECTURE.md`` used to pull an arbitrary file from
     outside the repository into the prompt, the model provider, and the
     rendered system context. Every such read now routes through the
-    containment chokepoint ``_read_capped`` -> ``_contained``
+    containment chokepoint ``_read_capped`` -> ``within_repo``
     (`~s2_threatmodel.py:288` / `:250`), which ``resolve(strict=True)``-s
     the candidate and requires ``is_relative_to(root)`` — defeating ``..``
     traversal, prefix-sibling roots, and the symlink escape this fixture

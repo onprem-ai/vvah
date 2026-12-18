@@ -61,8 +61,7 @@ def _ctx() -> ContextPackage:
 
 
 def _cfg(**step6) -> SimpleNamespace:
-    defaults = dict(parallel=1, min_confidence=7, allowed_tools=["Read", "Grep"],
-                    max_budget_usd=1.0, max_turns=None)
+    defaults = dict(parallel=1, allowed_tools=["Read", "Grep"], max_turns=None)
     defaults.update(step6)
     return SimpleNamespace(
         step6_verify=SimpleNamespace(**defaults),
@@ -121,7 +120,7 @@ def _patch_dispatch(monkeypatch, primary: str, repair: str | None = None) -> dic
 def test_unparseable_committed_primary_recovered_by_reask(monkeypatch):
     _patch_dispatch(monkeypatch, _COMMITTED_PROSE_TP, _REPAIRED_TP)
 
-    verified, dropped = s6_verify.run([_finding()], _ctx(), _cfg(min_confidence=7))
+    verified, dropped = s6_verify.run([_finding()], _ctx(), _cfg())
 
     assert dropped == []
     assert len(verified) == 1
@@ -174,7 +173,7 @@ def test_still_unparseable_after_reask_drops_verify_error(monkeypatch):
 def test_parseable_first_reply_triggers_no_reask(monkeypatch):
     calls = _patch_dispatch(monkeypatch, _outcomes_json(reason="reachable"), None)
 
-    verified, dropped = s6_verify.run([_finding()], _ctx(), _cfg(min_confidence=7))
+    verified, dropped = s6_verify.run([_finding()], _ctx(), _cfg())
 
     assert calls == {"primary": 1, "repair": 0}
     assert len(verified) == 1
@@ -233,7 +232,7 @@ def test_repair_disambiguates_prose_mentioning_both_verdicts(monkeypatch):
                     "but I have not yet ruled out an upstream guard...\n",
                     _REPAIRED_TP)
 
-    verified, dropped = s6_verify.run([_finding()], _ctx(), _cfg(min_confidence=7))
+    verified, dropped = s6_verify.run([_finding()], _ctx(), _cfg())
 
     assert dropped == []
     assert len(verified) == 1
@@ -270,7 +269,7 @@ def test_short_conforming_structured_reply_not_flagged_degenerate(monkeypatch, c
         return short_reply
     monkeypatch.setattr(_deepagents, "dispatch_agentic", fake_agentic)
 
-    verified, dropped = s6_verify.run([_finding()], _ctx(), _cfg(min_confidence=7))
+    verified, dropped = s6_verify.run([_finding()], _ctx(), _cfg())
 
     assert len(verified) == 1                       # parsed and kept normally
     assert dropped == []
@@ -301,8 +300,8 @@ def test_replayed_flag_is_reset_between_dispatch_attempts(monkeypatch):
     monkeypatch.setattr(_deepagents, "dispatch_agentic", fake_agentic)
     monkeypatch.setattr(_deepagents, "dispatch_prompt", fake_prompt)
 
-    outcomes = s6_session.verify_batch([("f0", _finding())], _ctx(), _cfg(effort="high"),
-                                       ["Read", "Grep"])
+    outcomes = s6_session.verify_batch([("f0", _finding())], _ctx(),
+                                       _cfg(effort="high", batch_deadline=1), ["Read", "Grep"])
 
     assert calls == ["agentic", "replay", "agentic"]
     assert outcomes["f0"].verdict == "TRUE_POSITIVE"

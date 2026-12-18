@@ -17,12 +17,22 @@ from __future__ import annotations
 
 import heapq
 import math
+from collections import Counter
 from collections.abc import Callable, Sequence
-from typing import TypeVar
+from typing import Any, TypeVar
 
-from vvaharness.util import console
+from vvaharness.orchestrator.case_ids import case_id_for
+from vvaharness.util import console, logs
+from vvaharness.util.events import Event
 
 T = TypeVar("T")
+
+log = logs.get_logger(__name__)
+
+# Denials that depend on run state rather than on the finding stay run-time Denied cases, so the
+# report keeps their reason.
+_RUN_TIME_ONLY_REASONS = frozenset(
+    {"kill_switch_env", "kill_switch_file", "policy_unavailable_fail_closed"})
 
 
 # CVSS 3.1 band anchors when no numeric score: a band-only CRITICAL outranks a numeric 7.5 HIGH
@@ -94,4 +104,31 @@ def drop_non_main_channel(items: Sequence[T], *, log_prefix: str) -> list[T]:
         console.write(f"  {log_prefix} skipping {skipped} posture-stamped finding(s) "
                       f"(build/deploy/dependency posture, not application code); "
                       f"every other channel value is kept")
+    return kept
+
+
+def drop_policy_denied(items: Sequence[T], ctx: Any, *, log_prefix: str,
+                       path_of: Callable[[T], str] | None = None) -> list[T]:
+    """*items* minus every finding the policy gate would never let S10 patch, judged by CWE and path."""
+    # *path_of* gives the finding's path as the repo spells it, the same path the run-time pre-gate
+    # judges, so selection and the pre-gate cannot disagree.
+    if ctx is None or not getattr(ctx, "enabled", False):
+        return list(items)
+    kept: list[T] = []
+    reasons: Counter[str] = Counter()
+    for it in items:
+        finding = it.finding
+        path = path_of(it) if path_of is not None else finding.file
+        decision = ctx.gate.decide_finding(finding.cwe, finding.tags, path)
+        if decision.may_generate_patch or decision.reason in _RUN_TIME_ONLY_REASONS:
+            kept.append(it)
+            continue
+        reasons[decision.reason] += 1
+        log.info(Event.REMEDIATION_FINDING_SKIPPED_BY_POLICY,
+                 finding_id=finding.case_id or case_id_for("", finding),
+                 file=path, reason=decision.reason)
+    if reasons:
+        detail = ", ".join(f"{reason} ×{n}" for reason, n in sorted(reasons.items()))
+        console.write(f"  {log_prefix} skipping {sum(reasons.values())} finding(s) the patch "
+                      f"policy never allows S10 to fix ({detail})")
     return kept

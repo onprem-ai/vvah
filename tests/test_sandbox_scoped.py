@@ -152,15 +152,45 @@ def test_a_routed_or_absent_ingest_url_says_nothing(
     ],
 )
 def test_only_open_egress_warns_that_the_run_can_reach_anything(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], block: object, warned: bool
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+    block: object, warned: bool
 ) -> None:
     """Regression guard: an open run said nothing about reaching this machine's
     services, its neighbours and a cloud metadata endpoint."""
+    client = tmp_path / "docker-client"
+    client.mkdir()
+    (client / "config.json").write_text('{"proxies": {"default": {"httpProxy": "http://p:3128"}}}')
+    monkeypatch.setenv("DOCKER_CONFIG", str(client))
     repo = tmp_path / "repo"
     repo.mkdir()
     spec_from(_load(block), repo, {})
     err = capsys.readouterr().err
     assert ("egress: open gives this run unrestricted network access" in err) is warned
+    # `open` is the one setting the Docker client config's proxies still reach; the warning
+    # names the file docker-py reads.
+    assert (str(client / "config.json") in err) is warned
+    # The EV bridge is `open` too, so the warning says EV runs get the proxies, but not its requests.
+    assert ("exploit-verification runs included" in err) is warned
+    assert ("EV's requests to the target do not use them" in err) is warned
+
+
+@pytest.mark.parametrize("content", ['{"auths": {}}', '{"proxies": {}}', "[1, 2]", '"x"', "{"])
+def test_the_open_warning_names_client_config_proxies_only_when_there_are_some(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+    content: str,
+) -> None:
+    """No `proxies`, or a client config that is not an object at all, is no proxy sentence and
+    no traceback."""
+    client = tmp_path / "docker-client"
+    client.mkdir()
+    (client / "config.json").write_text(content)
+    monkeypatch.setenv("DOCKER_CONFIG", str(client))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    spec_from(_load({"via": "docker", "egress": "open"}), repo, {})
+    err = capsys.readouterr().err
+    assert "egress: open gives this run unrestricted network access" in err
+    assert "Docker client config" not in err
 
 
 def test_an_armed_scoped_run_without_the_ev_grant_is_refused_naming_scoped(

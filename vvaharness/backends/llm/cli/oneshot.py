@@ -53,7 +53,7 @@ def prompt(
     cwd: str | None = None,
     max_budget_usd: float | None = None,
     max_tokens: int | None = None,
-    timeout: int = 1800,
+    timeout: int | None = 1800,  # wall clock per attempt; 0/None is no limit
     tag: str | None = None,
     effort: str | None = None,   # per-call tier; None => the global cli.effort
 ) -> str:

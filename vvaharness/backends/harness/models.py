@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -40,6 +40,11 @@ LOGICAL_TO_NATIVE: Final[Mapping[str, str]] = {
     "Edit": "edit_file",
     "Write": "write_file",
 }
+
+#: Closes every prompt line that names the graph tools; a route can list them under a prefixed name.
+GRAPH_TOOL_NAME_NOTE: Final[str] = (
+    "Graph tools are named here by their registered names. Your tool list can show them "
+    "with a prefix; call each one by the name your tool list shows.")
 
 #: Logical tools that only read.
 READ_TOOLS: Final[frozenset[str]] = frozenset({"Read", "Grep", "Glob"})
@@ -72,6 +77,16 @@ NATIVE_SHELL_TOOL: Final = "execute"
 
 #: Legacy custom dispatch tool. Native subagents are used instead, so it is never granted.
 LEGACY_AGENT_TOOL: Final = "Agent"
+
+
+def permitted_natives(granted: Sequence[str], allow_shell: bool = False) -> frozenset[str]:
+    """Native names for *granted*, plus the implied reads and, opted in, the shell."""
+    natives = {LOGICAL_TO_NATIVE[t] for t in granted if t in LOGICAL_TO_NATIVE}
+    if natives & {LOGICAL_TO_NATIVE[r] for r in READ_TOOLS}:
+        natives |= NATIVE_IMPLIED_READS
+    if allow_shell:
+        natives.add(NATIVE_SHELL_TOOL)
+    return frozenset(natives)
 
 #: Prefix marking a tool supplied by an MCP server, which the permission gate allows.
 MCP_TOOL_PREFIX: Final = "mcp__"
@@ -255,6 +270,16 @@ class StreamingOptions(SessionOptions):
     #: continue THE SAME conversation instead of re-sending a copy of it. "" means a fresh
     #: random thread, unresumable, which is the historical behaviour.
     session_id: str = ""
+    skills_prompt: str | None = None
+    skills_exclude: frozenset[str] = frozenset()
+    #: False when the stage's graph cannot answer; a graph-first stage then gets file-tools text
+    graph_first: bool = True
+    #: Leave out the skills block when the session has no skill sources (it is ~1.9k chars of
+    #: boilerplate); a subagent spec already omits it, so S11's persona sessions set this.
+    omit_empty_skills: bool = False
+    #: deepagents only: a read-only post-scan session (S11) refuses the post-scan read deny set and
+    #: writes at the backend, even when ``permitted_tool_calls`` would pick the detection backend.
+    post_scan_reads: bool = False
 
 
 @dataclass
@@ -303,7 +328,6 @@ class HarnessToolResult:
 @dataclass
 class HarnessResult:
     """Terminal message marking the end of a streaming session."""
-    # Deliberately NOT frozen: ClaudeHarness sets `state` after yielding, carrying persona reports
 
     kind: Literal["result"] = "result"
     subtype: str = ""
@@ -316,7 +340,7 @@ class HarnessResult:
     # Cumulative session token usage/cost from the SDK ResultMessage.
     usage: TokenUsage | None = None
     total_cost_usd: float | None = None
-    # Backend-specific terminal state; DeepAgents uses it for host-side subagent report extraction.
+    # Backend-specific terminal state (DeepAgents: the final graph state); no host logic reads it.
     state: object = None
     #: Final turn clipped by its output budget; blind backends leave False -- only narrows trust
     truncated: bool = False
@@ -358,11 +382,7 @@ class HarnessError(Exception):
 
 
 class SessionNotResumableError(HarnessError):
-    """A stopped session cannot be resumed.
-
-    Covers every cause: never pinned, released, capability-gated, still running past the
-    exit grace, or a resume subprocess that failed, errored, or returned no text.
-    """
+    """A stopped session cannot resume: never pinned, released, gated, still running, or failed."""
 
 
 class HarnessCLINotFoundError(HarnessError):
@@ -716,7 +736,22 @@ class RepeatedToolCallError(HarnessError):
         self.repeats = repeats
 
 
-# Next code VVAH-E010 (imbalance gets none); E010+ also extends docs/errors.md
+class CoverageUnmetError(HarnessError):
+    """A coverage gate could not get each tracked file or sink to the model; VVAH-E010, non-halt."""
+
+    error_code: str = "VVAH-E010"
+
+    def __init__(self, message: str, *, stage: str = "", missing: tuple[str, ...] = ()) -> None:
+        """Build the operator-facing message naming the stage and the files left uncovered."""
+        listing = "".join(f"\n  - {m}" for m in missing)
+        detail = f" | stage={stage}" if stage else ""
+        full = (f"[{self.error_code}] Coverage unmet{detail}: {message}{listing}")
+        super().__init__(full)
+        self.stage = stage
+        self.missing = missing
+
+
+# Next code VVAH-E011 (imbalance gets none); E011+ also extends docs/errors.md
 
 
 def is_halt_error(exc: BaseException) -> bool:
@@ -725,13 +760,9 @@ def is_halt_error(exc: BaseException) -> bool:
     return isinstance(exc, (AuthenticationError, ProxyError))
 
 
-def is_token_error(exc: BaseException) -> bool:
-    """True when the error is the normalized provider token failure."""
-    return isinstance(exc, AuthenticationError)
-
-
 __all__ = [
     "DEFAULT_GRAPH_NAME",
+    "GRAPH_TOOL_NAME_NOTE",
     "LEGACY_AGENT_TOOL",
     "LOGICAL_TO_NATIVE",
     "MCP_TOOL_PREFIX",
@@ -746,6 +777,7 @@ __all__ = [
     "UNCONDITIONALLY_DENIED_TOOLS",
     "AuthenticationError",
     "CallTimeoutError",
+    "CoverageUnmetError",
     "DegenerateResponseError",
     "EffortLevel",
     "FactToolSpec",
@@ -777,6 +809,6 @@ __all__ = [
     "TruncatedResponseError",
     "compose_tool_builders",
     "is_halt_error",
-    "is_token_error",
+    "permitted_natives",
     "truncated_below_budget",
 ]

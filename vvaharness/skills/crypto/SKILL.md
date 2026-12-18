@@ -1,6 +1,9 @@
 ---
 name: "crypto"
 description: "Find broken or misused cryptography: weak hashes and ciphers, unsalted password storage, predictable randomness, bad key or IV handling, disabled certificate verification."
+metadata:
+  kind: detection
+  cwes: "CWE-327 CWE-328 CWE-326 CWE-330 CWE-916 CWE-759 CWE-760 CWE-295 CWE-329"
 ---
 
 <!--

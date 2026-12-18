@@ -186,6 +186,18 @@ def test_doctor_and_the_gate_agree_that_a_disabled_ev_stage_is_not_armed(monkeyp
     assert environment._ev_egress_check(cfg, scfg) is None
 
 
+def test_doctor_ev_egress_refusal_names_what_armed_ev(monkeypatch) -> None:
+    """With no collection exported, `enabled: true` is what arms EV: doctor's refusal must say
+    to switch that off, as the gate does, not to unset a variable nobody set."""
+    monkeypatch.delenv("EV_API_COLLECTION", raising=False)
+    cfg = Config({"step6_exploit_verification": {"enabled": True},
+                  "sandbox": {"via": "docker", "egress": "mediated"}})
+    check = environment._ev_egress_check(cfg, load_sandbox_config(cfg))
+    assert check.status == environment.FAIL
+    assert "step6_exploit_verification.enabled" in check.detail
+    assert "EV_API_COLLECTION" not in check.detail
+
+
 # ── the probe is the only thing doctor sends a credential with ────────────────
 
 _SECRET_PATH_URL = "https://gateway.invalid/v1/tok-SHOULD-NOT-BE-PRINTED"
@@ -260,7 +272,7 @@ def test_probe_is_never_refused_for_a_vouched_config(tmp_path, monkeypatch) -> N
                       f"models: {{}}\nsdk:\n  base_url: {_SECRET_PATH_URL}\n")
     monkeypatch.setattr(sys, "argv", ["vvaharness", "doctor"])
     monkeypatch.setattr(preflight, "_probe_targets", lambda cfg, **kwargs: {})
-    monkeypatch.setattr(preflight, "_probe_agentic_roles", lambda cfg: True)
+    monkeypatch.setattr(preflight, "_probe_agentic_roles", lambda cfg, *_: True)
     assert preflight.probe_backends(cfg, config_trusted=True) is True
 
 
@@ -398,6 +410,6 @@ def test_doctor_runs_the_endpoint_notice_on_the_probe_it_allows(tmp_path, monkey
     seen: list[int] = []
     monkeypatch.setattr(preflight, "_warn_nondefault_endpoints", lambda: seen.append(1))
     monkeypatch.setattr(preflight, "_probe_targets", lambda cfg, **kwargs: {})
-    monkeypatch.setattr(preflight, "_probe_agentic_roles", lambda cfg: True)
+    monkeypatch.setattr(preflight, "_probe_agentic_roles", lambda cfg, *_: True)
     assert preflight.probe_backends(cfg) is True
     assert seen == [1]

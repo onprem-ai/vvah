@@ -40,6 +40,7 @@ from vvaharness.context_graph_sdk.query import (
     QueryWorkerResult,
     WorkerPoolLimits,
 )
+from vvaharness.context_graph_sdk.query import worker as worker_module
 from vvaharness.context_graph_sdk.query.worker import (
     SpawnQueryWorkerManager,
     _fd_count,
@@ -54,6 +55,16 @@ def test_process_metrics_use_available_platform_sources() -> None:
     assert (_rss_bytes(os.getpid()) or 0) > 0
     assert _thread_count(os.getpid()) >= 1
     assert _fd_count(os.getpid()) >= 1
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows reads the memory from the process API")
+def test_rss_reads_a_status_file_whose_process_name_is_not_utf8(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    status = tmp_path / "status"
+    status.write_bytes(b"Name:\tw\xff\nVmRSS:\t    1234 kB\n")
+    monkeypatch.setattr(worker_module, "Path", lambda _path: status)
+    assert _rss_bytes(1) == 1234 * 1024
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX signal semantics")

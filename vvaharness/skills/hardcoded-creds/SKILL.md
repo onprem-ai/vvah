@@ -1,6 +1,9 @@
 ---
 name: hardcoded-creds
 description: Find credentials, keys, tokens and signing secrets committed in source, config, manifests or deployment files.
+metadata:
+  kind: detection
+  cwes: "CWE-798 CWE-259 CWE-321 CWE-547"
 ---
 
 <!--

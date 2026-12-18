@@ -1,0 +1,40 @@
+# Copyright 2026 Visa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+rules:
+- id: js.debug.dev-error-handler
+  kind: sink
+  family: debug-mode
+  query: |
+    (call_expression
+      function: (member_expression property: (property_identifier) @m (#eq? @m "use"))
+      arguments: (arguments . (call_expression function: [(identifier) @f (member_expression property: (property_identifier) @f)]
+                                                (#match? @f "^(errorHandler|errorhandler)$")))) @call
+  unless: (?i)NODE_ENV|development
+  show: development error handler enabled
+  says: the development error handler, which shows stack traces, is always on
+  cite: https://github.com/expressjs/errorhandler#readme
+  cwe: CWE-489
+- id: js.debug.env-development
+  kind: sink
+  family: debug-mode
+  query: |
+    [(assignment_expression left: (member_expression property: (property_identifier) @p (#eq? @p "NODE_ENV"))
+                            right: (string) @v1 (#match? @v1 "(?i)^['\"`]dev(elopment)?['\"`]$"))
+     (call_expression function: (member_expression property: (property_identifier) @m (#eq? @m "set"))
+                      arguments: (arguments . (string) @k (#match? @k "^['\"`]env['\"`]$") . (string) @v2 (#match? @v2 "(?i)dev")))] @call
+  show: development mode forced
+  says: the app is forced into development mode by a literal
+  cite: https://expressjs.com/en/advanced/best-practice-performance.html#set-node_env-to-production
+  cwe: CWE-489

@@ -18,12 +18,15 @@ from __future__ import annotations
 
 import atexit
 import os
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
 from typing import Literal
 
 from vvaharness.util import console
+from vvaharness.util.config import knob
+from vvaharness.util.warn_once import warn_once
 
 Style = Literal["compact", "verbose", "summary_only", "stage_only", "llm_debug", "live"]
 
@@ -61,6 +64,7 @@ _STAGE_ORDER = ("s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7",
 
 
 _ACTIVE_TRACKER: ScanProgress | None = None
+_WARNED_LLM_REDACTION_FAILURE: set[str] = set()
 
 
 def _stderr_is_a_terminal() -> bool:
@@ -132,7 +136,7 @@ class ScanProgress:
     def from_cfg(cls, cfg, repo_name: str = "") -> ScanProgress:
         """Build a tracker from the active config."""
         sp = getattr(cfg, "scan_progress", None)
-        enabled = bool(getattr(sp, "enabled", False)) if sp else False
+        enabled = bool(knob(cfg, "scan_progress.enabled"))
         env_enabled = os.environ.get("VVAHARNESS_SCAN_PROGRESS_ENABLED", "").lower()
         if env_enabled in ("1", "true", "yes"):
             enabled = True
@@ -258,8 +262,7 @@ class ScanProgress:
                     self._emit(f"           ▶  {f}")
 
     def scanned(self, unit, *, outcome: str, n_findings: int = 0) -> None:
-        """Call after s4 finishes a unit (completed, error, guardrail, uninvestigated, or failed).
-        Counted once even when called twice for one unit."""
+        """Count one finished S4 unit, whatever its verdict, once even when called twice."""
         if not self.enabled:
             return
         with self._lock:
@@ -357,9 +360,30 @@ class ScanProgress:
             from vvaharness.report.redact import redact
 
             payload = redact(payload)
-        except Exception:
-            # Progress logging must never fail a scan.
-            pass
+        except Exception:  # noqa: BLE001 - malformed redactor must fail closed
+            payload = "[prompt withheld: redaction failed]"
+            try:
+                warn_once(
+                    _WARNED_LLM_REDACTION_FAILURE,
+                    "llm_prompt_redaction",
+                    "WARN [progress]: prompt withheld because redaction failed",
+                )
+            except Exception:  # noqa: BLE001 - diagnostics must not abort a scan
+                try:
+                    sys.stderr.write(
+                        "WARN [progress]: prompt withheld because redaction failed\n"
+                    )
+                except Exception:  # noqa: BLE001, S110 - best-effort stderr fallback
+                    pass
+            try:
+                sys.stderr.write(
+                    f"[progress] llm-{label}-prompt chars={len(payload)} "
+                    f"shown={len(payload)}\n           | {payload}\n"
+                    f"[progress] llm-{label}-end\n"
+                )
+            except Exception:  # noqa: BLE001, S110 - best-effort safe placeholder
+                pass
+            return
         total = len(payload)
         shown = payload[:self._llm_max_chars]
         self._emit(
@@ -388,7 +412,10 @@ class ScanProgress:
         """One progress line to stderr, suppressed while the live display owns the terminal."""
         if self._live is not None:
             return
-        console.write(line)
+        try:
+            console.write(line)
+        except Exception:  # noqa: BLE001, S110 - progress must never abort a scan
+            pass
 
     def start_live(self) -> None:
         """Take over stderr with the stage table; a no-op unless style is live on a terminal."""

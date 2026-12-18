@@ -23,7 +23,7 @@ from pathlib import Path
 from langchain.agents.middleware import AgentMiddleware
 
 from vvaharness.backends.harness import ToolBuilder, compose_tool_builders
-from vvaharness.backends.harness.deepagents.evidence_gate import EvidenceGate
+from vvaharness.backends.harness.deepagents.evidence_gate import EvidenceGate, gate_rule
 from vvaharness.backends.harness.deepagents.model_call_budget import ModelCallBudget
 from vvaharness.backends.harness.deepagents.tool_budget import ToolCallBudget
 from vvaharness.backends.harness.models import CallTimeoutError
@@ -31,13 +31,12 @@ from vvaharness.backends.llm import cli
 from vvaharness.backends.llm import deepagents as _deepagents
 from vvaharness.backends.llm.models import RESPONSE_MODEL_VIAS
 from vvaharness.backends.llm.registry import resolve
-from vvaharness.codegraph.build import graph_is_degenerate
+from vvaharness.codegraph.build import MIN_GRAPH_NODES_FOR_GATE, graph_is_degenerate
 from vvaharness.codegraph.tools import (
-    GRAPH_TOOL_NAMES,
+    GRAPH_EVIDENCE_TOOL_NAMES,
     build_graph_tool_builder,
     graph_tool_names,
 )
-from vvaharness.evidence import _cap_int
 from vvaharness.models import ContextPackage, Finding
 from vvaharness.pipeline.stages.replay import (
     S6_REPLAY_INSTRUCTION,
@@ -46,6 +45,7 @@ from vvaharness.pipeline.stages.replay import (
     deadline_bound,
     release_pinned_session,
     replay_prompt,
+    reraise_unless_clocked,
     resume_or_replay,
     run_with_deadline,
     session_id_for,
@@ -64,7 +64,7 @@ from vvaharness.pipeline.stages.s6.prompts import (
 )
 from vvaharness.util import console
 from vvaharness.util import errlog as _errlog
-from vvaharness.util.config import knob
+from vvaharness.util.config import effort_tier, knob
 from vvaharness.util.counters import COUNTERS
 from vvaharness.util.response_quality import dispatch_or_retry_unforced, stage_floors
 from vvaharness.util.warn_once import warn_once
@@ -75,8 +75,13 @@ _REPLAY_EFFORT = "low"
 _PRIMARY_MIN_CHARS = 40
 _PRIMARY_MIN_TOKENS = 10
 
+_EVIDENCE_GATE_REFUSALS = 3
+_REPLAY_MAX_TOKENS = 12000
+_MAX_TOKENS = 32000
+_MAX_BUDGET_USD = 10.0
+
 # The repair says "restate, do NOT reconsider", so a verdictless primary would fabricate one
-_VERDICT_TOKENS = ("TRUE_POSITIVE", "FALSE_POSITIVE", "INCONCLUSIVE")
+_VERDICT_TOKENS = ("TRUE_POSITIVE", "FALSE_POSITIVE")
 
 
 def _has_verdict_material(raw) -> bool:
@@ -91,9 +96,9 @@ _WARNED_NO_GRAPH: set[str] = set()
 _WARNED_DEGENERATE_GRAPH: set[str] = set()
 
 
-def _graph_enabled(cfg, s6) -> bool:
+def _graph_enabled(cfg) -> bool:
     """Whether this scan composes the read-only graph tools onto the verifier."""
-    if not getattr(s6, "graph_tools", False):
+    if not knob(cfg, "step6_verify.graph_tools"):
         return False
     # Gate on the route too: naming tools the session cannot call invites fabricated tool output
     via = resolve(cfg.models.verify).via
@@ -108,9 +113,9 @@ def _graph_enabled(cfg, s6) -> bool:
     return ok
 
 
-def _call_budget(s6, members: int, gate: EvidenceGate | None = None) -> ModelCallBudget | None:
-    """The session's model-call cap, or None when `step6_verify.max_model_calls` is <= 0."""
-    limit = _cap_int(s6, "max_model_calls", 0)
+def _call_budget(cfg, members: int, gate: EvidenceGate | None = None) -> ModelCallBudget | None:
+    """The session's model-call cap, `step6_verify.max_model_calls` per session (<= 0 means unmetered)."""
+    limit = knob(cfg, "step6_verify.max_model_calls")
     if limit <= 0:
         return None
     return ModelCallBudget(limit=limit + max(0, members - 1),
@@ -126,7 +131,7 @@ def _per_item(base: int, members: int) -> int:
     return base * max(1, members)
 
 
-def _tool_setup(ctx: ContextPackage, cfg, s6, members: int = 1
+def _tool_setup(ctx: ContextPackage, cfg, members: int = 1
                 ) -> tuple[ToolBuilder | None, tuple[str, ...],
                            tuple[AgentMiddleware, ...]]:
     """Compose the verifier's tool builder, fact-tool names and per-session middleware."""
@@ -134,39 +139,39 @@ def _tool_setup(ctx: ContextPackage, cfg, s6, members: int = 1
     gate: EvidenceGate | None = None
     builder: ToolBuilder | None = None
     names: tuple[str, ...] = ()
-    if _graph_enabled(cfg, s6):
+    if _graph_enabled(cfg):
         builder = compose_tool_builders(build_graph_tool_builder(ctx))
         names = graph_tool_names()
-        limit = _cap_int(s6, "graph_tool_budget", 4)  # matches the registered default
+        limit = knob(cfg, "step6_verify.graph_tool_budget")
         if limit > 0:
-            middleware.append(ToolCallBudget(frozenset(graph_tool_names()),
+            middleware.append(ToolCallBudget(frozenset(names) - {"ReadFiles"},
                                              limit=_per_item(limit, members),
                                              counter="s6_graph_tool_budget_exhausted"))
-        if getattr(s6, "require_graph", False):
+        if knob(cfg, "step6_verify.require_graph"):
             # No TodoListMiddleware in s6, so an unsatisfiable requirement rejects EVERY verdict
-            required_tools = frozenset(GRAPH_TOOL_NAMES)
-            if graph_is_degenerate(ctx, cfg):
+            required_tools = frozenset(GRAPH_EVIDENCE_TOOL_NAMES)
+            if graph_is_degenerate(ctx):
                 warn_once(
                     _WARNED_DEGENERATE_GRAPH, "s6-require-graph",
                     "WARN [s6]: step6_verify.require_graph is on but the code "
-                    "graph is absent or degenerate (zero edges, or fewer "
-                    "nodes than step0.min_graph_nodes_for_gate) — standing "
-                    "the graph-tool requirement down.")
+                    "graph is absent or degenerate (zero edges, fewer "
+                    f"than {MIN_GRAPH_NODES_FOR_GATE} nodes, or an unreadable security "
+                    "index) — standing the graph-tool requirement down.")
                 COUNTERS.bump("evidence_gate_stood_down_degenerate_graph")
                 required_tools = frozenset()
             gate = EvidenceGate(
-                max_rejections=_per_item(_cap_int(s6, "evidence_gate_refusals", 3), members),
+                max_rejections=_per_item(_EVIDENCE_GATE_REFUSALS, members),
                 counter="s6_evidence_gate_rejected",
                 required_tools=required_tools,
             )
     # Budget outside the gate: the gate then sees the final turn's withdrawn tools and accepts
-    middleware.extend([_call_budget(s6, members, gate), gate])
+    middleware.extend([_call_budget(cfg, members, gate), gate])
     return builder, names, tuple(m for m in middleware if m)
 
 
-def _load_code(files: list[str], repo_root: Path, s6) -> str | None:
+def _load_code(files: list[str], repo_root: Path, cfg) -> str | None:
     """Whole-file text for the batch when `step6_verify.inline_source` is on, else None."""
-    if not getattr(s6, "inline_source", False):
+    if not knob(cfg, "step6_verify.inline_source"):
         return None
     from vvaharness.pipeline.stages.s4_deepdive import _load_files_full
     # stage="s6" keys the loader's redaction warn-once separately from s4's.
@@ -183,8 +188,8 @@ def _response_model(cfg) -> type[VerificationOutcomes] | None:
 
 
 def _effort(cfg) -> str | None:
-    """`step6_verify.effort`, or None (unset: the backend default, today's behaviour)."""
-    return knob(cfg, "step6_verify.effort", None) or None
+    """`step6_verify.effort`: the registered tier when unset, None for an explicit null."""
+    return effort_tier(cfg, "step6_verify.effort")
 
 
 @dataclass
@@ -202,35 +207,34 @@ def _dispatch(items: list[tuple[str, Finding]], ctx: ContextPackage, cfg,
     # the first attempt's replay provenance
     attempt = _Attempt() if attempt is None else attempt
     attempt.replayed = False
-    s6 = cfg.step6_verify
     transcript = Transcript()
-    deadline = int(knob(cfg, "step6_verify.batch_deadline", 0) or 0)
     session_id = session_id_for("s6", tag.replace(" ", "-"))
+    deadline = knob(cfg, "step6_verify.batch_deadline")
     try:
         return run_with_deadline(
             lambda: _agentic_leg(items, ctx, cfg, tools, tag, transcript,
                                  session_id=session_id, drop_thinking=drop_thinking),
             seconds=deadline, stage=tag, effort=_effort(cfg))
-    except CallTimeoutError:
-        console.write(f"  [s6-verify] {tag}: deadline {deadline}s hit — resuming the session "
-                      f"for the verdicts")
+    except CallTimeoutError as exc:
+        reraise_unless_clocked(exc, deadline, ceiling_secs(cfg))
+        console.write(f"  [s6-verify] {tag}: deadline {deadline}s hit — resuming the "
+                      f"session for the verdicts")
         def _replay() -> str:
             attempt.replayed = True
-            return _replay_leg(items, ctx, cfg, tag, transcript, s6)
+            return _replay_leg(items, ctx, cfg, tag, transcript)
         return resume_or_replay(
             session_id, _replay,
             model=cfg.models.verify, cfg=cfg, instruction=S6_REPLAY_INSTRUCTION,
             stage="s6", tag=tag,
-            timeout=_cap_int(s6, "resume_timeout", 60))
+            timeout=knob(cfg, "step6_verify.resume_timeout"))
     finally:
         release_pinned_session(session_id)
 
 
 def _replay_leg(items: list[tuple[str, Finding]], ctx: ContextPackage, cfg, tag: str,
-                transcript: Transcript, s6) -> str:
+                transcript: Transcript) -> str:
     """Re-ask for the verdicts with no tools, from the transcript the killed batch reached."""
-    COUNTERS.bump("s6_deadline_replay")
-    code = _load_code(list(dict.fromkeys(f.file for _, f in items)), Path(ctx.repo_root), s6)
+    code = _load_code(list(dict.fromkeys(f.file for _, f in items)), Path(ctx.repo_root), cfg)
     # Lowest effort here too: the verification reasoning is already in the transcript
     started = time.monotonic()
     out = _deepagents.dispatch_prompt(
@@ -241,8 +245,8 @@ def _replay_leg(items: list[tuple[str, Finding]], ctx: ContextPackage, cfg, tag:
         cwd=str(ctx.repo_root),
         graph_name="s6-verify",
         tag=f"{tag} replay",
-        max_tokens=int(knob(cfg, "step6_verify.replay_max_tokens", 12000)),
-        timeout=int(knob(cfg, "step6_verify.replay_timeout", 60)),
+        max_tokens=_REPLAY_MAX_TOKENS,
+        timeout=knob(cfg, "step6_verify.replay_timeout"),
         response_model=_response_model(cfg),
         effort=_REPLAY_EFFORT,
     )
@@ -254,25 +258,25 @@ def _agentic_leg(items: list[tuple[str, Finding]], ctx: ContextPackage, cfg,
                  tools: list[str], tag: str, transcript: Transcript,
                  *, session_id: str, drop_thinking: bool = False) -> str:
     """The unbounded verification session that the batch deadline wraps."""
-    s6 = cfg.step6_verify
     repo_root = Path(ctx.repo_root)
     files = list(dict.fromkeys(f.file for _, f in items))
-    code = _load_code(files, repo_root, s6)
-    tool_builder, fact_tools, middleware = _tool_setup(ctx, cfg, s6, len(items))
+    code = _load_code(files, repo_root, cfg)
+    tool_builder, fact_tools, middleware = _tool_setup(ctx, cfg, len(items))
     middleware = (*middleware, RecordTranscript(transcript))
+    # Tools register whenever the route carries them and a handle exists; the prompts, and on
+    # deepagents the harness prompt, name them only when the graph can answer
+    graph = _graph_enabled(cfg) and not graph_is_degenerate(ctx)
     with stage_floors(tag, min_chars=_PRIMARY_MIN_CHARS, min_tokens=_PRIMARY_MIN_TOKENS):
         return _deepagents.dispatch_agentic(
-            build_verify_prompt(items, ctx, code),
+            build_verify_prompt(items, ctx, code, graph=graph, gate_rule=gate_rule(middleware)),
             model=cfg.models.verify,
             cfg=cfg,
             cwd=str(repo_root),
-            # Defaults mirror the registry; _graph_enabled is route-only, so require a real graph
             system_prompt=build_system_prompt(
-                graph=(_graph_enabled(cfg, s6) and ctx.graph_handle is not None
-                      and not graph_is_degenerate(ctx, cfg)),
-                trait_stamps=bool(knob(cfg, "step6_verify.trait_stamps", True)),
-                reframe=bool(knob(cfg, "step6_verify.reframe_enabled", False))),
+                graph=graph,
+                trait_stamps=bool(knob(cfg, "step6_verify.trait_stamps"))),
             graph_name="s6-verify",
+            graph_first=graph,
             tag=tag,
             allowed_tools=list(tools),
             tool_builder=tool_builder,
@@ -280,16 +284,15 @@ def _agentic_leg(items: list[tuple[str, Finding]], ctx: ContextPackage, cfg,
             response_model=_response_model(cfg),
             parent_middleware=middleware,
             cache_prefix=build_shared_context(ctx) or None,
-            max_budget_usd=getattr(s6, "max_budget_usd", 10.0),
-            max_turns=getattr(s6, "max_turns", None),
+            max_budget_usd=_MAX_BUDGET_USD,
+            max_turns=knob(cfg, "step6_verify.max_turns"),
             # Primary only: the repair stays effort-less, since a dropped forced tool_choice
             # (memoised model or manual thinking) argues for it
             effort=None if drop_thinking else _effort(cfg),
-            # knob() not getattr: a null overlay must give 32000, not None -> internal 16000
-            max_output_tokens=int(knob(cfg, "step6_verify.max_tokens", 32000)),
+            max_output_tokens=_MAX_TOKENS,
             # Already the discard deadline; a disabled ceiling (<=0) must arrive as None, not 0
-            timeout=deadline_bound(ceiling_secs(s6) or None,
-                                   int(knob(cfg, "step6_verify.batch_deadline", 0) or 0),
+            timeout=deadline_bound(ceiling_secs(cfg) or None,
+                                   knob(cfg, "step6_verify.batch_deadline"),
                                    None if drop_thinking else _effort(cfg),
                                    via=resolve(cfg.models.verify).via),
             session_id=session_id,
@@ -349,7 +352,7 @@ def verify_batch(items: list[tuple[str, Finding]], ctx: ContextPackage, cfg,
             graph_name="s6-verify",
             tag=repair_tag,
             # A repair re-emits the full outcome set, so a smaller budget makes it a truncation
-            max_tokens=int(knob(cfg, "step6_verify.max_tokens", 32000)),
+            max_tokens=_MAX_TOKENS,
             response_model=_response_model(cfg),
         )
     outcomes = split_batch_reply(repaired, ids)

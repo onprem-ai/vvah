@@ -72,16 +72,7 @@ def load_agents(
     prompt_suffix: str | None = None,
     max_model_calls: int | None = None,
 ) -> dict[str, SubagentDefinition]:
-    """Load subagent definitions from bundled .md files, optionally filtered and overridden.
-
-    ``tools_override``, when set, narrows each persona's declared tools to the
-    intersection with the override, but never drops a tool in ``FACT_TOOLS`` —
-    the deterministic fact tools are always granted. A name in the override
-    that the persona doesn't declare is not added, so the override cannot
-    grant a tool (e.g. Bash) the persona was never given.
-
-    ``max_model_calls`` caps each persona's model calls (see SubagentDefinition).
-    """
+    """Load the bundled subagent .md files; overrides narrow tools (keeping declared FACT_TOOLS)."""
     wanted: set[str] | None = set(names) if names is not None else None
     overrides = model_overrides or {}
     result: dict[str, SubagentDefinition] = {}

@@ -90,16 +90,6 @@ def _stop_tree(proc: subprocess.Popen, grace: float) -> None:
         _kill_tree(proc)
 
 
-#: For processes not in _LIVE (the cli_mcp bridge's SDK-launched binary); hooks must never raise
-_ABORT_HOOKS: list = []
-
-
-def register_abort_hook(fn) -> None:
-    """Register *fn* to be called by :func:`abort`, for out-of-band `claude` processes."""
-    if fn not in _ABORT_HOOKS:
-        _ABORT_HOOKS.append(fn)
-
-
 def abort() -> int:
     """Set the stop flag and kill every in-flight `claude` subprocess, returning the count signalled."""
     _ABORT.set()
@@ -107,12 +97,6 @@ def abort() -> int:
         procs = list(_LIVE)
     for p in procs:
         _kill_tree(p)
-    # Iterate a copy: a hook may register another mid-teardown
-    for hook in list(_ABORT_HOOKS):
-        try:
-            hook()
-        except Exception:
-            pass
     return len(procs)
 
 

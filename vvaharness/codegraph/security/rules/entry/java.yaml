@@ -1,0 +1,66 @@
+# Copyright 2026 Visa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+rules:
+- id: java.entry.spring-mapping
+  kind: entry
+  entry_point: http-route
+  query: |
+    (method_declaration
+      (modifiers
+        [(annotation name: (identifier) @verb
+                     arguments: (annotation_argument_list . (string_literal)? @route))
+         (marker_annotation name: (identifier) @verb)]
+        (#match? @verb "^(Get|Post|Put|Delete|Patch|Request)Mapping$"))) @handler
+  cite: https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-controller/ann-requestmapping.html
+- id: java.entry.jaxrs
+  kind: entry
+  entry_point: http-route
+  file_requires: (javax|jakarta)\.ws\.rs
+  query: |
+    (method_declaration
+      (modifiers
+        [(marker_annotation name: (identifier) @verb) (annotation name: (identifier) @verb)]
+        (#match? @verb "^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)$"))) @handler
+  cite: https://jakarta.ee/specifications/restful-ws/3.1/jakarta-restful-ws-spec-3.1.html#resource_methods
+- id: java.entry.servlet
+  kind: entry
+  entry_point: http-route
+  query: |
+    (class_declaration
+      superclass: (superclass (type_identifier) @base (#match? @base "HttpServlet$"))
+      body: (class_body
+              (method_declaration name: (identifier) @verb
+                                  (#match? @verb "^(doGet|doPost|doPut|doDelete|doPatch|doHead|service)$")) @handler))
+  show: servlet {name}
+  cite: https://jakarta.ee/specifications/servlet/6.0/apidocs/jakarta.servlet/jakarta/servlet/http/HttpServlet.html
+- id: java.entry.message-listener
+  kind: entry
+  entry_point: rpc
+  query: |
+    (method_declaration
+      (modifiers
+        [(annotation name: (identifier) @a) (marker_annotation name: (identifier) @a)]
+        (#match? @a "^(KafkaListener|RabbitListener|JmsListener|SqsListener|GrpcService|MessageMapping)$"))) @handler
+  show: listener {name}
+  cite: https://docs.spring.io/spring-kafka/reference/kafka/receiving-messages/listener-annotation.html
+- id: java.entry.main
+  kind: entry
+  entry_point: cli
+  query: |
+    (method_declaration
+      (modifiers) @mods (#match? @mods "static")
+      name: (identifier) @n (#eq? @n "main")) @handler
+  show: cli {path}
+  cite: https://docs.oracle.com/javase/specs/jls/se21/html/jls-12.html#jls-12.1.4

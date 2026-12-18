@@ -15,10 +15,9 @@
 
 """orchestrator.config_paths — see package docstring."""
 from __future__ import annotations
-from vvaharness.util import logs
+from vvaharness.util import console, logs
 
 import os
-import sys
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -27,6 +26,7 @@ from vvaharness.config.constants import ALLOW_CWD_CONFIG_ENV, LOCAL_OVERLAY_NAME
 
 # Safe at module scope: `exploit_verification/__init__` is empty, `settings` stdlib-only: no cycle
 from vvaharness.exploit_verification.settings import EV_MODULES as _EV_MODULES
+from vvaharness.util.config import effort_tier
 from vvaharness.util.events import Event
 from vvaharness.util.gitindex import tracked
 
@@ -117,11 +117,10 @@ def _path_within(candidate, root: Boundary) -> bool:
 
 
 def _through_target_symlink(written: Path, boundary: Boundary) -> bool:
-    """True if reaching *written* follows a symlink that sits inside *boundary*.
-
-    `<repo>/dirlink/p.yaml` with `dirlink -> outside/` reads a file outside the target, but the
-    target chose which. Climbing out with `..` (`<repo>/../ops/p.yaml`) follows nothing it planted.
-    """
+    """True if reaching *written* follows a symlink that sits inside *boundary*."""
+    # `<repo>/dirlink/p.yaml` with `dirlink -> outside/` reads a file outside the target, but the
+    # target chose which. Climbing out with `..` (`<repo>/../ops/p.yaml`) follows nothing it
+    # planted.
     step = Path(written.anchor)
     for part in written.parts[1:]:
         step = step / part
@@ -134,39 +133,37 @@ def _refuse_config(candidate: str | Path, label: str, where: str, *,
                    quiet: bool = False) -> str:
     """Report the refusal and return the trusted fallback every caller degrades to."""
     if not quiet:
-        print(f"  WARN: {label}: ignoring config {where} "
-              f"({candidate}) — attacker-influenced; using the packaged "
-              f"default. Set VVAHARNESS_ALLOW_CWD_CONFIG=1 in the process environment "
-              f"to override.",
-              file=sys.stderr)
+        console.write(f"  WARN: {label}: ignoring config {where} "
+                      f"({candidate}) — attacker-influenced; using the packaged "
+                      f"default. Set VVAHARNESS_ALLOW_CWD_CONFIG=1 in the process environment "
+                      f"to override.")
     return str(_packaged_default())
 
 
 def trusted_config(config: str, boundary: Boundary, *,
                    explicit: bool, quiet: bool = False, label: str = "config") -> str:
-    """Refuse an attacker-influenceable ``--config``, over two anchors, failing closed.
-
-    The scan target (``--repo``) is untrusted, so a config it can author must not steer the run.
-    This is the single gate every entry point shares (scan/remediate/validate/ev-replay/doctor
-    and the containment decision). *boundary* is one target or a collection of them (a
-    ``--repo-file`` batch); the checks below apply to each:
-
-    * **Inside the target** — a config resolving at/under *boundary*, OR whose own directory
-      (where its NAME sits, so a symlink planted in a hostile tree still anchors where it was
-      dropped) sits inside it, OR whose path follows a symlink inside it. When the operator
-      TYPED ``--config`` (*explicit*) this is a hard refusal (``ConfigPolicyError`` → exit 2): a
-      named config that still points into the target is a mistake worth stopping on. An auto-discovered one degrades to the packaged default
-      with a warning.
-    * **Above the target** — a config whose directory CONTAINS the target: one hostile clone
-      holding both the config and the code delivers that with no flag at all, so an
-      auto-discovered one is refused (fallback to default). An explicit one is kept with a
-      warning, since operator intent is the only thing that separates the two.
-
-    ``VVAHARNESS_ALLOW_CWD_CONFIG`` is the operator's HOST-side escape hatch; the containment
-    gate strips it from the env that crosses into a contained run, so it cannot re-open target
-    trust there. *quiet* suppresses the message only, never a refusal (a second reader of an
-    already-reported decision, e.g. manifest capture).
-    """
+    """Refuse an attacker-influenceable ``--config``, over two anchors, failing closed."""
+    # The scan target (``--repo``) is untrusted, so a config it can author must not steer the run.
+    # This is the single gate every entry point shares (scan/remediate/validate/ev-replay/doctor
+    # and the containment decision). *boundary* is one target or a collection of them (a
+    # ``--repo-file`` batch); the checks below apply to each:
+    #
+    # * **Inside the target** — a config resolving at/under *boundary*, OR whose own directory
+    #   (where its NAME sits, so a symlink planted in a hostile tree still anchors where it was
+    #   dropped) sits inside it, OR whose path follows a symlink inside it. When the operator
+    #   TYPED ``--config`` (*explicit*) this is a hard refusal (``ConfigPolicyError`` → exit 2): a
+    #   named config that still points into the target is a mistake worth stopping on. An auto-
+    #   discovered one degrades to the packaged default
+    #   with a warning.
+    # * **Above the target** — a config whose directory CONTAINS the target: one hostile clone
+    #   holding both the config and the code delivers that with no flag at all, so an
+    #   auto-discovered one is refused (fallback to default). An explicit one is kept with a
+    #   warning, since operator intent is the only thing that separates the two.
+    #
+    # ``VVAHARNESS_ALLOW_CWD_CONFIG`` is the operator's HOST-side escape hatch; the containment
+    # gate strips it from the env that crosses into a contained run, so it cannot re-open target
+    # trust there. *quiet* suppresses the message only, never a refusal (a second reader of an
+    # already-reported decision, e.g. manifest capture).
     targets = tuple(map(Path, _boundary_paths(boundary)))
     if not targets or os.environ.get(ALLOW_CWD_CONFIG_ENV):
         return str(config)
@@ -195,20 +192,17 @@ def trusted_config(config: str, boundary: Boundary, *,
         return _refuse_config(config, label,
                               "whose directory holds the scan target", quiet=quiet)
     if not quiet:
-        print(f"  WARN: {label}: --config {config} sits above the scan target "
-              f"({above}); whatever can write that directory steers this run.",
-              file=sys.stderr)
+        console.write(f"  WARN: {label}: --config {config} sits above the scan target "
+                      f"({above}); whatever can write that directory steers this run.")
     return str(config)
 
 
 def trusted_config_path(candidate: str | Path, repo: str | Path | None, *,
                         label: str = "config", explicit: bool = False,
                         quiet: bool = False) -> str:
-    """Alias of :func:`trusted_config` under the containment gate's parameter names.
-
-    Kept so the sandbox gate and the subcommands share one implementation; see
-    :func:`trusted_config` for the policy.
-    """
+    """Alias of :func:`trusted_config` under the containment gate's parameter names."""
+    # Kept so the sandbox gate and the subcommands share one implementation; see
+    # :func:`trusted_config` for the policy.
     return trusted_config(candidate, repo, explicit=explicit, quiet=quiet, label=label)
 
 
@@ -228,21 +222,8 @@ def _resolve_against(base: Path, p: str) -> str:
 
 
 # The single definition: doctor (util.environment) imports it; its old copy had drifted
-_MODEL_ROLES = ("graph_annotate", "callgraph_creation", "autoexclude",
-                "preprocess", "threatmodel", "decompose", "deepdive", "verify",
-                "dedup", "chain", "remediate", "validate", "exploit_verification")
-
-# Legacy S0 roles, probed only under step0.callgraph_detection: llm; a rules-mode cred check breaks
-_CALLGRAPH_ROLES = frozenset({"graph_annotate", "callgraph_creation"})
-
-
-def _callgraph_llm_selected(cfg) -> bool:
-    """True when ``step0.callgraph_detection`` selects the LLM annotator."""
-    # Anything but exactly ``llm`` makes the annotator model dead config: do not preflight it
-    step0 = getattr(cfg, "step0", None)
-    mode = str(getattr(step0, "callgraph_detection", "rules")
-               or "rules").strip().lower()
-    return mode == "llm"
+_MODEL_ROLES = ("autoexclude", "threatmodel", "deepdive", "verify", "chain", "remediate",
+                "validate", "exploit_verification")
 
 
 #: Roles whose config is a MAP of sub-roles; ``validate``: orchestrator only, EV: every sub-role
@@ -256,21 +237,13 @@ EV_MODEL_ROLES: tuple[str, ...] = tuple(
     f"exploit_verification.{s}" for s in _SUB_ROLES["exploit_verification"])
 
 def _iter_model_roles(cfg):
-    """Yield ``(role, model_cfg_node)`` for every configured, ACTIVE model role.
-
-    Skips the S0 callgraph roles unless ``step0.callgraph_detection: llm``, so
-    preflight/doctor only ever probe models a scan under this config could
-    actually call: in rules mode those roles are dead config and probing them
-    would fail a profile that scans fine.
-    """
+    """Yield ``(role, model_cfg_node)`` for every configured, ACTIVE model role."""
     # A config with no `models:` block has no roles -- `Config.__getattr__` raises for it, and
     # doctor must report that as a config problem, not traceback out of this loop.
     models = getattr(cfg, "models", None)
     if models is None:
         return
     for r in _MODEL_ROLES:
-        if r in _CALLGRAPH_ROLES and not _callgraph_llm_selected(cfg):
-            continue
         m = getattr(models, r, None)
         if m is None:
             continue
@@ -287,13 +260,12 @@ def _iter_model_roles(cfg):
             yield (r if len(subs) == 1 else f"{r}.{sub}"), node
 
 
-#: Step roles with a configured effort tier; mirrors manifest._ROLE_EFFORT_STEP.
+#: Step roles with a configured effort tier; manifest and preflight read it via role_effort().
 ROLE_EFFORT_KEY: dict[str, tuple[str, str]] = {
     "autoexclude": ("step1", "auto_exclude_effort"),
     "threatmodel": ("step2", "effort"),
     "deepdive": ("step4", "effort"),
     "verify": ("step6_verify", "effort"),
-    "dedup": ("step7_dedup", "effort"),
     "chain": ("step8", "effort"),
     "validate": ("step_validate", "effort"),
 }
@@ -305,17 +277,10 @@ def role_effort(cfg: object, role: str) -> str | None:
     if role.startswith("exploit_verification."):
         from vvaharness.exploit_verification.settings import ev_effort
         return ev_effort(cfg, role.split(".", 1)[1])
-    from vvaharness.util.config import knob
-    if role == "preprocess":
-        # Shares autoexclude's model, and its effort, only when models.autoexclude is unset
-        # (s1_autoexclude.py:562); decompose and remediate have no effort key at all.
-        if getattr(getattr(cfg, "models", None), "autoexclude", None) is not None:
-            return None
-        return knob(cfg, "step1.auto_exclude_effort", None) or None
     knob_path = ROLE_EFFORT_KEY.get(role)
     if knob_path is None:
         return None
-    return knob(cfg, ".".join(knob_path), None) or None
+    return effort_tier(cfg, ".".join(knob_path))
 
 
 def highest_effort(tiers) -> str | None:

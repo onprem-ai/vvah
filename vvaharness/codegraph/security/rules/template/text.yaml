@@ -1,0 +1,79 @@
+# Copyright 2026 Visa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+rules:
+- id: text.template.safe-filter
+  kind: sink
+  family: template
+  path_requires: (?i)\.(html?|jinja2?|j2|njk|twig|tpl|liquid)$
+  pattern: \{\{[^}\n]*\|\s*(safe|raw)\b[^}\n]*\}\}
+  show: template output marked safe
+  says: a value is rendered with auto-escaping turned off for it
+  cite: https://jinja.palletsprojects.com/en/stable/templates/#html-escaping
+  cwe: CWE-79
+- id: text.template.autoescape-block-off
+  kind: sink
+  family: template
+  path_requires: (?i)\.(html?|jinja2?|j2|njk|twig|tpl)$
+  pattern: \{%-?\s*autoescape\s+(false|off)\b
+  show: autoescape turned off in a template block
+  says: auto-escaping is disabled for a whole template block
+  cite: https://jinja.palletsprojects.com/en/stable/templates/#autoescape-overrides
+  cwe: CWE-79
+- id: text.template.unescaped-tag
+  kind: sink
+  family: template
+  path_requires: (?i)\.(html?|ejs|hbs|handlebars|mustache|erb|jsp|php)$
+  pattern: <%-\s*[^%]*?%>|\{\{\{[^}\n]+\}\}\}|\{\{&\s*[^}\n]+\}\}|<%==\s*[^%]*?%>|<%=\s*raw\b[^%]*%>|<%=[^%]*\.html_safe\b[^%]*%>
+  show: unescaped template output
+  says: a value is written into the page without HTML escaping
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/Cross_Site_Scripting_Prevention_Cheat_Sheet.html
+  cwe: CWE-79
+- id: text.template.jsp-expression
+  kind: sink
+  family: template
+  path_requires: (?i)\.(jsp|jspx)$
+  pattern: <%=\s*[^%]*?(request\.getParameter|getAttribute|param)[^%]*%>
+  show: unescaped JSP expression
+  says: a request value is written into the page without HTML escaping
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/Cross_Site_Scripting_Prevention_Cheat_Sheet.html
+  cwe: CWE-79
+- id: text.template.raw-html-binding
+  kind: sink
+  family: template
+  path_requires: (?i)\.(html?|vue|svelte|jsx|tsx)$
+  pattern: \bv-html\s*=|\[innerHTML\]\s*=|\{@html\s|\bth:utext\s*=
+  show: raw HTML binding
+  says: a value is bound into the page as raw HTML
+  cite: https://vuejs.org/guide/best-practices/security.html#html-injection
+  cwe: CWE-79
+- id: text.template.pug-unescaped
+  kind: sink
+  family: template
+  path_requires: (?i)\.(pug|jade)$
+  pattern: '!\{[^}\n]+\}|^[ \t]*[\w.#-]*!=\s*\S'
+  show: unescaped Pug output
+  says: a value is written into the page without HTML escaping
+  cite: https://pugjs.org/language/interpolation.html
+  cwe: CWE-79
+- id: text.template.output-with-autoescape-off
+  kind: sink
+  family: template
+  repo_requires: (?i)\bautoescape\s*[:=]\s*(False|false|0)\b|\bautoescape\s*\(\s*(False|false)\s*\)|setDefaults\([^)]*autoescape\s*:\s*false
+  path_requires: (?i)\.(html?|jinja2?|j2|njk|swig|twig|tpl)$
+  pattern: \{\{-?\s*(?!(?:[^}\n]*\|\s*(e|escape|forceescape|urlencode|tojson|int|length)\b))(?![\w.]*(\.|_)id\s*[}|])[a-zA-Z_][\w.\[\]'"]*\s*(\|[^}\n]*)?-?\}\}
+  show: template output while auto-escaping is off
+  says: the app disables auto-escaping, so this output is written unescaped
+  cite: https://jinja.palletsprojects.com/en/stable/api/#autoescaping
+  cwe: CWE-79

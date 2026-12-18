@@ -1,0 +1,50 @@
+# Copyright 2026 Visa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+rules:
+- id: py.throttle.credential-check
+  kind: sink
+  family: auth-throttle
+  repo_lacks: (?i)rate.?limit|throttl|limiter|lockout|lock_out|brute|login_attempts|failed_attempts|failed_logins|max_attempts|django_axes|AxesBackend
+  query: |
+    (call function: [(identifier) @f (attribute attribute: (identifier) @f)]
+          (#match? @f "^(check_password|check_password_hash|verify_password|checkpw|authenticate|authenticate_user|verify)$")) @call
+  call_requires: (?i)passw|pwd|credential|auth
+  show: credential check, no login throttling in the app
+  says: a password is verified with no rate limiting or lockout anywhere in the app
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html#protect-against-automated-attacks
+  cwe: CWE-307
+- id: py.throttle.password-query
+  kind: sink
+  family: auth-throttle
+  repo_lacks: (?i)rate.?limit|throttl|limiter|lockout|lock_out|brute|login_attempts|failed_attempts|failed_logins|max_attempts|django_axes|AxesBackend
+  query: |
+    (call function: (attribute attribute: (identifier) @m (#match? @m "^(execute|executemany|raw|query|fetch|fetchrow|fetchval)$"))
+          arguments: (argument_list . (_) @arg)) @call
+  call_requires: (?is)\bselect\b.*\bwhere\b.*\bpass(word|wd)?\b\s*=
+  show: credential query, no login throttling in the app
+  says: credentials are checked by a database query with no rate limiting or lockout anywhere in the app
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html#protect-against-automated-attacks
+  cwe: CWE-307
+- id: py.throttle.login-route
+  kind: sink
+  family: auth-throttle
+  repo_lacks: (?i)rate.?limit|throttl|limiter|lockout|lock_out|brute|login_attempts|failed_attempts|failed_logins|max_attempts|django_axes|AxesBackend
+  query: |
+    (decorator (call function: (attribute attribute: (identifier) @m (#match? @m "^(route|post|api_route)$"))
+                     arguments: (argument_list . (string) @arg (#match? @arg "(?i)^.[^'\"]*/(log-?in|sign-?in|auth(enticate)?|token|session)s?/?['\"]$")))) @call
+  show: login route, no login throttling in the app
+  says: a login endpoint with no rate limiting or lockout anywhere in the app
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html#protect-against-automated-attacks
+  cwe: CWE-307

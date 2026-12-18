@@ -1,6 +1,9 @@
 ---
 name: access-control
 description: Find IDOR/BOLA, missing or incorrect authorization, horizontal and vertical privilege escalation, and multi-tenant isolation bypass — the bug is usually an absent check.
+metadata:
+  kind: detection
+  cwes: "CWE-285 CWE-639 CWE-862 CWE-863 CWE-269 CWE-306 CWE-807 CWE-425 CWE-287 CWE-915"
 ---
 
 <!--

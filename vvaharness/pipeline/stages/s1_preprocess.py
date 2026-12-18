@@ -28,39 +28,18 @@ from vvaharness.codegraph import (
 from vvaharness.lang.detect import EXT_TO_LANG
 from vvaharness.models import CVE, ContextPackage, Control
 from vvaharness.scope import (
+    OUTPUT_DIRS,
     EmptyScopeError,
     _dedup_configs,
     _resolve_scope_path,
     _walk_repo,
+    excluded_total,
 )
 from vvaharness.util import console
 from vvaharness.util import errlog as _errlog
 from vvaharness.util.events import Event
 
 log = logs.get_logger(__name__)
-
-
-QSEP = "::"
-MODULE_SCOPE = "<module>"
-
-
-def q_join(file: str, name: str) -> str:
-    return f"{file}{QSEP}{name}"
-
-
-def q_split(qname: str) -> tuple[str, str]:
-    if QSEP in qname:
-        f, _, n = qname.rpartition(QSEP)
-        return f, n
-    return "", qname
-
-
-def q_file(qname: str) -> str:
-    return q_split(qname)[0]
-
-
-def q_name(qname: str) -> str:
-    return q_split(qname)[1]
 
 
 def _modules_from_graph(graph_handle: GraphHandle, resolve_in_scope) -> list[dict]:
@@ -93,8 +72,7 @@ def run(repo_root: str, cfg, known_cves: list[CVE], controls: list[Control],
     keep = set(all_files)
     # In --group-by-app a seed path may omit its top-level repo dir, so try each as a prefix first
     top_dirs = sorted(d.name for d in Path(repo_root).iterdir()
-                      if d.is_dir() and d.name not in ("checkpoints",
-                                                       "security-scan"))
+                      if d.is_dir() and d.name not in OUTPUT_DIRS)
 
     ambiguous: list[str] = []   # matched 2+ top dirs: dropped, never guessed
 
@@ -117,19 +95,6 @@ def run(repo_root: str, cfg, known_cves: list[CVE], controls: list[Control],
         data["entry_points"].extend(seed_eps)
         log.info("s1/preprocess: merged s0 seed - sinks=%d entry_points=%d",
                  len(seed_sinks), len(seed_eps))
-        # Semgrep codeFlow hops are "file:line"; re-resolve so s3._reachable_files can trust them
-        seed_paths: list[list[str]] = []
-        for path in getattr(seed, "taint_paths", None) or []:
-            resolved = []
-            for hop in path:
-                f, sep, ln = hop.rpartition(":")
-                hit = _resolve_in_scope(f or hop)
-                if hit:
-                    resolved.append(f"{hit}:{ln}" if sep else hit)
-            if len(resolved) >= 2:
-                seed_paths.append(resolved)
-        data["seed_taint_paths"] = seed_paths
-        log.debug("s1/preprocess: seed taint paths processed - paths=%d", len(seed_paths))
 
         # Framework entry points arrive inside seed.entry_points, not separately.
         framework_unresolvable: set[str] = set()
@@ -142,9 +107,9 @@ def run(repo_root: str, cfg, known_cves: list[CVE], controls: list[Control],
             log.warning(Event.S1_FRAMEWORK_ENTRY_UNRESOLVED, count=len(framework_unresolvable),
                         sample=f"{sample}{n_str}")
 
-        if seed_sinks or seed_eps or seed_paths:
+        if seed_sinks or seed_eps:
             console.write(f"  [s1] merged s0 seed: +{len(seed_eps)} entry points, "
-                          f"+{len(seed_sinks)} sinks, {len(seed_paths)} codeFlow paths")
+                          f"+{len(seed_sinks)} sinks")
 
     if ambiguous:
         uniq = sorted(set(ambiguous))
@@ -179,21 +144,22 @@ def run(repo_root: str, cfg, known_cves: list[CVE], controls: list[Control],
     n_ex_exts = sum(excluded["exts"].values())
     n_ex_globs = sum(excluded["globs"].values())
     n_ex_size = excluded["oversize"]
+    n_ex_symlinks = (sum((excluded.get("symlinks") or {}).values())
+                     + sum((excluded.get("symlink_targets") or {}).values()))
     n_ex_dedup = (excluded.get("config_dedup") or {}).get("dropped", 0) or 0
     n_in_scope = len(pkg.all_files)
-    n_total = n_in_scope + n_ex_dirs + n_ex_exts + n_ex_globs + n_ex_size + n_ex_dedup
+    n_total = n_in_scope + excluded_total(excluded)
+    breakdown = (f"{n_ex_dirs} dir, {n_ex_exts} ext, {n_ex_globs} glob, {n_ex_size} oversize, "
+                 f"{n_ex_symlinks} symlink, {n_ex_dedup} config-dedup")
     console.write(f"  [s1] file inventory: {n_total} on disk -> {n_in_scope} in scope "
-                  f"(excluded: {n_ex_dirs} dir, {n_ex_exts} ext, {n_ex_globs} glob, "
-                  f"{n_ex_size} oversize, {n_ex_dedup} config-dedup)")
+                  f"(excluded: {breakdown})")
     console.counts("s1", "done", modules=len(pkg.modules),
                    entry_points=len(pkg.entry_points), sinks=len(pkg.unsafe_sinks),
                    files_in_scope=n_in_scope)
     # Every later stage would process the empty set and report success, so refuse here instead
     if not n_in_scope:
         raise EmptyScopeError(
-            f"0 files in scope after exclusions ({n_total} on disk: "
-            f"{n_ex_dirs} dir, {n_ex_exts} ext, {n_ex_globs} glob, "
-            f"{n_ex_size} oversize, {n_ex_dedup} config-dedup). Nothing was "
+            f"0 files in scope after exclusions ({n_total} on disk: {breakdown}). Nothing was "
             f"analysed, so no conclusion can be drawn about this repository. "
             f"Re-run with --no-auto-step1, or widen the step1 exclusions.")
     # All-zero output on a non-empty inventory: record it so scan health/SARIF show the degradation

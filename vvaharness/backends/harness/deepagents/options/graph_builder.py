@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import threading
+import time
 import typing
 import warnings
 from contextlib import contextmanager
@@ -27,6 +28,7 @@ from typing import TYPE_CHECKING, Any
 from deepagents import create_deep_agent
 from deepagents.backends import FilesystemBackend
 from deepagents.middleware.filesystem import FilesystemPermission
+from deepagents.profiles import HarnessProfile
 from deepagents.profiles.harness.harness_profiles import (
     _HARNESS_PROFILES,
     _ensure_harness_profiles_loaded,
@@ -55,11 +57,14 @@ from vvaharness.backends.harness.deepagents.options.model_building import (
 from vvaharness.backends.harness.deepagents.options.response_format import submit_instructed_prompt
 from vvaharness.backends.harness.deepagents.permit_tools import PermitTools
 from vvaharness.backends.harness.deepagents.profiles import (
+    GRAPH_FIRST_PROVIDERS,
     register_vvah_harness_profiles,
     stage_profile_suffix,
+    stage_tool_descriptions,
 )
 from vvaharness.backends.harness.deepagents.prompt_caching import BlockMarkerPromptCaching
 from vvaharness.backends.harness.deepagents.redaction import read_only_middleware
+from vvaharness.backends.harness.deepagents.skills_listing import ListedSkills
 from vvaharness.backends.harness.deepagents.translate import reply_truncated
 from vvaharness.backends.harness.deepagents.usage import SessionUsage, aggregate_usage_metadata
 from vvaharness.backends.harness.models import TruncatedResponseError
@@ -115,47 +120,78 @@ _CONNECTION_RETRY_MIDDLEWARE = ModelRetryMiddleware(
 )
 
 
+_LOGGED_PATH_ARGS = ("file_path", "path", "file")
+_SMALL_RESULT_CHARS = 200
+
+
 class LogToolCalls(AgentMiddleware):
-    """One stderr line per tool call — the deepagents route's own version of the `tool {name} -> {N} chars [tag]..."""
-    # NAME and SIZE only: ordering vs RedactToolResults varies, so raw content must never be logged
+    """One stderr line and per-stage counters per tool call: name, path argument, size, latency."""
+    # Never content: ordering vs RedactToolResults varies, so raw content must never be logged
 
     def __init__(self, tag: str | None = None) -> None:
         super().__init__()
         self._tag = tag
+        self._stage = (tag or "").replace("-", " ").split(" ")[0] or "unstaged"
 
-    def _log(self, request: ToolCallRequest,
-             result: ToolMessage | Command[Any]) -> ToolMessage | Command[Any]:
+    def _log(self, request: ToolCallRequest, result: ToolMessage | Command[Any],
+             started: float) -> ToolMessage | Command[Any]:
+        name = request.tool_call.get("name") or ""
+        content = getattr(result, "content", "")
+        n = len(content) if isinstance(content, str) else 0
+        key = f"tool_{self._stage}_{name}"
+        COUNTERS.bump(f"{key}_calls")
+        COUNTERS.bump(f"{key}_chars", n)
+        COUNTERS.bump(f"{key}_ms", int((time.monotonic() - started) * 1000))
+        if n <= _SMALL_RESULT_CHARS:
+            COUNTERS.bump(f"{key}_small")
         if not is_stage_only():
-            name = request.tool_call.get("name") or ""
-            content = getattr(result, "content", "")
-            n = len(content) if isinstance(content, str) else 0
+            args = request.tool_call.get("args") or {}
+            where = next((str(args[a]) for a in _LOGGED_PATH_ARGS if isinstance(args.get(a), str)), "")
+            target = f" {where}" if where else ""
             suffix = f" [{self._tag}]" if self._tag else ""
-            console.write(f"      [deepagents] tool {name} -> {n} chars{suffix}")
+            console.write(f"      [deepagents] tool {name}{target} -> {n} chars{suffix}")
         return result
 
     def wrap_tool_call(
         self, request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], ToolMessage | Command[Any]],
     ) -> ToolMessage | Command[Any]:
-        return self._log(request, handler(request))
+        started = time.monotonic()
+        return self._log(request, handler(request), started)
 
     async def awrap_tool_call(
         self, request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command[Any]]],
     ) -> ToolMessage | Command[Any]:
-        return self._log(request, await handler(request))
+        started = time.monotonic()
+        return self._log(request, await handler(request), started)
+
+
+def _listed_skills(backend: FilesystemBackend, sources: list[str], prompt: str | None,
+                   exclude: frozenset[str]) -> ListedSkills:
+    """The skills slot's replacement: vvaharness wording when given, the listing minus *exclude*."""
+    if prompt is None:
+        return ListedSkills(backend=backend, sources=sources, exclude=exclude)
+    return ListedSkills(backend=backend, sources=sources, system_prompt=prompt, exclude=exclude)
 
 
 @contextmanager
-def _restaged_harness_profiles(stage: str | None, *, blank: bool) -> Generator[None]:
-    """Blank or stage-swap every harness-profile suffix for the build; caller holds _BUILD_LOCK."""
-    # No public opt-out for the model-keyed suffix (0.7.x); only the suffix is rewritten
+def _restaged_harness_profiles(stage: str | None, *, blank: bool,
+                               graph_first: bool = True) -> Generator[None]:
+    """Blank or stage-swap profile suffixes/descriptions for the build; caller holds _BUILD_LOCK."""
     _ensure_harness_profiles_loaded()
     saved = dict(_HARNESS_PROFILES)
-    for key, profile in saved.items():
-        suffix = "" if blank else stage_profile_suffix(stage, key)
-        if suffix is not None:
-            _HARNESS_PROFILES[key] = replace(profile, system_prompt_suffix=suffix)
+    described = {} if blank else stage_tool_descriptions(stage, graph_first=graph_first)
+    keys = saved.keys() if blank else saved.keys() | set(GRAPH_FIRST_PROVIDERS)
+    for key in keys:
+        profile = saved.get(key, HarnessProfile())
+        suffix = "" if blank else stage_profile_suffix(stage, key, graph_first=graph_first)
+        if suffix is None:
+            continue
+        overrides = {**profile.tool_description_overrides, **described} if suffix else (
+            profile.tool_description_overrides)
+        _HARNESS_PROFILES[key] = replace(profile, system_prompt_suffix=suffix,
+                                         tool_description_overrides=overrides)
     try:
         yield
     finally:
@@ -393,6 +429,9 @@ def _create_agent(
     effort: str | None = None,
     use_responses_api: bool | None = None,
     think_in_prompt: bool = False,
+    skills_prompt: str | None = None,
+    skills_exclude: frozenset[str] = frozenset(),
+    graph_first: bool = True,
 ) -> CompiledStateGraph:
     """Graph builder shared by the streaming and one-shot graphs."""
     checkpointer: MemorySaver
@@ -431,7 +470,7 @@ def _create_agent(
     # A flat fix agent cannot redact: edit_file needs byte-exact old_string; ONE ExcludeTools only
     extra: frozenset[str] = extra_excluded_tools or frozenset()
     parent_middleware = _with_outcome_reask(parent_middleware, response_format)
-    middleware: list[AgentMiddleware]
+    middleware: list[AgentMiddleware[Any, Any, Any]]
     if redact_reads:
         middleware = [*read_only_middleware(extra), *parent_middleware]
     else:
@@ -448,6 +487,8 @@ def _create_agent(
     # ExcludeTools only un-advertises, so this is "unreachable" not "absent"; None = NO gate
     if permitted_tool_calls is not None:
         middleware.append(PermitTools(permitted_tool_calls))
+    if skills is not None and backend is not None and (skills_prompt is not None or skills_exclude):
+        middleware.append(_listed_skills(backend, skills, skills_prompt, skills_exclude))
     # Shares the auto-attached caching middleware's name, so deepagents replaces it in place
     middleware.append(
         BlockMarkerPromptCaching(enabled=cache_markers, mark_tail=cache_tail)
@@ -467,5 +508,6 @@ def _create_agent(
     if backend is not None:
         kwargs["backend"] = backend
     # Every build takes the lock so the strip window cannot bleed into a concurrent build
-    with _BUILD_LOCK, _restaged_harness_profiles(name, blank=strip_harness_suffix):
+    with _BUILD_LOCK, _restaged_harness_profiles(name, blank=strip_harness_suffix,
+                                                 graph_first=graph_first):
         return create_deep_agent(**kwargs)

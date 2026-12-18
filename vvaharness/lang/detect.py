@@ -219,7 +219,6 @@ SECURITY_CONFIG_NAMES = {
     "application.properties", "application.yml", "application.yaml",
     "appsettings.json", "web.config", "app.config",
 }
-SECURITY_CONFIG_EXTS = {".xml", ".properties"}
 
 
 
@@ -289,33 +288,3 @@ def detect_languages(files: list[str],
         if lang:
             counts[lang] = counts.get(lang, 0) + 1
     return [k for k, _ in sorted(counts.items(), key=lambda kv: -kv[1])]
-
-
-VVAH_LANGUAGES: frozenset[str] = frozenset({
-    "python",
-    "java",
-    "javascript",
-    "typescript",
-    "go",
-    "csharp",
-})
-
-_LANG_ALIASES: dict[str, str] = {
-    "python": "python", "py": "python", "python3": "python",
-    "java": "java",
-    "javascript": "javascript", "js": "javascript", "node": "javascript",
-    "typescript": "typescript", "ts": "typescript",
-    "go": "go", "golang": "go",
-    "csharp": "csharp", "c#": "csharp", "cs": "csharp", "dotnet": "csharp",
-    "kotlin": "kotlin", "kt": "kotlin",
-    "scala": "scala",
-    "ruby": "ruby", "rb": "ruby",
-    "php": "php",
-    "c": "c-cpp", "cpp": "c-cpp", "c++": "c-cpp", "cxx": "c-cpp",
-}
-
-def canonical_lang(value: object) -> str:
-    """Normalize a language spelling to its vvaharness key."""
-    # Unknown spellings return lowercased, never defaulted: rewriting a typo would narrow scope
-    key = str(value or "").strip().lower()
-    return _LANG_ALIASES.get(key, key)

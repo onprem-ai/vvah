@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+from vvaharness.backends.llm.models import DEFAULT_REQUEST_TIMEOUT_SECONDS, SDK_MAX_RETRIES
+
 #: Extra supersteps beyond max_turns, so a long tool loop isn't truncated mid-flight.
 #:
 #: DO NOT read ``max_turns`` as a turn cap on the streaming route: LangGraph counts supersteps
@@ -30,13 +32,13 @@ from __future__ import annotations
 RECURSION_HEADROOM: int = 900
 
 #: Per-request timeout (seconds) for every model call; a hang-stop, not a spend budget.
-MODEL_TIMEOUT_SECONDS: float = 1800.0
+MODEL_TIMEOUT_SECONDS: float = float(DEFAULT_REQUEST_TIMEOUT_SECONDS)
 
 #: Output-token ceiling; explicit, since langchain's 128000 default 400s on lower-cap models.
 MODEL_MAX_OUTPUT_TOKENS: int = 64000
 
 #: NOT 4: _TRANSIENT_ATTEMPTS=3 multiplies to 9 sends at 2, 15 at 4; each retry re-arms the timeout
-MODEL_MAX_RETRIES: int = 2
+MODEL_MAX_RETRIES: int = SDK_MAX_RETRIES
 
 __all__ = ["MODEL_MAX_OUTPUT_TOKENS", "MODEL_MAX_RETRIES",
            "MODEL_TIMEOUT_SECONDS", "RECURSION_HEADROOM"]

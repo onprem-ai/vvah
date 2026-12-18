@@ -12,11 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Derive the whole `containers.run` argument set from a spec, rather than hand-authoring it.
-
-The harness already computed the mounts, resolved the image and knows the level, so the plan
-is derived; the operator's validated limits are the only thing merged on top.
-"""
+"""Derive the whole `containers.run` argument set from a spec, rather than hand-authoring it."""
+# The harness already computed the mounts, resolved the image and knows the level, so the plan
+# is derived; the operator's validated limits are the only thing merged on top.
 
 from __future__ import annotations
 
@@ -36,7 +34,7 @@ from vvaharness.backends.sandbox.models import (
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-    from vvaharness.backends.sandbox.models import Mount, SandboxLevel
+    from vvaharness.backends.sandbox.models import Mount, SandboxLevel, Upstream
 
 #: Writable scratch the run cannot function without once the rootfs is read-only: Python needs
 #: a temp dir, and tooling writes under HOME. Both are tmpfs, so nothing they hold can persist
@@ -80,9 +78,11 @@ _SIDECAR_SCRATCH: Final[tuple[str, ...]] = (
 #: documented contract. Sticky, and nothing else shares the namespace.
 _SIDECAR_SCRATCH_MODE: Final = "mode=1777"
 
-#: The sidecar forwards CONNECT and caches nothing, so it needs neither the scan's process
-#: budget nor its scratch size; the operator's `sandbox.docker:` knobs are for the scan.
-_SIDECAR_LIMITS: Final = DockerLimits(pids_limit=256, tmpfs_size="64m")
+#: The sidecar forwards CONNECT and caches nothing, so it needs none of the scan's scratch size;
+#: the operator's `sandbox.docker:` knobs are for the scan. Its process limit is the scan's,
+#: though: each socat bridge forks one child per connection (two per tunnel under an upstream
+#: proxy), and a fork refused at the limit ends that socat, cutting off every later model call.
+_SIDECAR_LIMITS: Final = DockerLimits(pids_limit=4096, tmpfs_size="64m")
 
 #: `nobody:nogroup`, which the Debian/Ubuntu-based proxy image already has an account for.
 #: FIXED, never the invoker's: its mounts are a world-readable read-only conf dir and a
@@ -105,42 +105,34 @@ def _volumes(mounts: Sequence[Mount]) -> dict[str, dict[str, str]]:
 
 
 def _tmpfs(limits: DockerLimits) -> dict[str, str]:
-    """The scratch mounts, sized explicitly because Docker's own default is 64 MB.
-
-    `noexec,nosuid,nodev` are Docker's defaults too, stated so that a runtime with other
-    defaults cannot let a file the target drops in /tmp or HOME be executed.
-    """
+    """The scratch mounts, sized explicitly because Docker's own default is 64 MB."""
+    # `noexec,nosuid,nodev` are Docker's defaults too, stated so that a runtime with other
+    # defaults cannot let a file the target drops in /tmp or HOME be executed.
     return dict.fromkeys(_SCRATCH_TARGETS, f"size={limits.tmpfs_size},noexec,nosuid,nodev")
 
 
 def _network_mode(network: SandboxNetwork) -> str:
-    """`none` leaves the container's network namespace holding only loopback.
-
-    Derived from the egress mode alone -- the canonical axis -- so no caller can hand this a
-    level and a network that disagree. `mediated` is `none` too: its way out is the sidecar's
-    socket on a shared volume, never a network, so there is no gateway for it to reach.
-    `ev-bridge` IS the default bridge: EV's reach comes from `extra_hosts` and a published port,
-    not from a different network driver.
-    """
+    """`none` leaves the container's network namespace holding only loopback."""
+    # Derived from the egress mode alone -- the canonical axis -- so no caller can hand this a
+    # level and a network that disagree. `mediated` is `none` too: its way out is the sidecar's
+    # socket on a shared volume, never a network, so there is no gateway for it to reach.
+    # `ev-bridge` IS the default bridge: EV's reach comes from `extra_hosts` and a published port,
+    # not from a different network driver.
     return "bridge" if network.mode in _BRIDGE_MODES else "none"
 
 
 def _extra_hosts(ev: EVNetwork | None) -> dict[str, str]:
-    """`host.docker.internal` -> the host, on every platform.
-
-    Passed even on Docker Desktop, where the name already resolves: an explicit /etc/hosts
-    entry is consulted before any resolver, so the address the run sees is the one the gate
-    forced into `VVAHARNESS_EV_HOST_GATEWAY`.
-    """
+    """`host.docker.internal` -> the host, on every platform."""
+    # Passed even on Docker Desktop, where the name already resolves: an explicit /etc/hosts
+    # entry is consulted before any resolver, so the address the run sees is the one the gate
+    # forced into `VVAHARNESS_EV_HOST_GATEWAY`.
     return {} if ev is None else {evnet.HOST_GATEWAY_NAME: evnet.HOST_GATEWAY_ALIAS}
 
 
 def _ports(ev: EVNetwork | None) -> dict[str, tuple[str, int]]:
-    """Publish the in-container OOB listener on the reserved HOST-LOOPBACK port.
-
-    Loopback, never `0.0.0.0`: the callback is for a target on this machine, and a published
-    listener on every interface would expose the harness's own OOB endpoint to the network.
-    """
+    """Publish the in-container OOB listener on the reserved HOST-LOOPBACK port."""
+    # Loopback, never `0.0.0.0`: the callback is for a target on this machine, and a published
+    # listener on every interface would expose the harness's own OOB endpoint to the network.
     if ev is None:
         return {}
     return {f"{ev.container_port}/tcp": (ev.host_ip, ev.host_port)}
@@ -152,11 +144,9 @@ def _identity() -> str:
 
 
 def owner_labels(level: SandboxLevel) -> dict[str, str]:
-    """The run's labels, carried by every container, volume and network it starts.
-
-    The sidecar, its network and the gateway probe all inherit them, so one owner covers all and
-    `sweep_orphans` finds any that leaks.
-    """
+    """The run's labels, carried by every container, volume and network it starts."""
+    # The sidecar, its network and the gateway probe all inherit them, so one owner covers all and
+    # `sweep_orphans` finds any that leaks.
     return {
         _LABEL_KEY: level.value,
         OWNER_PID_LABEL: str(os.getpid()),
@@ -168,13 +158,11 @@ _labels = owner_labels  # internal name kept for the derive/derive_sidecar call 
 
 
 def derive(spec: SandboxSpec, limits: DockerLimits, *, ev: EVNetwork | None = None) -> RunPlan:
-    """Build the run plan for *spec*, with *limits* the only operator-supplied part.
-
-    `read_only` is unconditional: the rootfs is never a legitimate write target at any level.
-    The level decides the repo *mount's* mode instead, which is why a read-only rootfs and a
-    remediation run that edits source are not in tension. `ev` is present only for an
-    `ev-bridge` run; with it `None` the plan is exactly the non-EV plan.
-    """
+    """Build the run plan for *spec*, with *limits* the only operator-supplied part."""
+    # `read_only` is unconditional: the rootfs is never a legitimate write target at any level.
+    # The level decides the repo *mount's* mode instead, which is why a read-only rootfs and a
+    # remediation run that edits source are not in tension. `ev` is present only for an
+    # `ev-bridge` run; with it `None` the plan is exactly the non-EV plan.
     network = spec.network or network_for_level(spec.level)
     return RunPlan(
         image=spec.image,
@@ -196,35 +184,41 @@ def derive(spec: SandboxSpec, limits: DockerLimits, *, ev: EVNetwork | None = No
         extra_hosts=_extra_hosts(ev),
         ports=_ports(ev),
         ev=ev,
+        # The Docker client config's proxies only where egress is already unrestricted: under
+        # `none`/`mediated`/`scoped` they would put a proxy, and any credentials in it, in front
+        # of the target, which no contained path uses there.
+        config_proxy=network.mode in _BRIDGE_MODES,
     )
 
 
-def derive_sidecar(
+def derive_sidecar(  # noqa: PLR0913 -- keyword-only: each is one field of the sidecar's plan
     *, conf_dir: str, socket_volume: str, labels: Mapping[str, str],
     image: str = egress.PROXY_IMAGE, forwards: tuple[int, ...] = (),
-    callback_port: int | None = None,
+    callback_port: int | None = None, upstream: Upstream | None = None,
 ) -> RunPlan:
-    """The mediated-egress sidecar's plan, hardened through the same `container_kwargs`.
-
-    squid is the one process here parsing attacker-influenced CONNECT traffic, so it gets the
-    scan container's treatment rather than a hand-written weaker set: read-only rootfs, every
-    capability dropped, no-new-privileges, a real PID 1, a bounded process count and a uid that
-    is never 0 -- which is also why it needs no SETUID/SETGID back. *image* is the id preflight
-    resolved the proxy tag to, so the tag cannot move between that check and this create.
-    *socket_volume* is the named volume it shares with the scan container, its only inbound path.
-    *forwards* are a scoped `ev` run's ports, which socat connects to on this machine by
-    `host.docker.internal`, mapped to Docker's host gateway on every platform. *callback_port*
-    is the host-loopback port the sidecar publishes for that run's out-of-band callback:
-    loopback, never `0.0.0.0`, so nothing off this machine reaches it.
-
-    socat and squid run under one shell (`egress.sidecar_command`); `-N` keeps squid in the
-    foreground and `-d 1` puts its startup messages on stderr, where `client._await_ready` reads
-    its readiness off, beside socat's.
-    """
+    """The mediated-egress sidecar's plan, hardened through the same `container_kwargs`."""
+    # squid is the one process here parsing attacker-influenced CONNECT traffic, so it gets the
+    # scan container's treatment rather than a hand-written weaker set: read-only rootfs, every
+    # capability dropped, no-new-privileges, a real PID 1, a bounded process count and a uid that
+    # is never 0 -- which is also why it needs no SETUID/SETGID back. *image* is the id preflight
+    # resolved the proxy tag to, so the tag cannot move between that check and this create.
+    # *socket_volume* is the named volume it shares with the scan container, its only inbound path.
+    # *forwards* are a scoped `ev` run's ports, which socat connects to on this machine by
+    # `host.docker.internal`, mapped to Docker's host gateway on every platform. *callback_port*
+    # is the host-loopback port the sidecar publishes for that run's out-of-band callback:
+    # loopback, never `0.0.0.0`, so nothing off this machine reaches it. *upstream* is the proxy
+    # squid sends allowed traffic through; one on this machine's loopback is reached by the same
+    # host-gateway name, on its one port.
+    #
+    # socat and squid run under one shell (`egress.sidecar_command`); `-N` keeps squid in the
+    # foreground and `-d 1` puts its startup messages on stderr, where `client._await_ready` reads
+    # its readiness off, beside socat's.
     network = SandboxNetwork(mode=EgressMode.OPEN)
     return RunPlan(
         image=image,
-        command=egress.sidecar_command(forwards, callback=callback_port is not None),
+        command=egress.sidecar_command(
+            forwards, callback=callback_port is not None, upstream=upstream
+        ),
         environment={},
         volumes={
             conf_dir: {"bind": egress.CONF_TARGET, "mode": "ro"},
@@ -245,7 +239,8 @@ def derive_sidecar(
         labels=labels,
         timeout=None,
         extra_hosts=(
-            {evnet.HOST_GATEWAY_NAME: evnet.HOST_GATEWAY_ALIAS} if forwards else {}
+            {evnet.HOST_GATEWAY_NAME: evnet.HOST_GATEWAY_ALIAS}
+            if forwards or (upstream is not None and upstream.via_host_gateway) else {}
         ),
         ports=(
             {} if callback_port is None

@@ -628,8 +628,8 @@ def test_agentic_usage_path_uses_the_same_normalisation(monkeypatch):
                         types.SimpleNamespace(add=recorded.append))
     usage = {"prompt_tokens": 50, "completion_tokens": 3,
              "prompt_tokens_details": {"cached_tokens": 20}}
-    oai._record_usage(usage)
+    oai._bank_attempt_usage(usage)
     assert recorded == [{"input_tokens": 30, "output_tokens": 3,
                          "cache_read_input_tokens": 20}]
-    oai._record_usage(None)
+    oai._bank_attempt_usage(None)
     assert recorded[-1] is None

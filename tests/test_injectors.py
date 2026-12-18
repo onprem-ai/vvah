@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import json
 
-import pytest
 
 from vvaharness.injectors import cve_feed, design_controls
 from vvaharness.models import CVE, Control

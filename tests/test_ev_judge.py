@@ -101,6 +101,28 @@ def test_a_fired_tell_is_shown_to_the_judge_as_evidence():
     assert "SQL error surfaced" in seen["user"]
 
 
+def test_a_hint_is_never_shown_to_the_judge_as_proof():
+    tx = [_rec("p", resp=_resp(200, "x"))]
+    seen = {}
+
+    def spy(system, user, *, model):
+        seen["user"] = user
+        return json.dumps({"verdict": "insufficient_evidence"})
+    J.judge(_finding(), _match(), tx, model="m", tell="OOB callback, no computed value",
+            tell_hint=True, call=spy)
+    assert "a HINT, not proof" in seen["user"] and "OOB callback" in seen["user"]
+    assert "Deterministic signal already detected" not in seen["user"]
+
+
+def test_the_prompt_covers_blind_defects_hints_and_timing():
+    # Blind SSRF/cmd: the callback is the property, never scored all-None; a hint is not a
+    # signal; a slow response alone never confirms
+    low = J._SYSTEM.lower()
+    assert "blind defects" in low and "never with every impact metric none" in low
+    assert "is not a deterministic signal" in low
+    assert "do not confirm on timing" in low
+
+
 # ── decision plumbing ─────────────────────────────────────────────────────────
 
 def test_exploited_true_is_parsed_with_evidence_and_index():

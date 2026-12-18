@@ -15,6 +15,7 @@
 """Externally injected contracts: CVEs, design controls, the app profile."""
 from __future__ import annotations
 
+import fnmatch
 import logging
 from typing import Literal
 
@@ -54,6 +55,10 @@ class Control(BaseModel):
     kind: Literal["auth", "sandbox", "input-validation", "aslr", "cfi", "other"]
     protects: list[str] = []         # file globs or module names behind this control
     notes: str = ""
+
+    def covers(self, file: str) -> bool:
+        """Whether this control protects *file*: a control with no globs covers every file."""
+        return not self.protects or any(fnmatch.fnmatch(file, g) for g in self.protects)
 
     @field_validator("kind", mode="before")
     @classmethod

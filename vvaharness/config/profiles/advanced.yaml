@@ -1,0 +1,517 @@
+# Copyright 2026 Visa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# The advanced profile: every real knob, set to the value default.yaml uses, with a one-line
+# description above it. It behaves exactly like default.yaml. Copy it to config.yaml and
+# edit what you need, or put only your changes in a config.local.yaml next to it: that file
+# is merged over this one and logged on every run. Guide: docs/USER_GUIDE.md
+#
+# Keep credentials in .env, never in this file. ${NAME} reads an environment variable.
+# S3, S5 and S7 make no model call and have almost no knobs. S10 remediation, S11
+# validation and exploit verification are off. Detection only: --stop-after s9.
+
+# Model per role: id, route (via: deepagents, sdk, openai or cli) and provider.
+models:
+  # S1 survey: proposes scan exclusions from a repo survey.
+  autoexclude: {id: claude-opus-5-5, via: deepagents, provider: anthropic}
+  # S2: builds the threat model.
+  threatmodel: {id: claude-opus-5-5, via: deepagents, provider: anthropic}
+  # S4: investigates each investigation unit for findings.
+  deepdive: {id: claude-opus-5-5, via: deepagents, provider: anthropic}
+  # S6: judges each finding true or false positive.
+  verify: {id: claude-opus-5-5, via: deepagents, provider: anthropic}
+  # S8: reviews related findings for attack chains.
+  chain: {id: claude-opus-5-5, via: deepagents, provider: anthropic}
+  # S10 fix mode (off by default; when enabled it edits files in the target repo).
+  remediate: {id: claude-opus-5-5, via: deepagents, provider: anthropic}
+  # S11 validation personas (off by default).
+  validate:
+    # The panel's route and default model: each persona runs as its own session on this
+    # route, with this model unless its own entry below names one. No orchestrator model runs.
+    orchestrator: {id: claude-opus-5-5, via: deepagents, provider: anthropic}
+    # Persona that reviews the design of a fix.
+    security_architect: {id: claude-opus-5-5}
+    # Persona that tries to break a fix.
+    penetration_tester: {id: claude-opus-5-5}
+    # Persona that checks callers in other repositories.
+    cross_repo_analyzer: {id: claude-opus-5-5}
+  # Exploit verification (live traffic; off unless EV_API_COLLECTION is set).
+  exploit_verification:
+    # Optional attacker; needs sdk, openai or deepagents, never cli.
+    attacker: {id: claude-opus-5-5, via: deepagents, provider: anthropic}
+    # Confirms exploit evidence; give it a strong model.
+    judge: {id: claude-opus-5-5, via: deepagents, provider: anthropic}
+    # Classifies which findings are tested live.
+    classify: {id: claude-opus-5-5, via: deepagents, provider: anthropic}
+    # Maps findings to HTTP endpoints of the collection.
+    mapper: {id: claude-opus-5-5, via: deepagents, provider: anthropic}
+
+# Endpoint and TLS for roles with via: sdk or provider: anthropic. Certificate paths must be absolute.
+sdk:
+  # API key; set it in .env.
+  api_key: ${ANTHROPIC_SDK_API_KEY}
+  # Gateway base URL; empty uses the provider's public endpoint.
+  base_url: ${ANTHROPIC_SDK_BASE_URL}
+  # TLS verification: true, false or an absolute CA-bundle path.
+  verify_ssl: true
+  # CA bundle for a private certificate authority.
+  ca_cert: ${ANTHROPIC_SDK_CA_CERT}
+  # Client certificate for mutual TLS (sdk detection and deepagents roles).
+  client_cert: ${ANTHROPIC_SDK_CLIENT_CERT}
+  # Hosts that bypass the proxy, comma separated; null sets none.
+  no_proxy: null
+  # SDK plugins to load; semgrep.yaml enables the Semgrep plugin, an empty list loads none.
+  plugins: []
+  # Prompt-cache markers: "off" for a gateway that rejects cache_control; the only cache switch for via: deepagents.
+  cache_markers: "on"
+
+# Endpoint and TLS for roles with via: openai or provider: openai.
+openai:
+  # API key; set it in .env.
+  api_key: ${OPENAI_API_KEY}
+  # Gateway base URL; empty uses the provider's public endpoint.
+  base_url: ${OPENAI_BASE_URL}
+  # TLS verification: true, false or an absolute CA-bundle path.
+  verify_ssl: true
+  # CA bundle for a private certificate authority.
+  ca_cert: ${OPENAI_CA_CERT}
+  # Client certificate for mutual TLS; used by deepagents roles with provider: openai, not by via: openai.
+  client_cert: null
+  # Organization id sent with requests; null sends none.
+  organization: null
+  # Hosts that bypass the proxy, comma separated; null sets none.
+  no_proxy: null
+
+# The claude CLI route (via: cli).
+cli:
+  # TLS verification: true, false or an absolute CA-bundle path.
+  verify_ssl: true
+  # CA bundle, exported as NODE_EXTRA_CA_CERTS.
+  ca_cert: ${CLAUDE_CLI_CA_CERT}
+  # Hosts that bypass the proxy, comma separated; null sets none.
+  no_proxy: null
+  # Reasoning tier passed as --effort, so a scan never inherits your interactive default.
+  effort: high
+  # Publish a stage's own tools to the claude session through an in-process MCP server.
+  mcp_tools: true
+  # Pass --restricted so a detection session cannot read outside the repository.
+  restricted: true
+
+# Cache-marker regime for via: sdk: anthropic always sends markers; "auto" detects it from base_url; vertex, bedrock or none.
+cache_route: anthropic
+# Cache markers on the cli, sdk and openai routes: "on" or "off".
+cache_markers: "on"
+# Smallest cacheable block in tokens; null uses each model's published minimum.
+cache_min_block_tokens: null
+# deepagents only: move reasoning into the system prompt instead of native reasoning.
+think_in_prompt: true
+# Identical resends of a refused call (0 or 1); 0 also disables the S4 and S6 refused-batch splits.
+refusal_retries: 1
+
+# Model price table for the run manifest's costs.
+pricing:
+  # Absolute path of a pricing YAML in US dollars per million tokens; VVAHARNESS_PRICING_FILE overrides it.
+  file: null
+
+# S0-S1: which files the scan reads.
+step1:
+  # Largest file the scan reads, in KB; larger files are skipped.
+  max_file_kb: 1024
+  # Directory names every scan skips.
+  exclude_dirs: [.vs, .settings, .vscode, .idea, node_modules]
+  # File extensions every scan skips.
+  exclude_exts: [.msi, .nupkg, .pdb, .lib, .aar, .ser, .pbix, .p12, .pfx, .jks, .der,
+                 .cer, .doc, .docx, .xls, .xlsx, .xlsm, .bmp, .sqlite, .db]
+  # Glob patterns every scan skips.
+  exclude_globs: ["**/._*"]
+  # One model call proposes exclusions from a repo survey; off by default (non-deterministic).
+  auto_exclude: false
+  # Reasoning tier for that survey call: low, medium, high, xhigh or max.
+  auto_exclude_effort: high
+  # Veto a proposed exclusion that would drop web-template files.
+  auto_exclude_protect_templates: true
+  # Veto a proposed exclusion that would drop key or credential-dump files by name.
+  auto_exclude_protect_key_material: true
+  # Veto a proposed exclusion that would drop a file whose content reads as a secret.
+  auto_exclude_protect_secrets: true
+  # Veto a proposed exclusion that would drop a file holding a sink or entry point.
+  auto_exclude_protect_graph_sinks: true
+  # Warn when an applied exclusion overlay keeps less than this fraction of the files in scope.
+  auto_exclude_warn_keep_ratio: 0.10
+  # Collapse near-identical config files into one cluster before the scan.
+  config_dedup:
+    # Turn the config deduplication on or off.
+    enabled: true
+    # File extensions the deduplication considers.
+    exts: [".yml", ".yaml", ".json", ".toml", ".ini", ".properties", ".conf", ".cfg", ".env"]
+    # Smallest group of similar config files that is collapsed.
+    min_cluster_size: 5
+    # Keep one file per top-level directory in a collapsed group.
+    keep_per_top_dir: true
+    # Keep a collapsed file that holds a secret match.
+    promote_on_secret_hit: true
+    # Keep a collapsed file that holds an insecure value.
+    promote_on_insecure_value: true
+    # Largest config file the deduplication reads, in KB.
+    max_file_kb: 512
+
+# S2 threat model.
+step2:
+  # Reasoning tier for the threat-model session: low, medium, high, xhigh or max.
+  effort: high
+  # Model rounds per session: a hard cap on sdk, openai and cli; a recursion floor on deepagents.
+  max_turns: 128
+  # Model calls per session on deepagents; the last one is kept for the answer. 0 is unbounded (opt-in).
+  # With a coverage gate on, its re-ask rounds are added to this cap.
+  max_model_calls: 64
+  # Wall-clock seconds for the session, above 0. On expiry the session is
+  # resumed once, else replayed tool-free.
+  deadline: 1800
+  # Seconds allowed for that resume, above 0.
+  resume_timeout: 1800
+  # Seconds allowed for the tool-free replay that follows, above 0.
+  replay_timeout: 1800
+  # Seconds one threat-model call may take, above 0. Keep it above a set deadline.
+  timeout: 2400
+  # max_model_calls, deadline, timeout and max_turns grow by min(1 + files / per_files, max_factor).
+  # A base of 0 stays 0; resume_timeout and replay_timeout do not grow.
+  size_scale:
+    # In-scope files that add one times the base.
+    per_files: 100
+    # Largest growth factor.
+    max_factor: 5
+  # llm runs the agentic session; deterministic builds the threat model from the graph without a model call.
+  mode: llm
+  # Graph tool calls the session may make before the tools answer that the budget is spent.
+  graph_tool_budget: 48
+  # Baseline checklist: auto picks it by repo kind, owasp uses the web-API list, none turns it off.
+  baseline: auto
+  # Re-ask once when the reply holds no threats on a non-empty repo.
+  empty_retry: true
+  # Read-only file tools the session may use (Read, Glob, Grep).
+  allowed_tools: [Read, Grep]
+  # Grant a shell for targeted reads; shell commands are not path-jailed.
+  bash: false
+  # Offer the five code-graph tools when a graph exists.
+  graph_tools: true
+  # Reject a final answer until a graph tool was called (stands down on a degenerate graph).
+  require_graph: true
+  # Require a write_todos plan first (deepagents only; costs a turn).
+  planning: false
+  # Load the threat-modeling skills into the prompt.
+  skills: true
+  # Hold the threat model, in the same session, until every graph-relevant and graph-blind file reached the model, re-listing the files left at each submit. No round bound.
+  file_coverage: false
+  # Hold the threat model, listing the sinks left at each submit, until every ctx.unsafe_sinks entry reached the model. No round bound.
+  sink_coverage: false
+  # Rejections of an empty-threats verdict that never called RecordThreat or RecordThreats once.
+  record_threat_max_rejections: 2
+
+# S3 decomposition (no model call).
+step3:
+  # Enriched sites per sweep unit; a sweep unit reviews the sites of one weakness class that no threat owns.
+  sweep_max_sites: 12
+  # Most sweep units one scan queues, injection sinks first; 0 queues none and later sites are reported unreviewed.
+  sweep_max_units: 40
+
+# S4 deep dive: one session per batch of up to four investigation units.
+step4:
+  # Reasoning tier for each deep-dive session: low, medium, high, xhigh or max.
+  effort: high
+  # Sessions run at once.
+  parallel: 12
+  # Model rounds per session: a hard cap on sdk, openai and cli; a recursion floor on deepagents.
+  max_turns: 100
+  # Model calls per session on deepagents, plus one per extra unit in a batch; the last is kept for the answer. 0 is unbounded (opt-in).
+  max_model_calls: 50
+  # Wall-clock seconds per session, above 0. On expiry the session is
+  # resumed once, else replayed tool-free.
+  deadline: 1800
+  # Seconds allowed for that resume, above 0.
+  resume_timeout: 1800
+  # Seconds allowed for the tool-free replay that follows, above 0.
+  replay_timeout: 1800
+  # Graph tool calls per session; a batch adds 4 per extra unit.
+  graph_tool_budget: 32
+  # CweGuidance calls per session; a batch adds 2 per extra unit.
+  cwe_tool_budget: 8
+  # Distinct weakness classes one batched session may carry; 0 batches on file overlap alone.
+  max_classes_per_session: 3
+  # Retry a failed batch as one session per lost unit, and a refused batch once in halves.
+  split_retry: true
+  # Read-only file tools the session may use (Read, Glob, Grep).
+  allowed_tools: [Read, Glob, Grep]
+  # Grant a shell for targeted reads; shell commands are not path-jailed.
+  bash: false
+  # Width in lines of the bucket that groups same-site findings; distinct sink sites in one bucket stay apart.
+  line_bucket: 5
+  # Offer the CweGuidance tool.
+  cwe_tools: true
+  # Require a write_todos plan first (deepagents only; costs a turn).
+  planning: false
+  # Put the unit's source in the prompt so the session needs no read turn.
+  inline_source: true
+  # Re-ask when the session ends without the required plan or graph call (acts with planning on).
+  evidence_gate: true
+  # Load the deep-dive skills into the prompt.
+  skills: true
+  # Reject a final answer until a graph tool was called (stands down on a degenerate graph).
+  require_graph: true
+
+# S5 re-anchoring of header-level findings (no model call).
+step5_prefilter:
+  # Move a header-level finding to the dangerous statement it describes.
+  sink_reanchor: true
+  # Farthest a finding may move, in lines.
+  sink_reanchor_max_move_lines: 40
+
+# S6 verification: one session per batch of up to four findings.
+step6_verify:
+  # Reasoning tier for the verification session: low, medium, high, xhigh or max.
+  effort: high
+  # Batches verified at once.
+  parallel: 7
+  # Model rounds per session: a hard cap on sdk, openai and cli; a recursion floor on deepagents.
+  max_turns: 100
+  # Model calls per session on deepagents, plus one per extra finding in a batch; the last is kept for the verdicts. 0 is unbounded (opt-in).
+  max_model_calls: 50
+  # Wall-clock seconds per batch, above 0. On expiry the batch is
+  # resumed once, else replayed tool-free.
+  batch_deadline: 1800
+  # Seconds allowed for that resume, above 0.
+  resume_timeout: 1800
+  # Seconds allowed for the tool-free replay that follows, above 0.
+  replay_timeout: 1800
+  # Seconds before a stuck batch is split or recorded as VERIFY_ERROR (scaled by effort), above 0.
+  batch_wall_clock_ceiling: 2400
+  # Graph tool calls allowed per finding in a batch; the batch gets the sum.
+  graph_tool_budget: 32
+  # Seconds per glob or grep call (deepagents only); null keeps the built-in limits.
+  tool_timeout_s: null
+  # Read-only file tools the session may use (Read, Grep).
+  allowed_tools: [Read, Grep]
+  # Put the batch's files in the prompt so the session needs no read turn.
+  inline_source: true
+  # Offer the five code-graph tools when a graph exists.
+  graph_tools: true
+  # Reject a verdict until a graph tool was called (stands down on a degenerate graph).
+  require_graph: false
+  # Ask for the control-absence and posture stamps in the verdict reply.
+  trait_stamps: true
+  # Retry a failed batch as one session per finding, and a refused batch once in halves.
+  split_retry: true
+  # Rewrite a small progress file (totals and outcome counts) after each verification session; --s6-progress-file turns it on.
+  progress_file: false
+
+# Exploit verification sends LIVE ATTACK TRAFFIC to the target. It is off unless EV_API_COLLECTION is set.
+step6_exploit_verification:
+  # auto arms EV when a collection is supplied; true requires one; false forbids one (a run that sets EV_API_COLLECTION aborts).
+  enabled: auto
+  # Policy for collection paths that return 404: drop prunes them, warn logs each, abort turns EV off.
+  on_unreachable: drop
+  # Let a live verdict replace the static one instead of adding to it.
+  ev_overrides_static: false
+  # Findings tested at once.
+  parallel: 5
+  # Keep transcripts of attempted probes; confirmed replay bundles are kept either way.
+  store_probes: false
+  # Skip payloads marked destructive; DELETE also needs this off.
+  safe_mode: true
+  # Allow PUT and PATCH (an explicit opt-in; set it in config.local.yaml).
+  allow_state_changing_methods: false
+  # Requests per second to the target; 0 means no limit.
+  rate_limit_rps: 0
+  # Most requests in flight against the whole target; 0 means no cap.
+  max_concurrency_target: 8
+  # Most requests in flight against one endpoint; 0 means no cap.
+  max_concurrency_endpoint: 4
+  # Requests per finding, shared by the first payload set and the attacker; must be above 0.
+  max_requests_per_finding: 200
+  # Payloads in the first, deterministic set per finding; must be above 0.
+  max_payloads_per_finding: 25
+  # Seconds one request may take; must be above 0.
+  timeout_s: 15
+  # Out-of-band callback listener: auto addresses it from the target; off disables it.
+  oob: auto
+  # When authentication fails: degrade drops live checks for authz candidates; warn and abort are the other policies.
+  on_auth_failure: degrade
+  # Seconds before a credential's known expiry at which it is refreshed (half its lifetime when
+  # that is shorter); 0 refreshes only at expiry.
+  auth_expiry_skew_s: 60
+  # Successful mid-run re-logins per run (re-logins that did not help or failed have limits
+  # of their own); 0 turns mid-run re-login, and refresh before expiry, off.
+  max_reauth: 10
+  # Replay sends fresh same-subtype probes when a stored tell stops firing.
+  ev_replay_variants: true
+  # Classify stage.
+  classify:
+    # Chunks in flight.
+    parallel: 5
+    # Reasoning tier: low, medium, high, xhigh or max.
+    effort: high
+  # Mapper stage.
+  mapper:
+    # Chunks in flight.
+    parallel: 4
+    # Reasoning tier: low, medium, high, xhigh or max.
+    effort: high
+  # Attacker.
+  attacker:
+    # Run the attacker (needs a model node for it).
+    enabled: true
+    # Turn cap for the attacker's loop on one finding; must be above 0.
+    max_turns: 15
+    # Reasoning tier: low, medium, high, xhigh or max.
+    effort: high
+  # Judge.
+  judge:
+    # Reasoning tier: low, medium, high, xhigh or max.
+    effort: high
+
+# Deduplication (no model call).
+step7_dedup:
+  # Keep distinct sink lines of one collapse group as locations.
+  per_sink_keep: true
+  # Merge the verified findings of one place judged one control; each removed CWE becomes a tag.
+  merge_same_control: true
+
+# S8 chain review: read-only sessions over windows of related findings.
+step8:
+  # One read-only session per window judges the rule chains and proposes others; false ships rule chains alone.
+  agent_chains: true
+  # Reasoning tier for each window session: low, medium, high, xhigh or max.
+  effort: high
+  # Rounds per window session: the route turn limit and the model-call budget.
+  max_turns: 10
+  # Wall-clock seconds per window session, above 0. On expiry the session
+  # is resumed once, else replayed tool-free.
+  deadline: 1800
+  # Seconds allowed for that resume, above 0.
+  resume_timeout: 1800
+  # Seconds allowed for the tool-free replay that follows, above 0.
+  replay_timeout: 1800
+  # Graph tool calls per window session.
+  graph_tool_budget: 20
+  # Output-token cap per window session.
+  max_tokens: 32000
+  # Spend cap per window session in US dollars, where the route enforces one.
+  max_budget_usd: 10.0
+  # Window sessions run at once.
+  parallel: 4
+  # Windows reviewed per scan; the rest keep their rule chains.
+  max_windows: 8
+  # Most findings in one window.
+  window_findings: 40
+  # Width of a finding's title in a window prompt.
+  title_chars: 120
+  # Width of each free-text field of a finding in a window prompt.
+  detail_chars: 400
+  # Width of each hop sentence and blocking control the review writes into a chain.
+  hop_chars: 300
+  # Replies the evidence gate sends back when require_graph is on.
+  evidence_gate_refusals: 3
+  # Reject a reply until a graph tool was called (stands down on a degenerate graph).
+  require_graph: false
+  # Read-only file tools the session may use; only Read and Grep are accepted.
+  allowed_tools: [Read, Grep]
+  # Annotate each rule chain with quality checks (never drops a chain).
+  chain_quality_checks: true
+  # Annotate near-duplicate chains.
+  chain_dedup: true
+  # Chain band by impact (rows: critical, high, medium, low) and least likely step (columns: high, medium, low).
+  severity_matrix: [[critical, high, medium], [high, medium, low], [medium, low, low], [low, low, low]]
+
+# S9 SARIF output.
+step9:
+  # Skip SARIF results that are byte-identical on the same dedup key.
+  duplicate_result_guard: true
+
+# S10 remediation. Fix mode EDITS FILES IN THE TARGET REPO; it also runs with --remediate.
+step_remediate:
+  # Run S10 inside the scan.
+  enabled: false
+  # Apply the remediation policy gate to every change.
+  enforce_policy: true
+  # Override the bundled policy; resolved against this file's directory; null uses the bundled one.
+  policy_file: null
+  # Override the bundled playbook; resolved against this file's directory; null uses the bundled one.
+  playbook_file: null
+  # Tools the fix session may use.
+  allowed_tools: [Read, Grep, Edit, Write]
+
+# S11 validation: read-only review of S10's fixes.
+step_validate:
+  # Run S11 inside the scan.
+  enabled: false
+  # Reasoning tier for each persona session: low, medium, high, xhigh or max;
+  # null (the default) runs the personas with no reasoning tier.
+  effort: null
+  # File tools each persona may use; the five fact tools always stay.
+  allowed_tools: [Read, Grep, Glob]
+
+# Diff scans (--diff-base, --diff-file, --diff-reference): narrow S4 to a changed-file scope plus a code-graph ring.
+diff_scan:
+  # Hops of the code graph (callers, callees, importers) added around the changed files; 0 turns closure off, the most is 10.
+  closure_depth: 2
+  # Share of the scanned files that may change before the diff is no longer a useful scope cut (0.0 to 1.0).
+  max_changed_ratio: 0.07
+  # Past that share: full runs the whole repository instead, fail exits 2.
+  threshold_action: full
+  # Run a full scan when no --diff-reference baseline resolved, instead of scoping with nothing to compare against.
+  require_reference: false
+  # Keep the history of a finding that a rescan reports on the same statement under another weakness family (link_tier relabel).
+  relabel_link: true
+  # A baseline whose commit is older than this many days forces a full scan; null never checks its age.
+  max_reference_age_days: null
+
+# Optional evidence files, resolved against this file's directory; a missing file skips its enrichment.
+inject:
+  # Known CVEs for the target.
+  cve_file: ../../../inputs/known_cves.json
+  # Design controls the target relies on.
+  controls_file: ../../../inputs/design_controls.yaml
+  # Application context from a CMDB export.
+  cmdb_file: ../../../inputs/cmdb.csv
+
+# --repo-file batch runs.
+batch:
+  # Token for cloning private repositories; set it in .env.
+  git_token: ${GITHUB_TOKEN}
+  # Base URL joined to a repository name when the list has no path.
+  git_base_url: ${GIT_BASE_URL}
+  # Repositories whose name matches one of these globs are never cloned or scanned.
+  skip_repo_patterns: ["*automation*", "*-playwright*", "*-selenium*", "*-karate*",
+                       "*perf-script*", "*perf-test*", "*test-buddy*", "*-e2e*", "*-mock-*"]
+
+# Console progress.
+scan_progress:
+  # Print stage progress.
+  enabled: true
+  # compact, verbose, summary_only, stage_only, live or llm_debug (prints prompts with source).
+  style: compact
+
+# Report output and upload.
+output:
+  # Add an appendix of findings whose code the graph shows as unreachable.
+  emit_unreachable_appendix: false
+  # Render posture findings in their own report section.
+  posture_channel: true
+  # Folders kept when a batch clone is cleaned up.
+  preserve_on_cleanup: [security-scan, security-remediation]
+  # Destination for the optional report upload; empty disables it.
+  ingest_url: ${VVAHARNESS_INGEST_URL:-}
+  # Bearer token for the upload; set it in .env.
+  ingest_token: ${VVAHARNESS_INGEST_TOKEN:-}
+  # Upload TLS: true, false or a CA-bundle path; a path that does not exist skips the upload.
+  ingest_verify: ${VVAHARNESS_INGEST_VERIFY:-true}

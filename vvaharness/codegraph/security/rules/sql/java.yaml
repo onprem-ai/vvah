@@ -1,0 +1,62 @@
+# Copyright 2026 Visa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+rules:
+- id: java.sql.jdbc
+  kind: sink
+  family: sql
+  query: |
+    (method_invocation
+      object: (_) @recv
+      name: (identifier) @m
+      (#match? @m "^(executeQuery|executeUpdate|execute|executeLargeUpdate|addBatch|prepareStatement|prepareCall)$")
+      arguments: (argument_list . (_) @arg)) @call
+  confirm:
+    receiver: (?i)(stmt|statement|conn|connection|con|st)$
+    sql_text: true
+  classify: query
+  skip_fixed: true
+  cite: https://docs.oracle.com/en/java/javase/21/docs/api/java.sql/java/sql/PreparedStatement.html
+  cwe: CWE-89
+- id: java.sql.jpa
+  kind: sink
+  family: sql
+  query: |
+    (method_invocation
+      object: (_) @recv
+      name: (identifier) @m (#match? @m "^(createQuery|createNativeQuery|createSQLQuery)$")
+      arguments: (argument_list . (_) @arg)) @call
+  confirm:
+    receiver: (?i)(em|entityManager|manager|session)$
+    sql_text: true
+  classify: query
+  skip_fixed: true
+  cite: https://jakarta.ee/specifications/persistence/3.1/apidocs/jakarta.persistence/jakarta/persistence/EntityManager.html
+  cwe: CWE-89
+- id: java.sql.jdbc-template
+  kind: sink
+  family: sql
+  query: |
+    (method_invocation
+      object: (_) @recv
+      name: (identifier) @m
+      (#match? @m "^(query|queryForObject|queryForList|queryForMap|queryForRowSet|update|execute|batchUpdate)$")
+      arguments: (argument_list . (_) @arg)) @call
+  confirm:
+    receiver: (?i)(jdbc\w*|template)$
+    sql_text: true
+  classify: query
+  skip_fixed: true
+  cite: https://docs.spring.io/spring-framework/reference/data-access/jdbc/core.html
+  cwe: CWE-89

@@ -34,6 +34,7 @@ from vvaharness.orchestrator.artifacts import (
     artifact_dir,
 )
 from vvaharness.util.events import Event
+from vvaharness.util.paths import within_repo
 
 log = logs.get_logger(__name__)
 
@@ -65,14 +66,6 @@ def rc_for_verdicts(verdicts: Iterable[Verdict | None]) -> int:
     return EXIT_NOT_REMEDIATED
 
 
-def _inside(path: Path, root: Path) -> bool:
-    """Whether *path* really resolves inside *root*."""
-    try:
-        return path.resolve().is_relative_to(root.resolve())
-    except OSError:
-        return False
-
-
 def _shaped(cases: int, states: dict[str, int], decisions: dict[str, int]) -> dict:
     """The one shape both :func:`rollup_for` and :func:`totals` return, so the per-repo and invocation-wide view..."""
     return {
@@ -102,7 +95,7 @@ def rollup_for(repo: Path | str) -> dict:
             # is_file() stats without opening: a planted device node/FIFO is skipped, not blocked on
             if not path.is_file():
                 continue
-            if not _inside(path, case_root):
+            if within_repo(case_root, path) is None:
                 log.warning(Event.CASE_PATH_OUTSIDE_ROOT, path=path, case_root=case_root)
                 continue
             size = path.stat().st_size

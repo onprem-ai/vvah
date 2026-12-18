@@ -121,8 +121,32 @@ def _install_agents() -> int:
             agentdoc.BOB_SKILL, anchor=home)
     return 0
 
+def _asks_help(rest: list[str]) -> bool:
+    """Whether *rest* asks for help: `help`, `-h` or `--help` in any case, as the top level takes."""
+    # A flag asks for help anywhere, as it always did; the bare word right after `--config` is
+    # that option's path
+    return any(tok.lower() in ("-h", "--help")
+               or (tok.lower() == "help" and (i == 0 or rest[i - 1] != "--config"))
+               for i, tok in enumerate(rest))
+
 def _setup(rest: list[str]) -> int:
-    """Guided readiness wizard: checks env/deps/config and offers to scaffold a .env; read-only unless --write-env."""
+    """Guided readiness wizard: builds the MITRE reference DB, checks env/deps/config, and offers to scaffold a .env."""
+    if _asks_help(rest):
+        # Without this, asking for help RUNS setup: the MITRE download, the checks, a .env write.
+        print(
+            "usage: vvaharness setup [--config PATH] [--refresh-mitre] [--write-env]\n"
+            "                        [--install-agents]\n"
+            "\n"
+            "Guided readiness check: builds the MITRE CWE/CAPEC reference DB, then checks\n"
+            "AI agents, keys, dependencies, the model gateway and the config.\n"
+            "\n"
+            "  --config PATH      config to check (same resolution as `scan`)\n"
+            "  --refresh-mitre    rebuild the MITRE reference DB even when it exists\n"
+            "  --write-env        write a .env from .env.example when none exists\n"
+            "  --install-agents   write operating instructions into each installed AI\n"
+            "                     agent's file, leaving existing files untouched\n"
+        )
+        return 0
     from vvaharness import __version__
     from vvaharness.util import environment as env
     from vvaharness.util.environment import FAIL
@@ -132,6 +156,7 @@ def _setup(rest: list[str]) -> int:
 
     print(f"\n  ⟐  vvaharness {__version__} — setup\n")
     _prompt_for_remediation_inputs()
+    _ensure_mitre(refresh="--refresh-mitre" in rest)
     checks = env.run_checks(cfg_path)
     for c in checks:
         print(f"  {_ICON.get(c.status, '?')} {c.name:<30} {c.detail}")
@@ -213,9 +238,37 @@ def _setup(rest: list[str]) -> int:
     print("  The packaged default profile skips S10 remediation and S11 validation.")
     console.mark("warn", "--remediate enables S10 only and can edit target source; "
           "in-scan S11 needs step_validate.enabled: true.", indent=2, err=False)
-    print("    Other profiles or a local overlay can enable S10/S11; "
+    print("    A local overlay can enable S10/S11; "
           "--stop-after s9 skips both with any profile.\n")
     return 0
+
+def _ensure_mitre(*, refresh: bool) -> None:
+    """Build the MITRE CWE/CAPEC reference DB from MITRE's pinned releases when it is missing."""
+    import http.client
+    import sqlite3
+    import urllib.error
+    import zipfile
+    from xml.etree.ElementTree import ParseError
+
+    from vvaharness.orchestrator.store import mitre_catalog
+    from vvaharness.orchestrator.store.reference import (
+        ensure_reference_db,
+        reference_path,
+    )
+
+    if reference_path().is_file() and not refresh:
+        return
+    print(f"  downloading MITRE CWE {mitre_catalog.CWE_VERSION} and CAPEC "
+          f"{mitre_catalog.CAPEC_VERSION} (set {mitre_catalog.CWE_ZIP_ENV} / "
+          f"{mitre_catalog.CAPEC_ZIP_ENV} to local zips to stay offline) ...")
+    try:
+        path = ensure_reference_db(refresh=refresh)
+    except (OSError, urllib.error.URLError, http.client.HTTPException, zipfile.BadZipFile,
+            ParseError, sqlite3.Error) as exc:
+        console.mark("warn", f"MITRE reference DB not built: {exc}", indent=2, err=False)
+        return
+    console.mark("ok", f"wrote {path}", indent=2, err=False)
+
 
 def _prompt_for_remediation_inputs() -> None:
     """Persist an inputs directory when wheel defaults cannot be resolved."""

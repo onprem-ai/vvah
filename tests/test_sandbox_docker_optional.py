@@ -279,7 +279,7 @@ def test_the_probed_gateway_leads_and_ipam_follows() -> None:
     # Spelled out rather than read off `_PROBE`, so a probe that stops asking the container for
     # the address fails here instead of passing quietly. `ahosts`, not `hosts`: on Docker
     # Desktop `hosts` answers with an IPv6 record that does not route to the host.
-    assert client.containers.ran[0][1] == ["getent", "ahosts", "host.docker.internal"]
+    assert client.containers.probes[0][1] == ["getent", "ahosts", "host.docker.internal"]
 
 
 def test_the_gateway_probe_runs_unprivileged() -> None:
@@ -288,15 +288,24 @@ def test_the_gateway_probe_runs_unprivileged() -> None:
     evnet = pytest.importorskip("vvaharness.backends.sandbox.docker.evnet")
     client = _client()
     evnet.plan(client, "img:tag")
-    kwargs = client.containers.ran[0][2]
+    kwargs = client.containers.probes[0][2]
     assert kwargs["user"] == "65534:65534"
     assert kwargs["cap_drop"] == ["ALL"]
     assert kwargs["security_opt"] == ["no-new-privileges:true"]
     assert kwargs["read_only"] is True
 
 
+def test_the_gateway_probe_gets_no_docker_client_proxies() -> None:
+    """docker-py adds the Docker client config's proxies by default; the probe only reads
+    /etc/hosts, so it opts out like the scan container under mediation."""
+    evnet = pytest.importorskip("vvaharness.backends.sandbox.docker.evnet")
+    client = _client()
+    evnet.plan(client, "img:tag")
+    assert client.containers.probes[0][2]["use_config_proxy"] is False
+
+
 def test_the_gateway_probe_carries_the_runs_owner_labels() -> None:
-    """A probe runs with remove=True, but if the host is killed before that fires it leaks;
+    """A probe is removed once it exits, but if the host is killed before that it leaks;
     carrying the owner labels lets sweep_orphans find it like the scan container."""
     evnet = pytest.importorskip("vvaharness.backends.sandbox.docker.evnet")
     from vvaharness.backends.sandbox.docker import policy
@@ -305,8 +314,18 @@ def test_the_gateway_probe_carries_the_runs_owner_labels() -> None:
     client = _client()
     labels = policy.owner_labels(SandboxLevel.MEDIATED_NETWORK)
     evnet.plan(client, "img:tag", labels)
-    assert client.containers.ran[0][2]["labels"] == labels
+    assert client.containers.probes[0][2]["labels"] == labels
     assert policy.OWNER_PID_LABEL in labels and policy.OWNER_HOST_LABEL in labels
+
+
+def test_a_probe_with_no_output_falls_back_to_ipam_and_is_removed() -> None:
+    """Regression guard: `containers.run` returns None under a log driver other
+    than json-file or journald, and the probe recorded the address "None"."""
+    evnet = pytest.importorskip("vvaharness.backends.sandbox.docker.evnet")
+    client = FakeDockerClient(ipam_gateway=_IPAM)
+    ev = evnet.plan(client, "img:tag")
+    assert ev.gateway == _IPAM
+    assert client.containers.probe.removed
 
 
 def test_the_forced_gateway_beats_an_ambient_host_value(

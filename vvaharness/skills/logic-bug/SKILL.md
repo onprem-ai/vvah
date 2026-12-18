@@ -1,6 +1,9 @@
 ---
 name: "logic-bug"
 description: "Find business-logic defects: missing validation on amounts and quantities, race conditions and TOCTOU, workflow steps that can be skipped or replayed."
+metadata:
+  kind: detection
+  cwes: "CWE-362 CWE-367 CWE-841 CWE-1284 CWE-837 CWE-799"
 ---
 
 <!--

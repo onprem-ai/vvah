@@ -1,0 +1,46 @@
+# Copyright 2026 Visa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+rules:
+- id: py.nosql.mongo-query
+  kind: sink
+  family: nosql
+  file_requires: (?i)\bpymongo\b
+  query: |
+    (call
+      function: (attribute object: (_) @recv
+                           attribute: (identifier) @m
+                           (#match? @m "^(find|find_one|find_one_and_update|aggregate|update_one|update_many|delete_one|delete_many)$"))
+      arguments: (argument_list . (_) @arg)) @call
+  classify: query
+  skip_fixed: true
+  call_requires: \brequest\.(args|form|values|json|get_json|data|GET|POST|query_params|match_info|cookies|headers)\b|\$where\b|\$(ne|gt|gte|lt|regex|in|nin|expr|function)\b|\bjson\.loads\(
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/NoSQL_Injection_Prevention_Cheat_Sheet.html
+  cwe: CWE-943
+- id: py.nosql.mongo-query-built
+  kind: sink
+  family: nosql
+  file_requires: (?i)\bpymongo\b
+  query: |
+    (call
+      function: (attribute object: (_) @recv
+                           attribute: (identifier) @m
+                           (#match? @m "^(find|find_one|find_one_and_update|aggregate|update_one|update_many|delete_one|delete_many)$"))
+      arguments: (argument_list . (_) @arg)) @call
+  classify: query
+  skip_fixed: true
+  confirm:
+    arg_assigned: \brequest\.(args|form|values|json|get_json|data|GET|POST|query_params|match_info|cookies|headers)\b|\$where\b|\$(ne|gt|gte|lt|regex|in|nin|expr|function)\b|\bjson\.loads\(
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/NoSQL_Injection_Prevention_Cheat_Sheet.html
+  cwe: CWE-943

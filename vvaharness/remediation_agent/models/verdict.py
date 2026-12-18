@@ -18,7 +18,7 @@ from __future__ import annotations
 import json
 from typing import Final, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from vvaharness.models import (
     FileChange,
@@ -37,13 +37,13 @@ Verdict = Literal["Fixed", "Partially Fixed", "Not Fixed",
                   "False Positive", "Needs Review", "Denied"]
 
 
-class RemediationVerdict(BaseModel):
-    """Structured result the remediation agent must return for one finding.
+_VERDICT_SCHEMA_DESCRIPTION: Final = 'Structured result the remediation agent must return for one finding.\n\nOnly ``verdict`` is strictly required; every other field has a safe default\nso a near-complete agent response (e.g. one that omits ``summary``) is\npreserved rather than thrown away. ``verdict`` itself is salvaged in\n:meth:`coerce` when missing/invalid.'
 
-    Only ``verdict`` is strictly required; every other field has a safe default
-    so a near-complete agent response (e.g. one that omits ``summary``) is
-    preserved rather than thrown away. ``verdict`` itself is salvaged in
-    :meth:`coerce` when missing/invalid."""
+
+class RemediationVerdict(BaseModel):
+    """Structured result for one finding; only ``verdict`` is required (salvaged in :meth:`coerce`) so a near-complete reply survives."""
+
+    model_config = ConfigDict(json_schema_extra={"description": _VERDICT_SCHEMA_DESCRIPTION})
 
     finding_index: int = 0
     verdict: Verdict = "Needs Review"

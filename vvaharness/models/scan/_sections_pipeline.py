@@ -15,8 +15,12 @@
 from __future__ import annotations
 
 import logging
+from typing import TYPE_CHECKING
 
 from vvaharness.models.scan._render import _md_cell
+
+if TYPE_CHECKING:
+    from vvaharness.models.scan.metrics import ScanMetrics
 
 log = logging.getLogger(__name__)
 
@@ -24,7 +28,7 @@ log = logging.getLogger(__name__)
 # Display order for known chunk kinds; any other kind still renders, appended after these
 _CHUNK_KIND_LABELS = [
     ("risk", "risk"), ("catchall", "catch-all"), ("specialist", "specialist"),
-    ("taint", "taint"), ("threat", "threat"), ("other", "other"),
+    ("taint", "taint"), ("threat", "threat"), ("sweep", "sweep"), ("other", "other"),
 ]
 
 def _render_chunk_kind_line(report) -> str:
@@ -43,8 +47,43 @@ def _render_chunk_kind_line(report) -> str:
 
 
 #: Stages dispatch_or_retry_unforced wraps with a structured contract / with a droppable tier
-_STRUCTURED_RETRY_STAGES = ("s2", "s4", "s6", "s7", "s8")
-_TRUNCATED_RETRY_STAGES = ("s1", "s2", "s4", "s6", "s7", "s8", "ev_classify")
+_STRUCTURED_RETRY_STAGES = ("s2", "s4", "s6")
+_TRUNCATED_RETRY_STAGES = ("s1", "s2", "s4", "s6", "ev_classify")
+
+
+def _site_coverage_lines(m: ScanMetrics) -> list[str]:
+    """The enriched-site coverage line, only when a site is listed by no unit or left unanswered."""
+    if not (m.s3_sites_unclaimed or m.s4_site_unanswered):
+        return []
+    listed = m.s3_sites_enriched - m.s3_sites_swept - m.s3_sites_unclaimed
+    line = (f"- Enriched sites: {m.s3_sites_enriched} in scope, {listed} listed by threat "
+            f"units and {m.s3_sites_swept} by sweep units")
+    if m.s3_sites_unclaimed:
+        line += f", **{m.s3_sites_unclaimed} listed by no unit (never reviewed)**"
+    if m.s4_site_answered or m.s4_site_cleared or m.s4_site_unanswered:
+        line += (f". Deep dive answered {m.s4_site_answered} with a finding, cleared "
+                 f"{m.s4_site_cleared} and left {m.s4_site_unanswered} unanswered")
+    if m.s4_site_check_rejected_stood_down:
+        line += (f"; the site check let {m.s4_site_check_rejected_stood_down} outcome(s) through "
+                 "on the final turn (`s4_site_check_rejected_stood_down`)")
+    return [line + "."]
+
+
+def _chain_review_lines(m: ScanMetrics) -> list[str]:
+    """The chain-review shortfall line, only when a window kept its rule chains unjudged."""
+    unjudged = [(label, n) for label, n in (
+        ("refused", m.s8_agent_refused),
+        ("failed", m.s8_agent_failed),
+        ("unparseable", m.s8_agent_reply_unparseable),
+        ("over step8.max_windows", m.s8_agent_windows_skipped)) if n]
+    if not unjudged:
+        return []
+    return [f"- **Chain review not applied ({m.s8_windows_built} window(s) built):** "
+            + ", ".join(f"{label} {n}" for label, n in unjudged)
+            + " (`s8_agent_refused`, `s8_agent_failed`, `s8_agent_reply_unparseable`, "
+            "`s8_agent_windows_skipped`) — each such window keeps its rule chains as built, "
+            "and a failed check of the review's judgements keeps every window's rule chains. "
+            "The summary states how much the review covered."]
 
 
 def _render_pipeline_diagnostics(report, *,
@@ -54,7 +93,13 @@ def _render_pipeline_diagnostics(report, *,
     m = report.metrics
     lines: list[str] = []
 
-    if m.s2_degraded:
+    if m.s2_partial_threat_model:
+        lines.append(
+            "- Threat model: **partial** — the S2 session failed after it recorded "
+            f"{m.s2_partial_threat_model} threat(s); the scan used those threats, "
+            "with no assets or trust boundaries."
+        )
+    elif m.s2_degraded:
         lines.append(
             "- Threat model: **degraded** — the model call failed or "
             "returned no usable threats; ranking and baseline coverage "
@@ -88,11 +133,6 @@ def _render_pipeline_diagnostics(report, *,
             "- **Threat-model prompt truncated by step2 caps:** "
             + ", ".join(f"{label} {n}" for label, n in prompt_cuts)
         )
-    if m.s2_assets_truncated:
-        lines.append(f"- Assets truncated by step2.max_assets: {m.s2_assets_truncated}")
-    if m.s2_trust_boundaries_truncated:
-        lines.append("- Trust boundaries truncated by step2.max_trust_boundaries: "
-                     f"{m.s2_trust_boundaries_truncated}")
     if m.s2_baseline_undisposed:
         lines.append(
             "- Baseline checklist items with no threat or open question "
@@ -106,20 +146,6 @@ def _render_pipeline_diagnostics(report, *,
             f"{m.s2_surface_files_dropped}"
         )
 
-    if m.s3_unknown_file_ids:
-        lines.append(
-            f"- Chunk file references that matched no known file id: "
-            f"{m.s3_unknown_file_ids}"
-        )
-    if m.s3_dropped_paths:
-        lines.append(f"- File references dropped (no matching file found): {m.s3_dropped_paths}")
-    if m.s3_relocated_paths:
-        lines.append(
-            f"- **File references repaired by a suffix match: "
-            f"{m.s3_relocated_paths}** — the strategist named a file that "
-            "did not exist as given; verify these did not resolve onto "
-            "the wrong file of the same name."
-        )
     if m.s3_unreachable_files:
         # The COUNT reports regardless of output.emit_unreachable_appendix; only the list is gated
         where = ("they are listed in the appendix below"
@@ -131,6 +157,7 @@ def _render_pipeline_diagnostics(report, *,
             f"{m.s3_unreachable_files} of {m.total_files_in_scope} "
             f"in-scope file(s) got no reviewer — {where}."
         )
+    lines.extend(_site_coverage_lines(m))
     if m.s3_threats_without_unit:
         # Ids from the report, count from metrics: both read the same reconciled manifest list.
         # Cause-neutral, matching _sections_chain._ranked_threat_rows: no validated surface
@@ -145,9 +172,10 @@ def _render_pipeline_diagnostics(report, *,
     if m.s4_findings_truncated:
         lines.append(
             f"- **Deep-dive findings discarded by the per-call cap: "
-            f"{m.s4_findings_truncated}** — one or more calls produced "
-            "more findings than step4.max_findings_per_run allows; only "
-            "the highest-confidence findings from each call were kept."
+            f"{m.s4_findings_truncated}** — one or more units reported more distinct "
+            "findings than the cap allows; each unit kept each first site before any "
+            "repeat-site copy, in the order the model reported them, after same-site "
+            "duplicates were merged."
         )
 
     if m.deepagents_oversize_prompts:
@@ -228,9 +256,8 @@ def _render_pipeline_diagnostics(report, *,
         lines.append(
             f"- **Verified findings confirmed with no CVSS vector: "
             f"{m.s6_confirmed_without_vector}** "
-            "(`s6_confirmed_without_vector`) — a TRUE_POSITIVE verdict, "
-            "or a verifier-discovered finding kept above the confidence "
-            "floor, with no `cvss_vector` (the prompt's own instruction "
+            "(`s6_confirmed_without_vector`) — a TRUE_POSITIVE verdict "
+            "with no `cvss_vector` (the prompt's own instruction "
             "is to leave it empty rather than invent metrics, so this is "
             "expected, not a failure). Such a finding's shipped "
             "severity comes from its own CVSS/VulContextSeverity band if "
@@ -262,12 +289,13 @@ def _render_pipeline_diagnostics(report, *,
         lines.append(
             f"- **Every verdict at one confidence: {m.s6_confidence_uniform}** "
             "(`s6_confidence_uniform`) — all judged verdicts carried the same score, so "
-            "`step6_verify.min_confidence` admitted or dropped every TRUE_POSITIVE "
+            "the confidence floor admitted or dropped every TRUE_POSITIVE "
             "together; the stage's `[s6-verify] WARN:` line names the score and which. "
             "Read with `s6_confidence_clamped`: nonzero points at a scale mismatch; zero "
             "means the verifier gave one score to every finding (a rubber stamp, or a "
             "uniformly strong/weak finding set — check the verdict reasons)."
         )
+    lines.extend(_chain_review_lines(m))
 
     # Each counter token is verbatim so it matches the run log
     rejected = sum(getattr(m, f"{s}_structured_retry_attempted") for s in _STRUCTURED_RETRY_STAGES)
@@ -283,8 +311,8 @@ def _render_pipeline_diagnostics(report, *,
             f"- **Primary model calls re-dispatched: {rejected} after a rejected structured "
             f"reply ({rejected_ok} recovered), {clipped} after a reply clipped at a budget the "
             f"route could not grow ({clipped_ok} recovered)** "
-            "(`s2/s4/s6/s7/s8_structured_retry_attempted` / `_recovered`, "
-            "`s1/s2/s4/s6/s7/s8/ev_classify_truncated_retry_attempted` / `_recovered`) — each "
+            "(`s2/s4/s6_structured_retry_attempted` / `_recovered`, "
+            "`s1/s2/s4/s6/ev_classify_truncated_retry_attempted` / `_recovered`) — each "
             "is a second full model call (a whole agentic session on S2/S4/S6), sent without "
             "`effort` when one was set; on S6 the pairs also count split-retry children. The run "
             "log names each cause (prose, a cut-off, or a validator failure)."

@@ -26,31 +26,22 @@ from vvaharness.scope import (
     _DEFAULT_EXCLUDE_DIRS,
     _DEFAULT_EXCLUDE_EXTS,
     _DEFAULT_EXCLUDE_GLOBS,
+    TEST_EXCLUDE_DIRS,
     _is_source_dir,
+    ext_hit,
     glob_hit,
 )
 from vvaharness.util.git_paths import fold_name
 
 # The production exclude set mixes infra/vendor dirs with test dirs; partition since tests differ.
-_TEST_DIRS: frozenset[str] = frozenset({
-    "test", "tests", "__tests__", "__test__", "e2e", "testdata",
-    "fixtures", "__fixtures__", "mocks", "__mocks__", "stubs", "__snapshots__",
-})
+_TEST_DIRS: frozenset[str] = TEST_EXCLUDE_DIRS
 _PRODUCTION_EXCLUDE_DIRS: frozenset[str] = frozenset(fold_name(d) for d in _DEFAULT_EXCLUDE_DIRS)
 _INFRA_DIRS: frozenset[str] = _PRODUCTION_EXCLUDE_DIRS - _TEST_DIRS
 _EXCLUDE_EXTS: frozenset[str] = frozenset(e.lower() for e in _DEFAULT_EXCLUDE_EXTS)
 
-# _TEST_DIRS must stay a subset of production; raises (asserts strip under -O) not silently.
-if not _TEST_DIRS <= _PRODUCTION_EXCLUDE_DIRS:
-    raise RuntimeError(
-        "validation _TEST_DIRS drifted from s1_preprocess._DEFAULT_EXCLUDE_DIRS: "
-        f"{sorted(_TEST_DIRS - _PRODUCTION_EXCLUDE_DIRS)} missing from the production set"
-    )
-
 
 def _has_excluded_ext(name: str) -> bool:
-    lowered = name.lower()
-    return any(lowered.endswith(ext) for ext in _EXCLUDE_EXTS)
+    return ext_hit(name, _EXCLUDE_EXTS) is not None
 
 
 def _excluded_file(rel_path: Path, *, include_tests: bool) -> bool:

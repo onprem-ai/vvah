@@ -12,15 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Packaged AI-agent operating instructions.
-
-`vvaharness setup --install-agents` writes these into the files each agent
-reads, so an agent driving the tool RUNS it rather than editing it. AGENTS.md
-and .github/copilot-instructions.md are always written; CLAUDE.md and the
-Claude skill only when a `claude` CLI is on PATH; GEMINI.md only when `gemini`
-is; and the Bob skill under `~/.bob/skills/vvaharness/` only when `bob` is.
-Existing files are never overwritten. Kept in the package (not just the repo
-AGENTS.md) so pip-installed users have it too."""
+"""Packaged agent operating instructions that `vvaharness setup --install-agents` writes, so agents run the tool rather than edit it."""
 from __future__ import annotations
 
 # Canonical cross-tool operating manual; leads with the Apache header like the rest of the tree
@@ -58,22 +50,22 @@ vvaharness setup                   # checks Python, keys, gateway, config
 vvaharness scan --repo <path> --stop-after s9   # detection only; --application-id <id> is optional
 ```
 - Pick a profile with `--config vvaharness/config/profiles/<name>.yaml`
-  (`default`, `sdk`, `full`, `taint`, `semgrep`), then re-run `setup` with it.
-  `sdk` uses `ANTHROPIC_SDK_API_KEY` for detection; its S11 needs
-  `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN` or a
-  `claude` login. `full` needs `OPENAI_API_KEY` only when exploit verification
-  is armed.
+  (`default`, `semgrep` or `advanced`), then re-run `setup` with it. `semgrep` is
+  `default` plus the Semgrep SDK plugin; `advanced` is `default` with every knob listed.
+- `setup` also downloads MITRE's CWE/CAPEC reference data unless it is already
+  local; `vvaharness setup --refresh-mitre` forces a fresh download.
 - The packaged default sets `step_remediate.enabled: false` and
   `step_validate.enabled: false`, so a plain scan using it skips S10/S11.
-  Other profiles or a local overlay can enable them (`sdk`, `full` and
-  `sandbox` do).
+  A local overlay can enable them.
   `--remediate` enables S10 only and S10 can **edit target source**. In-scan
   S11 requires `step_validate.enabled: true`; there is no scan `--validate`
   flag. Standalone `remediate` and `validate` remain available when these
   flags are false. Keep `--stop-after s9` to explicitly skip both stages with
   any profile, even with `--remediate`.
 - **Exploit verification is Beta — API only.** It sends live HTTP attack
-  traffic, including state-changing requests, to a localhost target, and only
+  traffic, including POST requests that can create records, to a localhost
+  target (PUT/PATCH only after an opt-in in a config file, preferably
+  config.local.yaml: step6_exploit_verification.allow_state_changing_methods: true), and only
   verifies findings that map to an HTTP endpoint. It turns on when
   `EV_API_COLLECTION` names a Postman/OpenAPI/Swagger collection (a stale
   value in `.env` counts), and `--resume` turns it back on for a run that had

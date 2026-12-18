@@ -294,11 +294,9 @@ def _error_types(document: dict) -> str:
 
 def _mutation(project_id: ProjectId, graph: GraphSnapshot, document: dict,
               root: str = "", *, failure: str = "") -> GraphMutation:
-    """The whole Semgrep subgraph for one report: scan, rules, findings, subjects and traces.
-
-    *failure* says why a report is incomplete although Semgrep wrote one, such as a non-zero
-    exit on a rule it could not load; it marks the scan incomplete and becomes its note.
-    """
+    """The whole Semgrep subgraph for one report: scan, rules, findings, subjects and traces."""
+    # *failure* says why a report is incomplete although Semgrep wrote one, such as a non-zero
+    # exit on a rule it could not load; it marks the scan incomplete and becomes its note.
     raw = document.get("results")
     results = _ranked(raw if isinstance(raw, list) else [])
     builder = _Builder(project_id)

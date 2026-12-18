@@ -375,6 +375,42 @@ def test_cli_batch_mode_ignores_the_collection(monkeypatch, tmp_path, capsys):
     assert "single-repo only" in capsys.readouterr().err
 
 
+def test_cli_batch_resume_warns_that_a_checkpoint_is_ignored_too(capsys):
+    """Regression guard: with EV_API_COLLECTION unset, a resumed batch passed in silence and then
+    re-arm EV from a stored collection. The warning now says EV is off for the batch."""
+    args = _cli_args(resume=True)
+    args.repo_file = "repos.txt"
+    assert entry._ev_gate(args, Config({})) == (None, None)
+    err = capsys.readouterr().err
+    assert "single-repo only" in err and "checkpointed collection" in err
+
+
+def test_cli_a_plain_batch_without_ev_input_stays_quiet(capsys):
+    args = _cli_args()
+    args.repo_file = "repos.txt"
+    assert entry._ev_gate(args, Config({})) == (None, None)
+    assert "single-repo only" not in capsys.readouterr().err
+
+
+def test_cli_a_batch_resume_with_ev_switched_off_stays_quiet(capsys):
+    """Regression guard: every batch --resume warned that EV was off for the batch, even with
+    step6_exploit_verification.enabled: false, where there was nothing to switch off."""
+    args = _cli_args(resume=True)
+    args.repo_file = "repos.txt"
+    assert entry._ev_gate(args, ev_config(enabled="false")) == (None, None)
+    assert "single-repo only" not in capsys.readouterr().err
+
+
+def test_cli_a_batch_stop_after_ev_names_the_real_problem(capsys):
+    """Regression guard: it told a batch to set EV_API_COLLECTION or use --resume, both of which
+    a batch ignores."""
+    args = _cli_args(stop_after="ev")
+    args.repo_file = "repos.txt"
+    assert entry._ev_gate(args, Config({}))[0] == 2
+    err = capsys.readouterr().err
+    assert "needs a single --repo" in err and "EV_API_COLLECTION" not in err
+
+
 def test_the_removed_flag_is_rejected(capsys):
     """`--ev-api-collection` is gone. A stale invocation has to fail at argument parsing
     rather than run SAST-only and hand back a report the caller reads as verified."""

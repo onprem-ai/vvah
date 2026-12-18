@@ -28,30 +28,16 @@ class HarnessCapabilities(NamedTuple):
     """Backend traits a host must know before it can build the right prompt."""
 
     reads_injected_claude_config: bool
-    returns_schema_validated_reports: bool
 
 
 #: Unknown selectors get every trait off, so a new backend opts in rather than inheriting.
-_NONE: Final = HarnessCapabilities(
-    reads_injected_claude_config=False,
-    returns_schema_validated_reports=False,
-)
+_NONE: Final = HarnessCapabilities(reads_injected_claude_config=False)
 
 _BY_VIA: Final[Mapping[str, HarnessCapabilities]] = {
     # "cli"/"sdk" are one harness (ClaudeHarness): traits MUST stay identical; auto-loads .claude/
-    "cli": HarnessCapabilities(
-        reads_injected_claude_config=True,
-        returns_schema_validated_reports=True,
-    ),
-    "sdk": HarnessCapabilities(
-        reads_injected_claude_config=True,
-        returns_schema_validated_reports=True,
-    ),
-    # Native subagents carry an output schema, so the host synthesizes gates deterministically
-    "deepagents": HarnessCapabilities(
-        reads_injected_claude_config=False,
-        returns_schema_validated_reports=True,
-    ),
+    "cli": HarnessCapabilities(reads_injected_claude_config=True),
+    "sdk": HarnessCapabilities(reads_injected_claude_config=True),
+    "deepagents": HarnessCapabilities(reads_injected_claude_config=False),
 }
 
 

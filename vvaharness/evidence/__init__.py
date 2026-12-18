@@ -29,7 +29,7 @@ from vvaharness.evidence.docs import (
     _DOC_NAME_RX,
     gather_docs,
 )
-from vvaharness.evidence.gather import ThreatEvidence, _cap_int, gather
+from vvaharness.evidence.gather import ThreatEvidence, config_evidence, gather
 from vvaharness.evidence.manifests import (
     _MANIFEST_CANDIDATES,
     _MANIFEST_RAW_CEILING,
@@ -38,7 +38,7 @@ from vvaharness.evidence.manifests import (
     _structural_truncate,
     gather_manifests,
 )
-from vvaharness.evidence.read import _cap_text, _contained, _read_capped
+from vvaharness.evidence.read import _cap_text, _read_capped
 from vvaharness.evidence.render import (
     render_api_artefacts_block,
     render_components_block,
@@ -46,6 +46,8 @@ from vvaharness.evidence.render import (
     render_docs_block,
     render_entry_points_block,
     render_inventory_block,
+    render_known_chains_block,
+    render_known_sinks_block,
     render_language_block,
     render_manifests_block,
     render_modules_block,
@@ -62,14 +64,13 @@ __all__ = [
     "_MANIFEST_RAW_CEILING",
     "ThreatEvidence",
     "_apply_manifest_total_cap",
-    "_cap_int",
     "_cap_text",
     "_config_rep_contents",
-    "_contained",
     "_find_manifests",
     "_read_capped",
     "_select_config_reps",
     "_structural_truncate",
+    "config_evidence",
     "gather",
     "gather_api_artefacts",
     "gather_config_reps",
@@ -81,6 +82,8 @@ __all__ = [
     "render_docs_block",
     "render_entry_points_block",
     "render_inventory_block",
+    "render_known_chains_block",
+    "render_known_sinks_block",
     "render_language_block",
     "render_manifests_block",
     "render_modules_block",

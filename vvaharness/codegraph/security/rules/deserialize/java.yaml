@@ -1,0 +1,47 @@
+# Copyright 2026 Visa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+rules:
+- id: java.deser.object-stream
+  kind: sink
+  family: deserialize
+  file_requires: \b(ObjectInputStream|XMLDecoder)\b
+  query: |
+    (method_invocation
+      name: (identifier) @m (#match? @m "^(readObject|readUnshared)$")
+      arguments: (argument_list)) @call
+  says: deserializes Java objects from the stream
+  cite: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/io/ObjectInputStream.html
+  cwe: CWE-502
+- id: java.deser.polymorphic-typing
+  kind: sink
+  family: deserialize
+  query: |
+    (method_invocation
+      name: (identifier) @m (#match? @m "^(enableDefaultTyping|activateDefaultTyping)$")) @call
+  says: enables polymorphic type handling during deserialization
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/Deserialization_Cheat_Sheet.html#java
+  cwe: CWE-502
+- id: java.deser.xstream-snakeyaml
+  kind: sink
+  family: deserialize
+  file_requires: com\.thoughtworks\.xstream|org\.yaml\.snakeyaml
+  query: |
+    (method_invocation
+      name: (identifier) @m (#match? @m "^(fromXML|load|loadAll|loadAs)$")
+      arguments: (argument_list . (_) @arg)) @call
+  unless: SafeConstructor
+  says: can construct arbitrary Java objects
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/Deserialization_Cheat_Sheet.html#java
+  cwe: CWE-502

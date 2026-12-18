@@ -1,0 +1,50 @@
+# Copyright 2026 Visa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+rules:
+- id: py.cors.credentials-any-origin
+  kind: sink
+  family: cors
+  query: |
+    (call function: [(identifier) @f (attribute attribute: (identifier) @f)]
+          (#match? @f "^(CORS|cross_origin|add_middleware|setup|ResourceOptions)$")
+          arguments: (argument_list) @args) @call
+  call_requires: (?is)\A(?=.*(?:supports_credentials|allow_credentials)\s*=\s*True)(?=.*(?:origins\s*=\s*[\[(]?\s*['"]\*|allow_origin_regex\s*=\s*['"]\.\*)|(?!.*origins\s*=))
+  show: CORS with credentials for any origin
+  says: credentialed cross-origin requests are allowed without an explicit origin allowlist
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/HTML5_Security_Cheat_Sheet.html#cross-origin-resource-sharing
+  cwe: CWE-942
+- id: py.cors.allow-all-setting
+  kind: sink
+  family: cors
+  file_requires: \bCORS_ALLOW_CREDENTIALS\s*=\s*True
+  query: |
+    (assignment left: (identifier) @name (#match? @name "^(CORS_ORIGIN_ALLOW_ALL|CORS_ALLOW_ALL_ORIGINS)$")
+                right: (true)) @call
+  show: CORS allows every origin with credentials
+  says: every origin may make credentialed cross-origin requests
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/HTML5_Security_Cheat_Sheet.html#cross-origin-resource-sharing
+  cwe: CWE-942
+- id: py.cors.reflected-origin
+  kind: sink
+  family: cors
+  file_requires: (?i)access-control-allow-credentials['"]\s*\]\s*=\s*['"]?true|supports_credentials\s*=\s*True|allow_credentials\s*=\s*True
+  query: |
+    (assignment
+      left: (subscript subscript: (string) @h (#match? @h "(?i)access-control-allow-origin"))
+      right: (_) @arg (#match? @arg "(?i)origin")) @call
+  show: Access-Control-Allow-Origin from the request
+  says: the allowed origin is the request's own Origin
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/HTML5_Security_Cheat_Sheet.html#cross-origin-resource-sharing
+  cwe: CWE-942

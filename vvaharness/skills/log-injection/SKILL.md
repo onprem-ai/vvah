@@ -1,6 +1,9 @@
 ---
 name: "log-injection"
-description: "Find unsanitised input reaching log sinks: forged log records, injected control characters, and sensitive values written to logs."
+description: "Find unsanitised input reaching log sinks: forged log records and injected control characters. Sensitive values written to logs belong to the sensitive-data lens."
+metadata:
+  kind: detection
+  cwes: "CWE-117"
 ---
 
 <!--

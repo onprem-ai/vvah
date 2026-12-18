@@ -15,14 +15,14 @@
 """The EV config block: its defaults layer, its structure, and the shipped profiles —
 plus the helpers other EV test files use to build one.
 
-EV reads its knobs bare (``ev.parallel``, ``ev_module(cfg, "attacker").max_turns``) with
-no inline fallback, because ``config._STEP_DEFAULTS["step6_exploit_verification"]`` is
-merged UNDER whatever profile loads. That makes two silent failures possible, and this
+EV reads its knobs through ``ev_knob(cfg, "parallel")`` with no inline fallback, because
+``config._STEP_DEFAULTS["step6_exploit_verification"]`` is merged UNDER whatever profile
+loads and is also what ``knob()`` falls back to. That makes two silent failures possible, and this
 file exists to make both loud:
 
   * a key a profile declares that the code never reads — a typo, or a knob renamed on one
     side only. It would sit in the YAML looking effective and do nothing.
-  * a key the code reads that the defaults layer does not define — an ``AttributeError``
+  * a key the code reads that the defaults layer does not define — a ``KeyError``
     mid-scan, on whichever profile omitted it.
 
 Unlike ``test_validate_config_defaults.py``, this cannot compare VALUES across profiles:
@@ -37,7 +37,8 @@ from types import SimpleNamespace
 
 import pytest
 import yaml
-from vvaharness.config import Config, _deep_merge, _STEP_DEFAULTS, load
+from vvaharness.config import Config, ConfigPolicyError, _deep_merge, _STEP_DEFAULTS, load
+from vvaharness.exploit_verification.executor._core import allowed_methods
 from vvaharness.exploit_verification.settings import (EV_MODULES, EVConfigError,
                                                       ev_module, ev_section)
 
@@ -168,11 +169,7 @@ def test_no_profile_still_uses_a_moved_name(profile: str) -> None:
 
 @pytest.mark.parametrize("profile", _PROFILES)
 def test_a_loaded_profile_answers_every_knob_the_code_reads(profile: str) -> None:
-    """The end-to-end guarantee: load the profile, then reach every leaf bare.
-
-    ``taint.yaml`` declares only ``enabled`` on purpose, so this is also the test that
-    the defaults layer really does fill a near-empty block.
-    """
+    """Load the profile, then reach every EV leaf bare, so the defaults layer fills any gap."""
     ev = ev_section(load(str(_PROFILE_DIR / f"{profile}.yaml")))
     missing = []
     for dotted in sorted(_leaves(_STEP_DEFAULTS[_EV])):
@@ -183,6 +180,66 @@ def test_a_loaded_profile_answers_every_knob_the_code_reads(profile: str) -> Non
                 missing.append(dotted)
                 break
     assert not missing, f"{profile}.yaml: unreadable after load — {missing}"
+
+
+@pytest.mark.parametrize("profile", _PROFILES)
+def test_state_changing_methods_are_opt_in(profile: str, tmp_path, monkeypatch) -> None:
+    """PUT/PATCH stay closed in code and every profile until a local overlay opts in."""
+    assert _STEP_DEFAULTS[_EV]["allow_state_changing_methods"] is False
+    monkeypatch.setenv("VVAHARNESS_NO_LOCAL_CONFIG", "1")
+    shipped = ev_section(load(str(_PROFILE_DIR / f"{profile}.yaml")))
+    assert shipped.allow_state_changing_methods is False
+    assert allowed_methods(allow_state_changing=False) == {"GET", "HEAD", "OPTIONS", "POST"}
+
+    monkeypatch.delenv("VVAHARNESS_NO_LOCAL_CONFIG")
+    copied = tmp_path / f"{profile}.yaml"
+    copied.write_text((_PROFILE_DIR / f"{profile}.yaml").read_text(encoding="utf-8"),
+                      encoding="utf-8")
+    (tmp_path / "config.local.yaml").write_text(
+        "step6_exploit_verification:\n  allow_state_changing_methods: true\n", encoding="utf-8")
+    opted = ev_section(load(str(copied)))
+    assert opted.allow_state_changing_methods is True
+    assert {"PUT", "PATCH"} <= allowed_methods(allow_state_changing=True)
+
+
+@pytest.mark.parametrize(("main", "overlay", "opener"),
+                         [("true", None, "config.yaml"), ("false", "true", "config.local.yaml"),
+                          ("false", None, None)])
+def test_open_put_and_patch_name_the_file_that_opened_them(tmp_path, monkeypatch, capsys,
+                                                           main, overlay, opener):
+    from vvaharness.exploit_verification.executor._core import method_notice
+    from vvaharness.exploit_verification.settings import ev_source
+    monkeypatch.setattr("vvaharness.config._WARNED_STATE_CHANGING", set())
+    monkeypatch.delenv("VVAHARNESS_NO_LOCAL_CONFIG", raising=False)
+    for name, value in (("config.yaml", main), ("config.local.yaml", overlay)):
+        if value is not None:
+            (tmp_path / name).write_text(f"{_EV}:\n  allow_state_changing_methods: {value}\n",
+                                         encoding="utf-8")
+    cfg = load(str(tmp_path / "config.yaml"))
+    err = capsys.readouterr().err
+    ev = ev_section(cfg)
+    line = method_notice(allow_state_changing=ev.allow_state_changing_methods,
+                         safe_mode=ev.safe_mode,
+                         opened_by=ev_source(cfg, "allow_state_changing_methods"),
+                         delete_by=ev_source(cfg, "safe_mode"))
+    src = tmp_path / opener if opener else None
+    warned = f"sets {_EV}.allow_state_changing_methods: true" in err
+    assert warned == (src is not None)
+    if src is not None:
+        assert f"{src} sets {_EV}.allow_state_changing_methods: true" in err
+    assert line == (
+        f"methods open to the target: GET, HEAD, OPTIONS, POST, PUT, PATCH (PUT and PATCH: "
+        f"allow_state_changing_methods: true in {src})" if src else
+        "methods open to the target: GET, HEAD, OPTIONS, POST; PUT, PATCH and DELETE are closed")
+
+
+@pytest.mark.parametrize("key", ["allow_state_changing_methods", "safe_mode"])
+def test_a_non_boolean_state_changing_switch_is_refused(tmp_path, monkeypatch, key):
+    monkeypatch.setenv("VVAHARNESS_NO_LOCAL_CONFIG", "1")
+    base = tmp_path / "config.yaml"
+    base.write_text(f"{_EV}:\n  {key}: '${{NOT_SET_IN_TESTS:-false}}'\n", encoding="utf-8")
+    with pytest.raises(ConfigPolicyError, match=f"{_EV}.{key} must be true or false"):
+        load(str(base))
 
 
 # ── the accessors ─────────────────────────────────────────────────────────────
@@ -200,9 +257,9 @@ def test_a_missing_sub_block_names_itself() -> None:
 
 
 def test_a_nested_stage_is_reachable_by_a_dotted_name() -> None:
-    cfg = load(str(_PROFILE_DIR / "sdk.yaml"))
-    assert ev_module(cfg, "mapper.finding_map").chunk == \
-        _STEP_DEFAULTS[_EV]["mapper"]["finding_map"]["chunk"]
+    from vvaharness.config import Config
+    cfg = Config({_EV: {"mapper": {"inner": {"knob": 7}}}})
+    assert ev_module(cfg, "mapper.inner").knob == 7
 
 
 def test_the_master_switch_still_reads_without_a_block() -> None:

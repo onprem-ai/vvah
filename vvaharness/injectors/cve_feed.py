@@ -12,8 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Load known CVEs from a JSON file. Format is intentionally simple — adapt
-to your tracker (NVD export, internal DB dump, etc.)."""
+"""Load known CVEs from a deliberately simple JSON file you adapt to your tracker."""
 from __future__ import annotations
 from vvaharness.util import logs
 

@@ -27,18 +27,22 @@ import ssl
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from urllib.parse import urlparse
 import certifi
 import httpx
 import pytest
 from vvaharness.exploit_verification.auth import AuthConfig, AuthStrategy
+from vvaharness.exploit_verification.collection.model import EndpointHint
 from vvaharness.exploit_verification.executor import (ConcurrencyLimiter, OOBManager,
                                                       RateLimiter, RequestSpec,
                                                       execute_specs, make_handler,
                                                       resolve_oob, send)
 from vvaharness.exploit_verification.executor import oob as oob_mod
 from vvaharness.exploit_verification.executor.model import live_sends
+from vvaharness.exploit_verification.mapping import EndpointMatch
 from vvaharness.exploit_verification.options import EVOptions
+from vvaharness.exploit_verification.payloads import build_attack_plan
 
 
 # ════ send / http_request tool / re-auth / TLS wiring ════
@@ -317,7 +321,7 @@ def test_tool_request_cap(monkeypatch):
 
 
 def test_one_budget_is_shared_across_both_execution_paths(monkeypatch):
-    """``max_requests_per_finding`` means per FINDING. Both paths used to mint their own
+    """The per-finding request cap means per FINDING. Both paths used to mint their own
     counter, so the configured cap was really a per-phase cap and a finding could send
     twice what it said — which matters a lot more now that PUT/PATCH are permitted.
     """
@@ -724,6 +728,68 @@ def test_oob_placeholder_resolved_at_send(monkeypatch):
     assert m._nonces                                    # a nonce was registered for correlation
 
 
+def _send_json_with_oob(monkeypatch, body, headers=None):
+    """POST ``body`` as JSON through execute_specs with OOB on; return (sent request, manager)."""
+    cap = _install_httpx(monkeypatch, lambda m, u, kw: _FakeResp(200, "ok"))
+    m = OOBManager(enabled=True, advertised_host="127.0.0.1")
+    m.advertised_url = "http://127.0.0.1:9090"         # no server needed for substitution
+    execute_specs([RequestSpec(method="POST", path="/fetch", body=body,
+                               content_type="application/json", headers=headers or {})],
+                  _opts(), AuthConfig(), [], oob=m, oob_family="ssrf")
+    return cap["req"], m
+
+
+@pytest.mark.parametrize("body, pick", [
+    ({"url": "{{OOB_URL}}"}, lambda b: b["url"]),
+    ({"cfg": {"hook": {"url": "{{OOB_URL}}"}}}, lambda b: b["cfg"]["hook"]["url"]),
+    ({"urls": ["http://a", "{{OOB_URL}}"]}, lambda b: b["urls"][1]),
+    ([{"url": "{{OOB_URL}}"}], lambda b: b[0]["url"]),
+], ids=["flat", "nested-dict", "list-in-dict", "top-level-list"])
+def test_oob_placeholder_only_in_json_body_is_resolved(monkeypatch, body, pick):
+    """A placeholder that appears ONLY in a JSON body, at any depth, still mints a nonce."""
+    req, m = _send_json_with_oob(monkeypatch, body)
+    url = pick(req["json"])
+    assert url.startswith("http://127.0.0.1:9090/ssrf") and "{{OOB_URL}}" not in url
+    assert len(m._nonces) == 1 and url.endswith(next(iter(m._nonces)))
+
+
+def test_oob_body_and_header_share_one_nonce(monkeypatch):
+    req, m = _send_json_with_oob(monkeypatch, {"a": {"url": "{{OOB_URL}}"}},
+                                 headers={"X-Trace": "{{NONCE}}"})
+    nonce = req["headers"]["X-Trace"]
+    assert list(m._nonces) == [nonce]                   # one mint for the whole request
+    assert req["json"]["a"]["url"] == f"http://127.0.0.1:9090/{nonce}"
+
+
+def test_oob_body_resolution_keeps_shape_and_non_strings(monkeypatch):
+    body = {"url": "{{OOB_URL}}", "n": 3, "ok": True, "none": None,
+            "items": [1, {"k": "plain"}]}
+    req, _ = _send_json_with_oob(monkeypatch, body)
+    sent = req["json"]
+    assert sent["n"] == 3 and sent["ok"] is True and sent["none"] is None
+    assert sent["items"] == [1, {"k": "plain"}]
+    assert body["url"] == "{{OOB_URL}}"                 # the spec's own body is not mutated
+
+
+def test_json_body_without_placeholder_mints_nothing(monkeypatch):
+    body = {"a": {"b": ["x", 1]}}
+    req, m = _send_json_with_oob(monkeypatch, body)
+    assert req["json"] == body and not m._nonces
+
+
+def test_ssrf_body_field_oob_probe_resolves_end_to_end(monkeypatch):
+    """The reported trigger: a mapped JSON ``body.url`` field and the shipped SSRF template."""
+    ep = EndpointHint(method="POST", path="/fetch", body_template={"url": "http://x"})
+    match = EndpointMatch(endpoint=ep, method="POST", param="url", location="body")
+    finding = SimpleNamespace(file="app.py", line_start=1, title="t", description="",
+                              cwe="", vuln_class="")
+    plan = build_attack_plan(finding, "ssrf", match, oob_available=True)
+    spec = next(s for s in plan.specs if s.payload_label == "oob_http_callback")
+    assert spec.body == {"url": "{{OOB_URL}}"} and spec.injection_point == "body.url"
+    req, m = _send_json_with_oob(monkeypatch, spec.body)
+    assert req["json"]["url"] == f"http://127.0.0.1:9090/{next(iter(m._nonces))}"
+
+
 # ── JSON vs form body (deterministic path honours the spec's content_type) ────
 
 def test_json_spec_sends_json_body(monkeypatch):
@@ -993,21 +1059,10 @@ def test_records_and_correlates_callback():
         m.stop()
 
 
-def test_substitute_replaces_placeholders():
-    m = _mgr().start()
-    try:
-        out = m.substitute("fetch {{OOB_URL}} for {{NONCE}}", "F1", "ssrf")
-        assert m.advertised_url in out
-        assert "{{OOB_URL}}" not in out and "{{NONCE}}" not in out
-    finally:
-        m.stop()
-
-
 def test_disabled_manager_is_noop():
     m = OOBManager(enabled=False)
     m.start()                                   # no server started
     assert m.ready is False
-    assert m.substitute("hit {{OOB_URL}}", "F", "x") == "hit {{OOB_URL}}"
     assert m.self_test() is False
 
 

@@ -37,7 +37,7 @@ import threading
 import time
 from collections.abc import Callable, Coroutine, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, TypeVar
+from typing import TYPE_CHECKING, Final, TypeVar, cast
 
 from vvaharness.util import logs
 
@@ -53,12 +53,11 @@ from vvaharness.backends.harness import (
     StreamingOptions,
     ToolPolicy,
     get_harness,
+    middleware_hooks,
 )
 from vvaharness.backends.harness.deepagents.limits import MODEL_MAX_OUTPUT_TOKENS
 from vvaharness.backends.harness.models import (
     DEFAULT_GRAPH_NAME,
-    LOGICAL_TO_NATIVE,
-    NATIVE_IMPLIED_READS,
     NATIVE_SHELL_TOOL,
     AuthenticationError,
     OversizePromptError,
@@ -67,6 +66,7 @@ from vvaharness.backends.harness.models import (
     ToolBuilder,
     ToolStateNotRoundTrippedError,
     TruncatedResponseError,
+    permitted_natives,
 )
 from vvaharness.backends.harness.provider_routing import (
     credential_env_overrides,
@@ -82,32 +82,34 @@ from vvaharness.backends.llm.cli import _truncation_error
 from vvaharness.backends.llm.models import (
     AGENTIC_MAX_TOKENS,
     DEEPAGENTS_MAX_PROMPT_TOKENS,
-    RATE_LIMIT_TRANSIENT_RX,
-    RETRYABLE_STATUS,
-    SERVER_ERROR_TRANSIENT_RX,
+    RESPONSE_MODEL_TOOL_NAME,
     TRUNCATED_REPLIES_COUNTER,
+    UNHEALABLE_STATUS,
     ClockKind,
     ModelRefusal,
+    auth_failure,
     call_timeout_error,
     effort_scaled_seconds,
     jittered_delay,
     model_refusal,
     model_refusal_from,
     note_budget_use,
+    plain_json_schema,
     proxy_detail,
+    transient_status,
     truncation_retry_max,
     turn_timeout,
     wait_overrun,
+    warn_max_budget_unenforced,
 )
 from vvaharness.backends.llm.registry import (
     _flatten_blocks,
     clamp_output_tokens,
     output_cap_of,
+    provider_of,
     resolve,
+    use_responses_api_of,
 )
-
-# The sdk backend is the single home of the auth/proxy failure signatures; import, never copy.
-from vvaharness.backends.llm.sdk import _AUTH_STATUS_RX
 from vvaharness.report.redact import redact
 from vvaharness.util import console
 from vvaharness.util.config import knob
@@ -120,7 +122,7 @@ from vvaharness.util.response_quality import (
 )
 from vvaharness.util.scan_progress import get_active_tracker
 from vvaharness.util.tokens import TOKENS, TokenUsage, estimate_tokens
-from vvaharness.util.warn_once import warn_once
+from vvaharness.util.warn_once import tag_stage, warn_once
 
 log = logs.get_logger(__name__)
 
@@ -136,6 +138,7 @@ __all__ = [
     "prompt",
     "raise_if_refused",
     "route_carries_tools",
+    "route_shell_tool",
     "run_oneshot",
     "terminal_text",
     "think_in_prompt_enabled",
@@ -144,14 +147,8 @@ __all__ = [
 _T = TypeVar("_T")
 
 
-def _permitted_natives(granted: Sequence[str], allow_shell: bool = False) -> frozenset[str]:
-    """Native names for *granted*, plus the implied reads and, opted in, the shell."""
-    natives = {LOGICAL_TO_NATIVE[t] for t in granted if t in LOGICAL_TO_NATIVE}
-    if natives & {LOGICAL_TO_NATIVE[r] for r in READ_TOOLS}:
-        natives |= NATIVE_IMPLIED_READS
-    if allow_shell:
-        natives.add(NATIVE_SHELL_TOOL)
-    return frozenset(natives)
+#: The harness owns the read-grant -> native-name mapping; S11's persona sessions use it too.
+_permitted_natives = permitted_natives
 
 #: Granted when a caller passes no tool list, matching the harness read set.
 _DEFAULT_TOOLS: tuple[str, ...] = ("Read", "Glob", "Grep")
@@ -239,13 +236,8 @@ def _run_sync(
     return result
 
 
-_provider_of = registry.provider_of
-_use_responses_api_of = registry.use_responses_api_of
-
-
 # ── failure classification (VVAH-E001 / VVAH-E002 / VVAH-E006) ──────────────
 
-_HTTP_UNAUTHORIZED: int = 401
 _HTTP_PROXY_AUTH: int = 407
 _PROXY_407_RX = re.compile(r"\b407\b")
 
@@ -285,7 +277,7 @@ def _auth_failure(exc: BaseException) -> tuple[int, str] | None:
         if not isinstance(status, int):
             continue
         body = str(getattr(err, "message", err))
-        if status == _HTTP_UNAUTHORIZED or _AUTH_STATUS_RX.search(body):
+        if auth_failure(status, body):
             return status, body
     return None
 
@@ -337,9 +329,6 @@ def _classify_failure(
     return None
 
 
-#: Same rule as ``sdk._is_transient_sdk``: a 401/403 block page often says "Service Unavailable"
-_UNHEALABLE_STATUS: Final[frozenset[int]] = frozenset({_HTTP_UNAUTHORIZED, 403})
-
 #: Wrapper-level attempts and wait, matching ``sdk.prompt``'s ``attempts, retry_wait = 3, 60``
 _TRANSIENT_ATTEMPTS: Final = 3
 _TRANSIENT_WAIT_SECONDS: Final = 60
@@ -349,20 +338,12 @@ _RETRY_AFTER_MAX_SECONDS: Final = 300.0
 
 
 def _transient_failure(exc: BaseException) -> bool:
-    """Whether the chain carries a transient worth one more send."""
-    # An unhealable status ANYWHERE in the chain vetoes, not just on the link with the signal
-    transient = False
-    for err in exception_chain(exc):
-        status = getattr(err, "status_code", None)
-        if isinstance(status, int) and status in _UNHEALABLE_STATUS:
-            return False
-        body = str(getattr(err, "message", None) or err)
-        transient = transient or bool(
-            (isinstance(status, int) and status in RETRYABLE_STATUS)
-            or RATE_LIMIT_TRANSIENT_RX.search(body)
-            or SERVER_ERROR_TRANSIENT_RX.search(body)
-        )
-    return transient
+    """Whether the chain carries a transient worth one more send; an unhealable status vetoes."""
+    links = [(status if isinstance(status := getattr(err, "status_code", None), int) else None,
+              str(getattr(err, "message", None) or err)) for err in exception_chain(exc)]
+    if any(status in UNHEALABLE_STATUS for status, _ in links):
+        return False
+    return any(transient_status(status, body) for status, body in links)
 
 
 def _retry_after_seconds(exc: BaseException) -> float | None:
@@ -436,10 +417,9 @@ def _warn_no_usage(usage: object, *, model_id: str, tag: str | None) -> None:
     if usage is not None:
         return
     tag_text = tag or ""
-    stage_key = tag_text.split(maxsplit=1)[0] if tag_text.strip() else ""
     warn_once(
         _NO_USAGE_WARNED_TAGS,
-        stage_key,
+        tag_stage(tag),
         f"  [deepagents] WARN: no token usage recorded for stage "
         f"'{tag_text or 'untagged'}' (model={model_id}) — token accounting is "
         f"unavailable for this stage",
@@ -462,20 +442,6 @@ def _warn_dropped_model_knobs(model_id: str, extras: object) -> None:
             f"deepagents route never sends — ignored. Route this role via: sdk "
             f"(or via: openai) to have it honoured.",
         )
-
-
-def _warn_max_budget_unenforced(max_budget_usd: float | None) -> None:
-    """One-time WARN that ``max_budget_usd`` is accepted but never enforced here."""
-    # Forwarded but unenforced here; only the Claude-side transports (cli, Agent SDK, cli_mcp) cap
-    if max_budget_usd is None:
-        return
-    warn_once(
-        _WARNED_DROPPED_KNOBS,
-        "deepagents:max_budget_usd",
-        f"WARN [deepagents]: max_budget_usd={max_budget_usd} is accepted but "
-        f"not enforced on the deepagents route — no spend cap is applied "
-        f"here. Route this role via: cli for an enforced budget.",
-    )
 
 
 def _output_tokens(usage: TokenUsage | None) -> int | None:
@@ -736,13 +702,17 @@ def agentic(
     timeout: float | None = None,
     session_id: str = "",
     think_in_prompt: bool = False,
+    skills_prompt: str | None = None,
+    skills_exclude: frozenset[str] = frozenset(),
+    graph_first: bool = True,
 ) -> str:
     """Tool-using loop on the DeepAgents harness, legacy ``registry.agentic`` shape."""
     # max_turns is the LangGraph recursion limit +900 here: 40 ≈ 470 turns; a HARD cap on sdk/cli
     model_id, _via, extras = resolve(model)
     _warn_dropped_model_knobs(model_id, extras)
-    _warn_max_budget_unenforced(max_budget_usd)
-    provider = _provider_of(model)
+    warn_max_budget_unenforced(_WARNED_DROPPED_KNOBS, route="deepagents", fn="agentic",
+                               max_budget_usd=max_budget_usd)
+    provider = provider_of(model)
     output_cap = output_cap_of(model)
     effective_max_output_tokens = max_output_tokens or AGENTIC_MAX_TOKENS
     if output_cap is not None:
@@ -761,7 +731,7 @@ def agentic(
     options = StreamingOptions(
         model=model_id,
         model_provider=provider,
-        use_responses_api=_use_responses_api_of(model),
+        use_responses_api=use_responses_api_of(model),
         cwd=Path(cwd),
         env=build_harness_env(
             model_id, provider, sdk_cfg=sdk_cfg, openai_cfg=openai_cfg, cfg_dir=cfg_dir
@@ -792,6 +762,9 @@ def agentic(
         # Reasoning asked for in the prompt instead of an API thinking block: faster at the same
         # depth, and langchain then keeps the forced tool_choice natively. Callers pass the knob.
         think_in_prompt=think_in_prompt,
+        skills_prompt=skills_prompt,
+        skills_exclude=frozenset(skills_exclude),
+        graph_first=graph_first,
     )
     _pin_session(options)
     # Scaled here, not in dispatch_agentic: the single-scaling rule, kept at the arming seam
@@ -827,10 +800,6 @@ def markers_on(sdk_cfg: object) -> bool:
     return markers_enabled({} if value is None else {"cache_markers": value})
 
 
-# Alias kept for the callers that predate the public promotion.
-_markers_on = markers_on
-
-
 def prompt(
     user_prompt: str | list[dict[str, object]],
     *,
@@ -859,11 +828,11 @@ def prompt(
     _warn_dropped_model_knobs(model_id, extras)
     if max_tokens is not None:
         max_tokens = clamp_output_tokens(int(max_tokens), model, tag=tag)
-    provider = _provider_of(model)
+    provider = provider_of(model)
     flat = _flatten_blocks(user_prompt)
     prefix = cache_prefix or ""
     if prefix and not (routes_to_anthropic(model_id, provider)
-                       and _markers_on(sdk_cfg)):
+                       and markers_on(sdk_cfg)):
         # Content is never dropped: an unmarkable prefix folds into the turn.
         flat = prefix + flat
         prefix = ""
@@ -883,7 +852,7 @@ def prompt(
     options = OneShotOptions(
         model=model_id,
         model_provider=provider,
-        use_responses_api=_use_responses_api_of(model),
+        use_responses_api=use_responses_api_of(model),
         cwd=Path(cwd),
         env=build_harness_env(
             model_id, provider, sdk_cfg=sdk_cfg, openai_cfg=openai_cfg, cfg_dir=cfg_dir
@@ -949,16 +918,12 @@ def _cfg_blocks(cfg: object) -> tuple[object, object, str | None]:
 
 def think_in_prompt_enabled(cfg: object) -> bool:
     """The ``think_in_prompt`` knob, defaulting on."""
-    return bool(knob(cfg, "think_in_prompt", True))
+    return bool(knob(cfg, "think_in_prompt"))
 
 
-def _json_schema_of(response_model: type) -> dict[str, object]:
-    """Lower a pydantic ``response_model`` to a plain schema dict for a ``json_schema`` kwarg."""
-    # ``$schema`` goes: CLI rejects newer dialects at STARTUP; inlined so cli never pulls the SDK
-    schema = dict(response_model.model_json_schema())
-    schema.pop("title", None)
-    schema.pop("$schema", None)
-    return schema
+def _timeout_kw(seconds: float | None) -> dict[str, float]:
+    """``{"timeout": seconds}`` when positive, else {}: a 0 or negative clock means "no timeout"."""
+    return {"timeout": seconds} if (seconds is not None and seconds > 0) else {}
 
 
 def dispatch_prompt(
@@ -982,7 +947,11 @@ def dispatch_prompt(
     """Route a single-turn completion by the model's resolved ``via``."""
     # deepagents-only kwargs TypeError on registry.prompt; thinking → dispatch_or_retry_unforced
     via = resolve(model).via
+    # 0/negative means "no timeout", not "abort immediately"; each route then applies its own
+    # default, like dispatch_agentic's deepagents leg.
+    timeout_kw = _timeout_kw(legacy_kw.pop("timeout", None))
     if via != "deepagents":
+        legacy_kw.update(timeout_kw)
         if tool_builder is not None or fact_tools or parent_middleware:
             warn_once(
                 _WARNED_LEGACY_KW, f"prompt_no_tools:{via}",
@@ -993,7 +962,7 @@ def dispatch_prompt(
         if response_model is not None:
             if via in ("cli", "openai"):
                 # Raising here made S7/S8 fall back to free text or lose the unit
-                legacy_kw["json_schema"] = _json_schema_of(response_model)
+                legacy_kw["json_schema"] = plain_json_schema(response_model)
             elif via == "sdk":
                 legacy_kw["response_model"] = response_model
             else:
@@ -1005,10 +974,7 @@ def dispatch_prompt(
             user_prompt, model=model, system_prompt=system_prompt,
             max_tokens=max_tokens, tag=tag, **legacy_kw,
         )
-    # `timeout` binds on this leg too: prompt() threads it to _run_sync. 0/negative means "no
-    # timeout", not "abort immediately" — same convention as dispatch_agentic's deepagents leg.
-    timeout = legacy_kw.pop("timeout", None)
-    timeout = timeout if (timeout is not None and timeout > 0) else None
+    # `timeout` binds on this leg too: prompt() threads it to _run_sync.
     prefix = _screen_legacy_kwargs(legacy_kw)
     sdk_cfg, openai_cfg, cfg_dir = _cfg_blocks(cfg)
     return prompt(
@@ -1018,11 +984,17 @@ def dispatch_prompt(
         cache_prefix=prefix or None, response_model=response_model,
         tool_builder=tool_builder, fact_tools=fact_tools,
         parent_middleware=parent_middleware, max_turns=max_turns, effort=effort,
-        timeout=timeout,
+        timeout=timeout_kw.get("timeout"),
         # Without this, a one-shot leg still thinks adaptively and spends most of its output
         # budget on reasoning; dispatch_agentic reads the same knob.
         think_in_prompt=think_in_prompt_enabled(cfg),
     )
+
+
+def model_calls_metered(via: str) -> bool:
+    """Whether a stage's model-call cap binds on *via*; elsewhere only its turn limit does."""
+    # ModelCallBudget is a langchain hook; _warn_model_call_budget_not_metered names the other legs
+    return via == "deepagents"
 
 
 def route_carries_tools(cfg: object, via: str, *,
@@ -1037,7 +1009,7 @@ def route_carries_tools(cfg: object, via: str, *,
     if via in ("sdk", "openai"):
         return True, ""
     if via == "cli":
-        if not knob(cfg, "cli.mcp_tools", True):
+        if not knob(cfg, "cli.mcp_tools"):
             return False, "cli.mcp_tools is off"
         from vvaharness.backends.llm import cli_mcp  # noqa: PLC0415 — lazy: optional SDK
         if not cli_mcp.available():
@@ -1045,6 +1017,18 @@ def route_carries_tools(cfg: object, via: str, *,
                            "not importable")
         return True, ""
     return False, f"via: {via} has no tool seam"
+
+
+def route_shell_tool(via: str, *, granted: bool, allowed_tools: Sequence[str]) -> str:
+    """The shell tool a dispatch_agentic session has when its stage grants one, else ""."""
+    # deepagents adds `execute` (_permitted_natives); cli keeps a listed Bash on the plain leg and
+    # on the bridge with the grant (cli_mcp.agentic_with_tools); sdk/openai register no shell
+    if not granted:
+        return ""
+    if via == "deepagents":
+        return NATIVE_SHELL_TOOL
+    listed = "Bash" in _cli.session._bare_tool_names(allowed_tools)
+    return "Bash" if via == "cli" and listed else ""
 
 
 def droppable_effort(model: object, effort: str | None, *, agentic: bool) -> str | None:
@@ -1065,18 +1049,14 @@ def droppable_effort(model: object, effort: str | None, *, agentic: bool) -> str
 
 #: Per-class truth about what a drop actually costs; keeps both WARN sites in one place.
 _MODEL_CALL_BUDGET_CLAUSE: Final = (
-    "`max_model_calls` does not bound this session on this route — `max_turns` does")
+    "the stage's model-call cap does not apply on this route; its `max_turns` turn limit "
+    "bounds the session")
 _EVIDENCE_GATE_NO_STACK_CLAUSE: Final = (
     "the evidence gate's tool-call requirement cannot apply with no tool stack")
 _DROP_CLAUSES: Final = {
     "ModelCallBudget": _MODEL_CALL_BUDGET_CLAUSE,
     "EvidenceGate": _EVIDENCE_GATE_NO_STACK_CLAUSE,
 }
-
-
-def _stage_of(tag: str | None) -> str:
-    """The stage name a WARN key is scoped to, from the caller's own tag convention."""
-    return (tag or "").split()[0] if tag else ""
 
 
 def _warn_dropped_middleware(parent_middleware: tuple[AgentMiddleware, ...], *,
@@ -1098,8 +1078,8 @@ def _warn_dropped_middleware(parent_middleware: tuple[AgentMiddleware, ...], *,
     names = ", ".join(classes)
     tail = "; ".join(_DROP_CLAUSES[c] for c in classes)
     warn_once(
-        _WARNED_LEGACY_KW, f"middleware_dropped:{via}:{_stage_of(tag)}",
-        f"WARN [deepagents]: via={via} drops {names} (no tool stack on this "
+        _WARNED_LEGACY_KW, f"middleware_dropped:{via}:{tag_stage(tag)}",
+        f"WARN [{via}]: via={via} drops {names} (no tool stack on this "
         f"leg); {tail}.")
 
 
@@ -1113,15 +1093,51 @@ def _warn_model_call_budget_not_metered(parent_middleware: tuple[AgentMiddleware
     if not any(isinstance(mw, ModelCallBudget) for mw in parent_middleware):
         return
     warn_once(
-        _WARNED_LEGACY_KW, f"middleware_dropped_with_stack:{via}:{_stage_of(tag)}",
-        f"WARN [deepagents]: via={via} does not meter ModelCallBudget on this "
+        _WARNED_LEGACY_KW, f"middleware_dropped_with_stack:{via}:{tag_stage(tag)}",
+        f"WARN [{via}]: via={via} does not meter ModelCallBudget on this "
         f"leg; {_MODEL_CALL_BUDGET_CLAUSE}.")
+
+
+class _ResultChain:
+    """The caller's result callback, then the middleware's; a message with a submit holds those."""
+
+    def __init__(self, caller: Callable[[str, dict, str], None] | None,
+                 parent_middleware: tuple[AgentMiddleware, ...]) -> None:
+        """Chain *caller* (may be None) before *parent_middleware*."""
+        self._caller = caller
+        self._middleware = parent_middleware
+
+    def __call__(self, name: str, args: dict, text: str) -> None:
+        """Pass one tool result to the caller, then to every middleware."""
+        if self._caller is not None:
+            self._caller(name, args, text)
+        middleware_hooks.note_tool_result(self._middleware, name, args, text,
+                                          is_error=text.startswith("ERROR:"))
+
+    def begin(self, names: Sequence[str]) -> None:
+        """A message calls *names*: with a submit among other tools, siblings credit after it."""
+        if RESPONSE_MODEL_TOOL_NAME in names and len(names) > 1:
+            middleware_hooks.hold_credits(self._middleware)
+
+    def end(self) -> None:
+        """The message's calls are done: credit anything still held."""
+        middleware_hooks.release_credits(self._middleware)
+
+
+def _chain_result_callback(legacy_kw: dict[str, object],
+                           parent_middleware: tuple[AgentMiddleware, ...]) -> None:
+    """Make ``legacy_kw["on_tool_result"]`` run the caller's callback, then the middleware's."""
+    if not parent_middleware:
+        return
+    caller_result = cast("Callable[[str, dict, str], None] | None", legacy_kw.get("on_tool_result"))
+    legacy_kw["on_tool_result"] = _ResultChain(caller_result, parent_middleware)
 
 
 def _adapt_tools(tool_builder: ToolBuilder | None, *, model_id: str, cwd: str,
                  fact_tools: Sequence[str],
                  parent_middleware: tuple[AgentMiddleware, ...],
-                 legacy_kw: dict[str, object], tag: str | None, via: str):
+                 legacy_kw: dict[str, object], tag: str | None, via: str,
+                 allowed_tools: Sequence[str] | None = ()):
     """Materialise the caller's fact tools into ``sdk``/``openai`` agentic kwargs."""
     # None warns, never silent; extra_tools/extra_dispatch must be CHAINED — exploit verif uses them
     if tool_builder is None or not fact_tools:
@@ -1151,7 +1167,9 @@ def _adapt_tools(tool_builder: ToolBuilder | None, *, model_id: str, cwd: str,
         return caller_dispatch(name, args) if caller_dispatch is not None else None
 
     legacy_kw["extra_dispatch"] = _dispatch
+    _chain_result_callback(legacy_kw, parent_middleware)
     # The guard delegates to the caller's own EvidenceGate, so limits/counters are shared
+    stack.offer_local(allowed_tools)
     legacy_kw["submit_guard"] = stack.submit_guard
     # Withdraws an exhausted tool from `tools`: a bare refusal had models re-asking for turns
     legacy_kw["exhausted_tools"] = stack.exhausted_tools
@@ -1168,8 +1186,7 @@ def _resume_agentic_deepagents(session_id: str, instruction: str, *, model: obje
     if held is None:
         raise SessionNotResumableError(
             f"session {session_id!r} was never pinned or has been released")
-    # <= 0 is no clock: a 0 reaching _run_sync is an instant VVAH-E008
-    timeout = timeout if (timeout is not None and timeout > 0) else None
+    # <= 0 scales to None, no clock: a 0 reaching _run_sync is an instant VVAH-E008
     session_timeout = effort_scaled_seconds(timeout, held.effort, kind=ClockKind.SESSION)
     # A raising budget is already past its forced final turn; ungranted, the resume hits VVAH-E007
     for mw in held.parent_middleware:
@@ -1185,12 +1202,7 @@ def _resume_agentic_deepagents(session_id: str, instruction: str, *, model: obje
 
 def resume_agentic(session_id: str, instruction: str, *, model: object, cfg: object,
                    tag: str | None = None, timeout: float | None = None) -> str:
-    """Continue *session_id*'s stopped session with *instruction*, on whichever route owns it.
-
-    The route stops its own session before the stage deadline (deadline_bound); this is the
-    stage's one resume of it, dispatched by the model's resolved via. A route with no resume
-    yet raises SessionNotResumableError, so resume_or_replay falls back to a transcript replay.
-    """
+    """Continue *session_id* with *instruction*; raises SessionNotResumableError when it can't."""
     via = resolve(model).via
     if via == "cli":
         return _cli.session.resume_agentic(session_id, instruction, timeout=timeout, tag=tag)
@@ -1222,6 +1234,9 @@ def dispatch_agentic(
     agents: dict[str, object] | None = None,
     allow_shell: bool = False,
     session_id: str = "",
+    skills_prompt: str | None = None,
+    skills_exclude: frozenset[str] = frozenset(),
+    graph_first: bool = True,
     **legacy_kw: object,
 ) -> str:
     """Route a tool-using loop by the model's resolved ``via``."""
@@ -1229,13 +1244,13 @@ def dispatch_agentic(
     via = resolve(model).via
     if via != "deepagents":
         mcp_bridged = (via == "cli" and tool_builder is not None and fact_tools
-                       and knob(cfg, "cli.mcp_tools", True))
+                       and knob(cfg, "cli.mcp_tools"))
         tokens = int(max_output_tokens) if max_output_tokens else None
         if tokens:
             tokens = clamp_output_tokens(tokens, model, tag=tag)
         if response_model is not None:
             if via == "cli":
-                legacy_kw["json_schema"] = _json_schema_of(response_model)
+                legacy_kw["json_schema"] = plain_json_schema(response_model)
             elif via in ("sdk", "openai"):
                 # Raising here would lose S4 units as unparseable prose
                 legacy_kw["response_model"] = response_model
@@ -1260,8 +1275,9 @@ def dispatch_agentic(
             # `stream_cb` is cli.py's raw stream-json sink; the bridge's typed events break it
             legacy_kw.pop("stream_cb", None)
             legacy_kw.pop("permission_mode", None)   # the bridge's gate owns policy
-            # The bridge re-lowers it itself (cli_mcp._schema_for), so drop the precomputed dict
+            # The bridge re-lowers it (models.plain_json_schema), so drop the precomputed dict
             legacy_kw.pop("json_schema", None)
+            _warn_model_call_budget_not_metered(parent_middleware, via=via, tag=tag)
             return cli_mcp.agentic_with_tools(
                 user_prompt, model=resolve(model).model_id,
                 system_prompt=system_prompt, allowed_tools=allowed_tools,
@@ -1298,7 +1314,7 @@ def dispatch_agentic(
             stack = _adapt_tools(
                 tool_builder, model_id=resolve(model).model_id, cwd=cwd,
                 fact_tools=fact_tools, parent_middleware=parent_middleware,
-                legacy_kw=legacy_kw, tag=tag, via=via)
+                legacy_kw=legacy_kw, tag=tag, via=via, allowed_tools=allowed_tools)
         text = registry.agentic(
             user_prompt, model=model, system_prompt=system_prompt,
             allowed_tools=allowed_tools, cwd=cwd, max_budget_usd=max_budget_usd,
@@ -1332,4 +1348,7 @@ def dispatch_agentic(
         timeout=timeout,
         session_id=session_id,
         think_in_prompt=think_in_prompt_enabled(cfg),
+        skills_prompt=skills_prompt,
+        skills_exclude=skills_exclude,
+        graph_first=graph_first,
     )

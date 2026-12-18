@@ -1,0 +1,49 @@
+# Copyright 2026 Visa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+rules:
+- id: py.debug.flag-literal
+  kind: sink
+  family: debug-mode
+  query: |
+    (assignment
+      left: (identifier) @name (#match? @name "^DEBUG$")
+      right: (true)) @call
+  show: "DEBUG = True"
+  says: debug mode enabled by a literal, not an environment-gated default
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/Error_Handling_Cheat_Sheet.html
+  cwe: CWE-489
+- id: py.debug.run-kwarg
+  kind: sink
+  family: debug-mode
+  query: |
+    (call
+      arguments: (argument_list (keyword_argument name: (identifier) @k (#match? @k "^(debug|use_debugger)$")
+                                                  value: (true)))) @call
+  show: run(debug=True)
+  says: debug mode enabled on the running server
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/Error_Handling_Cheat_Sheet.html
+  cwe: CWE-489
+- id: py.debug.attribute-or-config
+  kind: sink
+  family: debug-mode
+  query: |
+    [(assignment left: (attribute attribute: (identifier) @n1 (#eq? @n1 "debug")) right: (true))
+     (assignment left: (subscript subscript: (string) @n2 (#match? @n2 "^['\"](DEBUG|ENV)['\"]$")) right: [(true) (string)] @v)
+     (pair key: (string) @n3 (#match? @n3 "^['\"]DEBUG['\"]$") value: (true))] @call
+  unless: (?i)=\s*['"](production|prod|false|0)['"]
+  show: debug mode enabled
+  says: debug mode enabled by a literal, not an environment-gated default
+  cite: https://flask.palletsprojects.com/en/stable/config/#DEBUG
+  cwe: CWE-489

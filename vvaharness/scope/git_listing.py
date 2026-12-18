@@ -29,17 +29,15 @@ class GitListingError(RuntimeError):
 
 
 def list_git_files(directory: Path) -> list[str] | None:
-    """Paths under *directory*, relative to it, that git tracks or no ignore rule matches.
-
-    A submodule or a nested repository is listed as its folder.
-
-    Returns:
-        The paths, or None when *directory* is not in a git work tree, or git is missing and
-        *directory* has no `.git`.
-
-    Raises:
-        GitListingError: If git fails or rejects the repository, or is missing for one.
-    """
+    """Paths under *directory*, relative to it, that git tracks or no ignore rule matches."""
+    # A submodule or a nested repository is listed as its folder.
+    #
+    # Returns:
+    #     The paths, or None when *directory* is not in a git work tree, or git is missing and
+    #     *directory* has no `.git`.
+    #
+    # Raises:
+    #     GitListingError: If git fails or rejects the repository, or is missing for one.
     env = git_env_without_overrides()
     env["LC_ALL"] = "C"  # the not-a-repository check reads an English message
     try:

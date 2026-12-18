@@ -123,7 +123,7 @@ def test_run_cases_marks_session_failure_as_failure(monkeypatch, capsys) -> None
     )
     monkeypatch.setattr(_run, "_process_case", lambda case, run: failed)
     run = _run.ValidationRun(
-        repo=Path("/tmp"), workspace_root=Path("/tmp"), config=None, run_id="x",
+        repo=Path("/tmp"), workspace_root=Path("/tmp"), config=None, scan_id="x",
         provenance=Provenance(), policy=None,
     )
 

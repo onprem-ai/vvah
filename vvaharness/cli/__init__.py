@@ -26,6 +26,7 @@ from pathlib import Path
 from vvaharness.cli import _app
 from vvaharness.cli._commands import (
     _ICON,
+    _dedup,
     _doctor,
     _estimate,
     _ev_replay,
@@ -94,11 +95,12 @@ __all__ = [
 
 
 _COMMAND_HELP: tuple[tuple[str, str], ...] = (
-    ("setup", "Guided readiness check: AI agents, keys, deps, gateway, config"),
+    ("setup", "Guided readiness check: AI agents, keys, deps, gateway, config, MITRE CWE/CAPEC data (--refresh-mitre)"),
     ("doctor", "Check credentials + live backend connectivity (read-only)"),
     ("estimate", "Print a rough scope/cost preview for a repo (no API spend)"),
-    ("gc", "Delete old runs: checkpoints and code-graph workspaces (--keep-runs / --max-age-days / --dry-run)"),
+    ("gc", "Delete old scans with their checkpoints, findings, threats and replay data, except each repo's newest recorded scan and the scans kept scans resumed from, and the code-graph workspaces and auto-step1 overlay of repos left with none (--keep-runs / --max-age-days / --dry-run)"),
     ("scan", "Scan a repo (or --repo-file batch) for vulnerabilities"),
+    ("dedup", "Compare one recorded scan with older scans; report only"),
     ("remediate", "Walk findings from a prior scan and remediate them"),
     ("validate", "Run the s11 agentic validation agent on applied remediations"),
     ("ev-replay", "Re-check exploit-verified findings against a REDEPLOYED target"),
@@ -111,13 +113,12 @@ _NOTES: tuple[str, ...] = (
     "  doctor --cache-probe: opt-in live prompt-cache diagnostic. Spends real tokens"
     " (~65-70k/model, printed first); never runs during `scan`.",
     "  remediate: --interactive/-i to pick from a menu; --mode fix|report-only; --top N"
-    " overrides step_remediate.top_n_findings (--top all remediates every one); --verbose/-v.",
+    " overrides the default cap of 5 (--top all remediates every one); --verbose/-v.",
     "",
     "[heading]Config[/heading]",
     "  ./config.yaml when present, otherwise the packaged default.",
-    "  Customise: cp vvaharness/config/profiles/sdk.yaml config.yaml   (see also full.yaml)",
-    "  sdk/full profiles enable S10/S11; default/taint/sandbox disable them. A local overlay can"
-    " override these flags.",
+    "  Customise: cp vvaharness/config/profiles/default.yaml config.yaml   (see also semgrep.yaml, advanced.yaml and sandbox.yaml)",
+    "  The shipped profiles disable S10/S11. A local overlay can enable them.",
     "  Standalone remediate and validate remain available when the scan flags are false.",
     "",
     "[heading]Quick start[/heading]",
@@ -203,11 +204,9 @@ _HELP_TOKENS = frozenset({"-h", "--help", "help"})
 
 
 def _canonical_command(args: list[str]) -> list[str]:
-    """Make the implicit-scan form explicit so the gate and dispatch agree on one command token.
-
-    Unlike :func:`_with_command`, this is safe on an empty argv and leaves help tokens alone — the
-    forms the containment gate must classify before the inner parser runs.
-    """
+    """Make the implicit-scan form explicit so the gate and dispatch agree on one command token."""
+    # Unlike :func:`_with_command`, this is safe on an empty argv and leaves help tokens alone — the
+    # forms the containment gate must classify before the inner parser runs.
     if not args or args[0] in _app.COMMANDS or args[0] in _HELP_TOKENS:
         return args
     return ["scan", *args]
@@ -237,6 +236,8 @@ def _dispatch(args: list[str]) -> int:
         return _estimate(args[1:])
     if cmd == "gc":
         return _gc(args[1:])
+    if cmd == "dedup":
+        return _dedup(args[1:])
     if cmd == "remediate":
         return _remediate(args[1:])
     if cmd == "ev-replay":

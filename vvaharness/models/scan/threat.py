@@ -16,9 +16,10 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, WithJsonSchema, field_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from vvaharness.models.scan._coerce import _coerce_enum, _coerce_str_list
 
@@ -80,12 +81,79 @@ _LIKELIHOOD_ALIAS = {
     "very_likely": "almost_certain", "certain": "almost_certain",
     "definite": "almost_certain", "inevitable": "almost_certain",
 }
+_STRIDE = {"spoofing", "tampering", "repudiation", "info_disclosure",
+          "denial_of_service", "elevation_of_privilege"}
+_STRIDE_ALIAS = {
+    "spoof": "spoofing", "authentication": "spoofing",
+    "tamper": "tampering", "integrity": "tampering",
+    "repudiate": "repudiation", "non_repudiation": "repudiation",
+    "information_disclosure": "info_disclosure", "disclosure": "info_disclosure",
+    "confidentiality": "info_disclosure", "info": "info_disclosure",
+    "dos": "denial_of_service", "availability": "denial_of_service",
+    "elevation": "elevation_of_privilege", "privilege_escalation": "elevation_of_privilege",
+    "eop": "elevation_of_privilege", "authorization": "elevation_of_privilege",
+}
+
+
+_PAIR_LEN = 2  # a (file, line) or (file, function) tuple
+
+
+def _coerce_file_line_pairs(v: Any, label: str) -> list[tuple[str, int]]:
+    """(file, line) pairs from the known-sinks block; malformed entries are dropped, not raised."""
+    if not isinstance(v, (list, tuple)):
+        return []
+    out: list[tuple[str, int]] = []
+    for item in v:
+        if isinstance(item, (list, tuple)) and len(item) == _PAIR_LEN:
+            file, line = item
+            try:
+                out.append((str(file).strip(), int(line)))
+            except (TypeError, ValueError):
+                log.warning("LLM output coercion: %s dropped malformed pair %r", label, item)
+        else:
+            log.warning("LLM output coercion: %s dropped malformed pair %r", label, item)
+    return out
+
+
+def _coerce_file_func_pairs(v: Any, label: str) -> list[tuple[str, str]]:
+    """(file, function) pairs from the known-entry-points block; malformed entries are dropped."""
+    if not isinstance(v, (list, tuple)):
+        return []
+    out: list[tuple[str, str]] = []
+    for item in v:
+        if (isinstance(item, (list, tuple)) and len(item) == _PAIR_LEN
+                and all(isinstance(x, str) for x in item)):
+            out.append((item[0].strip(), item[1].strip()))
+        else:
+            log.warning("LLM output coercion: %s dropped malformed pair %r", label, item)
+    return out
+
+
+def _require_cwe(schema: dict[str, Any]) -> None:
+    """Mark ``cwe`` required in the schema the model fills, while stored rows may predate it."""
+    required = schema.setdefault("required", [])
+    if "cwe" not in required:
+        required.append("cwe")
+
+
+# Pairs without prefixItems/minItems/maxItems: some gateways accept only a narrower schema dialect
+_PAIRS_SCHEMA = WithJsonSchema(
+    {"type": "array", "items": {"type": "array", "items": {"type": "string"}}})
 
 
 class Threat(BaseModel):
+    model_config = ConfigDict(json_schema_extra=_require_cwe)
+
     # Assigned from list position after the model replies: a minted id is checkable against nothing
     id: str = ""
     threat: str
+    cwe: str = Field(
+        default="",
+        description=(
+            "The one weakness class this threat is, as the most specific defensible "
+            "CWE id, e.g. \"CWE-307\". One threat per CWE per site."
+        ),
+    )
     actor: Literal["remote_unauth", "remote_auth", "adjacent_network",
                    "local_user", "local_admin", "supply_chain", "insider"]
     surface: str                     # entry_point name from trust_boundaries
@@ -104,11 +172,43 @@ class Threat(BaseModel):
     likelihood: Literal["very_rare", "rare", "possible", "likely", "almost_certain"]
     controls: str = ""
     evidence: str = ""
+    enables: tuple[str, ...] = ()    # ids of threats this one's outcome is a precondition for
+    stride_type: Literal["spoofing", "tampering", "repudiation", "info_disclosure",
+                         "denial_of_service", "elevation_of_privilege"] = "tampering"
+    # (file, line) copied verbatim from the KNOWN SITES block S2 is shown
+    related_sinks: Annotated[tuple[tuple[str, int], ...], _PAIRS_SCHEMA] = ()
+    # (file, function) copied verbatim from the ENTRY POINTS block -- no line is ever shown
+    # for an entry point there, so function name (not line) is the only citable coordinate
+    related_entry_points: Annotated[tuple[tuple[str, str], ...], _PAIRS_SCHEMA] = ()
+    # Site category: s2's stamp from the rule family, else `cwe`; never asked of the model
+    category: SkipJsonSchema[str] = ""
+    # The store fills it with the threat's resolved site key; never asked of the model
+    site_key: SkipJsonSchema[str] = ""
+
+    @field_validator("cwe", mode="before")
+    @classmethod
+    def _v_cwe(cls, v: Any) -> str:
+        return v.strip() if isinstance(v, str) else ""
 
     @field_validator("actor", mode="before")
     @classmethod
     def _v_actor(cls, v):
         return _coerce_enum(v, _ACTORS, _ACTOR_ALIAS, "remote_auth")
+
+    @field_validator("stride_type", mode="before")
+    @classmethod
+    def _v_stride_type(cls, v: Any) -> str:
+        return _coerce_enum(v, _STRIDE, _STRIDE_ALIAS, "tampering")
+
+    @field_validator("related_sinks", mode="before")
+    @classmethod
+    def _v_related_sinks(cls, v: Any) -> Any:
+        return _coerce_file_line_pairs(v, "Threat.related_sinks")
+
+    @field_validator("related_entry_points", mode="before")
+    @classmethod
+    def _v_related_entry_points(cls, v: Any) -> Any:
+        return _coerce_file_func_pairs(v, "Threat.related_entry_points")
 
     @field_validator("impact", mode="before")
     @classmethod
@@ -124,6 +224,11 @@ class Threat(BaseModel):
     @classmethod
     def _v_surface_files(cls, v: Any) -> Any:
         return _coerce_str_list(v, "Threat.surface_files")
+
+    @field_validator("enables", mode="before")
+    @classmethod
+    def _v_enables(cls, v: Any) -> Any:
+        return _coerce_str_list(v, "Threat.enables")
 
 
 class ThreatModel(BaseModel):
@@ -219,7 +324,22 @@ def _sensitivity_of(t: Threat, tm: ThreatModel) -> int:
     return _SENSITIVITY_RANK.get(a.sensitivity, 0) if a else 0
 
 
-def _rank_key(t: Threat, tm: ThreatModel) -> tuple:
+def _reach_counts(threats: list[Threat]) -> dict[str, int]:
+    """How many distinct other threats each threat's ``enables`` edges lead to, transitively."""
+    edges = {t.id: t.enables for t in threats}
+    counts: dict[str, int] = {}
+    for t in threats:
+        seen, stack = {t.id}, list(t.enables)
+        while stack:
+            e = stack.pop()
+            if e not in seen:
+                seen.add(e)
+                stack.extend(edges.get(e, ()))
+        counts[t.id] = len(seen) - 1
+    return counts
+
+
+def _rank_key(t: Threat, tm: ThreatModel, reach: dict[str, int]) -> tuple:
     """Sort key giving a deterministic total order over threats, most severe first."""
     # No evidence-non-empty term: baseline threats carry evidence too, so it would boost them
     return (-_IMPACT_RANK.get(t.impact, 0),
@@ -227,6 +347,7 @@ def _rank_key(t: Threat, tm: ThreatModel) -> tuple:
             -_LIKELIHOOD_RANK.get(t.likelihood, 0),
             -_ACTOR_RANK.get(t.actor, 0),
             0 if (not t.controls or t.controls == "none") else 1,
+            -reach.get(t.id, 0),
             _id_ordinal(t.id),
             t.id)
 
@@ -308,8 +429,10 @@ def _cap_threats(tm: ThreatModel, max_threats: int) -> ThreatModel:
     from vvaharness.util.counters import COUNTERS  # keeps vvaharness.models a leaf
 
     # Sorting permutes only, `id` is never rewritten; no dedup (a similarity pass lost coverage)
-    threats = sorted(tm.threats, key=lambda t: _rank_key(t, tm))
+    reach = _reach_counts(tm.threats)
+    threats = sorted(tm.threats, key=lambda t: _rank_key(t, tm, reach))
     COUNTERS.bump("s2_threats_raw", len(threats))
+    COUNTERS.bump("s2_threats_with_enables", sum(1 for t in threats if t.enables))
     if len(threats) <= max_threats:
         return tm.model_copy(update={"threats": threats})
 
@@ -327,20 +450,10 @@ def _cap_threats(tm: ThreatModel, max_threats: int) -> ThreatModel:
     if evicted:
         COUNTERS.note("s2_threats_evicted_ids", ",".join(evicted))
     final = [threats[i] for i in sorted(kept)]  # already rank-ordered
-    return tm.model_copy(update={"threats": final})
-
-
-def _cap_assets(tm: ThreatModel, max_assets: int) -> ThreatModel:
-    if len(tm.assets) <= max_assets:
-        return tm
-    ranked = sorted(tm.assets,
-                    key=lambda a: (-_SENSITIVITY_RANK.get(a.sensitivity, 0), a.name))
-    return tm.model_copy(update={"assets": ranked[:max_assets]})
-
-
-def _cap_boundaries(tm: ThreatModel, max_boundaries: int) -> ThreatModel:
-    if len(tm.trust_boundaries) <= max_boundaries:
-        return tm
-    ranked = sorted(tm.trust_boundaries,
-                    key=lambda b: (-len(b.reachable_assets), b.entry_point))
-    return tm.model_copy(update={"trust_boundaries": ranked[:max_boundaries]})
+    kept_ids = {t.id for t in final}
+    pruned = [t if set(t.enables) <= kept_ids
+              else t.model_copy(update={"enables": tuple(e for e in t.enables if e in kept_ids)})
+              for t in final]
+    COUNTERS.bump("s2_enables_pruned",
+                  sum(len(a.enables) - len(b.enables) for a, b in zip(final, pruned, strict=True)))
+    return tm.model_copy(update={"threats": pruned})

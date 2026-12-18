@@ -1,0 +1,59 @@
+# Copyright 2026 Visa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+rules:
+- id: js.cookie.missing-secure
+  kind: sink
+  family: insecure-cookie
+  query: |
+    (call_expression
+      function: (member_expression object: (identifier) @o (#match? @o "^(res|response|resp|ctx|reply)$")
+                                   property: (property_identifier) @m (#match? @m "^cookie$"))) @call
+  unless: (?i)secure\s*:\s*(?!false\b)|^[^,]*,\s*(''|""|``)\s*[,)]
+  show: res.cookie (no Secure flag)
+  says: cookie set without the Secure flag
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html#cookies
+  cwe: CWE-614
+- id: js.cookie.missing-httponly
+  kind: sink
+  family: insecure-cookie
+  query: |
+    (call_expression
+      function: (member_expression object: (identifier) @o (#match? @o "^(res|response|resp|ctx|reply)$")
+                                   property: (property_identifier) @m (#match? @m "^cookie$"))) @call
+  unless: (?i)httponly\s*:\s*(?!false\b)|^[^,]*,\s*(''|""|``)\s*[,)]
+  show: res.cookie (no HttpOnly flag)
+  says: cookie set without the HttpOnly flag
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html#cookies
+  cwe: CWE-1004
+- id: js.cookie.session-middleware-flags
+  kind: sink
+  family: insecure-cookie
+  query: |
+    (call_expression function: (identifier) @f (#match? @f "^(session|cookieSession|expressSession)$")
+                     arguments: (arguments (object))) @call
+  unless: (?is)\bcookie\s*:\s*\{[^}]*\bsecure\s*:\s*(true|['"]auto['"]|process\.env|config\.|\w+\.secure)
+  show: session cookie without the Secure flag
+  says: the session middleware issues its cookie without the Secure flag
+  cite: https://github.com/expressjs/session#cookiesecure
+  cwe: CWE-614
+- id: js.cookie.flag-false
+  kind: sink
+  family: insecure-cookie
+  query: |
+    (pair key: [(property_identifier) (string)] @k (#match? @k "(?i)^['\"]?(httpOnly|secure)['\"]?$") value: (false)) @call
+  show: cookie security flag turned off
+  says: a cookie is configured with HttpOnly or Secure explicitly false
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html#cookies
+  cwe: CWE-1004

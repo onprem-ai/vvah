@@ -139,7 +139,7 @@ def _labelled(labels: Mapping[str, str], filters: Mapping[str, str] | None) -> b
 
 
 class FakeContainers:
-    """`client.containers`: `create` for the run and its sidecar, `run` for the EV gateway probe."""
+    """`client.containers`: `create` for the run, its sidecar and the EV gateway probe."""
 
     def __init__(
         self,
@@ -156,18 +156,32 @@ class FakeContainers:
         self.image: str | None = None
         self.proxy_image: str | None = None
         self.kwargs: dict[str, Any] = {}
-        #: Every `run()` call as asked for, so a test can pin the argv it was given.
-        self.ran: list[tuple[str, object, dict[str, Any]]] = []
+        #: The gateway probe's throwaway container, answering with *probe_gateway* if set.
+        self.probe = FakeContainer(
+            output=f"{probe_gateway}      host.docker.internal\n".encode() if probe_gateway else b""
+        )
+        #: Every gateway probe created, as asked for, so a test can pin its argv and kwargs.
+        self.probes: list[tuple[str, object, dict[str, Any]]] = []
         #: Containers an earlier run left behind, as `list()` reports them.
         self.leftovers: list[Any] = []
-        self._probe_gateway = probe_gateway
 
     def list(self, *, all: bool = False, filters: Mapping[str, str] | None = None) -> list[Any]:  # noqa: A002 — docker-py's keyword
         """`leftovers` carrying the filter's `key=value` label, as the daemon filters them."""
         return [c for c in self.leftovers if _labelled(c.labels, filters)]
 
     def create(self, image: str, **kwargs: object) -> FakeContainer:
-        """By NAME, not by image: both containers are created from a resolved image id."""
+        """By NAME, not by image: both containers are created from a resolved image id.
+
+        The gateway probe is told apart by its own argv alone, so a changed `evnet._PROBE`
+        breaks the probe tests instead of being satisfied by whatever this fake would have said.
+        """
+        # Lazy like the exception imports above, so this module stays importable either way.
+        from vvaharness.backends.sandbox.docker import evnet  # noqa: PLC0415
+
+        if kwargs.get("command") == list(evnet._PROBE):  # noqa: SLF001 - production's argv
+            self.probes.append((image, kwargs["command"], dict(kwargs)))
+            self.probe.kwargs = dict(kwargs)
+            return self.probe
         name = str(kwargs.get("name") or image)
         self.created.append(name)
         if name.startswith("vvaharness-egress-"):
@@ -179,21 +193,6 @@ class FakeContainers:
         self.image = image
         self.kwargs = dict(kwargs)
         return self.container
-
-    def run(self, image: str, command: object = None, **kwargs: object) -> bytes:
-        """The gateway probe's throwaway container; docker-py returns its OUTPUT, not a handle.
-
-        Answered for the probe's own argv alone, so a changed `evnet._PROBE` breaks the probe
-        tests instead of being satisfied by whatever this fake would have said anyway.
-        """
-        # Lazy like the exception imports above, so this module stays importable either way.
-        from vvaharness.backends.sandbox.docker import evnet  # noqa: PLC0415
-
-        self.ran.append((image, command, dict(kwargs)))
-        probe = list(evnet._PROBE)  # noqa: SLF001 - the probe argv production sends is the point
-        if not self._probe_gateway or command != probe:
-            return b""
-        return f"{self._probe_gateway}      host.docker.internal\n".encode()
 
 
 class FakeNetwork:

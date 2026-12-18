@@ -12,13 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Load per-CWE adversarial bypass hints from an operator-supplied ``validator_hints.yaml``.
-
-Hints steer the S11 panel, so they are read only from operator-controlled locations: the active
-profile's directory first, then the shipped/configured ``inputs/`` dir. Never cwd — inside a
-sandbox cwd is the scanned target, which could plant its own hints. An absent file means no
-hints, and a malformed one is ignored with a warning rather than aborting.
-"""
+"""Load per-CWE adversarial bypass hints from an operator-supplied ``validator_hints.yaml``."""
+# Hints steer the S11 panel, so they are read only from operator-controlled locations: the active
+# profile's directory first, then the shipped/configured ``inputs/`` dir. Never cwd — inside a
+# sandbox cwd is the scanned target, which could plant its own hints. An absent file means no
+# hints, and a malformed one is ignored with a warning rather than aborting.
 from __future__ import annotations
 
 from pathlib import Path
@@ -36,11 +34,10 @@ _CONFIG_DIR: Path | None = None
 
 
 def _shipped_path() -> Path:
-    """The shipped/configured hints file, via the resolver the remediation rules already use.
-
-    ``locate_rule`` searches the source checkout's ``inputs/``, then
-    ``<sys.prefix>/share/vvaharness/rules``, then the ``inputs_dir`` ``vvaharness setup`` recorded.
-    """
+    """The shipped/configured hints file, via the resolver the remediation rules already use."""
+    # ``locate_rule`` searches the source checkout's ``inputs/``, then
+    # ``<sys.prefix>/share/vvaharness/rules``, then the ``inputs_dir`` ``vvaharness setup``
+    # recorded.
     # Imported here: `remediation_agent.__init__` pulls ~130 modules, and this is a cold path.
     from vvaharness.remediation_agent.rule_paths import locate_rule
 
@@ -80,8 +77,8 @@ def _resolve_raw() -> dict[str, object]:
     raw = _parse_hints(path)
     if raw is None:
         print(
-            f"validate: ignoring malformed hints file; "
-            f"proceeding without per-CWE bypass hints"
+            "validate: ignoring malformed hints file; "
+            "proceeding without per-CWE bypass hints"
         )
         return {}
     return raw

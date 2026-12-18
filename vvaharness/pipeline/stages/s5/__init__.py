@@ -16,12 +16,8 @@
 from __future__ import annotations
 
 from vvaharness.models import ContextPackage, DroppedFinding, Finding
-from vvaharness.pipeline.callgraph_consumer import (
-    entry_anchor_lines,
-    seed_paths_by_file,
-)
-from vvaharness.pipeline.stages import s7_dedup
-from vvaharness.pipeline.stages.s5 import detectors, reanchor
+from vvaharness.pipeline.callgraph_consumer import entry_anchor_lines
+from vvaharness.pipeline.stages.s5 import anchor, dedup, reanchor
 from vvaharness.pipeline.stages.s5.enrich import FileCache, enrich
 from vvaharness.pipeline.stages.s5.gates import reject, reject_path
 from vvaharness.util import console, logs
@@ -29,23 +25,6 @@ from vvaharness.util.config import knob
 from vvaharness.util.counters import COUNTERS
 
 log = logs.get_logger(__name__)
-
-
-def _dropped(f: Finding, reason: str, detail: str) -> DroppedFinding:
-    """One audit-trail entry, so a removal is never silent."""
-    return DroppedFinding(file=f.file, line=f.line_start, vuln_class=f.vuln_class,
-                          title=f.title, chunk_id=f.chunk_id, reason=reason, detail=detail)
-
-
-def _line_tolerance(cfg) -> int:
-    """s5's trivial-dedup window, falling back to s7's shared key."""
-    s5 = getattr(cfg, "step5_prefilter", None)
-    s7 = getattr(cfg, "step7_dedup", None)
-    # A profile's 0 (exact-line matching) is a real value, so test None, not falsiness.
-    tol = getattr(s5, "line_tolerance", None)
-    if tol is None:
-        tol = getattr(s7, "line_tolerance", 3)
-    return int(tol)
 
 
 def _breakdown(dropped: list[DroppedFinding]) -> str:
@@ -56,64 +35,57 @@ def _breakdown(dropped: list[DroppedFinding]) -> str:
     return ", ".join(f"{n} {k.lower()}" for k, n in sorted(by.items()))
 
 
-def run(findings: list[Finding], ctx: ContextPackage, cfg
+def run(findings: list[Finding], ctx: ContextPackage, cfg,
         ) -> tuple[list[Finding], list[DroppedFinding]]:
     """Enrich every finding, drop those whose coordinates do not exist, dedupe the rest."""
     log.info("s5/enrich: starting - findings=%d", len(findings))
-    cache = FileCache(ctx.repo_root, max_kb=int(knob(cfg, "step1.max_file_kb", 1024)))
+    cache = FileCache.for_scan(ctx.repo_root, cfg)
     valid_files = set(ctx.all_files) if ctx.all_files else None
     anchors = entry_anchor_lines(ctx)
-    seeds = seed_paths_by_file(ctx.seed_taint_paths)
-    tol = _line_tolerance(cfg)
 
     reanchorer = None
-    if knob(cfg, "step5_prefilter.sink_reanchor", True):
+    if knob(cfg, "step5_prefilter.sink_reanchor"):
         reanchorer = reanchor.Reanchorer(
-            cache, reanchor.sink_patterns_by_cwe(),
-            int(knob(cfg, "step5_prefilter.sink_reanchor_max_move_lines", 40)))
+            cache, reanchor.sink_lines_by_family(ctx.graph_handle),
+            int(knob(cfg, "step5_prefilter.sink_reanchor_max_move_lines")),
+            by_line_site_key=reanchor.site_keys_by_line(ctx.graph_handle))
+
+    # Path gate first: anchor, enrich and reanchor read disk, so an out-of-inventory path must do no I/O
+    gated = [(raw, reject_path(raw, valid_files)) for raw in findings]
+    anchor_idx = anchor.anchor_index(ctx.repo_root, ctx.graph_handle, ctx.unsafe_sinks,
+                                     ctx.entry_points)
+    anchor.load_call_sites(anchor_idx, {raw.file for raw, verdict in gated if verdict is None})
 
     keep: list[Finding] = []
-    # Dedup judges proximity on s4's PRE-reanchor line, so re-anchoring cannot collapse two sinks
-    pre_anchor: list[int] = []
+    tiers: list[int] = []
     dropped: list[DroppedFinding] = []
-    for raw in findings:
-        # Path gate first: enrich/reanchor read disk, so an out-of-inventory path must do no I/O
-        f = raw
-        verdict = reject_path(raw, valid_files)
+    for raw, verdict in gated:
+        # The model's own line must exist, so an anchor cannot rescue a fabricated coordinate;
+        # the anchor reads this copy, whose line_end the gate clamps to the end of the file
+        f = raw.model_copy()
         if verdict is None:
-            f = enrich(raw, cache, anchors, seeds, reanchorer)
+            verdict = reject(f, valid_files, cache.lines(raw.file))
+        if verdict is None:
+            f, tier = anchor.anchored(f, anchor_idx)
+            f = enrich(f, cache, anchors, reanchorer)
             verdict = reject(f, valid_files, cache.lines(f.file))
         if verdict is None:
-            f.pre_anchor_line = int(raw.line_start)
             keep.append(f)
-            pre_anchor.append(int(raw.line_start))
+            tiers.append(tier)
             continue
         reason, detail = verdict
-        # "test/mock/example path" must not mint a slashed counter key.
-        COUNTERS.bump(f"s5_dropped_{detail.split()[0].lower().replace('/', '_')}")
-        dropped.append(_dropped(f, reason, detail))
+        COUNTERS.bump(f"s5_dropped_{detail.split()[0].lower()}")
+        dropped.append(DroppedFinding.of(f, reason, detail))
 
-    keep, dup_dropped = s7_dedup.prefilter(keep, tol, pre_anchor)
+    anchor.place_aliases(keep, tiers)
+    # Read at call time: the orchestrator package imports the stages that import this module
+    from vvaharness.orchestrator.content_id import stamp_content_ids
+    stamp_content_ids(keep, cache.lines, ctx.graph_handle, ctx.repo_root)
+    keep, dup_dropped = dedup.prefilter(keep, cfg, tiers=tiers)
     dropped.extend(dup_dropped)
 
-    # After reanchor+prefilter: the detectors' dedup-against-kept needs post-reanchor coordinates
-    n_det = 0
-    if knob(cfg, "step5_detectors.enabled", True):
-        max_rows = int(knob(cfg, "step5_detectors.max_rows", 200))
-        for row in detectors.run(keep, ctx, cache, tol, max_rows):
-            # No reanchorer: a detector row already sits on the statement its rule matched.
-            f = enrich(row, cache, anchors, seeds)
-            verdict = reject(f, valid_files, cache.lines(f.file))
-            if verdict is None:
-                keep.append(f)
-                n_det += 1
-                continue
-            COUNTERS.bump("s5_det_rejected")
-            dropped.append(_dropped(f, *verdict))
-
     tail = f" ({_breakdown(dropped)})" if dropped else " (nothing dropped)"
-    det_sfx = f" +{n_det} detector" if n_det else ""
-    console.write(f"  [s5-enrich] {len(findings)} → {len(keep)}{det_sfx}{tail}")
-    log.info("s5/enrich: complete - input=%d output=%d dropped=%d detector=%d",
-             len(findings), len(keep), len(dropped), n_det)
+    console.write(f"  [s5-enrich] {len(findings)} → {len(keep)}{tail}")
+    log.info("s5/enrich: complete - input=%d output=%d dropped=%d",
+             len(findings), len(keep), len(dropped))
     return keep, dropped

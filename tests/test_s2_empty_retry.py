@@ -134,7 +134,8 @@ def test_hollow_retry_is_a_no_tools_snapshot_ask(stub_agentic, stub_prompt, tmp_
     assert len(stub_prompt.calls) == 1
     call = stub_prompt.calls[0]
     assert call["kw"]["tag"] == "s2 threatmodel snapshot"
-    assert call["kw"]["system_prompt"] == s2.SYSTEM
+    from vvaharness.pipeline.stages.s2.prompts import snapshot_system
+    assert call["kw"]["system_prompt"] == snapshot_system()
     assert "This call has no tools" in call["prompt"]
     assert COUNTERS.get("s2_empty_retry_attempted") == 1
     assert COUNTERS.get("s2_empty_retry_recovered") == 1
@@ -403,7 +404,7 @@ def test_a_second_rejection_gives_up_and_logs_once(stub_agentic, tmp_path):
 
 # ─────────────────────────────────────────────────────────────────────────────
 # A reply clipped at a budget the route could not grow gets the same one resend
-# without the tier (the tier's thinking is billed inside step2.max_tokens)
+# without the tier (the tier's thinking is billed inside the stage's output-token budget)
 # ─────────────────────────────────────────────────────────────────────────────
 
 def test_an_at_cap_truncation_retries_once_without_the_tier(stub_agentic, tmp_path):
@@ -428,7 +429,7 @@ def test_an_at_cap_truncation_without_effort_is_not_retried(stub_agentic, tmp_pa
         TruncatedResponseError("at cap", stage="s2", requested=64000),
         _threats_response()))
     with pytest.raises(TruncatedResponseError):
-        s2.run(str(tmp_path), "repo", _cfg(via="sdk"), [], [],
+        s2.run(str(tmp_path), "repo", _cfg(via="sdk", effort=None), [], [],
                            ctx=_ctx(tmp_path))
     assert len(stub_agentic.calls) == 1
     assert COUNTERS.get("s2_truncated_retry_attempted") == 0

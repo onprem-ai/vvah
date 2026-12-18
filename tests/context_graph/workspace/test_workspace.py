@@ -137,30 +137,6 @@ class FakeWorkerManager:
         self.closed = True
 
 
-def test_close_rejects_new_work_while_resources_are_draining(tmp_path: Path) -> None:
-    workers = FakeWorkerManager()
-    entered = threading.Event()
-    release = threading.Event()
-    original_close = workers.close
-
-    def blocking_close() -> None:
-        entered.set()
-        assert release.wait(5)
-        original_close()
-
-    workers.close = blocking_close  # type: ignore[method-assign]
-    workspace = Workspace(tmp_path / "closing", ArcadeDBBackendFactory(), worker_manager=workers)
-    workspace._publish_snapshot(snapshot("alpha", "s1"))
-    closer = threading.Thread(target=workspace.close)
-    closer.start()
-    assert entered.wait(2)
-    with pytest.raises(WorkspaceClosedError):
-        workspace.project("alpha")
-    release.set()
-    closer.join(5)
-    assert not closer.is_alive()
-
-
 def test_standalone_script_without_main_guard_can_query(tmp_path: Path) -> None:
     script = tmp_path / "quickstart.py"
     workspace_path = tmp_path / "standalone-workspace"

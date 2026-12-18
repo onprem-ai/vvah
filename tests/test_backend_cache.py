@@ -472,7 +472,7 @@ def test_agentic_history_carries_exactly_one_marker_per_request(monkeypatch):
     monkeypatch.setattr(sdk._localtools, "supported", lambda tools: (tools, []))
     monkeypatch.setattr(sdk._localtools, "anthropic_schemas_for", lambda tools: [])
     monkeypatch.setattr(sdk._localtools, "execute",
-                        lambda name, args, cwd: "contents")
+                        lambda name, args, cwd, dirs=None: "contents")
     out = sdk.agentic("go", model="opus-4-6", cwd="/tmp", allowed_tools=["Read"])
     assert out == "done"
     assert len(recorder) == 2

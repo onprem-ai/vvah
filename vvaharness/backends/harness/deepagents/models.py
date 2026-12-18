@@ -170,12 +170,11 @@ class CompiledGraph(NamedTuple):
 
 
 class DeepAgentsGraphState(TypedDict, total=False):
-    """Terminal/delta LangGraph state; field names mirror validation's HarnessTerminalState."""
+    """Terminal/delta LangGraph state."""
 
     messages: list[BaseMessage]
     structured_response: object
     usage: TokenUsage
-    sdk_persona_reports: list[dict[str, object]]
 
 
 class StreamEvent(NamedTuple):

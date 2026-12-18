@@ -29,7 +29,6 @@ import json
 from collections.abc import AsyncIterator
 from pathlib import Path
 
-import pytest
 from anthropic._models import construct_type
 from anthropic.types import Usage
 from langchain_anthropic.chat_models import _create_usage_metadata
@@ -679,22 +678,3 @@ def test_streaming_dead_path_empty_response_metadata():
     assert snapshot is not None
     assert snapshot["cache_creation_input_tokens"] == 20
     assert snapshot["cache_read_input_tokens"] == 40
-
-
-def test_upstream_lenient_null_nested_values_typeerror_tripwire():
-    # Upstream tripwire, not our contract: through the SDK's LENIENT response
-    # parse a gateway may hand langchain a CacheCreation whose values are
-    # None, and _create_usage_metadata (langchain-anthropic 1.7.x) raises
-    # TypeError before any usage reaches this package. Real responses carry
-    # ints, so this cannot fire in practice. If an upgrade
-    # makes this test fail, the upstream bug was fixed — delete the pin.
-    shape = {
-        "input_tokens": 3,
-        "output_tokens": 59,
-        "cache_read_input_tokens": 1980,
-        "cache_creation_input_tokens": 1115,
-        "cache_creation": {"ephemeral_5m_input_tokens": None,
-                           "ephemeral_1h_input_tokens": None},
-    }
-    with pytest.raises(TypeError):
-        _meta_from_wire(shape)

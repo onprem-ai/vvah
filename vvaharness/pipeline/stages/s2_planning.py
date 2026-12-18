@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-PLAN_SYSTEM_PROMPT = (
+_PLAN_HEAD = (
     '## Planning is mandatory here\n\n'
     'Your FIRST action is `write_todos`. Do not emit the threat model before you have written a '
     'plan and worked it. Every threat you name has to rest on code you actually opened, and every '
@@ -34,11 +34,19 @@ PLAN_SYSTEM_PROMPT = (
     'Request handlers last — they are the best-covered code in any repo and the rest of the '
     'pipeline still sees them.\n'
     '  3. Open the entry points and confirm which are reachable unauthenticated.\n'
-    '  4. Establish module structure and blast radius from the graph rather than from directory '
-    'names: `GraphContext` for a symbol\'s callers, callees and imports in one call, '
-    '`GraphImpact` for whether anything reaches it, `GraphCommunityOf` for a file\'s module, '
-    '`GraphSinksInCommunity` for the sinks already known in it. One `GraphContext` call answers '
-    'what several Reads would.\n'
+)
+
+_GRAPH_SURFACE_STEP = (
+    '  4. Establish attack surface and blast radius from the graph rather than from directory '
+    'names: `FindSinks` for the dangerous calls under a directory, `FindSources` for the '
+    'confirmed untrusted-input entry points (each list capped, with a `total` that counts every '
+    'match), `TraceReach` for whether an '
+    'entry point reaches a function, `InspectCode` for its callers, callees and dangerous calls, '
+    '`TraceImpact` for what it ends up running. One call answers what several Reads '
+    'would.\n'
+)
+
+_PLAN_TAIL = (
     '  5. Read the container, CI and infrastructure files — `Dockerfile`, `docker-compose*.yml`, '
     'IaC, `.github/**`. Secrets and deployment posture live there and nowhere else.\n'
     '  6. Read the templates and client-side files. An unescaped interpolation of stored data is a '
@@ -53,6 +61,18 @@ PLAN_SYSTEM_PROMPT = (
     'threat model.'
 )
 
+_SEARCH_SURFACE_STEP = (
+    '  4. Establish attack surface and blast radius from the code rather than from directory '
+    'names: search across many files, one Grep per phrasing, for the dangerous calls and the '
+    'untrusted inputs, then follow each entry point to the code it calls.\n'
+)
+
+
+def build_plan_system_prompt(graph: bool) -> str:
+    """The planner's system prompt; its attack-surface step worded for whether the graph can answer."""
+    return _PLAN_HEAD + (_GRAPH_SURFACE_STEP if graph else _SEARCH_SURFACE_STEP) + _PLAN_TAIL
+
+
 PLAN_TOOL_DESCRIPTION = (
     'Record and update your threat-modelling plan. Call this FIRST, before any other tool, then '
     'keep it current: mark a todo in_progress when you start it and completed when you have '
@@ -62,6 +82,6 @@ PLAN_TOOL_DESCRIPTION = (
 )
 
 __all__ = [
-    "PLAN_SYSTEM_PROMPT",
     "PLAN_TOOL_DESCRIPTION",
+    "build_plan_system_prompt",
 ]

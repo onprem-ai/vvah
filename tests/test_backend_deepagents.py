@@ -807,10 +807,8 @@ def test_dispatch_prompt_deepagents_puts_effort_on_the_oneshot_options(
 
 # ── response_model lowering on the cli branch of dispatch_prompt ─────────────
 #
-# S7 (DedupDecisions) and S8 (ChainReport) pass response_model unconditionally.
-# Before this seam existed, via:cli raised ValueError BEFORE any model call, so
-# S7 silently returned [] (trivial same-site dedup only) and S8 degraded away
-# the whole chain stage. The CLI's --json-schema forces an internal
+# Structured stages pass response_model unconditionally. Before this seam
+# existed, via:cli raised ValueError BEFORE any model call. The CLI's --json-schema forces an internal
 # StructuredOutput tool — the analogue of the sdk route's forced
 # emit_structured_response — so the lowering is routing parity, not a fallback.
 
@@ -1546,15 +1544,6 @@ def test_run_sync_timeout_raises_and_cancels_the_future():
 
     with pytest.raises(concurrent.futures.TimeoutError):
         deep._run_sync(slow(), timeout=0.05)
-
-
-def test_run_sync_default_timeout_is_unbounded():
-    """No timeout argument behaves exactly as before: no behaviour change for
-    any of the many real callers that never pass one."""
-    async def coro():
-        return "value"
-
-    assert deep._run_sync(coro()) == "value"
 
 
 # ── oneshot native-tool exclusion (harness side) ─────────────────────────────
@@ -2309,12 +2298,13 @@ def test_dispatch_agentic_cli_keeps_dropping_deepagents_only_kwargs(monkeypatch,
 
 def test_dispatch_agentic_reports_the_evidence_gate_degradation_after_the_reply(
         monkeypatch, tmp_path, capsys):
+    from vvaharness.backends.harness import middleware_hooks
     from vvaharness.backends.harness.deepagents.evidence_gate import EvidenceGate
     from vvaharness.backends.llm import tool_adapter
 
     fake = _FakeRegistry(result="x" * 400)
     monkeypatch.setattr(deep, "registry", fake)
-    tool_adapter._WARNED.clear()
+    middleware_hooks._WARNED.clear()
 
     deep.dispatch_agentic(
         "go", model=SimpleNamespace(id="m", via="openai"), cfg=_cfg_node(tmp_path),
@@ -2449,7 +2439,7 @@ def test_dispatch_agentic_cli_bridge_threads_response_model_through(monkeypatch,
 
 
 def test_dispatch_agentic_cli_bridge_threads_timeout_through(monkeypatch, tmp_path):
-    """S6's `step6_verify.batch_wall_clock_ceiling` / S2's `step2.timeout` reach
+    """S6's `step6_verify.batch_wall_clock_ceiling` / S2's wall-clock timeout reach
     `registry.agentic` -> `cli.agentic(timeout=)` unchanged on the plain via:cli
     leg (see the legacy-kwargs-forwarded-unchanged test above), but this branch
     calls `cli_mcp.agentic_with_tools` directly with an explicit kwarg list, so
@@ -2570,7 +2560,9 @@ def test_agentic_truncated_terminal_reports_the_budget_it_was_retried_at(
 
 def test_build_model_anthropic_timeout_scales_with_effort():
     """REQUEST table: `max` is ×1.2 on the per-request hang-stop, `high` is unchanged."""
-    from vvaharness.backends.harness.deepagents.options.model_building import build_model
+    from vvaharness.backends.harness.deepagents.options.model_building import (
+        build_model,
+    )
 
     env = {"ANTHROPIC_API_KEY": "sk-ant"}
     chat_max = build_model("claude-x", env, "anthropic", effort="max")
@@ -2582,7 +2574,9 @@ def test_build_model_anthropic_timeout_scales_with_effort():
 
 def test_build_model_openai_timeout_scales_with_effort():
     """Same REQUEST table on the OpenAI-compatible branch."""
-    from vvaharness.backends.harness.deepagents.options.model_building import build_model
+    from vvaharness.backends.harness.deepagents.options.model_building import (
+        build_model,
+    )
 
     env = {"OPENAI_API_KEY": "sk-test"}
     chat_max = build_model("gpt-x", env, "openai", effort="max")

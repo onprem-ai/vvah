@@ -139,18 +139,18 @@ def test_remediation_agent_phase_is_charged_to_s10():
 # ---------------------------------------------------------------------------
 
 def test_compose_reports_recorded_stage_fields():
-    stage_snap = {"s3": st.StageRecord(label="Step 3 — Decompose",
+    stage_snap = {"s2": st.StageRecord(label="Step 2 — Threat model",
                                        outcome="completed", duration_sec=41.2)}
-    token_snap = _token_snap({"s3-decompose": _bucket(prompt=1000,
-                                                      completion=200)},
+    token_snap = _token_snap({"s2-threatmodel": _bucket(prompt=1000,
+                                                        completion=200)},
                              prompt=1000, completion=200, calls=1,
                              calls_with_usage=1)
 
     section = st.compose_stage_section(stage_snap, token_snap,
-                                       {"decompose": "model-a"}, None)
-    entry = section["stages"]["s3"]
+                                       {"threatmodel": "model-a"}, None)
+    entry = section["stages"]["s2"]
 
-    assert entry["label"] == "Step 3 — Decompose"
+    assert entry["label"] == "Step 2 — Threat model"
     assert entry["outcome"] == "completed"
     assert entry["duration_sec"] == 41.2
     assert entry["tokens"] == _bucket(prompt=1000, completion=200)
@@ -374,7 +374,7 @@ def test_compose_reports_no_model_for_sarif_rendering():
         "s9": st.StageRecord(label="sarif", outcome="completed", duration_sec=2.0),
     }
     stages = st.compose_stage_section(stage_snap, _token_snap({}),
-                                     {"decompose": "model-a"}, None)["stages"]
+                                     {"threatmodel": "model-a"}, None)["stages"]
     assert stages["s9"]["model"] is None
 
 
@@ -466,23 +466,31 @@ def test_unattributed_is_zero_when_every_phase_maps():
 # ---------------------------------------------------------------------------
 
 def test_costs_each_phase_with_its_own_role_model():
-    """s1 spans two roles; each phase must be priced by its own model."""
+    """s6 spans two roles; each phase must be priced by its own model."""
     pricing = _table({
         "cheap-model": ModelPricing(input_per_mtok=1.0, output_per_mtok=2.0),
         "dear-model": ModelPricing(input_per_mtok=10.0, output_per_mtok=20.0),
     })
     token_snap = _token_snap({
-        "s1-autoexclude": _bucket(prompt=1_000_000),
-        "s1-preprocess": _bucket(completion=1_000_000),
+        "s6-verify": _bucket(prompt=1_000_000),
+        "s6-ev": _bucket(completion=1_000_000),
     })
 
     entry = st.compose_stage_section(
         {}, token_snap,
-        {"autoexclude": "cheap-model", "preprocess": "dear-model"},
-        pricing)["stages"]["s1"]
+        {"verify": "cheap-model", "exploit_verification.attacker": "dear-model"},
+        pricing)["stages"]["s6"]
 
     assert entry["cost_usd"] == pytest.approx(1.0 + 20.0)
-    assert entry["model"] == "dear-model"
+    assert entry["model"] == "cheap-model"
+
+
+def test_s8_costs_at_the_verify_model_when_models_chain_is_unset():
+    pricing = _table({"verify-model": ModelPricing(input_per_mtok=1.0, output_per_mtok=2.0)})
+    token_snap = _token_snap({"s8-chain": _bucket(prompt=1_000_000)})
+    entry = st.compose_stage_section({}, token_snap, {"verify": "verify-model"},
+                                     pricing)["stages"]["s8"]
+    assert (entry["model"], entry["cost_usd"]) == ("verify-model", pytest.approx(1.0))
 
 
 def test_stage_cost_honors_the_tables_cache_rate_defaults():

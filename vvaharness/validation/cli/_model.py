@@ -25,6 +25,7 @@ from vvaharness.backends.llm import registry as llm
 from vvaharness.backends.llm.deepagents import markers_on
 from vvaharness.config import Config as HarnessConfig
 from vvaharness.util import console
+from vvaharness.util.config import knob
 from vvaharness.validation.cli._parser import _tunable_overrides
 from vvaharness.validation.config.overrides import ValidateOverrides
 from vvaharness.validation.config.validate_role import (
@@ -82,7 +83,7 @@ def _check_persona_vendors(overrides: ValidateOverrides) -> str | None:
             f"validate: models.validate.{short_name} is {model!r}, which routes to "
             f"{'an OpenAI-compatible endpoint' if panel_anthropic else 'Anthropic'}, "
             f"but the panel runs on {panel} (from models.validate.orchestrator). "
-            f"Every persona shares the orchestrator's provider — a persona's own "
+            f"Every persona shares that role's provider — a persona's own "
             f"via/provider is not honoured. Set {short_name} to {wanted} model, or "
             f"change models.validate.orchestrator."
         )
@@ -118,7 +119,7 @@ def _warn_ignored_persona_routes(declared: list[str], via: str, provider: str | 
     route = f"{via}/{provider}" if provider else via
     console.write(
         f"validate: models.validate.{{{', '.join(declared)}}} declare "
-        f"via/provider — ignored; the panel runs on the orchestrator's "
+        f"via/provider — ignored; the panel runs on models.validate.orchestrator's "
         f"route ({route})"
     )
 
@@ -163,8 +164,7 @@ def _apply_model_env(config_path: str) -> ModelEnvResult:
         _warn_ignored_persona_routes(declared, via, provider)
 
     # validate_tools — read from step_validate.allowed_tools.
-    block = getattr(cfg, "step_validate", None)
-    tools = getattr(block, "allowed_tools", None) if block is not None else None
+    tools = knob(cfg, "step_validate.allowed_tools", None)
     if isinstance(tools, list) and tools:
         overrides["validate_tools"] = ",".join(str(t) for t in tools)
 

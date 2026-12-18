@@ -31,18 +31,11 @@ from vvaharness.util.events import Event
 
 log = logs.get_logger(__name__)
 
-
+_WINDOWS = os.name == "nt"
 
 
 def _which_abs(*names: str) -> str | None:
-    """shutil.which(), but reject a hit sourced from Windows's implicit cwd search (CWE-427).
-
-    That search prepends os.curdir to the lookup path unconditionally, so a cwd-planted
-    executable (e.g. a hostile scanned repo's claude.cmd) resolves through the curdir
-    entry and joins to a RELATIVE path — never the absolute path a real PATH directory
-    produces. Rejecting non-absolute hits removes the forged match without touching a
-    legitimate install.
-    """
+    """shutil.which(), rejecting a relative hit from Windows's implicit cwd search (CWE-427)."""
     for name in names:
         hit = shutil.which(name)
         if hit and Path(hit).is_absolute():
@@ -58,7 +51,7 @@ def _find_claude_cmd() -> list[str]:
             console.write(f"  [cli] using VVAHARNESS_CLAUDE_BINARY={override}")
             return [override]
         log.warning(Event.CLI_BINARY_OVERRIDE_MISSING, path=override)
-    if os.name == "nt":
+    if _WINDOWS:
         # Belt-and-suspenders for the bare-name fallback below: this tells CreateProcess
         # (which subprocess uses) to drop the current directory from its own search order
         # for any bare command name, on this process and everything it spawns (CWE-427).
@@ -87,7 +80,7 @@ def _find_claude_cmd() -> list[str]:
     return ["claude"]
 
 
-if os.name == "nt":
+if _WINDOWS:
     # Also at import: a batch clone can run before the first cli-route use
     os.environ.setdefault("NoDefaultCurrentDirectoryInExePath", "1")
 
@@ -172,6 +165,8 @@ def _cli_capabilities() -> dict:
         "disable_slash_commands": _flag_accepted("--disable-slash-commands", help_text),
         # Only read jail here: without it a session read /etc/hosts (2.1.270); off for apiKeyHelper
         "restricted": _flag_accepted("--restricted", help_text),
+        # Carries the fix-mode write jail's PreToolUse hook; --restricted still applies it
+        "settings": _flag_accepted("--settings", help_text),
         # Optimistic when unprobed: an unreadable --help must NOT downgrade structured output
         "json_schema": not probed or _flag_accepted("--json-schema", help_text),
         "permission_modes": modes,

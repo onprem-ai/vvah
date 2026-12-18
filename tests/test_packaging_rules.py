@@ -63,13 +63,25 @@ def _constraints_pins() -> dict[str, str]:
         pins[name.strip().lower()] = version.strip()
     return pins
 
-
 def _package_data_rules() -> list[str]:
+    """Only the shared ``rules/`` dumping ground -- the no-glob guard below is scoped to it."""
     data = tomllib.loads(_PYPROJECT.read_text(encoding="utf-8"))
     entries = data["tool"]["setuptools"]["package-data"]["vvaharness"]
     return [e for e in entries if e.startswith("rules/")]
 
 
+def _security_ruleset_package_data() -> list[str]:
+    data = tomllib.loads(_PYPROJECT.read_text(encoding="utf-8"))
+    entries = data["tool"]["setuptools"]["package-data"]["vvaharness"]
+    return [e for e in entries if e.startswith("codegraph/security/rules/")]
+
+
+def test_security_ruleset_is_packaged_as_one_glob():
+    """codegraph/security/rules/ is dedicated to ruleset.py alone, unlike rules/ below --
+    nothing else ever shares it, so one glob can't smuggle in an unrelated overlay."""
+    entries = _security_ruleset_package_data()
+    assert "codegraph/security/rules/**/*.yaml" in entries
+    assert "codegraph/security/rules/README.md" in entries
 def _data_file_entries() -> list[str]:
     """Every source path under ``[tool.setuptools.data-files]``, any destination."""
     data = tomllib.loads(_PYPROJECT.read_text(encoding="utf-8"))
@@ -457,11 +469,10 @@ def test_no_broad_rules_glob():
 
 
 def test_only_public_corpora_are_packaged():
-    """Only the public generic corpus may be packaged."""
-    allowed = {"rules/generic.kb.yaml"}
+    """No hand-written per-CWE corpus may be packaged under the shared rules/ directory --
+    CweGuidance's guidance is MITRE data (vendored CSVs), never a hand-rolled *.kb.yaml."""
     packaged_yaml = {e for e in _package_data_rules() if e.endswith((".yaml", ".yml"))}
-    extra = packaged_yaml - allowed
-    assert not extra, f"Unexpected rule corpora in packaging allowlist: {sorted(extra)}"
+    assert not packaged_yaml, f"Unexpected rule corpora in packaging allowlist: {sorted(packaged_yaml)}"
 
 
 def test_custom_kb_corpus_is_not_in_the_rules_tree():

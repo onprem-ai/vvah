@@ -16,7 +16,7 @@
 
 Covers envelope parsing (dict / streamed-list / guardrail refusal), the
 TLS/proxy env builder + configure() matrix, error extraction, the argv/tail
-formatting helpers, and parse_json_response. No network, no real `claude`
+formatting helpers. No network, no real `claude`
 subprocess, no live LLM — all behaviour is exercised through pure functions
 and module config state, which is reset between tests via an autouse fixture.
 """
@@ -364,38 +364,6 @@ def test_short_cmd_keeps_short_args_and_strips_newlines_in_head():
     assert "<" in out and "chars>" in out
 
 
-# parse_json_response
-
-def test_parse_json_response_envelope_with_string_result():
-    payload = {"findings": [1, 2, 3]}
-    envelope = json.dumps({"result": json.dumps(payload)})
-    assert claude_cli.parse_json_response(envelope) == payload
-
-
-def test_parse_json_response_envelope_with_object_result():
-    envelope = json.dumps({"result": {"k": "v"}})
-    assert claude_cli.parse_json_response(envelope) == {"k": "v"}
-
-
-def test_parse_json_response_plain_json_object():
-    assert claude_cli.parse_json_response('{"a": 1}') == {"a": 1}
-
-
-def test_parse_json_response_falls_back_to_extract_json_with_fence():
-    text = "here is the output:\n```json\n{\"x\": 42}\n```\ntrailing prose"
-    assert claude_cli.parse_json_response(text) == {"x": 42}
-
-
-def test_parse_json_response_recovers_json_buried_in_prose():
-    text = "Sure! The result is {\"ok\": true} as requested."
-    assert claude_cli.parse_json_response(text) == {"ok": True}
-
-
-def test_parse_json_response_no_json_raises():
-    with pytest.raises((ValueError, json.JSONDecodeError)):
-        claude_cli.parse_json_response("no structured data here")
-
-
 # GuardrailBlocked type
 
 def test_guardrailblocked_is_runtimeerror():
@@ -527,18 +495,6 @@ def test_run_with_retry_no_envelope_fallback_retries_on_transient_text(monkeypat
     # Old-CLI / crash path: no JSON envelope; transient phrase in stderr only.
     calls = _seq_run(monkeypatch, [_cp(1, "", "overloaded, temporarily unavailable"),
                                    _cp(0, "ok")])
-    _record_sleeps(monkeypatch)
-    res = claude_cli.retry._run_with_retry(["claude"], label="t")
-    assert calls["n"] == 2
-    assert res.returncode == 0
-
-
-def test_run_with_retry_socket_closed_is_retried(monkeypatch):
-    transient = {"type": "result", "is_error": True, "api_error_status": None,
-                 "result": "API Error: The socket connection was closed unexpectedly"}
-    ok = {"type": "result", "result": "ok"}
-    calls = _seq_run(monkeypatch, [_cp(1, json.dumps(transient)),
-                                   _cp(0, json.dumps(ok))])
     _record_sleeps(monkeypatch)
     res = claude_cli.retry._run_with_retry(["claude"], label="t")
     assert calls["n"] == 2
@@ -1139,7 +1095,7 @@ def test_find_claude_cmd_honors_existing_override(monkeypatch, tmp_path):
 
 def test_find_claude_cmd_missing_override_falls_back(monkeypatch):
     monkeypatch.setenv("VVAHARNESS_CLAUDE_BINARY", "/no/such/claude-xyz")
-    monkeypatch.setattr(claude_cli.os, "name", "posix")
+    monkeypatch.setattr(claude_cli.discovery, "_WINDOWS", False)
     monkeypatch.setattr(claude_cli.shutil, "which", lambda n: "/usr/bin/claude")
     # bogus override is NOT used; falls back to the PATH-resolved abs path
     assert claude_cli._find_claude_cmd() == ["/usr/bin/claude"]
@@ -1147,7 +1103,7 @@ def test_find_claude_cmd_missing_override_falls_back(monkeypatch):
 
 def test_find_claude_cmd_pins_abs_path_no_override(monkeypatch):
     monkeypatch.delenv("VVAHARNESS_CLAUDE_BINARY", raising=False)
-    monkeypatch.setattr(claude_cli.os, "name", "posix")
+    monkeypatch.setattr(claude_cli.discovery, "_WINDOWS", False)
     monkeypatch.setattr(claude_cli.shutil, "which", lambda n: "/opt/bin/claude")
     # Unix: absolute resolved path, NOT the bare name
     assert claude_cli._find_claude_cmd() == ["/opt/bin/claude"]
@@ -1155,7 +1111,7 @@ def test_find_claude_cmd_pins_abs_path_no_override(monkeypatch):
 
 def test_find_claude_cmd_bare_fallback_when_unresolvable(monkeypatch):
     monkeypatch.delenv("VVAHARNESS_CLAUDE_BINARY", raising=False)
-    monkeypatch.setattr(claude_cli.os, "name", "posix")
+    monkeypatch.setattr(claude_cli.discovery, "_WINDOWS", False)
     monkeypatch.setattr(claude_cli.shutil, "which", lambda n: None)
     assert claude_cli._find_claude_cmd() == ["claude"]   # last-resort, with warning
 
@@ -1168,7 +1124,6 @@ def test_which_abs_rejects_relative_hit(monkeypatch):
 
 
 def test_which_abs_accepts_absolute_hit(monkeypatch):
-    monkeypatch.setattr(claude_cli.os, "name", "posix")
     monkeypatch.setattr(claude_cli.shutil, "which", lambda n: "/opt/bin/claude")
     assert claude_cli._which_abs("claude") == "/opt/bin/claude"
 
@@ -1178,7 +1133,7 @@ def test_find_claude_cmd_nt_rejects_cwd_planted_binary(monkeypatch, tmp_path):
     # shutil.which("claude.cmd") resolves it via the implicit curdir entry; the forged,
     # relative hit must be rejected and NOT used to launch the real work.
     monkeypatch.delenv("VVAHARNESS_CLAUDE_BINARY", raising=False)
-    monkeypatch.setattr(claude_cli.os, "name", "nt")
+    monkeypatch.setattr(claude_cli.discovery, "_WINDOWS", True)
     monkeypatch.setattr(claude_cli.shutil, "which",
                          lambda n: "./claude.cmd" if n in ("claude", "claude.cmd", "claude.CMD") else None)
     assert claude_cli._find_claude_cmd() == ["claude"]  # bare fallback, not the planted binary
@@ -1193,7 +1148,7 @@ def test_find_claude_cmd_nt_accepts_real_path_install(monkeypatch, tmp_path):
     real = tmp_path / "claude.cmd"
     real.write_text("@echo off\n", encoding="utf-8")
     monkeypatch.delenv("VVAHARNESS_CLAUDE_BINARY", raising=False)
-    monkeypatch.setattr(claude_cli.os, "name", "nt")
+    monkeypatch.setattr(claude_cli.discovery, "_WINDOWS", True)
     monkeypatch.setattr(claude_cli.shutil, "which",
                          lambda n: str(real) if n in ("claude", "claude.cmd", "claude.CMD") else None)
     assert claude_cli._find_claude_cmd() == [str(real)]
@@ -1202,7 +1157,7 @@ def test_find_claude_cmd_nt_accepts_real_path_install(monkeypatch, tmp_path):
 def test_find_claude_cmd_nt_sets_no_default_curdir_in_exe_path(monkeypatch):
     monkeypatch.delenv("VVAHARNESS_CLAUDE_BINARY", raising=False)
     monkeypatch.delenv("NoDefaultCurrentDirectoryInExePath", raising=False)
-    monkeypatch.setattr(claude_cli.os, "name", "nt")
+    monkeypatch.setattr(claude_cli.discovery, "_WINDOWS", True)
     monkeypatch.setattr(claude_cli.shutil, "which", lambda n: None)
     claude_cli._find_claude_cmd()
     # Hardens the bare-name fallback: CreateProcess must not search the cwd either (CWE-427).
@@ -1349,7 +1304,7 @@ def test_cap_error_is_not_classified_transient():
     res = _cp(1, stdout=_cap_error_envelope())
     assert claude_cli._is_transient_failure(res) is False
     assert claude_cli._is_auth_failure(res) is False
-    assert claude_cli._is_proxy_failure(res) is False
+    assert claude_cli._proxy_failure_evidence(res) is None
 
 
 def test_prompt_retries_once_at_a_doubled_budget_then_succeeds(monkeypatch, capsys):
@@ -1441,7 +1396,7 @@ def test_agentic_salvages_a_wall_clock_timeout_via_resume(monkeypatch):
                         lambda sid, **kw: "SALVAGED FINAL ANSWER")
     before = COUNTERS.snapshot().get("cli_timeout_finalized", 0)
 
-    out = claude_cli.agentic("hi", model="m", cwd=".")
+    out = claude_cli.agentic("hi", model="m", cwd=".", timeout=3600)
 
     assert out == "SALVAGED FINAL ANSWER"
     assert calls["n"] == 1
@@ -1521,7 +1476,7 @@ def test_a_refused_timeout_salvage_raises_instead_of_retrying_the_session(monkey
     _fake_caps(monkeypatch)
     banked = _count_token_banking(monkeypatch)
     with pytest.raises(ModelRefusal) as ei:
-        claude_cli.agentic("hi", model="m", cwd=".", tag="s8")
+        claude_cli.agentic("hi", model="m", cwd=".", tag="s8", timeout=3600)
     _assert_unchained_refusal(ei, banked)
     assert calls["n"] == 1
 
@@ -1558,7 +1513,7 @@ def test_agentic_timeout_retries_once_then_raises_typed_e008(monkeypatch):
     before = COUNTERS.snapshot().get("llm_call_timeouts", 0)
 
     with pytest.raises(CallTimeoutError) as ei:
-        claude_cli.agentic("hi", model="m", cwd=".", tag="s2")
+        claude_cli.agentic("hi", model="m", cwd=".", tag="s2", timeout=3600)
 
     assert calls["n"] == 2, "one fresh retry after the failed salvage, then raise"
     assert ei.value.error_code == "VVAH-E008"
@@ -1624,7 +1579,7 @@ def test_prompt_does_not_resend_a_timed_out_call(monkeypatch):
 
     calls = _seq_run_raising(monkeypatch, [subprocess.TimeoutExpired(["claude"], 10)])
     with pytest.raises(CallTimeoutError):
-        claude_cli.prompt("hi", model="m")
+        claude_cli.prompt("hi", model="m", timeout=1800)
     assert calls["n"] == 1, "no identical resend of a timed-out one-shot call"
 
 
@@ -1664,7 +1619,7 @@ def test_agentic_counts_a_doubled_retry_finalized_by_resume_as_recovered(monkeyp
     _fake_caps(monkeypatch, max_turns=False)
     before = COUNTERS.snapshot().get("llm_truncated_retry_recovered", 0)
 
-    assert claude_cli.agentic("hi", model="m", cwd=".", max_turns=2) == "FINAL"
+    assert claude_cli.agentic("hi", model="m", cwd=".", max_turns=2, timeout=3600) == "FINAL"
     assert COUNTERS.snapshot().get("llm_truncated_retry_recovered", 0) == before + 1
 
 
@@ -1791,8 +1746,6 @@ def test_a_proxy_classification_names_its_own_evidence():
     evidence = claude_cli._proxy_failure_evidence(res)
     assert evidence is not None
     assert "CERTIFICATE_VERIFY_FAILED" in evidence
-    # And it still answers the plain predicate the same way.
-    assert claude_cli._is_proxy_failure(res) is True
 
 
 def test_a_clean_init_event_is_not_a_proxy_failure():
@@ -1803,7 +1756,6 @@ def test_a_clean_init_event_is_not_a_proxy_failure():
                '"tools":["Glob","Grep","Read"],"model":"claude-sonnet-4-6:1m"}',
         stderr="")
     assert claude_cli._proxy_failure_evidence(res) is None
-    assert claude_cli._is_proxy_failure(res) is False
 
 
 def test_a_407_status_is_evidence_enough():

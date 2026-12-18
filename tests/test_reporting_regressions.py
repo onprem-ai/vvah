@@ -82,7 +82,7 @@ def test_rating_band_table():
 
 def test_final_report_carries_a_schema_version():
     dumped = json.loads(_report([]).model_dump_json())
-    assert dumped["schema_version"] == "1.0"
+    assert dumped["schema_version"] == "2.0"
 
 
 def test_enrich_findings_stamps_canonical_cwe_and_vector_derived_cvss():
@@ -164,6 +164,68 @@ def test_one_line_fields_cannot_spill_extra_lines():
     assert "**Exploitability:** note a note b" in md
     assert "— line one #### forged heading line three" in md
     assert "\n#### forged heading" not in md
+
+
+@pytest.mark.parametrize("finding_kw, notes, expected", [
+    ({}, "n <i>a</i>\nb", "**Exploitability:** n &lt;i&gt;a&lt;/i&gt; b"),
+    ({"verdict": "TRUE_POSITIVE", "verdict_confidence": 9,
+      "verdict_reason": "r <i>a</i>\nb"},
+     "n", "**Verdict:** TRUE_POSITIVE (confidence: 9/10) — r &lt;i&gt;a&lt;/i&gt; b"),
+    ({"ev_status": "CONFIRMED", "ev_evidence": "e <i>a</i>\nb"},
+     "n", "**Exploit Verification:** CONFIRMED (beta) — e &lt;i&gt;a&lt;/i&gt; b"),
+    ({"ev_status": "NOT_CONFIRMED", "ev_evidence": "e <i>a</i>\nb",
+      "ev_reason_source": "triage"},
+     "n", "**Why:** [triage] e &lt;i&gt;a&lt;/i&gt; b"),
+])
+def test_one_line_report_inputs_escape_angles_and_keep_labels(
+        finding_kw, notes, expected):
+    """Exploitability, verdict reason and EV evidence are model/target-derived
+    one-liners: angles are entity-escaped at render (HTML viewers), line
+    breaks still fold, and the label / EV source tag stay intact."""
+    report = _report([_finding(**finding_kw)])
+    report.findings[0].exploitability_notes = notes
+    lines = report.to_markdown().splitlines()
+    assert expected in lines
+    assert not any("<i>" in ln for ln in lines)
+
+
+@pytest.mark.parametrize("field", [
+    "exploitability_notes", "verdict_reason", "ev_evidence",
+])
+@pytest.mark.parametrize("payload, secret", [
+    ("login response <password>hunter2hunter2</password>", "hunter2hunter2"),
+    ("DB_PASSWORD=Xy<7$Qz>mK9!pL", "Xy<7$Qz>mK9!pL"),
+])
+def test_one_line_prose_redacts_before_escaping(field, payload, secret, monkeypatch):
+    from collections import OrderedDict
+
+    from vvaharness.models.scan._finding_section import (
+        finding_description_lines,
+        finding_section_lines,
+    )
+    from vvaharness.report import redact as redaction
+
+    # A prior field/test must not hide the ordering bug through value carry.
+    monkeypatch.setattr(redaction, "_KNOWN_VALUES", OrderedDict())
+    kwargs = {}
+    if field == "verdict_reason":
+        kwargs.update(verdict="TRUE_POSITIVE", verdict_reason=payload)
+    elif field == "ev_evidence":
+        kwargs.update(ev_status="CONFIRMED", ev_evidence=payload)
+    rf = RankedFinding(finding=_finding(**kwargs), severity=Severity.HIGH,
+                       exploitability_notes=payload if field == "exploitability_notes" else "n")
+    # Exercise each renderer with a fresh registry, before any report-level pass.
+    renderers = [finding_section_lines]
+    if field != "ev_evidence":  # EV evidence is intentionally Markdown-only.
+        renderers.append(finding_description_lines)
+    for render in renderers:
+        redaction.reset_known_values()
+        text = "\n".join(render(1, rf))
+        assert secret not in text
+        assert "[REDACTED-SECRET]" in text
+        assert "Xy&lt;7$Qz&gt;mK9!pL" not in text
+        if "<password>" in payload:
+            assert "&lt;password&gt;[REDACTED-SECRET]&lt;/password&gt;" in text
 
 
 def test_one_line_folds_newline_runs_only():
@@ -432,10 +494,10 @@ def test_chain_reached_via_and_mechanism_escape_angles():
 
 def test_chain_quality_stamps_render_as_one_compact_line():
     md = _chain_report([_chain(link_coverage="1/2",
-                               severity_decision="self_raise_capped",
-                               quality_notes=["title diverges from steps"])]).to_markdown()
-    assert ("_Link coverage: 1/2 · severity capped at the strongest "
-            "constituent finding · title diverges from steps_") in md
+                               severity_decision="lift_withheld",
+                               quality_notes=["a check failed"])]).to_markdown()
+    assert ("_Link coverage: 1/2 · severity not raised to the strongest "
+            "constituent finding · a check failed_") in md
     # Honest wording only — never the leaked "lifted"/"chaining pass" strings.
     assert "lifted" not in md.lower()
 
@@ -474,23 +536,13 @@ def test_disclosure_annotations_alone_do_not_segregate_a_chain():
 
 
 def test_severity_sentence_is_read_off_the_producers_decision():
-    """One bool used to cover two opposite decisions and the renderer's
-    re-derivation worded both edges wrong. The sentence now comes
-    straight from ``severity_decision``: a withheld lift NEVER claims a cap,
-    a cap never claims a withheld lift, and "" says nothing at all."""
+    """The sentence comes straight from ``severity_decision``: a withheld lift says so, and "" says nothing."""
     crits = [_finding(title="A", severity=Severity.CRITICAL),
              _finding(title="B", severity=Severity.CRITICAL)]
     held = _chain_report(
         [_chain(severity=Severity.LOW, severity_decision="lift_withheld")],
         findings=crits).to_markdown()
     assert "severity not raised to the strongest constituent finding" in held
-    assert "severity capped at" not in held
-    at_hops = _chain_report(
-        [_chain(severity=Severity.CRITICAL,
-                severity_decision="self_raise_capped")],
-        findings=crits).to_markdown()
-    assert "severity capped at the strongest constituent finding" in at_hops
-    assert "not raised" not in at_hops
     silent = _chain_report([_chain()], findings=crits).to_markdown()
     assert "constituent finding" not in silent
 
@@ -520,13 +572,6 @@ def test_severity_sentence_stays_truthful_on_the_old_wrong_wording_edges():
     assert "severity capped at" not in orphan
 
 
-def test_chains_deduped_sentence_is_distinct_from_dropped():
-    md = _chain_report([_chain()], chains_dropped=2, chains_deduped=3).to_markdown()
-    assert "2 further proposed chain(s) were removed" in md
-    assert "did not resolve to two or more distinct findings" in md
-    assert "3 further proposed chain(s) were identical to a chain already shown" in md
-
-
 def test_no_chains_copy_never_claims_findings_are_independent():
     md = _report([_finding()]).to_markdown()
     assert "No exploit chains were identified" in md
@@ -537,47 +582,14 @@ def test_no_chains_copy_never_claims_findings_are_independent():
     assert "was found" not in md
 
 
-def test_no_chains_copy_reports_removals_without_independence_claim():
-    md = _report([_finding()], chains_dropped=1, chains_deduped=2).to_markdown()
-    assert "No exploit chains are reported" in md
-    assert "were removed because their steps did not resolve" in md
-    assert "were identical to another and were collapsed" in md
-    assert "independent" not in md
+# ── the chain section says its rules bound what it shows ──────────────────────
 
-
-# ── prose the chain pass never checked is disclosed, never parsed ─────────────
-
-CAVEAT = ("_Only chain entries the chain pass submitted are checked; a path the "
-          "summary or a finding's Exploitability note above describes without one "
-          "has not been checked._")
-
-
-def test_no_chains_copy_names_unpromoted_links_instead_of_no_path_found():
-    md = _report([_finding(title="A"), _finding(title="B"), _finding(title="C")],
-                 unpromoted_links=[(0, 2)]).to_markdown()
-    assert ("No exploit chains are reported — 1 link(s) between findings were marked "
-            "as chain potential (#1 → #3) but no surviving chain carries them." in md)
-    assert CAVEAT in md
-    assert "reached this report" not in md
-    assert "independent" not in md
-
-
-def _leadin_line(md: str) -> str:
-    return next(ln for ln in md.splitlines() if ln.startswith("_The chain pass marked"))
-
-
-def test_unpromoted_links_lead_in_renders_beside_surviving_chains_and_caps():
-    three = [_finding(title="A"), _finding(title="B"), _finding(title="C")]
-    # (0, 2) is a pair the shipped chain [0, 1] does NOT carry — the only shape the field holds
-    md = _chain_report([_chain()], findings=three, unpromoted_links=[(0, 2)]).to_markdown()
-    assert _leadin_line(md).startswith("_The chain pass marked 1 link(s)")
-    assert "### Chain 1" in md
-    many = [_finding(title=f"F{i}") for i in range(26)]
-    md = _chain_report([_chain()], findings=many,
-                       unpromoted_links=[(i, 25) for i in range(25)]).to_markdown()
-    line = _leadin_line(md)
-    assert line.count(" → ") == 20
-    assert "(+5 more)" in line
+CAVEAT = ("_Chains come from fixed linking rules over the verified findings and, when "
+          "the chain review runs, from chains it proposed; a proposed chain with a step "
+          "link the code could not check is listed as lower-confidence, and the summary "
+          "says how many windows the review covered. A path neither finds is not shown here; "
+          "that does not mean it cannot exist. Chains never appear in SARIF or change a "
+          "finding's own severity._")
 
 
 def test_chains_sharing_a_final_step_say_how_many_distinct_sinks_they_reach():
@@ -592,31 +604,11 @@ def test_chains_sharing_a_final_step_say_how_many_distinct_sinks_they_reach():
         [_chain(steps=[0, 1]), _chain(steps=[2, 3])], findings=four).to_markdown()
 
 
-def test_malformed_chain_count_renders_its_own_sentence_apart_from_dropped():
-    md = _chain_report([_chain()], chains_dropped=1, chains_invalid=2).to_markdown()
-    assert "_1 further proposed chain(s) were removed: their steps did not resolve" in md
-    assert ("_2 further proposed chain(s) were removed: the reply wrote them in a shape "
-            "this report could not read" in md)
-    md = _report([_finding(title="A"), _finding(title="B")], chains_dropped=1,
-                 chains_invalid=1, unpromoted_links=[(0, 1)]).to_markdown()
-    (line,) = [ln for ln in md.splitlines() if ln.startswith("No exploit chains are reported")]
-    dropped = line.index("1 proposed chain(s) were removed because")
-    invalid = line.index(". 1 proposed chain(s) were written in a shape")
-    marked = line.index(". 1 link(s) between findings were marked")
-    assert dropped < invalid < marked
-    assert "(#1 → #2)" in line
-    assert md.count(CAVEAT) == 1
-
-
 def test_chain_pass_caveat_prints_once_in_both_branches_and_never_without_a_pass():
     md = _report([]).to_markdown()
     assert "reached this report." in md
     assert CAVEAT not in md
     md = _report([_finding()]).to_markdown()
-    assert md.count(CAVEAT) == 1
-    # The caveat names the label the finding section renders; renaming one must rename both
-    assert "**Exploitability:**" in md
-    md = _report([_finding()], chains_dropped=1).to_markdown()
     assert md.count(CAVEAT) == 1
     md = _chain_report([_chain()]).to_markdown()
     assert md.count(CAVEAT) == 1
@@ -801,9 +793,8 @@ def _covered_metrics(**over):
 def test_scan_health_renders_when_only_coverage_degraded_fires():
     """Zero analysis alone — no failed chunk, no errlog row, not hollow, not
     s8-degraded — must still open the section, or the bullet that exists for
-    exactly this case could never render. Every surviving finding here is
-    s5's deterministic detector (origin="detector") — the realistic
-    zero_analysis population when s4 never ran at all."""
+    exactly this case could never render. Every surviving finding here was
+    handed in from outside the pipeline with origin="detector"."""
     rep = _report([_finding(origin="detector")],
                   metrics=_covered_metrics(analyzed_files_unique=0))
     assert rep.coverage_degraded() == ("zero_analysis",)
@@ -812,21 +803,49 @@ def test_scan_health_renders_when_only_coverage_degraded_fires():
     assert "## Scan Health" in md
     assert ("- ⚠️ **No file reached deep-dive analysis** — 10 file(s) were in "
             "scope but 0 were analysed (0% coverage)") in md
-    assert "comes from a deterministic detector, not a reviewed analysis" in md
+    assert "comes from injected detector findings, not a reviewed analysis" in md
 
 
-def test_scan_health_zero_analysis_names_the_reverify_wave_when_present():
-    """s6's re-verify wave can mint origin="s6_discovered" findings even
-    on a zero-analysis run — those are a MODEL's judgement, not a rule
-    match, so naming only "a deterministic detector" would understate what
-    actually produced this report."""
+def test_diff_scan_investigating_nothing_suppresses_zero_analysis(tmp_path):
+    """A diff scan whose scope was deliberately empty (a docs-only PR, or
+    changes outside every S4 unit's coverage) legitimately analyzes zero files --
+    that's correct diff-scope behavior, not degraded coverage."""
+    from vvaharness.models.scan.report import DiffScanSummary
+
+    rep = _report([], metrics=_covered_metrics(analyzed_files_unique=0),
+                  diff_scan=DiffScanSummary(mode="diff", scan_id="s1",
+                                            investigated_count=0))
+    assert "zero_analysis" not in rep.coverage_degraded()
+
+
+def test_full_scan_zero_analysis_still_fires_despite_the_diff_scan_guard():
+    """The sibling case: a FULL scan legitimately analyzing zero files is still a
+    real red flag -- the diff-scan suppression must never apply to it."""
+    rep = _report([], metrics=_covered_metrics(analyzed_files_unique=0))
+    assert "zero_analysis" in rep.coverage_degraded()
+
+
+def test_diff_scan_that_investigated_something_but_analyzed_nothing_still_fires(tmp_path):
+    """A diff scan that DID investigate some unit but still ended up with zero
+    analyzed files is a real failure, not a deliberately-empty scope -- the guard
+    must only suppress investigated_count == 0 specifically."""
+    from vvaharness.models.scan.report import DiffScanSummary
+
+    rep = _report([], metrics=_covered_metrics(analyzed_files_unique=0),
+                  diff_scan=DiffScanSummary(mode="diff", scan_id="s1",
+                                            investigated_count=1))
+    assert "zero_analysis" in rep.coverage_degraded()
+
+
+def test_scan_health_zero_analysis_names_injected_findings_when_origins_are_mixed():
+    """Only findings handed in can fill a report that analysed nothing, so a mix of
+    origins is still named as injected, without claiming they are all detector findings."""
     rep = _report([_finding(origin="detector"),
-                   _finding(origin="s6_discovered")],
+                   _finding(origin="external")],
                   metrics=_covered_metrics(analyzed_files_unique=0))
     md = rep.to_markdown()
-    assert ("comes from detectors and the verifier's re-verify wave, "
-            "not a reviewed analysis") in md
-    assert "comes from a deterministic detector, not a reviewed analysis" not in md
+    assert "comes from injected findings, not a reviewed analysis" in md
+    assert "comes from injected detector findings" not in md
 
 
 def test_scan_health_s6_undetermined_bullet_states_the_magnitude():
@@ -946,6 +965,41 @@ def test_the_report_and_the_sarif_agree_about_one_scan():
     assert hollow.is_hollow() and not healthy.is_hollow()
 
 
+def test_is_hollow_true_when_the_only_findings_are_carried_forward():
+    """A degraded diff scan whose ONLY findings are carried-forward (reproduced
+    from the reference, not this scan's own output) is still hollow -- `self.findings`
+    being non-empty must not short-circuit `is_hollow()` to False on its own."""
+    from vvaharness.models.scan.findings import FindingDiff
+
+    carried = RankedFinding(
+        finding=_finding(), severity=Severity.HIGH, exploitability_notes="n",
+        diff=FindingDiff(state="existing", detected_this_scan=False,
+                         examined_scope="out_of_scope", match_tier=None,
+                         carry_reason="out_of_scope"))
+    rep = FinalReport(repo_root="/w/r", repo_name="r", summary="s", chains=[],
+                      raw_findings_count=0, findings=[carried],
+                      metrics=_hollow_metrics())
+    assert rep.is_hollow() is True
+
+
+def test_is_hollow_false_when_a_non_carried_finding_is_present():
+    """The sibling case: a REAL (non-carried) finding alongside a carried one must
+    still correctly read as non-hollow."""
+    from vvaharness.models.scan.findings import FindingDiff
+
+    carried = RankedFinding(
+        finding=_finding(title="Old"), severity=Severity.HIGH, exploitability_notes="n",
+        diff=FindingDiff(state="existing", detected_this_scan=False,
+                         examined_scope="out_of_scope", match_tier=None,
+                         carry_reason="out_of_scope"))
+    fresh = RankedFinding(finding=_finding(title="New"), severity=Severity.HIGH,
+                          exploitability_notes="n")
+    rep = FinalReport(repo_root="/w/r", repo_name="r", summary="s", chains=[],
+                      raw_findings_count=1, findings=[carried, fresh],
+                      metrics=_hollow_metrics())
+    assert rep.is_hollow() is False
+
+
 # ── the posture channel reaches its two consumers (integration wiring) ────────
 
 def test_remediation_skips_posture_channel_findings():
@@ -1010,9 +1064,32 @@ def test_typed_discovery_drops_posture_targets():
     assert targets[0].index == 2
 
 
+def test_typed_discovery_skips_carried_forward_findings_but_keeps_ordinals_aligned():
+    """A carried-forward finding (reproduced from a prior scan, never re-examined this
+    run) must never reach the standalone `remediate` command either -- but the
+    surviving target's ordinal must still match its position in report.findings
+    (and so `to_markdown`'s own ### N numbering), not a renumbered 1..N."""
+    from vvaharness.models.scan.findings import FindingDiff
+    from vvaharness.remediation_agent.discovery import _targets_from_typed
+
+    carried = RankedFinding(
+        finding=_finding(title="OldBug"), severity=Severity.HIGH, exploitability_notes="n",
+        diff=FindingDiff(state="existing", detected_this_scan=False,
+                         examined_scope="out_of_scope", match_tier=None,
+                         carry_reason="out_of_scope"))
+    fresh = RankedFinding(finding=_finding(title="NewBug"), severity=Severity.HIGH,
+                          exploitability_notes="n")
+    report = FinalReport(repo_root="/w/r", repo_name="r", summary="s", chains=[],
+                         raw_findings_count=2, findings=[carried, fresh])
+
+    targets = _targets_from_typed(report, set())
+    assert [t.finding.title for t in targets] == ["NewBug"]
+    assert targets[0].index == 2  # position 2 in report.findings -- not renumbered to 1
+
+
 # ── the ## Verification block reconciles from its own numbers ────────────────
 # raw_findings_count is the S6 input; true_positive_count also counts the rows
-# the verifier minted itself (origin == "s6_discovered", is_repeat_clone), so
+# the verifier minted itself (origin == "verification"), so
 # A > raw is by design. The block must name every such term, so a reader can
 # close the funnel without the stderr log.
 
@@ -1023,29 +1100,6 @@ def _drop(reason, chunk_id="c1", canonical_idx=None):
                           canonical_idx=canonical_idx)
 
 
-def test_verification_block_discloses_verifier_minted_true_positives():
-    """12 true positives beside 10 raw findings is only readable once the
-    block says how many of the 12 the verifier minted during verification."""
-    from vvaharness.models import ScanMetrics
-    m = ScanMetrics(true_positive_count=12, false_positive_count=4,
-                    discovered_true_positive_count=3,
-                    repeat_clone_true_positive_count=0)
-    md = _report([_finding()], raw_findings_count=10, metrics=m).to_markdown()
-    assert "- Raw findings (pre-verification): 10" in md
-    assert "- Verified true positives: 12 → 1 reported after dedup" in md
-    assert ("  - of which 3 verifier-discovered and 0 repeat-site clone(s) — "
-            "minted during verification, so not in the raw count") in md
-
-
-def test_verification_block_omits_minted_clause_at_zero_or_without_metrics():
-    """An s8 checkpoint written before the fields existed reads them as 0, and a
-    hand-built report has no metrics at all; neither may claim "0 of which"."""
-    from vvaharness.models import ScanMetrics
-    m = ScanMetrics(true_positive_count=7, false_positive_count=3)
-    assert "of which" not in _report([_finding()], metrics=m).to_markdown()
-    assert "of which" not in _report([_finding()]).to_markdown()
-
-
 def test_verification_block_renders_unconfirmed_bucket():
     drops = [_drop("UNCONFIRMED"), _drop("UNCONFIRMED"), _drop("FALSE_POSITIVE")]
     md = _report([_finding()], dropped=drops).to_markdown()
@@ -1053,22 +1107,14 @@ def test_verification_block_renders_unconfirmed_bucket():
     assert "- False positives (dropped): 1" in md
 
 
-def test_verification_block_counts_discoveries_dropped_on_reverify():
-    """A "+s6" chunk_id marks a verifier-discovered row (s6/outcomes.py:discovered).
-    Its S6 drop sits inside the FP/Unconfirmed/verifier-error counts but outside
-    the raw count, so the block names it. An S7 DUPLICATE row copies the chunk_id
-    of a CONFIRMED discovery it collapsed; that one was not dropped on re-verify."""
-    drops = [_drop("FALSE_POSITIVE", "c1+s6"), _drop("VERIFY_ERROR", "c2+s6"),
-             _drop("FALSE_POSITIVE", "c3"),
-             _drop("DUPLICATE", "c4+s6", canonical_idx=0)]
+def test_verification_block_counts_verifier_errors():
+    drops = [_drop("FALSE_POSITIVE"), _drop("VERIFY_ERROR"), _drop("GUARDRAIL_BLOCKED"),
+             _drop("DUPLICATE", canonical_idx=0)]
     md = _report([_finding()], dropped=drops).to_markdown()
-    assert ("- Verifier-discovered findings dropped on re-verify (inside the three "
-            "dropped counts above, not in the raw count): 2") in md
-    assert "- False positives (dropped): 2" in md
-    assert "- Verifier errors or inconclusive (excluded — undetermined, not confirmed clean): 1" in md
+    assert "- False positives (dropped): 1" in md
+    assert "- Verifier errors (excluded — undetermined, not confirmed clean): 2" in md
     assert "- Duplicates collapsed (all passes): 1 — 0 before verification, 1 after" in md
-    md = _report([_finding()], dropped=[_drop("FALSE_POSITIVE", "c3")]).to_markdown()
-    assert "dropped on re-verify" not in md
+    assert "verifier-discovered" not in md
 
 
 def test_verification_block_splits_duplicates_by_pass():
@@ -1078,6 +1124,16 @@ def test_verification_block_splits_duplicates_by_pass():
              + [_drop("DUPLICATE", canonical_idx=0) for _ in range(2)])
     md = _report([_finding()], dropped=drops).to_markdown()
     assert "- Duplicates collapsed (all passes): 5 — 3 before verification, 2 after" in md
+
+
+def test_an_investigation_merge_has_its_own_tag_and_stays_out_of_the_duplicate_counts():
+    investigation = _drop("DUPLICATE").model_copy(update={"merge_rule": "investigation_same_site"})
+    drops = [investigation, _drop("DUPLICATE"), _drop("DUPLICATE", canonical_idx=0)]
+    md = _report([_finding()], dropped=drops).to_markdown()
+    assert "- Duplicates collapsed (all passes): 2 — 1 before verification, 1 after" in md
+    assert "- Removed in investigation, before the raw count: 1 (1 merged, 0 over the cap)" in md
+    assert md.count("**[DUP (investigation)]**") == 1
+    assert md.count("**[DUP (pre-verify)]**") == 1
 
 
 def test_verification_block_names_ev_rescued_rows():
@@ -1101,3 +1157,9 @@ def test_verification_block_names_ev_rescued_rows():
     assert "Exploit verification" not in md
     assert ("- Kept without a true-positive verdict (exploit-verified live, dropped "
             "by the static verifier): 2") in md
+
+
+def test_an_empty_exploitability_note_renders_no_label():
+    report = _report([_finding()])
+    report.findings[0].exploitability_notes = ""
+    assert "**Exploitability:**" not in report.to_markdown()

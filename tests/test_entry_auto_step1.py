@@ -21,7 +21,7 @@ auto_exclude:false to opt out.
 import vvaharness.config as config_mod
 from vvaharness.config import Config
 from vvaharness.orchestrator.config_paths import _packaged_default
-from vvaharness.orchestrator.entry import _resolve_auto_step1
+from vvaharness.orchestrator.entry import _auto_step1_unless_no_egress, _resolve_auto_step1
 
 
 def _cfg(step1: dict | None) -> Config:
@@ -58,13 +58,13 @@ def test_config_false_keeps_off_when_flag_absent():
     assert _resolve_auto_step1(False, _cfg({"auto_exclude": False})) == (False, None)
 
 
-def test_key_absent_defaults_off():
-    # No auto_exclude key anywhere -> off (preserves pre-feature behaviour).
+def test_key_absent_reads_the_registered_default_off():
+    # Registered default is False (non-deterministic model call; opt in with --auto-step1 or config).
     assert _resolve_auto_step1(False, _cfg({"max_file_kb": 1024})) == (False, None)
 
 
-def test_step1_block_absent_defaults_off():
-    # A config with no step1 block at all must not crash.
+def test_step1_block_absent_reads_the_registered_default_off():
+    # Registered default is False.
     assert _resolve_auto_step1(False, _cfg(None)) == (False, None)
 
 
@@ -75,49 +75,52 @@ def test_non_bool_truthy_config_value_enables():
     assert _resolve_auto_step1(False, _cfg({"auto_exclude": None}))[0] is False
 
 
+# _auto_step1_unless_no_egress — the survey is a model call `egress: none` cannot make
+
+def test_no_egress_skips_the_survey_and_says_so(monkeypatch, capsys):
+    """The `egress: none` NOTE promises S1 runs without its survey, so it must not be
+    attempted and then fail with a credential error."""
+    from vvaharness.backends.sandbox.models import SANDBOX_EGRESS_ENV
+
+    monkeypatch.setenv(SANDBOX_EGRESS_ENV, "none")
+    assert _auto_step1_unless_no_egress(True, "--auto-step1") is False
+    err = capsys.readouterr().err
+    assert "--auto-step1 skipped" in err
+    assert "sandbox.egress: none" in err
+    # Already off stays off, silently
+    assert _auto_step1_unless_no_egress(False, None) is False
+    assert capsys.readouterr().err == ""
+
+
+def test_any_other_egress_keeps_the_survey(monkeypatch, capsys):
+    from vvaharness.backends.sandbox.models import SANDBOX_EGRESS_ENV
+
+    for egress in ("mediated", "scoped", "open"):
+        monkeypatch.setenv(SANDBOX_EGRESS_ENV, egress)
+        assert _auto_step1_unless_no_egress(True, "step1.auto_exclude") is True
+    monkeypatch.delenv(SANDBOX_EGRESS_ENV, raising=False)
+    assert _auto_step1_unless_no_egress(True, "step1.auto_exclude") is True
+    assert capsys.readouterr().err == ""
+
+
 # What the shipped profiles actually ship
 
-def test_packaged_default_profile_ships_auto_exclude_on():
-    """The bundled default profile ships auto-exclude ON.
+def test_packaged_default_profile_ships_auto_exclude_off():
+    """The bundled default profile ships auto-exclude OFF.
 
-    This assertion has been inverted twice, so state the current ground truth
-    plainly: `default.yaml` sets `step1.auto_exclude: true`, and so do
-    sdk/full/taint/semgrep — all five shipped profiles now enable it. It was `false` for
-    one cost-reduction pass (which is what the previous version of this test
-    pinned), but the profiles were re-enabled since. The registered code default
-    in `config/__init__` remains `False`, so the profile is an explicit opt-in
-    rather than an inherited value.
+    `default.yaml` sets `step1.auto_exclude: false` — off because it is non-deterministic
+    (makes a model call). Use --auto-step1 or set `step1.auto_exclude: true` in a
+    config.local.yaml to re-enable. The registered code default in `config/__init__` is
+    also `False`.
 
-    Cost note, because this is not free: enabling it adds one
-    `models.autoexclude` call per target per fresh scan and the resulting
-    overlay changes which files EVERY later stage sees — so flipping it is a
-    coverage/reproducibility change, not just a spend change. Update
+    Cost note: enabling it adds one `models.autoexclude` call per target per fresh scan
+    and the resulting overlay changes which files EVERY later stage sees — so flipping it
+    is a coverage/reproducibility change, not just a spend change. Update
     docs/USER_GUIDE.md and docs/SKILLS.md alongside.
-
-    `src` is "step1.auto_exclude" (not None) because `_resolve_auto_step1`
-    labels the source whenever something actively turned the feature ON.
     """
     cfg = config_mod.load(_packaged_default())
     enabled, src = _resolve_auto_step1(False, cfg)
-    assert enabled is True
-    assert src == "step1.auto_exclude"
+    assert enabled is False
+    assert src is None
 
 
-def test_sdk_and_full_profiles_still_ship_auto_exclude_on():
-    """The other bundled profiles still opt IN.
-
-    Kept alongside the inverted assertion above so this file still guards what
-    the shipped profiles DO, rather than only what the default one does not. It
-    also pins the surface where the s1 language-erasure veto is reachable at
-    all: with the default profile off, the veto only runs under these profiles
-    or an explicit `--auto-step1`.
-    """
-    from pathlib import Path
-    profiles = Path(_packaged_default()).parent
-    for name in ("sdk.yaml", "full.yaml"):
-        path = profiles / name
-        if not path.exists():          # profile set may differ across builds
-            continue
-        enabled, src = _resolve_auto_step1(False, config_mod.load(str(path)))
-        assert enabled is True, f"{name} should ship auto-exclude ON"
-        assert src == "step1.auto_exclude", f"{name} source label"

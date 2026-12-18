@@ -1,0 +1,65 @@
+# Copyright 2026 Visa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+rules:
+- id: py.secret.literal-assignment
+  kind: sink
+  family: hardcoded-secret
+  query: |
+    [(assignment left: [(identifier) @name (attribute attribute: (identifier) @name)] right: (string) @arg)
+     (assignment left: (subscript subscript: (string) @name) right: (string) @arg)
+     (pair key: (string) @name value: (string) @arg)
+     (keyword_argument name: (identifier) @name value: (string) @arg)] @call
+  call_requires: (?i)\A[^=:]*?(passw|passwd|pwd\b|api_?key|apikey|access_?token|auth_?token|refresh_?token|bearer|client_?secret|credential|db_?pass|admin_?pass)[^=:]*[=:]\s*[bru]?['"][^'"\s]{4,}['"]\s*\Z
+  unless: (?i)(_url|_uri|_path|_field|_name|_type|_label|_message|_msg|_header|_param|_template|_hint|_regex|_pattern|_endpoint|_length|_len|_min|_max|_file|_dir|_route|_column|_col|_policy|_reset|_prompt|_placeholder|_error|_hash)['"]?\s*[=:]|[=:]\s*[bru]?['"](password|passwd|secret|token|api_key|bearer|basic|none|null|true|false|xxx+|\*+|<[^>]*>|\{\{?[^}]*\}?\}|\$\{?\w+\}?|%\(\w+\)s|os\.environ.*)['"]
+  show: hardcoded credential literal
+  says: a credential-shaped literal, not read from config or environment
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html
+  cwe: CWE-798
+- id: py.secret.key-literal
+  kind: sink
+  family: hardcoded-secret
+  query: |
+    [(assignment left: [(identifier) @name (attribute attribute: (identifier) @name)] right: (string) @arg)
+     (assignment left: (subscript subscript: (string) @name) right: (string) @arg)
+     (pair key: (string) @name value: (string) @arg)
+     (keyword_argument name: (identifier) @name value: (string) @arg)] @call
+  call_requires: (?i)\A[^=:]*?(secret_?key|secret\b|jwt_?secret|signing_?key|encryption_?key|private_?key|crypto_?key|cookie_?secret|session_?secret|hmac_?key|aes_?key)[^=:]*[=:]\s*[bru]?['"][^'"]{6,}['"]\s*\Z
+  unless: (?i)(_url|_uri|_path|_file|_name|_header|_env|_var)['"]?\s*[=:]|[=:]\s*[bru]?['"](\$\{?\w+\}?|<[^>]*>|\{\{?[^}]*\}?\}|%\(\w+\)s)['"]
+  show: hardcoded cryptographic key
+  says: a signing or encryption key is a literal in source
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/Cryptographic_Storage_Cheat_Sheet.html#key-management
+  cwe: CWE-321
+- id: py.secret.default-arg
+  kind: sink
+  family: hardcoded-secret
+  query: |
+    (default_parameter
+      name: (identifier) @name
+        (#match? @name "(?i)^(secret_key|password|passwd|pwd|api_key|apikey|secret|private_key|access_token|auth_token|client_secret|encryption_key)$")
+      value: (string) @arg) @call
+  show: hardcoded credential default argument
+  says: a credential-shaped literal used as a function's default argument
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html
+  cwe: CWE-798
+- id: py.secret.compared-to-literal
+  kind: sink
+  family: hardcoded-secret
+  query: |
+    (comparison_operator (_) @l (string) @r) @call
+  call_requires: (?i)\b(passw\w*|pwd|passwd|api_?key|token|secret)\b\s*(==|!=)\s*[bru]?['"][^'"\s]{3,}['"]
+  show: credential compared with a literal
+  says: a credential is checked against a value written in the source
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html
+  cwe: CWE-798

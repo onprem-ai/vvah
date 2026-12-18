@@ -23,6 +23,9 @@ from vvaharness.orchestrator.checkpoints import (
     load_ckpt as load_ckpt,
 )
 from vvaharness.orchestrator.checkpoints import (
+    repo_id_for as repo_id_for,
+)
+from vvaharness.orchestrator.checkpoints import (
     run_id_for as run_id_for,
 )
 from vvaharness.orchestrator.checkpoints import (

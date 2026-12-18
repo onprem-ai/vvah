@@ -1,0 +1,57 @@
+# Copyright 2026 Visa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+rules:
+- id: py.crypto.weak-hash
+  kind: sink
+  family: weak-crypto
+  query: |
+    (call
+      function: (attribute object: (identifier) @o (#match? @o "^hashlib$")
+                           attribute: (identifier) @m (#match? @m "^(md5|sha1)$"))) @call
+  says: broken hash algorithm (not collision-resistant; never for passwords)
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html
+  cwe: CWE-327
+- id: py.crypto.weak-hash-new
+  kind: sink
+  family: weak-crypto
+  query: |
+    (call
+      function: (attribute object: (identifier) @o (#match? @o "^hashlib$")
+                           attribute: (identifier) @m (#eq? @m "new"))
+      arguments: (argument_list . (string) @arg (#match? @arg "(?i)(md5|sha1)"))) @call
+  says: broken hash algorithm (not collision-resistant; never for passwords)
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html
+  cwe: CWE-327
+- id: py.crypto.weak-cipher
+  kind: sink
+  family: weak-crypto
+  query: |
+    [(call function: (attribute object: (identifier) @o1 (#match? @o1 "^(DES|DES3|ARC4|ARC2|Blowfish|CAST|XOR)$") attribute: (identifier) @m1 (#eq? @m1 "new")))
+     (call function: (attribute object: (identifier) @o2 (#match? @o2 "^(AES|DES|DES3|Blowfish)$") attribute: (identifier) @m2 (#eq? @m2 "new"))
+           arguments: (argument_list) @args (#match? @args "MODE_ECB"))
+     (call function: (attribute attribute: (identifier) @m3 (#match? @m3 "^(TripleDES|Blowfish|ARC4|CAST5|IDEA|SEED)$")))
+     (call function: (attribute attribute: (identifier) @m4 (#eq? @m4 "ECB")))] @call
+  says: broken or weak cipher, or ECB mode
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/Cryptographic_Storage_Cheat_Sheet.html#algorithms
+  cwe: CWE-327
+- id: py.crypto.weak-hash-import
+  kind: sink
+  family: weak-crypto
+  file_requires: (?m)^[ \t]*from\s+hashlib\s+import
+  query: |
+    (call function: (identifier) @f (#match? @f "^(md5|sha1)$")) @call
+  says: broken hash algorithm (not collision-resistant; never for passwords)
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html
+  cwe: CWE-327

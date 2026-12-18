@@ -32,6 +32,8 @@ from vvaharness.backends.llm.cli import cancel as _cancel
 from vvaharness.backends.llm.cli import envelope as _envelope
 from vvaharness.backends.llm.cli import process as _process
 from vvaharness.backends.llm.models import (
+    AUTH_MAX_RETRIES,
+    CLI_AUTH_TEXT_RX,
     CLI_CONN_TRANSIENT_RX,
     CLI_RETRYABLE_STATUS,
     CLI_STATUS_429_RX,
@@ -43,6 +45,8 @@ from vvaharness.backends.llm.models import (
     TRUNCATED_REPLIES_COUNTER,
     TRUNCATED_RETRY_ATTEMPTED_COUNTER,
     TRUNCATED_RETRY_RECOVERED_COUNTER,
+    UNAUTHORIZED_STATUS,
+    auth_retry_wait,
 )
 from vvaharness.report.redact import redact
 from vvaharness.util import console, logs
@@ -56,8 +60,6 @@ log = logs.get_logger(__name__)
 _RL_HARD_CAP = re.compile(r"hit your (usage )?limit.*resets", re.IGNORECASE)
 _RL_MAX_RETRIES = 4
 _RL_BACKOFF = (30, 60, 120, 240)
-# A subprocess timeout retries at most this many times (may be a genuine hang), capping wall-clock.
-_TIMEOUT_MAX_RETRIES = TIMEOUT_MAX_RETRIES
 
 # Claude Code may placeholder while sub-agents run; retry rather than treat it as empty output.
 _PENDING_RESULT_RX = re.compile(
@@ -78,18 +80,6 @@ def _is_pending_result(text: str | None) -> bool:
     return bool(_PENDING_RESULT_RX.search(text))
 
 
-# 3 fast retries absorb JWT clock-skew only, then halt for a credential refresh (VVAH-E001)
-_AUTH_FAILURE = re.compile(
-    r"\b401\b"
-    r"|unauthorized"
-    r"|invalid[_ ]api[_ ]key"
-    r"|invalid.*token|token.*(?:expired|invalid|revoked)"
-    r"|authentication[_ ]failed"
-    r"|access[_ ]denied",
-    re.IGNORECASE,
-)
-_AUTH_MAX_RETRIES = 3
-_AUTH_BACKOFF = (2, 4, 8)
 
 # Proxy/TLS misconfiguration cannot heal on its own, so it is raised immediately (VVAH-E002).
 _PROXY_FAILURE = PROXY_CAUSE_RX
@@ -105,11 +95,7 @@ def _envelope_fields(env: dict) -> tuple[int | None, str | None, bool]:
 
 
 def _last_result_line(stdout: str) -> dict | None:
-    """The last `stream-json` (newline-delimited) line that is a terminal `result` event.
-
-    ``agentic()`` always runs with ``--output-format stream-json``, so a multi-event stdout
-    is N physical JSON lines, not one document; scan from the end for the terminal one.
-    """
+    """The last terminal `result` line of newline-delimited `stream-json` output."""
     for line in reversed(stdout.splitlines()):
         line = line.strip()
         if not line:
@@ -222,14 +208,14 @@ def _is_auth_failure(result: subprocess.CompletedProcess) -> bool:
     """True when the CLI result indicates an authentication error (VVAH-E001)."""
     status, text, found = _terminal_result_fields(result.stdout)
     if found:
-        if status == 401:
+        if status == UNAUTHORIZED_STATUS:
             return True
-        return bool(text and _AUTH_FAILURE.search(text))
+        return bool(text and CLI_AUTH_TEXT_RX.search(text))
     # No terminal event at all (killed/refused mid-stream): the model's own streamed
     # content lives in stdout and must not be blind-scanned (it routinely contains the
     # substrings this regex matches, with no credential meaning). stderr is the CLI's own
     # diagnostics, where a real 401 from its request plumbing would actually appear.
-    return bool(_AUTH_FAILURE.search(result.stderr or ""))
+    return bool(CLI_AUTH_TEXT_RX.search(result.stderr or ""))
 
 
 def _proxy_failure_evidence(result: subprocess.CompletedProcess) -> str | None:
@@ -253,11 +239,6 @@ def _proxy_failure_evidence(result: subprocess.CompletedProcess) -> str | None:
     return f"matched {m.group(0)!r} in: ...{haystack[lo:hi]}..."
 
 
-def _is_proxy_failure(result: subprocess.CompletedProcess) -> bool:
-    """True when the CLI result indicates a proxy/TLS error (VVAH-E002)."""
-    return _proxy_failure_evidence(result) is not None
-
-
 def _rotate_session_id(cmd: list[str]) -> None:
     """Give a retried attempt a fresh `--session-id`; the CLI rejects a reused one."""
     if "--session-id" in cmd:
@@ -265,7 +246,7 @@ def _rotate_session_id(cmd: list[str]) -> None:
 
 
 def _run_with_retry(cmd: list[str], *, label: str,
-                    timeout_retries: int = _TIMEOUT_MAX_RETRIES, **kw
+                    timeout_retries: int = TIMEOUT_MAX_RETRIES, **kw
                     ) -> subprocess.CompletedProcess:
     """_run() + exponential backoff on GENUINE transient failures only (see _is_transient_failure)."""
     # timeout_retries is consumed HERE, never forwarded in **kw: _run() has no such parameter.
@@ -301,16 +282,16 @@ def _run_with_retry(cmd: list[str], *, label: str,
                 backend="cli",
             )
         if _is_auth_failure(result):
-            if auth_attempt < _AUTH_MAX_RETRIES:
-                wait = _AUTH_BACKOFF[min(auth_attempt, len(_AUTH_BACKOFF) - 1)]
+            if auth_attempt < AUTH_MAX_RETRIES:
+                wait = auth_retry_wait(auth_attempt)
                 console.write(f"    [cli] {label}: authentication error (attempt "
-                              f"{auth_attempt + 1}/{_AUTH_MAX_RETRIES}); retrying in "
+                              f"{auth_attempt + 1}/{AUTH_MAX_RETRIES}); retrying in "
                               f"{wait}s")
                 time.sleep(wait)
                 auth_attempt += 1
                 _rotate_session_id(cmd)
                 continue
-            raise AuthenticationError(redact(err_text)[:400], status_code=401,
+            raise AuthenticationError(redact(err_text)[:400], status_code=UNAUTHORIZED_STATUS,
                                       backend="cli")
         if _RL_HARD_CAP.search(err_text):
             console.write(f"    [cli] {label}: hard usage cap reached — not retrying")

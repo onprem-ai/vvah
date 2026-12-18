@@ -40,21 +40,14 @@ def _inject_hooks(dest_claude: Path) -> None:
 
 
 def inject_claude_config(workspace_dir: Path) -> None:
-    """Inject the .claude/ config subtree into the workspace."""
-    # Scoring package is deliberately NOT copied: scoring is host-side, the agent has no shell
+    """Inject the .claude/ settings and hooks into the workspace, replacing the target's own."""
+    # No rules/ or skills/: every persona gets its rules inline in its system prompt, on every
+    # route, and the scoring is host-side code the sessions never see.
     try:
         dest_claude = workspace_dir / CLAUDE_DIRNAME
         if dest_claude.exists():
             shutil.rmtree(dest_claude)
         dest_claude.mkdir(parents=True)
-        # rules/ carries the scoring rubric and MUST be injected; skills/ is optional.
-        rules_src = CLAUDE_CONFIG_SOURCE / "rules"
-        if not rules_src.exists():
-            raise FileNotFoundError(f"required claude_config rules/ missing at {rules_src}")
-        shutil.copytree(rules_src, dest_claude / "rules")
-        skills_src = CLAUDE_CONFIG_SOURCE / "skills"
-        if skills_src.exists():
-            shutil.copytree(skills_src, dest_claude / "skills")
         _inject_hooks(dest_claude)
         shutil.copy2(
             CLAUDE_CONFIG_SOURCE / "settings.json",

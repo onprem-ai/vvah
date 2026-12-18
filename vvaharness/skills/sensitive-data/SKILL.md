@@ -1,6 +1,9 @@
 ---
 name: "sensitive-data"
-description: "Find sensitive data reaching somewhere it should not: PII, credentials or internals in HTTP responses, logs, error pages, templates, caches, headers, debug routes, or stored unprotected. Point-of-occurrence — no injection path required. Ships probe.sh, which greps every leak channel (debug flags, exception-to-response, log calls on sensitive names, whole-object serialization, weak password storage, cache and HSTS headers, introspection routes, settings constants)."
+description: "Find sensitive data reaching somewhere it should not: PII, credentials or internals in HTTP responses, logs, error pages, templates, caches, headers, debug routes, or stored unprotected. Point-of-occurrence — no injection path required."
+metadata:
+  kind: detection
+  cwes: "CWE-200 CWE-209 CWE-532 CWE-312 CWE-359 CWE-598 CWE-215 CWE-524 CWE-256 CWE-522"
 ---
 
 <!--
@@ -37,22 +40,15 @@ HARD GATE — a finding requires BOTH:
 Generic `print()` / `console.log()` on non-sensitive variables is NOT a
 finding. "We should encrypt this" with no concrete exposure path → LOW.
 
-## Probe first
+## Polarity: three controls are findings when ABSENT
 
-`sh .vvaharness/skills/sensitive-data/probe.sh [root]` — labelled `file:line`
-sections across error/debug exposure, logging, response and serialization
-leakage, storage, headers and caching, debug/admin routes, and settings
-constants. Every line is a CANDIDATE; apply the gate to each.
-
-## Polarity: three sections are findings when EMPTY
-
-- **`strong KDF present` → `(none)`** and passwords are stored with no
+- **No strong KDF anywhere** (bcrypt, scrypt, argon2, PBKDF2) and passwords are stored with no
   key-derivation function at all. That is the finding.
-- **`Cache-Control / no-store` → `(none)`** on an app serving authenticated
+- **No `Cache-Control: no-store`** on an app serving authenticated
   pages: proxies and browsers cache PII.
-- **`Strict-Transport-Security` → `(none)`** on an HTTPS app: downgrade is open.
+- **No `Strict-Transport-Security`** on an HTTPS app: downgrade is open.
 
-## Judgement the grep cannot make
+## Judgement calls
 
 - **Look at the template file, not only the view.** A view that *catches* an
   exception and passes the raw message into the render context still leaks it.
@@ -62,7 +58,7 @@ constants. Every line is a CANDIDATE; apply the gate to each.
   `model_to_dict()` is only a finding when the model actually carries fields
   the caller must not see — `is_admin`, `internal_id`, `token`,
   `hashed_password`. Open the model and check.
-- **Settings constants: judge the name, then the value.** The probe lists every
+- **Settings constants: judge the name, then the value.** Look at every
   ALL_CAPS constant holding a non-trivial string literal. Flag the ones whose
   name suggests sensitivity even when they do not follow the framework's
   `SECRET_KEY` convention — `flag`, `secret`, `key`, `token`, `data`,

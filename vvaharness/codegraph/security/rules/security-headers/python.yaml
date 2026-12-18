@@ -1,0 +1,38 @@
+# Copyright 2026 Visa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+rules:
+- id: py.headers.django-frame-middleware-missing
+  kind: sink
+  family: security-headers
+  path_requires: (^|/)settings[^/]*\.py$
+  query: |
+    (assignment left: (identifier) @name (#match? @name "^(MIDDLEWARE|MIDDLEWARE_CLASSES)$")
+                right: [(list) (tuple)]) @call
+  unless: (?m)^[ \t]*['"]django\.middleware\.clickjacking\.XFrameOptionsMiddleware['"]
+  show: MIDDLEWARE without XFrameOptionsMiddleware
+  says: Django's clickjacking protection middleware is not active
+  cite: https://docs.djangoproject.com/en/stable/ref/clickjacking/
+  cwe: CWE-1021
+- id: py.headers.secure-setting-off
+  kind: sink
+  family: security-headers
+  query: |
+    (assignment left: (identifier) @name
+                (#match? @name "^(SECURE_CONTENT_TYPE_NOSNIFF|SECURE_BROWSER_XSS_FILTER|SECURE_SSL_REDIRECT|SECURE_HSTS_INCLUDE_SUBDOMAINS)$")
+                right: (false)) @call
+  show: Django security header setting turned off
+  says: a Django security-header setting is explicitly disabled
+  cite: https://docs.djangoproject.com/en/stable/ref/middleware/#module-django.middleware.security
+  cwe: CWE-693

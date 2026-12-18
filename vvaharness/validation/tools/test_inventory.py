@@ -55,7 +55,7 @@ def test_inventory(workspace: Path) -> dict:
         if not _is_test_file(file_path.name):
             continue
         try:
-            text = file_path.read_text(errors="replace")
+            text = file_path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
         markers = _negative_markers(text)

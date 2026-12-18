@@ -18,76 +18,21 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from langchain_core.tools import BaseTool, tool
+from langchain_core.tools import BaseTool
 
 from vvaharness.backends.harness import StreamingOptions
 from vvaharness.backends.harness.deepagents.tools import build_tools as build_reader_tools
-from vvaharness.validation.tools.diff_facts import (
-    build_diff_impact_map,
-    changed_lines,
-    diff_touched,
-)
-from vvaharness.validation.tools.pattern_scanner import pattern_scan
-from vvaharness.validation.tools.test_inventory import test_inventory
+from vvaharness.backends.harness.tool_registry import as_langchain_tool
+from vvaharness.validation.tools.fact_specs import build_validation_fact_specs
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
 
 def _fact_tools(options: StreamingOptions, allowed: set[str]) -> list[BaseTool]:
-    """Build the deterministic fact tools whose names appear in *allowed*."""
-    workspace = options.cwd
-    tools: list[BaseTool] = []
-
-    if "DiffTouched" in allowed:
-        @tool
-        def DiffTouched(file_path: str) -> dict:
-            """Return whether *file_path* is in diff.patch and its changed line ranges."""
-            return diff_touched(workspace, file_path)
-
-        tools.append(DiffTouched)
-
-    if "ChangedLines" in allowed:
-        @tool
-        def ChangedLines(file_path: str) -> list[tuple[int, int]]:
-            """Return added line ranges for *file_path* from diff.patch."""
-            return changed_lines(workspace, file_path)
-
-        tools.append(ChangedLines)
-
-    if "DiffImpactMap" in allowed:
-        @tool
-        def DiffImpactMap() -> dict:
-            """Return files changed by diff.patch and whether a trust boundary was touched."""
-            impact = build_diff_impact_map(workspace)
-            return {
-                "files_changed": impact.files_changed,
-                "trust_boundary_touched": impact.trust_boundary_touched,
-            }
-
-        tools.append(DiffImpactMap)
-
-    if "PatternScan" in allowed:
-        @tool
-        def PatternScan(pattern_set: str) -> list[dict]:
-            """Return bounded, secret-free match metadata and a scan summary.
-
-            Builtin sets: "secret_exposure", "insecure_value". The final item
-            reports counts, limits, and whether results were truncated.
-            """
-            return pattern_scan(workspace, pattern_set)
-
-        tools.append(PatternScan)
-
-    if "TestInventory" in allowed:
-        @tool
-        def TestInventory() -> dict:
-            """Inventory test files and detect negative/adversarial test markers."""
-            return test_inventory(workspace)
-
-        tools.append(TestInventory)
-
-    return tools
+    """Build the deterministic fact tools whose names appear in *allowed*, from one declaration."""
+    specs = build_validation_fact_specs(options.cwd)
+    return [as_langchain_tool(spec) for spec in specs if spec.name in allowed]
 
 
 def build_validation_tools(
@@ -95,9 +40,11 @@ def build_validation_tools(
     *,
     allowed_tools: Sequence[str] | None,
 ) -> list[BaseTool]:
-    """Build validation's tool set: generic readers plus the fact tools in the allow-list."""
+    """Build validation's tool set: generic readers plus the fact tools granted to the session."""
     reader_tools = build_reader_tools(options, allowed_tools=allowed_tools)
-    allowed = set(allowed_tools if allowed_tools is not None else ())
+    # A persona session's top-level graph passes only its read tools here; its fact tools are
+    # granted through ``options.fact_tools``, so honour both.
+    allowed = set(allowed_tools if allowed_tools is not None else ()) | set(options.fact_tools)
     return reader_tools + _fact_tools(options, allowed)
 
 

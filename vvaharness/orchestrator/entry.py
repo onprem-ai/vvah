@@ -11,10 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from __future__ import annotations
-from vvaharness.util import logs
-
 """orchestrator.entry — see package docstring."""
+from __future__ import annotations
+
 import argparse
 import os
 import sys
@@ -31,6 +30,7 @@ from vvaharness.exploit_verification.options import (
 )
 from vvaharness.exploit_verification.options import load_options as ev_load_options
 from vvaharness.exploit_verification.options import may_run as ev_may_run
+from vvaharness.exploit_verification.options import profile_disabled as ev_profile_disabled
 from vvaharness.exploit_verification.options import (
     resolution_error as ev_resolution_error,
 )
@@ -51,8 +51,9 @@ from vvaharness.orchestrator.scan import scan_repo
 from vvaharness.orchestrator.store import StoreError
 from vvaharness.report.redact import redact
 from vvaharness.scope import EmptyScopeError
-from vvaharness.util import console
+from vvaharness.util import console, logs
 from vvaharness.util import errlog as _errlog
+from vvaharness.util.config import knob
 from vvaharness.util.events import Event
 from vvaharness.util.pricing import load_pricing_cached
 
@@ -74,24 +75,34 @@ def _top_arg(raw: str):
         raise argparse.ArgumentTypeError(str(e))
 
 
+_EV_BATCH_OFF = ("exploit verification is single-repo only; it is off for this batch "
+                 "(--repo-file) run — EV_API_COLLECTION and any checkpointed collection "
+                 "are ignored.")
+
+
 def _ev_gate(args, cfg) -> tuple[int | None, object]:
     """Run the OFFLINE exploit-verification collection gate."""
     # (exit_code_or_None, collection); no network/model; --resume -> (None, None), scan.py re-checks
     path = ev_collection_path(os.environ)
+    batch = bool(getattr(args, "repo_file", None))
     if not path:
         if (getattr(args, "stop_after", None) == "ev"
                 and not getattr(args, "resume", False)):
-            log.error("--stop-after ev requires EV_API_COLLECTION to be set "
-                  "(or --resume, to re-probe this run's checkpointed collection)")
+            log.error(("--stop-after ev needs a single --repo: exploit verification is "
+                       "single-repo only") if batch else
+                      ("--stop-after ev requires EV_API_COLLECTION to be set "
+                       "(or --resume, to re-probe this run's checkpointed collection)"))
             return 2, None
+        if batch and getattr(args, "resume", False) and not ev_profile_disabled(cfg):
+            # A resumed batch could re-arm EV from a stored collection; scan._ev_prep refuses it
+            log.warning(_EV_BATCH_OFF)
         return None, None
     if config_mod.is_network_path(path):
         log.error(Event.EV_COLLECTION_NOT_LOCAL, path=path)
         return 2, None
-    if args.repo_file:
+    if batch:
         # One EV_TARGET_URL cannot cover a whole batch, so a batch run verifies nothing instead
-        log.warning("exploit verification is single-repo only; ignoring "
-              "EV_API_COLLECTION for this batch (--repo-file) run.")
+        log.warning(_EV_BATCH_OFF)
         return None, None
     from vvaharness.exploit_verification import gate as ev_gate
     try:
@@ -105,13 +116,16 @@ def _ev_gate(args, cfg) -> tuple[int | None, object]:
     return None, result.collection
 
 
-def _semgrep_report_gate(args, repo: Path | None) -> int | None:
-    """Turn ``--semgrep-report`` into ``args.external_findings``; an exit code when refused.
+def _diff_flag_given(args) -> bool:
+    return any(getattr(args, name, None) for name in
+               ("diff_base", "diff_file", "diff_reference", "force_full"))
 
-    Runs before any model spend, so a report that cannot be used fails the run rather than
-    letting S2-S4 hunt from scratch. The report's absolute paths name the HOST checkout, so
-    they are made repo-relative against the host path even inside the container.
-    """
+
+def _semgrep_report_gate(args, repo: Path | None) -> int | None:
+    """Turn ``--semgrep-report`` into ``args.external_findings``; an exit code when refused."""
+    # Runs before any model spend, so a report that cannot be used fails the run rather than
+    # letting S2-S4 hunt from scratch. The report's absolute paths name the HOST checkout, so
+    # they are made repo-relative against the host path even inside the container.
     args.external_findings = None
     report = getattr(args, "semgrep_report", None)
     if not report:
@@ -121,6 +135,8 @@ def _semgrep_report_gate(args, repo: Path | None) -> int | None:
         reason = "it is single-repo only; pass --repo instead of --repo-file"
     elif args.resume:
         reason = "it starts a fresh scan from the report, so it cannot be combined with --resume"
+    elif _diff_flag_given(args):
+        reason = "it stands in for a full scan's discovery, so it cannot be combined with a diff-scan flag"
     elif config_mod.is_network_path(report):
         reason = "it is not a local path"
     elif not os.path.isfile(report):
@@ -151,10 +167,21 @@ def _resolve_auto_step1(flag: bool, cfg,
         return False, "--no-auto-step1"
     if flag:
         return True, "--auto-step1"
-    step1 = getattr(cfg, "step1", None)
-    if bool(getattr(step1, "auto_exclude", False)):
+    if bool(knob(cfg, "step1.auto_exclude")):
         return True, "step1.auto_exclude"
     return False, None
+
+
+def _auto_step1_unless_no_egress(enabled: bool, source: str | None) -> bool:
+    """*enabled*, but off with a note in a contained run under `sandbox.egress: none`."""
+    # The survey is a model call, and `egress: none` passes no credential in to make it
+    from vvaharness.backends.sandbox.models import contained_without_egress  # noqa: PLC0415 — lazy
+
+    if not (enabled and contained_without_egress()):
+        return enabled
+    console.write(f"  step1 overlay: {source} skipped (sandbox.egress: none reaches no model; "
+                  f"S1 runs with global step1 only)")
+    return False
 
 
 def _repo_name(repo: Path, explicit: str | None) -> str:
@@ -164,20 +191,9 @@ def _repo_name(repo: Path, explicit: str | None) -> str:
     return Path(contained_repo_path(repo)).resolve().name or "repo"
 
 
-def _errlog_in_artifacts_dir() -> bool:
-    """True when the error log is the per-scan one under the state root, not the cwd default.
-
-    ``scan_repo`` calls ``errlog.configure`` only after it resolves the run's artifacts dir,
-    so a failure before that point wrote nowhere the operator can be pointed at.
-    """
-    from vvaharness.orchestrator import store
-    path = _errlog.current_path()
-    return path.is_file() and store.within_state_root(path)
-
-
 def _pricing_note(cfg) -> str | None:
     """One `[pricing] WARNING` line naming role models with no rate — only when pricing.file is set."""
-    file = getattr(getattr(cfg, "pricing", None), "file", None)
+    file = knob(cfg, "pricing.file")
     if file is None:
         return None
     table = load_pricing_cached(file)
@@ -190,6 +206,32 @@ def _pricing_note(cfg) -> str | None:
         return None
     return (f"  [pricing] WARNING: no rates for {', '.join(sorted(missing))} "
             f"in {table.path}; their cost reports as null")
+
+
+def preflight_skip_roles(cfg, *, skip_preflight: bool, stop_after: str | None,
+                         remediate: bool, repo_file: bool, env) -> set[str] | None:
+    """The model roles a scan with these options never calls; None when it runs no preflight."""
+    # The one answer to "which roles does this scan reach": the preflight below and the sandbox
+    # containment gate, which must refuse exactly what this run would fail on, both read it.
+    # 'ev' needs no model backend: skip verification to stay spend-free (probe runs in scan_repo)
+    if skip_preflight or stop_after in ("clone", "ev"):
+        return None
+    # A stage this command cannot reach must not demand a credential; EV off with no collection
+    skip: set[str] = set(
+        () if (not repo_file and ev_may_run(cfg, env)) else EV_MODEL_ROLES)
+    # Mirror the S10/S11 gates in orchestrator/scan/core.py: an unreachable stage's model
+    # must not fail preflight for a run that will never call it.
+    rem_on = bool(remediate or knob(cfg, "step_remediate.enabled"))
+    if not (stop_after in (None, "s10", "s11") and rem_on):
+        skip.add("remediate")
+    val_on = bool(knob(cfg, "step_validate.enabled"))
+    if not (stop_after in (None, "s11") and val_on):
+        skip.add("validate")
+    # S8's chain review: off, or a run that stops before S8, never calls models.chain
+    if not knob(cfg, "step8.agent_chains") or stop_after in (
+            "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7"):
+        skip.add("chain")
+    return skip
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -238,7 +280,7 @@ def build_parser() -> argparse.ArgumentParser:
                          "collection named by EV_API_COLLECTION (parse + "
                          "reachability probe) and stops before S1)")
     ap.add_argument("--s6-progress-file", action="store_true",
-                    help="write state/s6_progress/<run_id>/s6_progress.json "
+                    help="write state/s6_progress/<repo_id>/s6_progress.json "
                          "after each S6 verification")
     ap.add_argument("--remediate", action="store_true",
                     help="run step 10 in fix mode: the Remediation Agent can "
@@ -247,12 +289,10 @@ def build_parser() -> argparse.ArgumentParser:
                          "<repo>/security-remediation/ (also enabled via "
                          "step_remediate.enabled in config)")
     ap.add_argument("--top", type=_top_arg, default=None, metavar="N|all",
-                    help="when step 10 is enabled: override "
-                         "step_remediate.top_n_findings "
-                         "for this run — remediate only the N highest-CVSS "
+                    help="when step 10 is enabled: override the default "
+                         "cap of 5 for this run — remediate only the N highest-CVSS "
                          "findings (limit & reorder, highest score first), or "
-                         "pass 'all' / '*' to remediate every finding. The "
-                         "profile's top_n_findings is the default cap.")
+                         "pass 'all' / '*' to remediate every finding.")
     ap.add_argument("--force", action="store_true",
                     help="override safety refusals (currently: the s10 "
                          "git-SHA staleness check)")
@@ -267,27 +307,59 @@ def build_parser() -> argparse.ArgumentParser:
     auto_grp = ap.add_mutually_exclusive_group()
     auto_grp.add_argument("--auto-step1", action="store_true",
                     help="after clone, AI-survey each target to derive its "
-                         "step1 overlay; writes <state>/checkpoints/<run_id>/"
+                         "step1 overlay; writes <state>/checkpoints/<repo_id>/"
                          "step1.yaml and applies it before s1. Ignored when "
                          "--step1-config is given. Also enabled via "
-                        "step1.auto_exclude in config (enabled by default in "
-                        "all shipped profiles); this flag forces it on.")
+                        "step1.auto_exclude in config (off by default in "
+                        "every shipped profile); this flag forces it on.")
     auto_grp.add_argument("--no-auto-step1", action="store_true",
                     help="hard-disable AI auto-exclude for this run, "
                          "irrespective of step1.auto_exclude in the "
                         "active profile. Wins over --auto-step1 and "
-                         "any config default. (To also disable it persistently, "
-                         "set step1.auto_exclude: false in your profile.)")
+                         "any config default. (It is off unless a profile or "
+                         "config sets step1.auto_exclude: true.)")
+    diff_grp = ap.add_mutually_exclusive_group()
+    diff_grp.add_argument("--diff-base",
+                    help="diff scan: base ref/commit for the changed-file "
+                         "computation (resolved against --repo). Mutually "
+                         "exclusive with --diff-file. Single-repo mode only.")
+    diff_grp.add_argument("--diff-file",
+                    help="diff scan: explicit unified-diff/patch file, as an "
+                         "alternative to deriving the changed-file set from "
+                         "--diff-base. Single-repo mode only.")
+    ap.add_argument("--diff-reference",
+                    help="diff scan: prior scan's findings.json path, used as "
+                         "the carry-forward baseline. Optional with "
+                         "--diff-base/--diff-file — omitting it means no "
+                         "carry-forward classification; the default below does "
+                         "NOT auto-load in that case. Given alone, with neither "
+                         "--diff-base nor --diff-file, it's used as both: "
+                         "equivalent to --diff-base=<the reference's own commit>. "
+                         "Default (when --diff-base OR --diff-file IS given, and "
+                         "--diff-reference itself is not): "
+                         "<repo>/security-scan/findings.json, but only when "
+                         "that file is NOT tracked by git (a hostile repo could "
+                         "otherwise commit a crafted baseline).")
+    ap.add_argument("--force-full", action="store_true",
+                    help="diff scan: run a full scan regardless of any diff "
+                         "input or persisted reference. Wins over every other "
+                         "diff flag. Recorded in the manifest as "
+                         "force_full_reason: operator_override.")
     ap.add_argument("--semgrep-report", metavar="PATH",
                     help="an existing `semgrep --json` report: its findings stand in for "
                          "S2-S4 discovery, and S5 onward verifies, dedupes and reports them. "
-                         "Single-repo only; starts a fresh scan, so not with --resume.")
+                         "Single-repo only; starts a fresh full scan, so not with --resume "
+                         "or a diff-scan flag.")
     return ap
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = build_parser()
     args = ap.parse_args(argv)
+
+    if args.repo_file and _diff_flag_given(args):
+        log.error(Event.DIFF_SCAN_BATCH_UNSUPPORTED)
+        return 2
 
     if args.repo_file:
         list_file = Path(args.repo_file)
@@ -333,6 +405,7 @@ def main(argv: list[str] | None = None) -> int:
     # --step1-config still wins over an enabled auto-derivation, handled below.
     args.auto_step1, auto_step1_src = _resolve_auto_step1(
         args.auto_step1, cfg, disable=args.no_auto_step1)
+    args.auto_step1 = _auto_step1_unless_no_egress(args.auto_step1, auto_step1_src)
     if args.no_auto_step1:
         console.write("  step1 overlay: --no-auto-step1 (AI auto-exclude disabled, "
                       "overriding any config default)")
@@ -386,21 +459,11 @@ def main(argv: list[str] | None = None) -> int:
     if rc is not None:
         return rc
 
-    # 'ev' needs no model backend: skip verification to stay spend-free (probe runs in scan_repo)
-    if not args.skip_preflight and args.stop_after not in ("clone", "ev"):
-        # A stage this command cannot reach must not demand a credential; EV off with no collection
-        _skip: set[str] = set(
-            () if (not args.repo_file and ev_may_run(cfg, os.environ)) else EV_MODEL_ROLES)
-        # Mirror scan.py's own s10/s11 gates (:917-920, :950-952): an unreachable stage's model
-        # must not fail preflight for a run that will never call it.
-        _rem_cfg = getattr(cfg, "step_remediate", None)
-        _rem_on = bool(getattr(args, "remediate", False) or getattr(_rem_cfg, "enabled", False))
-        if not (args.stop_after in (None, "s10", "s11") and _rem_on):
-            _skip.add("remediate")
-        _val_cfg = getattr(cfg, "step_validate", None)
-        _val_on = bool(getattr(_val_cfg, "enabled", False))
-        if not (args.stop_after in (None, "s11") and _val_on):
-            _skip.add("validate")
+    _skip = preflight_skip_roles(
+        cfg, skip_preflight=args.skip_preflight, stop_after=args.stop_after,
+        remediate=bool(getattr(args, "remediate", False)), repo_file=bool(args.repo_file),
+        env=os.environ)
+    if _skip is not None:
         try:
             if not check_backends(cfg, skip_roles=_skip):
                 return 1

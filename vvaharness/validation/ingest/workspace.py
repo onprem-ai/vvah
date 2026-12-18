@@ -53,11 +53,7 @@ _IGNORE_GLOBS = shutil.ignore_patterns("*.pyc")
 
 
 def _link_rel(repo: Path, candidate: Path) -> Path:
-    """*candidate*'s path relative to *repo*, falling back to the absolute path.
-
-    Only used to format a log line, so a candidate outside *repo* (which ``relative_to``
-    refuses) still gets a usable message instead of raising.
-    """
+    """*candidate* relative to *repo*, or absolute when outside; log-only, never raises."""
     try:
         return candidate.relative_to(repo)
     except ValueError:
@@ -68,10 +64,7 @@ _LEFT_OUT_REASON = "points into {part!r}, which the staged copy leaves out"
 
 
 def _link_escape_reason(candidate: Path, root: Path) -> str | None:
-    """Why *candidate* (already known to be a symlink) must be skipped, or ``None``.
-
-    ``root`` is *repo*, already resolved once by the caller.
-    """
+    """Why *candidate* (a symlink) is skipped, or ``None``; *root* is the resolved *repo*."""
     try:
         resolved = candidate.resolve(strict=True)
     except OSError:
@@ -83,16 +76,7 @@ def _link_escape_reason(candidate: Path, root: Path) -> str | None:
 
 
 def _ignore_escaping_links(repo: Path) -> Callable[[str, list[str]], set[str]]:
-    """Build a ``copytree`` ``ignore`` callback.
-
-    Returns the static exclude names (``_IGNORE_NAMES``, folded) and globs (``_IGNORE_GLOBS``)
-    above, plus any symlink that is dangling or resolves outside *repo*. ``shutil.copytree``
-    with ``symlinks=False`` (the default, unchanged here) DEREFERENCES every symlink it
-    copies, so without this a link pointing outside the repo (or at nothing) either leaks
-    foreign content into the staged workspace or raises mid-copy. A link that resolves inside
-    the repo is copied by value, unless its target lies under a name this copy leaves out:
-    copying it would stage that content under the link's name.
-    """
+    """A ``copytree`` ignore callback excluding static names/globs and a bad or escaping symlink."""
     root = repo.resolve()
 
     def ignore(src_dir: str, names: list[str]) -> set[str]:

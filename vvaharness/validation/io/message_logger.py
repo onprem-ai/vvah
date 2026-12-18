@@ -140,7 +140,7 @@ async def stream_and_log(
     session_log = log_dir / SESSION_LOG_FILENAME
     exit_code = 1
     observed_sid = session_id
-    with session_log.open("w") as f:
+    with session_log.open("w", encoding="utf-8") as f:
         async for message in messages:
             f.write(json.dumps(_serialize(message), default=str) + "\n")
             f.flush()

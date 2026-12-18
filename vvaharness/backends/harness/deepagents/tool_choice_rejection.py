@@ -12,11 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Anthropic models that reject a forced tool_choice with a 400: classified, learned, seeded.
-
-Free of ``options.*`` imports, so ForceVerdictOnly (which options/streaming.py imports) can
-use it as well as the client.
-"""
+"""Forced tool_choice 400 rejections: classified, learned, seeded; no ``options.*`` imports."""
 
 from __future__ import annotations
 

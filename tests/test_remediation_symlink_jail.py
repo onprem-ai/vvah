@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Regression coverage for the S10 symlink-escape refusal (CWE-59).
+"""Regression coverage for the S10 symlink-escape refusal.
 
 An edit through an escaping link never modifies the link object, so no
 post-hoc control can observe it — ``git status`` sees nothing and
@@ -20,11 +20,26 @@ post-hoc control can observe it — ``git status`` sees nothing and
 """
 from __future__ import annotations
 
+import json
 import os
 
 import pytest
 
-from vvaharness.remediation_agent.policy import describe_escapes, escaping_symlinks
+from vvaharness import config as config_mod
+from vvaharness.models import RemediationKind
+from vvaharness.orchestrator import _default_config
+from vvaharness.remediation_agent import plugin_runner
+from vvaharness.remediation_agent.plugin_runner import run as run_mod
+from vvaharness.remediation_agent.policy import describe_escapes, scan_symlinks
+from vvaharness.remediation_agent.policy import symlink_jail
+from vvaharness.remediation_agent.report_parser import parse_findings
+
+
+def _escapes(repo):
+    """The links a scan that must have covered the whole tree found."""
+    scan = scan_symlinks(repo)
+    assert scan.incomplete == ""
+    return scan.escapes
 
 
 def _repo(tmp_path):
@@ -41,7 +56,7 @@ def _repo(tmp_path):
 def test_clean_repo_has_no_escapes(tmp_path):
     repo, _ = _repo(tmp_path)
 
-    assert escaping_symlinks(repo) == {}
+    assert _escapes(repo) == {}
 
 
 def test_directory_symlink_out_of_tree_is_detected(tmp_path):
@@ -49,7 +64,7 @@ def test_directory_symlink_out_of_tree_is_detected(tmp_path):
     repo, outside = _repo(tmp_path)
     os.symlink(outside, repo / "config")
 
-    escapes = escaping_symlinks(repo)
+    escapes = _escapes(repo)
 
     assert "config" in escapes
     assert str(outside.resolve()) == escapes["config"]
@@ -59,7 +74,7 @@ def test_relative_traversal_symlink_is_detected(tmp_path):
     repo, outside = _repo(tmp_path)
     os.symlink("../../outside/secret", repo / "app" / "id_rsa")
 
-    assert "app/id_rsa" in escaping_symlinks(repo)
+    assert "app/id_rsa" in _escapes(repo)
 
 
 def test_in_repo_symlink_is_not_flagged(tmp_path):
@@ -67,14 +82,14 @@ def test_in_repo_symlink_is_not_flagged(tmp_path):
     repo, _ = _repo(tmp_path)
     os.symlink(repo / "app" / "main.py", repo / "alias.py")
 
-    assert escaping_symlinks(repo) == {}
+    assert _escapes(repo) == {}
 
 
 def test_dangling_symlink_out_of_tree_is_detected(tmp_path):
     repo, _ = _repo(tmp_path)
     os.symlink(tmp_path / "does-not-exist", repo / "broken")
 
-    assert "broken" in escaping_symlinks(repo)
+    assert "broken" in _escapes(repo)
 
 
 def test_dangling_symlink_inside_tree_fails_closed(tmp_path):
@@ -86,19 +101,21 @@ def test_dangling_symlink_inside_tree_fails_closed(tmp_path):
     repo, _ = _repo(tmp_path)
     os.symlink(repo / "app" / "not-created-yet.py", repo / "pending")
 
-    escapes = escaping_symlinks(repo)
+    escapes = _escapes(repo)
 
     assert "pending" in escapes
     assert "dangling" in escapes["pending"]
 
 
 def test_vendored_directories_are_skipped(tmp_path):
-    """node_modules legitimately holds thousands of links and is never patched."""
+    """node_modules legitimately holds thousands of links and is never patched.
+
+    A write through one is refused at write time instead (tests/test_write_jail.py)."""
     repo, outside = _repo(tmp_path)
     (repo / "node_modules").mkdir()
     os.symlink(outside, repo / "node_modules" / "escape")
 
-    assert escaping_symlinks(repo) == {}
+    assert _escapes(repo) == {}
 
 
 def test_git_directory_is_skipped(tmp_path):
@@ -106,11 +123,65 @@ def test_git_directory_is_skipped(tmp_path):
     (repo / ".git").mkdir()
     os.symlink(outside, repo / ".git" / "escape")
 
-    assert escaping_symlinks(repo) == {}
+    assert _escapes(repo) == {}
 
 
-def test_missing_repo_is_handled(tmp_path):
-    assert escaping_symlinks(tmp_path / "nope") == {}
+def test_missing_repo_is_unchecked_not_clean(tmp_path):
+    scan = scan_symlinks(tmp_path / "nope")
+
+    assert scan.escapes == {}
+    assert scan.incomplete
+
+
+# ------------------------------------------------------- a short walk fails closed
+def test_walk_past_the_file_cap_is_incomplete(tmp_path, monkeypatch):
+    """A link the capped walk never reached must not read as "no escaping links"."""
+    repo, outside = _repo(tmp_path)
+    for i in range(5):
+        (repo / f"f{i}.py").write_text("x\n", encoding="utf-8")
+    os.symlink(outside, repo / "zz_escape")
+    monkeypatch.setattr(symlink_jail, "_SCAN_FILE_MAX", 2)
+
+    scan = scan_symlinks(repo)
+
+    assert "more than 2 files" in scan.incomplete
+
+
+def test_walk_past_the_dir_cap_is_incomplete(tmp_path, monkeypatch):
+    repo, _ = _repo(tmp_path)
+    for i in range(3):
+        (repo / f"d{i}").mkdir()
+    monkeypatch.setattr(symlink_jail, "_SCAN_DIR_MAX", 2)
+
+    assert "more than 2 directories" in scan_symlinks(repo).incomplete
+
+
+def test_walk_that_raises_is_incomplete(tmp_path, monkeypatch):
+    repo, _ = _repo(tmp_path)
+
+    def boom(*a, **kw):
+        raise ValueError("forced")
+
+    monkeypatch.setattr(symlink_jail.os, "walk", boom)
+
+    assert scan_symlinks(repo).incomplete == "the scan failed (ValueError)"
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0,
+                    reason="needs POSIX permissions that bind the caller")
+def test_unreadable_directory_is_incomplete(tmp_path):
+    """os.walk skips a directory it cannot list unless asked; a link in it stays unseen."""
+    repo, outside = _repo(tmp_path)
+    locked = repo / "locked"
+    locked.mkdir()
+    os.symlink(outside, locked / "escape")
+    locked.chmod(0)
+    try:
+        scan = scan_symlinks(repo)
+    finally:
+        locked.chmod(0o755)
+
+    assert "unreadable" in scan.incomplete
 
 
 def test_describe_is_bounded(tmp_path):
@@ -123,58 +194,68 @@ def test_describe_is_bounded(tmp_path):
 
 
 # --------------------------------------------------------------- mode downgrade
-@pytest.mark.parametrize("mode", ["report", "fix"])
+@pytest.mark.parametrize("mode", ["report-only", "fix"])
 def test_symlink_safe_mode_downgrades_only_fix(tmp_path, mode):
-    from vvaharness.remediation_agent import plugin_runner
-
     repo, outside = _repo(tmp_path)
     os.symlink(outside, repo / "config")
     # warn_once dedupes per process; clear so the parametrised runs both exercise it.
-    plugin_runner._WARNED_SYMLINK_ESCAPE.clear()
+    run_mod._WARNED_SYMLINK_ESCAPE.clear()
 
-    result = plugin_runner._symlink_safe_mode(repo, mode)
+    result = run_mod._symlink_safe_mode(repo, mode)
 
-    # fix is refused; report was already read-only and passes through unchanged.
-    assert result == "report"
+    # fix is refused; report-only was already read-only and passes through unchanged.
+    assert result == "report-only"
 
 
 def test_symlink_safe_mode_preserves_fix_on_clean_repo(tmp_path):
-    from vvaharness.remediation_agent import plugin_runner
-
     repo, _ = _repo(tmp_path)
 
-    assert plugin_runner._symlink_safe_mode(repo, "fix") == "fix"
+    assert run_mod._symlink_safe_mode(repo, "fix") == "fix"
 
 
-def test_invoke_runs_report_only_when_repo_has_escape(tmp_path, monkeypatch):
-    """End to end: fix mode on a repo with an escaping link must not get writers."""
-    from vvaharness.remediation_agent import plugin_runner
+def test_symlink_safe_mode_refuses_fix_when_the_scan_is_cut_short(tmp_path, monkeypatch):
+    repo, outside = _repo(tmp_path)
+    (repo / "a.py").write_text("x\n", encoding="utf-8")
+    os.symlink(outside, repo / "zz_escape")
+    monkeypatch.setattr(symlink_jail, "_SCAN_FILE_MAX", 1)
+    run_mod._WARNED_SYMLINK_ESCAPE.clear()
 
+    assert run_mod._symlink_safe_mode(repo, "fix") == "report-only"
+
+
+_REPORT = """# Agentic SAST — app
+
+## Findings (1)
+
+### 1. [HIGH] Command injection in main
+**Class:** CWE-78
+**File:** `app/main.py:1-1`
+
+#### Description
+shell call
+"""
+
+
+def test_a_repo_with_an_escape_runs_and_is_recorded_report_only(tmp_path, monkeypatch):
+    """End to end: the engine gets no writers, and its "Fixed" is recorded as a proposal.
+
+    Recorded under the caller's fix mode, a claim with no edits behind it read as a finding
+    already fixed on disk: closed, and never sent to validation."""
     repo, outside = _repo(tmp_path)
     os.symlink(outside, repo / "config")
-    plugin_runner._WARNED_SYMLINK_ESCAPE.clear()
+    run_mod._WARNED_SYMLINK_ESCAPE.clear()
+    seen: list[str] = []
 
-    seen: dict[str, str] = {}
+    def engine(target, cfg, repo, mode, verbose=False, **kw):
+        seen.append(mode)
+        return json.dumps({"finding_index": 1, "verdict": "Fixed", "summary": "use argv",
+                           "changes": [{"file": "app/main.py", "summary": "argv list"}]})
 
-    def fake_cli(user, *, cfg, repo, mode, sr, verbose, tag):
-        seen["mode"] = mode
-        return '{"finding_index": 1, "verdict": "Needs Review"}'
+    monkeypatch.setattr(plugin_runner, "_invoke", engine)
+    cfg = config_mod.load(str(_default_config()))
 
-    monkeypatch.setattr(plugin_runner, "_invoke_cli", fake_cli)
-    monkeypatch.setattr(
-        plugin_runner, "resolve_model", lambda _m: ("m", "cli", None))
+    remediation = plugin_runner.apply_plugin(parse_findings(_REPORT)[0], tmp_path / "out",
+                                             cfg=cfg, repo=repo, mode="fix")
 
-    class _Target:
-        index = 1
-        file = "app/main.py"
-
-    class _Cfg:
-        class models:
-            remediate = "m"
-        step_remediate = None
-
-    monkeypatch.setattr(plugin_runner, "_build_user", lambda *a, **k: "prompt")
-
-    plugin_runner._invoke(_Target(), _Cfg(), repo, "fix")
-
-    assert seen["mode"] == "report", "fix mode reached the backend despite an escape"
+    assert seen == ["report-only"], "fix mode reached the engine despite an escape"
+    assert remediation.kind is RemediationKind.DIFF_PROPOSED

@@ -39,7 +39,7 @@ body:
     id: command
     attributes:
       label: Command
-      options: ["scan", "remediate", "validate", "ev-replay", "estimate", "doctor", "setup", "gc", "help", "other / unknown"]
+      options: ["scan", "dedup", "remediate", "validate", "ev-replay", "estimate", "doctor", "setup", "gc", "help", "other / unknown"]
     validations:
       required: true
   - type: dropdown
@@ -53,7 +53,7 @@ body:
     id: profile
     attributes:
       label: Configuration profile
-      options: ["default.yaml", "sdk.yaml", "taint.yaml", "full.yaml", "semgrep.yaml", "sandbox.yaml", "custom", "not sure"]
+      options: ["default.yaml", "semgrep.yaml", "advanced.yaml", "sandbox.yaml", "custom", "not sure"]
   - type: input
     id: model
     attributes:
@@ -66,7 +66,7 @@ body:
     id: version
     attributes:
       label: VVAH version / commit
-      placeholder: "e.g. 1.6.0 or a git SHA"
+      placeholder: "e.g. 1.7.0 or a git SHA"
     validations:
       required: true
   - type: input

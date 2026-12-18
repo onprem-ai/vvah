@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The CWE knowledge base as a fact tool, composed via ``compose_tool_builders``."""
+"""MITRE's own CWE guidance as a fact tool, composed via ``compose_tool_builders``."""
 from __future__ import annotations
 
 import threading
@@ -21,10 +21,12 @@ from collections.abc import Sequence
 from langchain_core.tools import BaseTool, tool
 
 from vvaharness.backends.harness import StreamingOptions
-from vvaharness.rules import CweKB
+from vvaharness.backends.harness.tool_registry import ToolSpec, names_for, register
+from vvaharness.orchestrator.store.capec import MAX_ATTACK_PATTERNS, attack_patterns_for
+from vvaharness.orchestrator.store.cwe_relationships import related
+from vvaharness.orchestrator.store.cwe_weaknesses import weakness_for
+from vvaharness.rules.cwe import norm_cwe
 from vvaharness.util.counters import COUNTERS
-
-KB_TOOL_NAMES: tuple[str, ...] = ("CweGuidance",)
 
 _unknown_cwe_lock = threading.Lock()
 _unknown_cwe_ids: set[str] = set()
@@ -42,17 +44,30 @@ def _note_unknown_cwe(cwe_id: str) -> None:
     COUNTERS.note("s4_cwe_guidance_unknown_ids", ids)
 
 
+def _empty_entry() -> dict:
+    return {"cwe": [], "title": "", "description": "", "mitigations": [],
+            "related_cwes": [], "attack_patterns": []}
+
+
 @tool
 def CweGuidance(cwe_id: str) -> dict:
-    """Sanitizers, non-sanitizers and FP checks known for one CWE id, e.g. 'CWE-89'."""
+    """MITRE's own description, mitigations, related weaknesses and attack patterns for one CWE id."""
     # Without this counter, a flat FP rate and "never consulted" look the same.
     COUNTERS.bump("s4_cwe_guidance_called")
-    entry = CweKB.load().for_cwes([cwe_id])
-    # A miss still returns every key, so the dict is truthy either way; only a hit fills `cwe`
-    if not entry.get("cwe"):
+    normalized = norm_cwe(cwe_id)
+    weakness = weakness_for(normalized) if normalized else None
+    if weakness is None:
         COUNTERS.bump("s4_cwe_guidance_unknown_cwe")
         _note_unknown_cwe(cwe_id)
-    return entry
+        return _empty_entry()
+    return {
+        "cwe": [normalized],
+        "title": weakness["name"],
+        "description": weakness["description"],
+        "mitigations": weakness["mitigations"],
+        "related_cwes": related(normalized),
+        "attack_patterns": attack_patterns_for(normalized, limit=MAX_ATTACK_PATTERNS),
+    }
 
 
 def build_kb_tool_builder():
@@ -65,5 +80,11 @@ def build_kb_tool_builder():
 
     return _build
 
+
+register(ToolSpec(
+    name="CweGuidance", description=CweGuidance.description,
+    fn=CweGuidance.func, as_langchain=lambda: CweGuidance, families=frozenset({"kb"}),
+))
+KB_TOOL_NAMES: tuple[str, ...] = names_for("kb")
 
 __all__ = ["KB_TOOL_NAMES", "CweGuidance", "build_kb_tool_builder"]

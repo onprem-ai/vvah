@@ -17,7 +17,7 @@
 Three things were unbounded or unconfined on this route before being fixed:
 
 * **Wall clock** — `agentic()` hardcoded 3600s and took no `timeout`, so every
-  configured stage timeout (`step2.timeout`, `step_remediate.timeout`, the probes')
+  configured stage timeout (such as the S2 and S10 session timeouts)
   applied to `prompt()` only. `default.yaml`'s "via:cli hard-kills at this" comment was
   true of half the route.
 * **Turn cap** — some CLI builds do not advertise `--max-turns` (the option list
@@ -48,6 +48,8 @@ import uuid
 import pytest
 
 from vvaharness.backends.llm import cli as claude_cli
+from vvaharness.backends.llm.tools import _ALWAYS_EXCLUDED_DIRS
+from vvaharness.util.counters import COUNTERS
 
 
 @pytest.fixture(autouse=True)
@@ -99,11 +101,46 @@ def test_agentic_honours_a_caller_timeout(monkeypatch):
 
 
 def test_agentic_falls_back_to_the_module_default(monkeypatch):
-    """A caller passing nothing keeps exactly the old hardcoded bound."""
+    """A caller passing nothing keeps the hardcoded bound."""
     seen = _capture(monkeypatch)
     _caps(monkeypatch)
     claude_cli.agentic("go", model="m", cwd=".")
     assert seen["timeout"] == claude_cli._AGENTIC_TIMEOUT == 3600
+
+
+@pytest.mark.parametrize("timeout", [None, 0])
+def test_agentic_with_an_explicit_zero_or_none_timeout_runs_with_no_wall_clock(monkeypatch, timeout):
+    """A caller passing 0 or None explicitly arms no clock at all: the session runs to its end."""
+    seen = _capture(monkeypatch)
+    _caps(monkeypatch)
+    claude_cli.agentic("go", model="m", cwd=".", timeout=timeout)
+    assert seen["timeout"] is None
+
+
+def test_prompt_without_a_caller_timeout_keeps_the_one_shot_default(monkeypatch):
+    """A one-shot with no timeout keeps its 1800s clock."""
+    seen = _capture(monkeypatch)
+    _caps(monkeypatch)
+    claude_cli.prompt("go", model="m")
+    assert seen["timeout"] == 1800
+
+
+def test_prompt_with_a_zero_timeout_runs_with_no_wall_clock(monkeypatch):
+    """An explicit 0 arms no clock: no hidden per-request cap ends the one-shot."""
+    seen = _capture(monkeypatch)
+    _caps(monkeypatch)
+    claude_cli.prompt("go", model="m", timeout=0)
+    assert seen["timeout"] is None
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_the_process_runner_arms_no_clock_for_an_absent_timeout(streaming):
+    """None (what effort_scaled_seconds makes of 0) reaches the subprocess as no clock."""
+    extra = {"stream_cb": lambda _line: None} if streaming else {}
+    result = claude_cli.process._run(
+        [sys.executable, "-c", "import time; time.sleep(0.2); print('ok')"],
+        timeout=None, **extra)
+    assert result.returncode == 0 and "ok" in result.stdout
 
 
 def test_agentic_wall_clock_is_scaled_by_the_session_factor(monkeypatch):
@@ -113,11 +150,12 @@ def test_agentic_wall_clock_is_scaled_by_the_session_factor(monkeypatch):
     assert seen["timeout"] == 1350          # SESSION table: ×1.5 at max
 
 
-def test_agentic_wall_clock_unscaled_when_effort_falls_back_to_high(monkeypatch):
+def test_agentic_wall_clock_scaled_by_the_global_effort_fallback(monkeypatch):
+    monkeypatch.setitem(claude_cli.env._cfg, "effort", "max")
     seen = _capture(monkeypatch)
     _caps(monkeypatch)
     claude_cli.agentic("go", model="m", cwd=".", timeout=900)
-    assert seen["timeout"] == 900
+    assert seen["timeout"] == 1350
 
 
 def test_registry_forwards_the_timeout_to_every_route(monkeypatch):
@@ -295,6 +333,21 @@ def test_watchdog_resume_uses_the_id_rotated_by_an_auth_retry(monkeypatch):
     assert resumed["id"] == seen_ids[1], "the resume must target the id that actually ran"
 
 
+def test_a_watchdog_stop_is_counted(monkeypatch):
+    """A turn-limit stop on a cli build without --max-turns shows in the run manifest."""
+    def fake_run(cmd, **kw):
+        result = subprocess.CompletedProcess(["claude"], 137, _ok("partial"), "")
+        claude_cli._WATCHDOG_STOPPED.add(id(result))
+        return result
+
+    monkeypatch.setattr(claude_cli.process, "_run", fake_run)
+    monkeypatch.setattr(claude_cli.session, "_finalize_via_resume", lambda sid, **kw: "FINAL")
+    _caps(monkeypatch, max_turns=False)
+
+    assert claude_cli.agentic("go", model="m", cwd=".", max_turns=2) == "FINAL"
+    assert COUNTERS.get("cli_turn_watchdog_stops") == 1
+
+
 def test_each_attempt_gets_a_fresh_session_id(monkeypatch):
     """Reusing one id across the pending-result retries would RESUME the prior turn."""
     ids = []
@@ -465,9 +518,8 @@ def test_a_pin_released_mid_attempt_is_not_recreated_by_a_pending_retry(monkeypa
     assert "stage-5" not in claude_cli.session._PINNED_CLI
 
 
-def test_resume_agentic_maps_a_non_positive_or_none_timeout_to_the_module_default(monkeypatch):
-    """resume_timeout: 0 is documented as "no clock"; on cli it must not reach the resume
-    subprocess as an instant-kill timeout the way effort_scaled_seconds(0) would leave it."""
+def test_resume_agentic_maps_a_non_positive_or_none_timeout_to_no_clock(monkeypatch):
+    """resume_timeout: 0 is "no clock"; on cli it reaches the resume subprocess as None, never an instant kill."""
     seen = []
 
     def fake_finalize(sid, **kw):
@@ -484,7 +536,7 @@ def test_resume_agentic_maps_a_non_positive_or_none_timeout_to_the_module_defaul
         monkeypatch.setattr(claude_cli.discovery, "_cli_capabilities", lambda: {"resume": True})
         claude_cli.session.resume_agentic("stage-2", "report now", timeout=0, tag="t")
         claude_cli.session.resume_agentic("stage-2", "report now", timeout=None, tag="t")
-        assert seen == [claude_cli._AGENTIC_TIMEOUT, claude_cli._AGENTIC_TIMEOUT]
+        assert seen == [None, None]
     finally:
         claude_cli.session._PINNED_CLI.pop("stage-2", None)
 
@@ -578,14 +630,12 @@ def test_vcs_and_scan_output_reads_are_denied_inside_the_repo(monkeypatch):
     cmd = seen["cmd"]
     i = cmd.index("--disallowedTools")
     rules = [a for a in cmd[i + 1:] if not a.startswith("--")]
-    for d in claude_cli._READ_DENY_DIRS:
+    for d in _ALWAYS_EXCLUDED_DIRS:
         assert f"Read(./{d}/**)" in rules, d
 
 
 def test_the_deny_dirs_match_the_sdk_openai_read_jail():
     """Same names llm.tools refuses unconditionally; duplicated, so pin them equal."""
-    from vvaharness.backends.llm.tools import _ALWAYS_EXCLUDED_DIRS
-
     assert set(claude_cli._READ_DENY_DIRS) == set(_ALWAYS_EXCLUDED_DIRS)
 
 

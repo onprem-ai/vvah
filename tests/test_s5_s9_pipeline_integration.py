@@ -21,12 +21,9 @@ checks it survives to the final SARIF with the right CWE, the right
 text a marker string round-trips through, plus the ``origin`` property
 S9 stamps straight from ``Finding.origin``).
 
-Deterministic and offline throughout: S5, S7 (a single survivor never
-reaches the semantic pass) and S9 make no model call at all; S6 and S8 are
-stubbed at the exact seams their own targeted tests use —
-``registry.agentic`` (see test_s6_verify.py's ``fake_agentic`` convention)
-and ``backends.llm.deepagents.dispatch_agentic`` (see
-test_s1_s7_s8_effort.py's S8 ``_recorder`` convention) — so no real
+Deterministic and offline throughout: S5, S7, S8 and S9 make no model call at all; S6 is
+stubbed at the exact seam its own targeted tests use — ``registry.agentic``
+(see test_s6_verify.py's ``fake_agentic`` convention) — so no real
 subprocess or provider call is ever made.
 """
 from __future__ import annotations
@@ -35,18 +32,24 @@ import json
 import re
 from types import SimpleNamespace
 
-from vvaharness.backends.llm import deepagents as _deepagents
 from vvaharness.backends.llm import registry
+from vvaharness.codegraph.build import build_graph
+from vvaharness.codegraph.security import SecurityEnricher
 from vvaharness.models import ContextPackage, Finding, VulnClass
 from vvaharness.pipeline.stages import s5 as s5_stage
 from vvaharness.pipeline.stages import s6_verify, s7_dedup, s8_chain, s9_sarif
 from vvaharness.util.counters import COUNTERS
 
-# Provenance markers, planted so each survives (or does not) a distinct hop:
-# _MARKER_DESC rides in from S4/S5 untouched by any stage; _MARKER_NOTES is
-# minted by the mocked S8 call and must reach the SARIF description too.
+
+def _real_graph_handle(tmp_path, repo):
+    """A real security graph over *repo*, so S5's re-anchor runs against actual SecuritySink
+    nodes -- same build this file's docstring promises ("exercised for real, no stub")."""
+    return build_graph(str(repo), "s5-s9-fixture", tmp_path / "graph-ws",
+                       enrichers=(SecurityEnricher(),))
+
+# Provenance marker, planted so it survives every hop and rides in from
+# S4/S5 untouched by any stage.
 _MARKER_DESC = "PLANTED-INTEGRATION-MARKER: string-concatenated SQL reaches cursor.execute"
-_MARKER_NOTES = "PLANTED-INTEGRATION-MARKER-CHAIN-NOTES"
 _GOOD_CVSS = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
 
 # Same decorated-handler shape test_s5_reanchor.py's fixtures use: header at
@@ -74,24 +77,19 @@ def search(q):
 
 def _cfg(**over) -> SimpleNamespace:
     """One config tree spanning S5-S9, built the same way each stage's own test
-    module builds its local ``_cfg()``/``_s8_args()`` (test_s5_reanchor.py,
-    test_s6_verify.py, test_s1_s7_s8_effort.py) — reused here rather than a
+    module builds its local ``_cfg()`` (test_s5_reanchor.py,
+    test_s6_verify.py) — reused here rather than a
     new shape invented for this file.
     """
     base = dict(
         step5_prefilter=SimpleNamespace(sink_reanchor=True,
                                         sink_reanchor_max_move_lines=40),
-        step5_detectors=SimpleNamespace(enabled=False),
-        step6_verify=SimpleNamespace(parallel=1, min_confidence=7,
-                                     allowed_tools=["Read", "Grep"],
-                                     max_budget_usd=1.0, max_turns=None,
-                                     batch_size=1),
-        step7_dedup=SimpleNamespace(line_tolerance=10, semantic=True),
-        step8=SimpleNamespace(max_tokens=None, timeout=1800, effort=None),
+        step6_verify=SimpleNamespace(parallel=1, allowed_tools=["Read", "Grep"],
+                                     max_turns=None, graph_tools=False),
+        step8=SimpleNamespace(),
         step9=SimpleNamespace(duplicate_result_guard=True),
         output=SimpleNamespace(posture_channel=True),
-        models=SimpleNamespace(verify="model-verify-test", dedup="model-dedup",
-                               chain="model-chain"),
+        models=SimpleNamespace(verify="model-verify-test", dedup="model-dedup"),
     )
     base.update(over)
     return SimpleNamespace(**base)
@@ -109,8 +107,9 @@ def test_planted_sqli_survives_s5_through_s9(tmp_path, monkeypatch):
     repo = tmp_path / "repo"
     (repo / "app").mkdir(parents=True)
     (repo / "app" / "db.py").write_text(_HANDLER_PY, encoding="utf-8")
+    handle = _real_graph_handle(tmp_path, repo)
     ctx = ContextPackage(repo_root=str(repo), language="python",
-                         all_files=["app/db.py"])
+                         all_files=["app/db.py"], graph_handle=handle)
     cfg = _cfg()
 
     # ── plant S4's output: a header-anchored finding S5 must re-anchor ──────
@@ -158,22 +157,13 @@ def test_planted_sqli_survives_s5_through_s9(tmp_path, monkeypatch):
     assert canonical[0].cwe == "CWE-89"
     assert canonical[0].line_start == 14
 
-    # ── S8: chain ranking (mocked model seam only) ──────────────────────────
-    def fake_dispatch(_user_prompt, **kw):
-        return json.dumps({
-            "summary": "One confirmed SQL injection reaches the query executor.",
-            "ranked_findings": [{"finding_id": "f0", "severity": "critical",
-                                 "exploitability_notes": _MARKER_NOTES}],
-            "chains": [],
-        })
-    monkeypatch.setattr(_deepagents, "dispatch_agentic", fake_dispatch)
-
+    # ── S8: deterministic ranking and chains (no model call) ────────────────
     report = s8_chain.run(canonical, ctx, cfg, dropped=[], raw_findings_count=1)
     assert len(report.findings) == 1
+    assert report.chains == []
     rf = report.findings[0]
     assert rf.finding.cwe == "CWE-89"
     assert rf.finding.line_start == 14
-    assert rf.exploitability_notes == _MARKER_NOTES
 
     # ── S9: typed SARIF ──────────────────────────────────────────────────────
     sarif_path = tmp_path / "out.sarif"
@@ -191,11 +181,10 @@ def test_planted_sqli_survives_s5_through_s9(tmp_path, monkeypatch):
     assert props["cweId"] == "CWE-89"
     # Provenance: the S5-carried origin stamp, straight through to S9's property.
     assert props["origin"] == "detector"
-    # Provenance: the S4/S5 description marker and the S8-minted notes marker
-    # both round-trip into the SARIF description untouched.
+    # Provenance: the S4/S5 description marker round-trips into the SARIF description untouched.
     assert _MARKER_DESC in props["description"]
-    assert _MARKER_NOTES in props["description"]
     assert any(t["id"] == "CWE-89" for t in result["taxa"])
+    handle.workspace.close()
 
 
 def test_s5_prefilter_collapses_same_weakness_siblings_across_units(tmp_path):
@@ -203,8 +192,9 @@ def test_s5_prefilter_collapses_same_weakness_siblings_across_units(tmp_path):
     repo = tmp_path / "repo"
     (repo / "app").mkdir(parents=True)
     (repo / "app" / "db.py").write_text(_HANDLER_PY, encoding="utf-8")
+    handle = _real_graph_handle(tmp_path, repo)
     ctx = ContextPackage(repo_root=str(repo), language="python",
-                         all_files=["app/db.py"])
+                         all_files=["app/db.py"], graph_handle=handle)
     planted = [
         Finding(title="SQLi", file="app/db.py", line_start=5, line_end=15,
                 vuln_class=VulnClass.INJECTION, cwe=cwe, description="d", chunk_id=unit)
@@ -215,9 +205,31 @@ def test_s5_prefilter_collapses_same_weakness_siblings_across_units(tmp_path):
 
     assert len(enriched) == 1
     f5 = enriched[0]
-    # The lowest-index finding survives, named by the cluster's id, re-anchored on the sink.
+    # Both members tie on line, site key and weakness group, so the survivor key falls to the unit
+    # and unit-a survives; CWE-943 and CWE-89 share one key, so the root inherits the cluster head.
     assert (f5.cwe, f5.chunk_id) == ("CWE-89", "unit-a")
     assert (f5.line_start, f5.line_end, f5.sink_ref) == (14, 15, "app/db.py:14")
     assert f5.pre_anchor_line == 5
     assert [(d.reason, d.chunk_id, d.line) for d in dropped] == [("DUPLICATE", "unit-b", 14)]
     assert COUNTERS.get("s7_dedup_cwe_inherited") == 1
+    handle.workspace.close()
+
+
+def test_s5_keeps_one_finding_per_template_expression(tmp_path):
+    """Five reports of three unescaped expressions, from two units, ship as three findings."""
+    repo = tmp_path / "repo"
+    (repo / "templates").mkdir(parents=True)
+    (repo / "templates" / "page.html").write_text(
+        "<div>\n{{ name|safe }}\n<p>\n{{ bio|safe }}\n<p>\n{{ note|safe }}\n</div>\n",
+        encoding="utf-8")
+    ctx = ContextPackage(repo_root=str(repo), language="python", all_files=["templates/page.html"])
+    reports = [(2, 6, "unit-a"), (4, 4, "unit-a"), (2, 2, "unit-b"), (4, 4, "unit-b"),
+               (6, 6, "unit-b")]
+    planted = [Finding(title=f"Unescaped output at line {ls}", file="templates/page.html",
+                       line_start=ls, line_end=le, vuln_class=VulnClass.INJECTION, cwe="CWE-79",
+                       description="d", chunk_id=unit) for ls, le, unit in reports]
+
+    kept, dropped = s5_stage.run(planted, ctx, _cfg())
+
+    assert sorted(f.line_start for f in kept) == [2, 4, 6]
+    assert [d.merge_rule for d in dropped] == ["same_key", "same_key"]

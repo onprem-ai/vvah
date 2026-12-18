@@ -48,15 +48,16 @@ from vvaharness.backends.llm import cache as _cache
 from vvaharness.backends.llm import tools as _localtools
 from vvaharness.backends.llm.cli import _truncation_error
 from vvaharness.backends.llm.models import (
+    AGENTIC_DEFAULT_MAX_TURNS,
     AGENTIC_MAX_TOKENS,
+    AGENTIC_TRANSIENT_RETRIES,
     ANTHROPIC_STOP_REFUSAL,
+    AUTH_MAX_RETRIES,
     DEFAULT_READ_TOOLS,
     DEFAULT_REQUEST_TIMEOUT_SECONDS,
     PARAM_REJECTION_STATUS,
-    RATE_LIMIT_TRANSIENT_RX,
     RESPONSE_MODEL_TOOL_NAME,
-    RETRYABLE_STATUS,
-    SERVER_ERROR_TRANSIENT_RX,
+    SDK_MAX_RETRIES,
     STRUCTURED_PROSE_REASK,
     STRUCTURED_REASK_MAX,
     TRUNCATED_REPLIES_COUNTER,
@@ -64,30 +65,43 @@ from vvaharness.backends.llm.models import (
     TRUNCATED_RETRY_RECOVERED_COUNTER,
     ClockKind,
     SdkConfig,
+    agentic_backoff_seconds,
+    auth_failure,
+    auth_retry_wait,
     call_timeout_error,
     cause_chain,
+    check_session_clock,
     effort_scaled_seconds,
     finish_truncated,
     is_gateway_wrapped_param_rejection,
     jittered_delay,
+    message_calls,
     model_refusal,
     note_budget_use,
+    note_structured_reask,
+    prose_reask,
     proxy_error,
+    rejected_submit_hold,
     rejection_text,
     response_model_tool,
+    transient_status,
     truncation_retry_max,
+    turn_cap_spent,
     turn_options,
     wait_overrun,
+    warn_max_budget_unenforced,
     with_submit_instruction,
+    withdraw_exhausted,
+    within_deadline,
 )
 from vvaharness.backends.llm.tls import (
     anthropic_auth_kwargs,
+    build_sdk_client,
     coerce_verify,
+    configured_verify,
     http_client_kwargs,
     load_client_chain,
     resolve_client_chain,
-    scoped_no_proxy_env,
-    warn_verify_disabled,
 )
 from vvaharness.report.redact import redact
 from vvaharness.util import console
@@ -101,23 +115,11 @@ from vvaharness.util.response_quality import (
     output_tokens_for_gate,
     structured_failure_detail,
 )
-from vvaharness.util.scan_progress import is_stage_only
 from vvaharness.util.tokens import TOKENS, TokenUsage, estimate_tokens
 from vvaharness.util.warn_once import warn_once
 
 log = logs.get_logger(__name__)
 
-_AUTH_STATUS_RX = re.compile(
-    r"unauthorized|invalid[_ ]api[_ ]key"
-    # Bounded, not `.*`: an unanchored wildcard let a 400 reading "invalid_request_error ...
-    # prompt is too long" match, so an oversized chunk was logged as an authentication error.
-    # \btoken\b: `max_tokens` cap rejections must not read as auth (same as openai's regex).
-    r"|invalid[^\n]{0,24}\btoken\b|\btoken\b[^\n]{0,24}(?:expired|invalid|revoked)"
-    r"|authentication[_ ]failed",
-    re.IGNORECASE,
-)
-_AUTH_MAX_RETRIES_SDK = 3
-_AUTH_BACKOFF_SDK = (2, 4, 8)
 
 # Lazy, thread-safe singleton client (s4/s6 run in ThreadPoolExecutor).
 
@@ -208,12 +210,9 @@ def _get_client():
         return _client
     with _client_lock:
         if _client is None:
-            # Two retry layers, deliberately. `max_retries` stays at the library default (2) so
-            # the worst case is 3x3=9 sends per prompt() call, matching the deepagents route.
-            # The wrapper ladder is NOT redundant: it is the only layer that can see a transient a
-            # gateway reports INSIDE an HTTP 200 body, which the SDK reads as success. Its flat 60s
-            # stays flat because those bodies carry no retry-after to read.
-            kw = {"max_retries": 2}
+            # Two retry layers: the SDK's own retries, and the wrapper ladder that alone sees a
+            # transient a gateway reports inside an HTTP 200 body.
+            kw = {"max_retries": SDK_MAX_RETRIES}
             # Dedicated env var so sdk can target a different gateway/key than the CLI backend.
             key = _cfg["api_key"] or os.environ.get("ANTHROPIC_SDK_API_KEY")
             if not key and _cfg.get("allow_api_key_fallback"):
@@ -247,27 +246,14 @@ def _get_client():
             kw.update(auth_kw)
             if _cfg["base_url"]:
                 kw["base_url"] = _cfg["base_url"]
-            # ca_cert (path) wins over verify_ssl (bool); httpx treats str `verify=` as CA bundle.
-            ca = _cfg["ca_cert"]
-            if ca and not os.path.exists(ca):
-                log.warning(Event.TLS_CA_FALLBACK, path=ca, verify_ssl=_cfg['verify_ssl'])
-                ca = None
-            verify = ca or _cfg["verify_ssl"]
-            if verify is False:
-                # No urllib3 warning filter here: `anthropic` is an httpx client and
-                # httpx emits no InsecureRequestWarning at all, so the filter this line
-                # used to install muted nothing and merely implied the wrong HTTP stack.
-                warn_verify_disabled(_cfg["base_url"], label="sdk",
-                                     default_endpoint="<default Anthropic endpoint>",
-                                     ca_hint="sdk.ca_cert")
+            verify = configured_verify(_cfg, label="sdk", base_url=_cfg["base_url"],
+                                       default_endpoint="<default Anthropic endpoint>",
+                                       ca_hint="sdk.ca_cert")
             # httpx drops `cert=` whenever `verify=` is a str CA path or False, so a
             # configured client cert is loaded onto an explicit context — see _mtls_verify.
-            verify = _mtls_verify(verify)
-            http_kwargs = http_client_kwargs(verify, "ANTHROPIC_PROXY")
-            if http_kwargs is not None:
-                kw["http_client"] = anthropic.DefaultHttpxClient(**http_kwargs)
-            with scoped_no_proxy_env(_cfg.get("no_proxy")):
-                _client = anthropic.Anthropic(**kw)
+            http_kwargs = http_client_kwargs(_mtls_verify(verify), "ANTHROPIC_PROXY")
+            _client = build_sdk_client(anthropic.Anthropic, anthropic.DefaultHttpxClient, kw,
+                                       http_kwargs, _cfg.get("no_proxy"))
     return _client
 
 
@@ -457,9 +443,6 @@ def _build_system_content(client, system_prompt: str, model: str, *,
     return system_prompt
 
 
-_PARSED_USAGE_CACHE_KEYS = _cache.ANTHROPIC_PARSED_CACHE_KEYS
-
-
 def _note_unparsed_cache_keys(usage: dict | None) -> None:
     """Flag cache accounting reported under key names this module does not parse."""
     _cache.note_unparsed_cache_keys(usage, via="sdk")
@@ -492,22 +475,6 @@ _NO_TEMP_RX = re.compile(
 )
 
 
-def _warn_max_budget_unenforced(fn: str, max_budget_usd: float | None) -> None:
-    """One-time WARN that `max_budget_usd` is accepted but never enforced here."""
-    # Same "name the drop" idiom as the param-drop WARNs above (reusing their `_WARNED_DROPS`
-    # registry): the raw Anthropic loop this module drives has no spend-cap mechanism of its own
-    # -- only the Claude-side transports (`via: cli`, the Agent SDK, `cli_mcp`) actually enforce
-    # it -- so a profile setting one here looked applied and silently was not.
-    if max_budget_usd is None:
-        return
-    warn_once(
-        _WARNED_DROPS, f"max_budget_usd:{fn}",
-        f"WARN [sdk]: max_budget_usd={max_budget_usd} is accepted by {fn}() "
-        f"but not enforced on this route -- no spend cap is applied here; "
-        f"max_turns is the bound that applies instead. Route this role "
-        f"via: cli for an enforced budget.")
-
-
 def _supports_temperature(model: str) -> bool:
     if model in _NO_TEMP_MODELS:
         return False
@@ -531,24 +498,7 @@ def _beta_headers(betas: list[str] | None) -> dict[str, str] | None:
 
 def _is_transient_sdk(error: anthropic.APIStatusError) -> bool:
     """True for a retryable status, or a transient a gateway reported in the message instead."""
-    # The message fallback is what a status set cannot do: a gateway can report a transient (a rate
-    # limit, an overload) as an APIStatusError with status_code=200. Connection-drop prose is
-    # not matched here — this transport raises dropped sockets as anthropic.APIConnectionError,
-    # which has its own retry branch.
-    if error.status_code in RETRYABLE_STATUS:
-        return True
-    # Prose may not PROMOTE an explicit auth status: a 401/403 does not heal on a retry, however
-    # transient its wording, and a DLP or proxy block page returned under one routinely says
-    # "Service Unavailable". Kept even though prompt() now decides auth first, because agentic()
-    # has no auth branch at all and would otherwise burn its whole ladder on an unhealable status.
-    # openai._is_transient_oai carries the identical rule.
-    if error.status_code in (401, 403):
-        return False
-    # rejection_text() drops a pydantic echo of the request: a PROMPT naming "rate limit" or
-    # "Internal Server Error" (routine in security prompts) must not make a permanent 422 transient.
-    body = rejection_text(error)
-    return bool(RATE_LIMIT_TRANSIENT_RX.search(body)
-                or SERVER_ERROR_TRANSIENT_RX.search(body))
+    return transient_status(error.status_code, rejection_text(error))
 
 
 # Re-exported under the module-private names this file already uses, so the tool
@@ -556,7 +506,6 @@ def _is_transient_sdk(error: anthropic.APIStatusError) -> bool:
 # (see models.response_model_tool). They were identical by hand before; a stage's
 # extractor keys on the name, so a drift here would silently break one route.
 _RESPONSE_MODEL_TOOL_NAME = RESPONSE_MODEL_TOOL_NAME
-_response_model_tool = response_model_tool
 
 
 def _extract_response_model(response_model: type[BaseModel], msg, *, model: str) -> BaseModel:
@@ -698,7 +647,8 @@ def prompt(
     # Reasoning-effort tier, same effort mapping as agentic(); None keeps the request as before.
     effort: str | None = None,
 ) -> str:
-    _warn_max_budget_unenforced("prompt", max_budget_usd)
+    warn_max_budget_unenforced(_WARNED_DROPS, route="sdk", fn="prompt",
+                               max_budget_usd=max_budget_usd)
     client = _get_client()
     max_tok = max_tokens or 16000
 
@@ -729,7 +679,7 @@ def prompt(
         "messages": [{"role": "user", "content": user_content}],
     }
     if response_model is not None:
-        kw["tools"] = [_response_model_tool(response_model)]
+        kw["tools"] = [response_model_tool(response_model)]
         if forced:
             kw["tool_choice"] = {"type": "tool", "name": _RESPONSE_MODEL_TOOL_NAME}
         elif model not in _NO_TOOL_CHOICE_MODELS:
@@ -901,15 +851,14 @@ def prompt(
                 # was spent on a `continue` and the raise below was UNREACHABLE — a wrong
                 # credential surfaced as the post-loop parameter-drop RuntimeError with no
                 # AuthenticationError, no VVAH-E001 code and no batch halt.
-                if auth_attempt < _AUTH_MAX_RETRIES_SDK and attempt < attempts:
-                    wait = _AUTH_BACKOFF_SDK[min(auth_attempt,
-                                                 len(_AUTH_BACKOFF_SDK) - 1)]
+                if auth_attempt < AUTH_MAX_RETRIES and attempt < attempts:
+                    wait = auth_retry_wait(auth_attempt)
                     if overrun := wait_overrun(wait, session_t0, session_budget,
                                                stage=tag or "", route="sdk", effort=effort):
                         raise overrun from e
                     console.write(f"    [sdk] authentication error "
                                   f"(status={e.status_code}, attempt "
-                                  f"{auth_attempt + 1}/{_AUTH_MAX_RETRIES_SDK}); "
+                                  f"{auth_attempt + 1}/{AUTH_MAX_RETRIES}); "
                                   f"retrying in {wait}s")
                     time.sleep(wait)
                     auth_attempt += 1
@@ -993,7 +942,6 @@ def prompt(
 # agentic(): read-only tool loop (Read/Glob/Grep); mutation/Bash delegates to agent_sdk.py sandbox.
 
 _AGENTIC_MAX_TOK = AGENTIC_MAX_TOKENS
-_AGENTIC_MAX_TURNS = 40
 
 
 def _assistant_blocks(content) -> list[dict]:
@@ -1042,28 +990,16 @@ def _with_cache_marker(client, msgs: list[dict]) -> list[dict]:
 
 def _auth_failure_sdk(error: anthropic.APIStatusError) -> bool:
     """Whether *error* is an unhealable credential failure (VVAH-E001); echoed request stripped."""
-    return bool(error.status_code == 401
-                or (_AUTH_STATUS_RX.search(rejection_text(error))
-                    and error.status_code not in RETRYABLE_STATUS))
+    return auth_failure(error.status_code, rejection_text(error))
 
 
 def _drain_within_deadline(stream: Any, *, deadline: float, stage: str | None,
                            effort: str | None, budget_s: float | None) -> Any:
-    """Iterate *stream* to its final message, closing it once the wall-clock *deadline* passes.
-
-    A per-request SDK timeout bounds each individual read, so a trickle of small chunks (each
-    arriving well inside that window) can otherwise run past the stage's own wall-clock budget
-    forever. This checks the clock between chunks instead of trusting the transport layer to.
-    Duck-typed on iterability so a stream double exposing only `get_final_message()` (every
-    pre-existing test fake) is unaffected; the real SDK's `MessageStream` supports both.
-    """
+    """Iterate *stream* to its final message, closing it at the first chunk past *deadline*."""
     if hasattr(stream, "__iter__"):
-        for _event in stream:
-            if time.monotonic() >= deadline:
-                stream.close()
-                raise call_timeout_error(
-                    stage=stage or "", route="sdk", budget_s=budget_s, effort=effort,
-                    cause_text=f"sdk stream exceeded its {budget_s:g}s wall-clock budget")
+        for _event in within_deadline(stream, deadline=deadline, route="sdk", stage=stage,
+                                      effort=effort, budget_s=budget_s):
+            pass
     return stream.get_final_message()
 
 
@@ -1108,7 +1044,7 @@ def _check_agentic_stop(msg, *, client, messages: list[dict], call_kw: dict,
                     redact(str(getattr(e, "message", e)))[:400],
                     status_code=e.status_code, backend="sdk") from e
             low = rejection_text(e).lower()
-            if e.status_code in PARAM_REJECTION_STATUS and _CTX_OVERFLOW_RX.search(low):
+            if e.status_code in PARAM_REJECTION_STATUS and _localtools.CTX_OVERFLOW_RX.search(low):
                 # The doubled budget is what pushed input+output over the
                 # context window (measured: a history that fit at the
                 # original cap can exceed it at double). Not useful to
@@ -1174,29 +1110,15 @@ def _check_agentic_stop(msg, *, client, messages: list[dict], call_kw: dict,
         stage=tag or "", requested=requested, retried=0)
 
 
-#: Marker on an evicted tool result, so `_shrink_history` advances instead of re-picking.
-_EVICTED_MARK = "[evicted to fit context]"
-_CTX_OVERFLOW_RX = re.compile(
-    r"context.?length|context length|exceed.*(?:token|limit)|too long", re.I)
-
-
 def _shrink_history(messages: list[dict]) -> bool:
     """Evict the oldest not-yet-evicted oversized tool result, returning whether it shrank one."""
-    # The Anthropic-shape counterpart of ``openai._shrink_history`` — same policy, same marker,
-    # same advance-not-repick contract. It cannot BE that function: here a tool result is a
-    # ``{"type": "tool_result", ...}`` block inside a user message, not a ``role: "tool"``
-    # message, so only the walk differs.
     for m in messages:
         blocks = m.get("content")
         if not isinstance(blocks, list):
             continue
         for b in blocks:
-            if not isinstance(b, dict) or b.get("type") != "tool_result":
-                continue
-            c = b.get("content")
-            if (isinstance(c, str) and len(c) > 1200
-                    and not c.endswith(_EVICTED_MARK)):
-                b["content"] = c[:800] + "\n…" + _EVICTED_MARK
+            if (isinstance(b, dict) and b.get("type") == "tool_result"
+                    and _localtools.evict_oversized(b)):
                 return True
     return False
 
@@ -1222,6 +1144,8 @@ def agentic(
     # the localtools IT runs.
     extra_tools: list[dict] | None = None,
     extra_dispatch=None,
+    # Called as `(name, args, text)` after each tool that ran, with the text the model sees.
+    on_tool_result: Callable[[str, dict, str], None] | None = None,
     response_model: type[BaseModel] | None = None,
     # Per-turn output ceiling, defaulting to AGENTIC_MAX_TOKENS (16k). `via: cli`'s agentic leg
     # accepts no such parameter in either shape, so it stays on its own default and the dispatcher
@@ -1230,7 +1154,7 @@ def agentic(
     # Out-of-loop EvidenceGate enforcement: called right after a structured submit VALIDATES,
     # before it is accepted as the final answer. Bounded by the gate's own `max_rejections`, NOT
     # by `STRUCTURED_REASK_MAX`, which bounds schema malformation — a different failure.
-    submit_guard: Callable[[], str | None] | None = None,
+    submit_guard: Callable[[Any], str | None] | None = None,
     # Out-of-loop tool WITHDRAWAL: called at the top of every turn; a returned name
     # is dropped from `base_kw["tools"]` for the remaining turns instead of staying bound
     # so the model can keep spending turns on calls the adapter's budget only refuses.
@@ -1245,7 +1169,7 @@ def agentic(
     # delegation below always does).
     post_scan: bool = False,
 ) -> str:
-    turns_cap = int(max_turns) if max_turns else _AGENTIC_MAX_TURNS
+    turns_cap = int(max_turns) if max_turns else AGENTIC_DEFAULT_MAX_TURNS
     out_cap = int(max_output_tokens) if max_output_tokens else _AGENTIC_MAX_TOK
     # `None` means unspecified (take the read-only default); an EMPTY list means the caller
     # wants no localtools at all. Folding the two together with `or` made that request
@@ -1273,7 +1197,7 @@ def agentic(
             agent_sdk as _agent_sdk,
         )
         console.write(f"    [sdk] agentic requests {missing} (mutating/Bash) — "
-                      f"delegating to the Claude Agent SDK backend")
+                      f"delegating to the Claude Agent SDK backend{f' [{tag}]' if tag else ''}")
         return _agent_sdk.agentic(
             user_prompt, model=model, system_prompt=system_prompt,
             allowed_tools=allowed, cwd=cwd, max_budget_usd=max_budget_usd,
@@ -1283,19 +1207,19 @@ def agentic(
     # Below this point the raw Anthropic loop drives the call itself, not the
     # Agent SDK delegation above (which DOES forward and enforce both knobs) —
     # only this path drops them.
-    _warn_max_budget_unenforced("agentic", max_budget_usd)
+    warn_max_budget_unenforced(_WARNED_DROPS, route="sdk", fn="agentic",
+                               max_budget_usd=max_budget_usd)
     client = _get_client()
     # Two clocks compose: request_timeout bounds a call already in flight; the session clock
     # below (derived from `timeout`) stops the loop from STARTING a turn past its budget.
     request_timeout = effort_scaled_seconds(
         DEFAULT_REQUEST_TIMEOUT_SECONDS, effort, kind=ClockKind.REQUEST)
-    session_budget = (effort_scaled_seconds(timeout, effort, kind=ClockKind.SESSION)
-                      if timeout else None)
+    session_budget = effort_scaled_seconds(timeout, effort, kind=ClockKind.SESSION)
     session_t0 = time.monotonic()
     tools = [*_localtools.anthropic_schemas_for(ok), *(extra_tools or [])]
     advertised = ok + [t.get("name") for t in (extra_tools or [])]
     if response_model is not None:
-        tools = [*tools, _response_model_tool(response_model)]
+        tools = [*tools, response_model_tool(response_model)]
         advertised = [*advertised, _RESPONSE_MODEL_TOOL_NAME]
 
     base_kw: dict = {"model": model, "max_tokens": out_cap,
@@ -1340,19 +1264,11 @@ def agentic(
     # rebuilds the list (and prints) the turn a name is newly exhausted, not every turn.
     withdrawn: frozenset[str] = frozenset()
     for turn in range(1, turns_cap + 1):
-        if session_budget and time.monotonic() - session_t0 >= session_budget:
-            # The orphaned turn is discarded today anyway: stopping here just stops its billing.
-            raise call_timeout_error(
-                stage=tag or "", route="sdk", budget_s=session_budget, effort=effort,
-                cause_text=f"session clock exceeded {session_budget:g}s before turn {turn}")
-        if exhausted_tools is not None:
-            newly_exhausted = exhausted_tools() - withdrawn
-            if newly_exhausted:
-                withdrawn |= newly_exhausted
-                base_kw["tools"] = [t for t in base_kw["tools"]
-                                    if t.get("name") not in withdrawn]
-                console.write(f"    [sdk] withdrawing exhausted tool(s) "
-                              f"{sorted(newly_exhausted)} for the remaining turns{tag_sfx}")
+        check_session_clock(session_t0, session_budget, route="sdk", stage=tag, effort=effort,
+                            turn=turn)
+        withdrawn = withdraw_exhausted(base_kw, withdrawn, exhausted_tools,
+                                       name_of=lambda t: t.get("name"), route="sdk",
+                                       tag_sfx=tag_sfx)
         msg = None
         transients = 0
         shrinks = 0
@@ -1379,11 +1295,12 @@ def agentic(
                 low = rejection_text(e).lower()
                 # Context-window overflow: evict the oldest oversized tool result and
                 # retry, as the openai loop has always done. Bounded at 16 evictions.
-                if (e.status_code in PARAM_REJECTION_STATUS and _CTX_OVERFLOW_RX.search(low)
+                if (e.status_code in PARAM_REJECTION_STATUS
+                        and _localtools.CTX_OVERFLOW_RX.search(low)
                         and shrinks < 16 and _shrink_history(messages)):
                     shrinks += 1
                     console.write(f"      [sdk] context overflow (turn {turn}); evicted "
-                                  f"oldest tool output [{shrinks}], retrying")
+                                  f"oldest tool output [{shrinks}], retrying{tag_sfx}")
                     continue
                 # tool_choice BEFORE thinking, as in prompt(): bounded, since the memo unforces
                 if _unforce_rejected_tool_choice(base_kw, e, low, client=client, model=model,
@@ -1408,17 +1325,18 @@ def agentic(
                                          response_model=response_model, tools_text=tools_text)
                     console.write(f"    [sdk] {model} rejected extended thinking — "
                                   f"retrying without it"
-                                  f"{'' if unsupported else ' (this request only)'}")
+                                  f"{'' if unsupported else ' (this request only)'}{tag_sfx}")
                     continue
-                if _is_transient_sdk(e) and transients < 4:
+                if _is_transient_sdk(e) and transients < AGENTIC_TRANSIENT_RETRIES:
                     transients += 1
-                    wait = jittered_delay(min(60, 20 * transients))
+                    wait = jittered_delay(agentic_backoff_seconds(transients))
                     if overrun := wait_overrun(wait, session_t0, session_budget,
                                                stage=tag or "", route="sdk", effort=effort):
                         raise overrun from e
                     console.write(f"    [sdk] agentic transient (status={e.status_code}, "
-                                  f"turn={turn}, retry {transients}/4); retrying in "
-                                  f"{wait:.1f}s")
+                                  f"turn={turn}, retry {transients}/"
+                                  f"{AGENTIC_TRANSIENT_RETRIES}); retrying in "
+                                  f"{wait:.1f}s{tag_sfx}")
                     time.sleep(wait)
                     continue
                 raise RuntimeError(redact(
@@ -1433,14 +1351,15 @@ def agentic(
                                    f"{request_timeout:g}s (turn={turn})") from e
                 if proxy := proxy_error(e, backend="sdk"):
                     raise proxy from e
-                if transients < 4:
+                if transients < AGENTIC_TRANSIENT_RETRIES:
                     transients += 1
-                    wait = jittered_delay(min(60, 20 * transients))
+                    wait = jittered_delay(agentic_backoff_seconds(transients))
                     if overrun := wait_overrun(wait, session_t0, session_budget,
                                                stage=tag or "", route="sdk", effort=effort):
                         raise overrun from e
                     console.write(f"    [sdk] agentic connection error (turn={turn}, "
-                                  f"retry {transients}/4); retrying in {wait:.1f}s")
+                                  f"retry {transients}/{AGENTIC_TRANSIENT_RETRIES}); "
+                                  f"retrying in {wait:.1f}s{tag_sfx}")
                     time.sleep(wait)
                     continue
                 raise RuntimeError(redact(
@@ -1474,27 +1393,29 @@ def agentic(
                            if getattr(b, "type", None) == "text").strip()
             # Prose where a submit was expected: ask once by name (as openai.agentic does); never
             # on the last turn (the forced-final cannot force under thinking and raises on prose).
-            if response_model is not None and not schema_nudged and turn < turns_cap:
-                schema_nudged = True
-                COUNTERS.bump("llm_structured_prose_reask")
-                log.warning(Event.STRUCTURED_PROSE_REASK, route="sdk", model=model,
-                            tool=_RESPONSE_MODEL_TOOL_NAME, tag=tag or None)
+            # A gate with files left holds the reply instead, as often as it takes.
+            if (reask := prose_reask(
+                    submit_guard, can_continue=turn < turns_cap,
+                    nudge=response_model is not None and not schema_nudged
+                    and turn < turns_cap)) is not None:
+                schema_nudged = reask == STRUCTURED_PROSE_REASK
+                note_structured_reask(route="sdk", model=model,
+                                      tool=_RESPONSE_MODEL_TOOL_NAME, tag=tag)
                 blocks = _assistant_blocks(msg.content)
                 # An assistant turn needs text or tool_use (thinking-only is empty once prior
                 # thinking is stripped); consecutive user turns merge, as the forced-final relies on
                 if any(b.get("type") in ("text", "tool_use") for b in blocks):
                     messages.append({"role": "assistant", "content": blocks})
-                messages.append({"role": "user",
-                                 "content": [{"type": "text", "text": STRUCTURED_PROSE_REASK}]})
+                messages.append({"role": "user", "content": [{"type": "text", "text": reask}]})
                 continue
             console.write(f"    [sdk] agentic done in {turn} turn(s), "
-                          f"{tool_calls_total} tool call(s)")
+                          f"{tool_calls_total} tool call(s){tag_sfx}")
             return text
 
         messages.append({"role": "assistant",
                          "content": _assistant_blocks(msg.content)})
         results: list[dict] = []
-        for b in msg.content:
+        for _, b in message_calls(on_tool_result, msg.content, "name"):
             if getattr(b, "type", None) != "tool_use":
                 continue
             if response_model is not None and b.name == _RESPONSE_MODEL_TOOL_NAME:
@@ -1505,8 +1426,10 @@ def agentic(
                     # one malformed submit that keeps failing the same way cannot spend the whole
                     # ladder — losing the unit to it is the failure this seam exists to stop.
                     submit_rejects += 1
-                    COUNTERS.bump("llm_structured_submit_rejected")
-                    if submit_rejects >= STRUCTURED_REASK_MAX:
+                    # A gate with files left holds the submit in place of giving up on it
+                    held = rejected_submit_hold(submit_guard, submit_rejects,
+                                                can_continue=turn < turns_cap)
+                    if held is None and submit_rejects >= STRUCTURED_REASK_MAX:
                         log.warning(Event.STRUCTURED_SUBMIT_REJECTED, route="sdk",
                                     tool=_RESPONSE_MODEL_TOOL_NAME, error=type(exc).__name__,
                                     rejects=submit_rejects)
@@ -1519,19 +1442,19 @@ def agentic(
                             detail=detail, reason="llm_structured_reask_gave_up", recovered=True)
                         return json.dumps(dict(b.input or {}))
                     console.write(f"    [sdk] {_RESPONSE_MODEL_TOOL_NAME} rejected "
-                                  f"({type(exc).__name__}) — re-asking")
+                                  f"({type(exc).__name__}) — re-asking{tag_sfx}")
                     results.append({
                         "type": "tool_result",
                         "tool_use_id": b.id,
-                        "content": (f"Rejected: {str(exc)[:600]}. Fix the named "
-                                    f"fields and call the tool again."),
+                        "content": held or (f"Rejected: {str(exc)[:600]}. Fix the named "
+                                            f"fields and call the tool again."),
                     })
                     continue
                 if submit_guard is not None:
-                    hold_text = submit_guard()
+                    hold_text = submit_guard(validated)
                     if hold_text is not None:
                         console.write(f"    [sdk] {_RESPONSE_MODEL_TOOL_NAME} accepted but "
-                                      f"evidence-gated — re-asking")
+                                      f"evidence-gated — re-asking{tag_sfx}")
                         results.append({
                             "type": "tool_result",
                             "tool_use_id": b.id,
@@ -1539,7 +1462,7 @@ def agentic(
                         })
                         continue
                 console.write(f"    [sdk] agentic done in {turn} turn(s), "
-                              f"{tool_calls_total} tool call(s)")
+                              f"{tool_calls_total} tool call(s){tag_sfx}")
                 return validated.model_dump_json()
             tool_calls_total += 1
             args = dict(b.input or {})
@@ -1549,19 +1472,15 @@ def agentic(
             # openai.agentic — without it the extra_tools advertised above are offered to
             # the model and then never run.
             out = extra_dispatch(b.name, args) if extra_dispatch is not None else None
-            if out is None and b.name not in ok:
-                # An ungranted localtool never runs, whatever name the model emits
-                out = _localtools.UNGRANTED_TOOL_ERROR.format(name=b.name)
+            ran = out is not None
             if out is None:
-                # Capped like the openai loop's localtool results: one whole-file Read
-                # otherwise consumed the window here, and the 400 it caused had no
-                # recovery arm on this route at all.
-                run = _localtools.execute_post_scan if post_scan else _localtools.execute
-                out = _localtools.cap_tool_result(run(b.name, args, cwd=cwd))
-                if not is_stage_only():
-                    console.write(
-                        f"      [sdk] tool {b.name}({_localtools.summarize_args(b.input)}) -> "
-                        f"{len(out)} chars{tag_sfx}")
+                dirs = (_localtools._POST_SCAN_EXCLUDED_DIRS if post_scan
+                        else _localtools._ALWAYS_EXCLUDED_DIRS)
+                ran = b.name in ok
+                out = _localtools.run_granted(b.name, args, ok_tools=ok, cwd=cwd,
+                                              route="sdk", tag_sfx=tag_sfx, dirs=dirs)
+            if ran and on_tool_result is not None:
+                on_tool_result(b.name, args, out)
             results.append({"type": "tool_result",
                             "tool_use_id": b.id,
                             "content": out})
@@ -1571,7 +1490,8 @@ def agentic(
     # Budget exhausted: force a final answer. Unlike oai.agentic() the full tools list stays: the
     # memo arm below only catches a rejection naming tool_choice, not one of a rewritten list.
     log.warning(Event.LLM_TURN_CAP_EXHAUSTED, turns_cap=turns_cap, model=model, tag=tag_sfx)
-    COUNTERS.bump("llm_turn_cap_exhausted")
+    # The forced final answer below skips submit_guard; a gate that must not let it ship raises
+    turn_cap_spent(submit_guard)
     # Block-shaped, not a bare string, so the tail marker can land on it.
     if response_model is not None:
         messages.append({
@@ -1631,15 +1551,16 @@ def agentic(
                                              tools_text=json.dumps(final_kw["tools"],
                                                                    default=str)):
                 continue
-            if _is_transient_sdk(e) and final_transients < 4:
+            if _is_transient_sdk(e) and final_transients < AGENTIC_TRANSIENT_RETRIES:
                 final_transients += 1
-                wait = jittered_delay(min(60, 20 * final_transients))
+                wait = jittered_delay(agentic_backoff_seconds(final_transients))
                 if overrun := wait_overrun(wait, session_t0, session_budget,
                                            stage=tag or "", route="sdk", effort=effort):
                     raise overrun from e
                 console.write(f"    [sdk] agentic forced-final transient "
-                              f"(status={e.status_code}, retry {final_transients}/4); "
-                              f"retrying in {wait:.1f}s")
+                              f"(status={e.status_code}, retry {final_transients}/"
+                              f"{AGENTIC_TRANSIENT_RETRIES}); "
+                              f"retrying in {wait:.1f}s{tag_sfx}")
                 time.sleep(wait)
                 continue
             raise RuntimeError(redact(
@@ -1655,14 +1576,15 @@ def agentic(
                                f"{request_timeout:g}s") from e
             if proxy := proxy_error(e, backend="sdk"):
                 raise proxy from e
-            if final_transients < 4:
+            if final_transients < AGENTIC_TRANSIENT_RETRIES:
                 final_transients += 1
-                wait = jittered_delay(min(60, 20 * final_transients))
+                wait = jittered_delay(agentic_backoff_seconds(final_transients))
                 if overrun := wait_overrun(wait, session_t0, session_budget,
                                            stage=tag or "", route="sdk", effort=effort):
                     raise overrun from e
                 console.write(f"    [sdk] agentic forced-final connection error "
-                              f"(retry {final_transients}/4); retrying in {wait:.1f}s")
+                              f"(retry {final_transients}/{AGENTIC_TRANSIENT_RETRIES}); "
+                              f"retrying in {wait:.1f}s{tag_sfx}")
                 time.sleep(wait)
                 continue
             raise RuntimeError(redact(

@@ -16,6 +16,227 @@ limitations under the License.
 
 # Changelog
 
+## [1.7.0] — 2026-12-17
+
+1.7.0 adds diff scans, improved identity and deduplication, and the
+`vvaharness dedup` command. Optional S2 coverage gates, longer stage clocks and
+larger session budgets let a scan cover more before it stops. S11 validates
+fixes without an orchestrator model, S10 rolls back rejected fixes more safely,
+and the sandbox works behind a company proxy. Breaking changes are listed first.
+
+### Breaking changes
+
+- **A yes/no setting must be `true` or `false`, unquoted.** Any other value,
+  such as `"false"`, `1` or a `${VAR}` value, exits 2 before any model call and
+  names the key and file; in 1.6.0, `step_remediate.enabled: "false"` turned fix
+  mode on. Write a literal `true` or `false`.
+- **Stage clocks and session limits must be unquoted whole numbers.** A clock of
+  `0` (off in 1.6.0), a fraction, a quoted or `${VAR}` number, or a turn or tool
+  limit below its minimum exits 2 before any model call; `null` means the
+  default. Raise a clock for a long run instead of turning it off.
+- **`full.yaml`, `sdk.yaml` and `taint.yaml` are gone.** A `--config` that names
+  one exits 2. Use `default.yaml`, or a copy of the new `advanced.yaml`, which
+  lists every setting with a one-line description.
+- **A `--repo-file` batch under `step6_exploit_verification.enabled: true`
+  exits 2.** In 1.6.0 it could run, without exploit verification. Set
+  `enabled: auto`, or scan each repo with `--repo`.
+- **Some Python SDK arguments no longer work.** The taint-path arguments and
+  `Handoff(run_id=...)` are gone, and positional arguments to `ScanOptions`,
+  `SeedPackage` and `Handoff` shift. Pass arguments by keyword; `docs/sdk.md`
+  lists each replacement.
+- **`findings.json` has `schema_version` `"2.0"`.** Accept `"2.0"`. S6 adds no
+  findings of its own, a low-confidence verdict either way drops as
+  `UNCONFIRMED`, and no drop has the reason `INCONCLUSIVE`. Fifteen `metrics`
+  counters are gone, among them `discovered_true_positive_count` and the S7 and
+  S8 retry counters. `metrics.scan_id` is the state store's scan id, not
+  `<timestamp>__<repo>`, and a chain's `severity_decision` is `unproven` or
+  `infeasible`, not `lift_withheld` or `self_raise_capped`.
+- **SARIF `ruleId` values change once.** 1.6.0 named 118 CWEs; 1.7.0 names
+  every current CWE from MITRE's catalog. A CWE that 1.6.0 showed bare or under
+  an older name gets a new `ruleId`, so a tracker that keys alerts on `ruleId`
+  opens new alerts. Key alerts on `properties.cweId` or the new
+  `vvaContentId/v1` fingerprint. `properties.cwe` reads `CWE-<n>: <name>`, not
+  `CWE-<n> - <name>`.
+- **Some `vvaFindingId/v1` values change once.** The id is formed as in 1.6.0,
+  but S6 no longer corrects a finding's CWE or line, and S5 anchors each finding
+  on its statement, so a finding can get a new id on its first 1.7.0 scan. Key
+  trackers on `vvaContentId/v1`.
+- **The S5 detectors no longer run, and every finding names its origin.** The
+  findings of the 1.6.0 deterministic detectors (`step5_detectors`) no longer
+  appear. `origin` (SARIF `properties.origin`) is `investigation` for a
+  deep-dive finding and `external` for a handed-in finding that names none;
+  `detector` and `s6_discovered` no longer occur.
+- **`coverage_degraded` (SARIF `coverageDegraded`) is true more often.** It now
+  counts each `UNCONFIRMED` drop and each failed S4 unit, so a CI gate on it can
+  fail where 1.6.0 passed.
+- **The state store moves to a new schema when 1.7.0 first opens it.** It keeps
+  the old database as `vvaharness.db.pre-v7.bak` beside it; to go back to
+  1.6.0, restore that copy.
+- **Start a fresh scan instead of `--resume` for a run begun on 1.6.0.** The
+  stages that run finished keep their 1.6.0 results, so the report would mix
+  1.6.0 and 1.7.0 rules.
+- **Run `vvaharness setup` once after the upgrade.** It downloads the MITRE CWE
+  and CAPEC data that CWE guidance and attack-chain classes now read; without
+  it a scan warns and runs without that data. Offline, point
+  `VVAH_MITRE_CWE_ZIP` and `VVAH_MITRE_CAPEC_ZIP` at local zips.
+- **Finding counts change on the first scan after the upgrade.** Findings merge
+  when they share one weakness at one statement or route, or when S6 judges
+  findings at one place to need one fix (the other CWEs become tags). 1.6.0
+  also merged findings of one weakness up to 5 lines apart, and S6 added
+  findings it noticed while it checked another.
+- **S1 auto-exclude is off in every shipped profile.** It was on in 1.6.0, so a
+  scan covers more files and can cost more. To keep the 1.6.0 scope, pass
+  `--auto-step1` or set `step1.auto_exclude: true` in `config.local.yaml`.
+- **S10 fix mode needs a repository that it can fully check for escaping
+  symlinks.** When the check cannot finish (more than 20,000 files or 20,000
+  directories outside `.git`, `node_modules`, virtual environments and tool
+  caches, an unreadable directory or a failed walk), S10 prints
+  `[remediate] REFUSING fix mode` and runs report-only. 1.6.0 stopped the check
+  at those limits and allowed fix mode. Pass a smaller `--repo` to get edits.
+- **Exploit verification no longer sends `PUT` or `PATCH` with a shipped
+  profile.** Every 1.6.0 profile allowed them. To test those methods, set
+  `step6_exploit_verification.allow_state_changing_methods: true` in
+  `config.local.yaml`; a copy of a 1.6.0 profile still allows them and warns.
+- **77 settings from 1.6.0 no longer take effect.** A config that sets one still
+  loads and names them in a warning; delete them. For example, only `--top N`
+  changes how many findings S10 fixes (default 5).
+- **A sandbox image built for 1.6.0 scans with 1.6.0 code.** Rebuild the scanner
+  image from `docker/sandbox/Dockerfile` as `docs/SBX.md` shows; `doctor` warns
+  when the image and host versions differ.
+
+### Added
+
+- **Diff scans: scan only what changed.** `--diff-base <ref>` or `--diff-file
+  <patch>` scope S4 to the changed files and their code-graph neighbours, and
+  each finding is classified against a prior `findings.json`
+  (`--diff-reference`) as `new`, `existing`, `resolved` or `regressed`. A risky
+  change, such as a dependency file, runs a full scan instead. A 1.6.0
+  reference has no content ids, so a moved finding can read as new: use a full
+  1.7.0 scan as the reference. In SARIF, each result of a diff scan carries
+  `baselineState` (`new`, `unchanged` or `updated`) and `properties.vvaDiff`,
+  and the run carries `properties.diffScan`. See `docs/features.md`.
+- **Finding identity: a finding can keep its id when other code in its file
+  moves.** Each finding gets a `content_id` (SARIF `vvaContentId/v1`) from its
+  file, weakness family, enclosing function and statement. It survives lines
+  added or removed elsewhere in the file and whitespace changes, and changes
+  when one of those parts changes. Diff scans and `vvaharness dedup` use it to
+  link findings, and a link can be missed; the finding id (`vvaFindingId/v1`)
+  is formed as in 1.6.0.
+- **Deduplication: findings that one fix covers can merge, with the other CWEs
+  as tags.** Best effort: when S6 judges findings at one place to need one fix,
+  S7 merges them and lists the other CWEs as `tags` (an "Also CWE" line in the
+  report); duplicates can remain. A fixed list of pairs that need separate
+  fixes, such as CWE-798 and CWE-256, stays apart.
+  `step7_dedup.merge_same_control: false` turns it off, and each merge leaves a
+  `dropped[]` row.
+- **`vvaharness dedup` compares a scan with older scans of the same repo.** It
+  files each older threat or finding as `matched`, `resolved`, `missed` or
+  `unproven`, writes `security-scan/dedup.sarif` (or `--out`) and records nothing
+  in the state database. Best effort: it compares only complete scans in this
+  machine's state store, and one model session judges what code cannot settle,
+  so results can vary and it spends tokens. See `docs/limitations.md`.
+- **Coverage: S2 coverage gates, off by default.** `step2.file_coverage` and
+  `step2.sink_coverage` keep the S2 session going until every file or every
+  sink in scope has reached the model, and report `VVAH-E010` when that does
+  not happen. With a gate on, the scan writes
+  `security-scan/<module>_<timestamp>_coverage.jsonl`.
+- **`vvaharness estimate` prints the per-session caps** that a config sets.
+- **The sandbox can reach models through a company proxy.** Set
+  `sandbox.upstream_proxy` to `true` (an `http://<host>:<port>` proxy named by
+  `HTTPS_PROXY`, with no username or password) or `docker-desktop`, under
+  `egress: mediated` or `scoped`. It is off in `sandbox.yaml`. See `docs/SBX.md`.
+- **S1 auto-exclude reports the files it removes**, and
+  `step1.auto_exclude_warn_keep_ratio` (default `0.10`) sets when it warns.
+
+### Changed
+
+- **Longer sessions can finish.** In the `default` profile, the S2, S4, S6 and
+  S8 clocks are 30 to 40 minutes (1 to 15 minutes in 1.6.0), so fewer long
+  sessions are cut.
+- **A scan can spend more.** The `default` profile allows S2, S4 and S6
+  sessions four to seven times more turns and model calls (S2: 20 to 128
+  turns), and S8 10 turns instead of 2. S2's limits and clocks also grow with
+  the number of files in scope, up to five times. To keep the 1.6.0 spend, copy
+  the 1.6.0 limits into `config.local.yaml` and set
+  `step2.size_scale.max_factor: 1`.
+- **S11 runs no orchestrator model.** The host runs two persona sessions in
+  parallel, adds a third only when they disagree, and scores the reports itself.
+  `step_validate.effort` is now `null` (1.6.0 profiles set `high`), so personas
+  run with no reasoning tier unless you set one.
+- **Exploit verification keeps its login alive on long runs.** A credential
+  with a known expiry is refreshed early, and `max_reauth` (default 10, was 3)
+  counts only re-logins that helped.
+- **Exploit-verification verdicts are more careful.** A finding whose every
+  request got 401, 403 or 404 is `REQUIRES REVIEW`, not `NOT CONFIRMED`, except
+  for missing authentication. Only a blind SSRF callback, or a command-injection
+  callback that carries the number its payload computed, counts as proof, and a
+  time-based signal must repeat on every send. The judge sees more response
+  headers, so more response data reaches the model provider.
+- **S10 rejects more unsafe patches.** The post-gate reverts the whole patch for
+  an unsafe construct, a redaction marker, a patch over the playbook's
+  `max_diff_lines` or `max_files_touched`, a removed security control, or an edit
+  to another non-code file. It records the reason in `evidence/triage.json`.
+- **S10 and `--top` skip findings the policy never lets S10 fix**, so they no
+  longer take a slot.
+- **A merge keeps the highest severity** of the findings it joins.
+- **SARIF results list every CWE and say how each extra location merged.**
+  `taxa` holds one entry per CWE, the main CWE first and then its tags. A
+  related location says whether S6 verified it on its own or it merged before
+  verification. `properties.aliasFindingIds` also lists the ids of the findings
+  that S7 merged into the result.
+- **S8 no longer writes its raw chain reply.** The `_s8_raw.txt` and
+  `_s8_raw_repaired.txt` debug files in `security-scan/` are gone.
+
+### Deprecated
+
+- **`gc --run` and the SDK's `Handoff.run_id` still work but warn.** Use
+  `gc --repo` and `Handoff.repo_id`.
+
+### Fixed
+
+- **`remediate` no longer erases S10 records** of findings it does not re-run
+  after a release or model change, so `validate` no longer skips them.
+- **S10 applies and records more fixes correctly.** It reads a model's
+  `/app.py` as repo-relative, matches policy path rules in a `--repo-file`
+  batch, records report-only mode when it refuses fix mode, and stores a fixer
+  that leaves no diff as declined.
+- **S10 no longer rejects a fix only for reading a secret from the
+  environment.** Missing-authentication and hard-coded-secret fixes pass.
+- **A finished scan no longer exits 1** when its temporary skills copy cannot be
+  deleted.
+- **Exploit verification tests routes written with a Postman `:name` path
+  variable.** It filled none of them in and sent `:name` literally, so those
+  routes answered 404 and their findings went untested. It now uses the
+  request's `url.variable`, or `1` when there is no value.
+- **`doctor` checks `EV_TARGET_URL`** on every profile that arms exploit
+  verification, and no longer blocks on a model the run never calls.
+- **Sandbox runs no longer stop at preflight** when `no_proxy` covers the model
+  endpoint, and the egress sidecar starts on hosts with a very large open-files
+  limit.
+
+### Security
+
+- **S10 fix mode on `via: cli` no longer writes through a symlink out of the
+  repository.** A PreToolUse hook refuses each `Edit` or `Write` whose target
+  resolves outside the repository, is a symlink or is under `.git`, as
+  `via: sdk` and `via: deepagents` already did. S10 checks once that the hook
+  blocks before it grants a writer, and a `claude` build without `--settings`
+  gets no fix-mode session.
+- **A rejected S10 edit is rolled back completely.** Before, it could lose
+  uncommitted work or stay on disk. A non-git target too large to snapshot runs
+  report-only.
+- **S10 fix mode on `via: cli` and `via: deepagents` says it sends the source it
+  reads unredacted.** The `via: cli` notice claimed everything was redacted.
+- **Credentials stay out of output.** Docker client proxy settings are no longer
+  passed into containers under `egress: none`, `mediated` or `scoped`. Sandbox
+  messages, `doctor` and `setup` no longer print an endpoint password.
+- **A network (UNC) `EV_API_COLLECTION` path is no longer opened**, which
+  contacted that host on Windows.
+- **Exploit-verification evidence in `report.md` is escaped**, so target text
+  cannot render as HTML.
+- **Log files and transcripts are owner-only**, log lines strip control
+  characters, and prompts treat the scanned repository's text as data.
+
 ## [1.6.0] — 2026-11-20
 
 1.6.0 adds an opt-in Docker sandbox (Beta) that runs a whole invocation inside

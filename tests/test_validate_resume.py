@@ -17,14 +17,20 @@
 Fully offline: ``VVAHARNESS_STATE_DIR`` points at a tmp dir so the real SQLite
 store is exercised, and ``_validate_one`` is monkeypatched so no agent/LLM runs.
 """
+import asyncio
 import logging
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from vvaharness.backends.harness import HarnessSessionInit, HarnessToolUse
+from vvaharness.backends.harness import (
+    HarnessResult,
+    HarnessSessionInit,
+    HarnessToolUse,
+)
 from vvaharness.models import (
+    FIX_VALIDATION_GATES,
     CaseState,
     Decision,
     Disposition,
@@ -38,7 +44,12 @@ from vvaharness.models import (
 )
 from vvaharness.orchestrator import store
 from vvaharness.orchestrator.case_rollup import EXIT_NOT_REMEDIATED
-from vvaharness.orchestrator.checkpoints import load_ckpt, run_id_for, save_ckpt
+from vvaharness.orchestrator.checkpoints import (
+    load_ckpt,
+    repo_id_for,
+    save_ckpt,
+    scan_for,
+)
 from vvaharness.validation.cli import _resolve_selection, _run
 from vvaharness.validation.cli._parser import _build_parser
 from vvaharness.validation.cli._run import (
@@ -49,7 +60,7 @@ from vvaharness.validation.cli._run import (
 )
 from vvaharness.validation.config import load_config
 from vvaharness.validation.ingest.case_loader import LoadedCase, load_case
-from vvaharness.validation.models import ValidationResult
+from vvaharness.validation.models import PersonaReport, ValidationResult
 from vvaharness.validation.session import launcher as launcher_mod
 
 _VERDICT = Verdict(decision=Decision.FIXED, rationale="fix verified", score=1.0)
@@ -142,7 +153,7 @@ def _own(repo: Path, fid: str, out_dir: Path) -> None:
     see ``vvaharness.remediation_agent.provenance.owned_cases``."""
     import uuid
 
-    save_ckpt(repo / "checkpoints", run_id_for(repo), f"remediate_{uuid.uuid4().hex}",
+    save_ckpt(repo / "checkpoints", scan_for(repo), f"remediate_{uuid.uuid4().hex}",
               {"finding_id": fid, "artifact_dir": str(out_dir.resolve())})
 
 
@@ -177,7 +188,7 @@ def _run_args(repo: Path, selection: Selection) -> int:
 
 def test_validate_checkpoint_roundtrip(tmp_path: Path) -> None:
     """A ValidationResult saved under a validate_ step reloads byte-equal."""
-    rid = run_id_for(tmp_path)
+    rid = repo_id_for(tmp_path)
     res = _result("F-1")
     save_ckpt(tmp_path, rid, "validate_F-1", res)
     assert load_ckpt(tmp_path, rid, "validate_F-1") == res
@@ -185,7 +196,7 @@ def test_validate_checkpoint_roundtrip(tmp_path: Path) -> None:
 
 def test_validate_checkpoint_enum_fields_survive(tmp_path: Path) -> None:
     """unverifiable_row injects enum values into the row's str fields — round-trip is lossless."""
-    rid = run_id_for(tmp_path)
+    rid = repo_id_for(tmp_path)
     save_ckpt(tmp_path, rid, "validate_F-2", _result("F-2"))
     loaded = load_ckpt(tmp_path, rid, "validate_F-2")
     assert loaded is not None
@@ -197,7 +208,7 @@ def test_validate_checkpoint_enum_fields_survive(tmp_path: Path) -> None:
 
 
 def test_run_validation_registers_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """run_validation creates a runs row keyed by run_id_for(repo) with a real repo_root."""
+    """run_validation creates a repos row keyed by repo_id_for(repo) with a real repo_root."""
     repo = tmp_path / "repo"
     repo.mkdir()
     _write_case(repo, "F-1")
@@ -206,9 +217,28 @@ def test_run_validation_registers_run(tmp_path: Path, monkeypatch: pytest.Monkey
     assert _run_args(repo, Selection()) == 0
 
     with store.connect() as cx:
-        row = cx.execute("SELECT run_id, repo_root FROM runs").fetchone()
-    assert row[0] == run_id_for(repo)
+        row = cx.execute("SELECT repo_id, repo_root FROM repos").fetchone()
+    assert row[0] == repo_id_for(repo)
     assert row[1] == str(repo.resolve())  # non-empty → no ghost row
+
+
+@pytest.mark.usefixtures("sandbox_image_marker")
+def test_run_validation_records_the_host_repo_root_under_containment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Contained, the repo sits at the mount path; the repos row keeps the host path that
+    repo_id_for hashes, as a contained scan records it."""
+    monkeypatch.setenv("VVAHARNESS_IN_SANDBOX", "a" * 32)
+    monkeypatch.setenv("VVAHARNESS_REPO_HOST_PATH", "/h/appA/service-foo")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _write_case(repo, "F-1")
+    monkeypatch.setattr(_run, "_validate_one", lambda loaded, run: _validated(loaded))
+
+    assert _run_args(repo, Selection()) == 0
+
+    with store.connect() as cx:
+        assert cx.execute("SELECT repo_root FROM repos").fetchone()[0] == "/h/appA/service-foo"
 
 
 def test_run_validation_returns_the_verdicts(
@@ -240,7 +270,7 @@ def test_run_validation_saves_checkpoint(tmp_path: Path, monkeypatch: pytest.Mon
 
     _run_args(repo, Selection())
 
-    assert load_ckpt(repo / "ws", run_id_for(repo), _step("F-1")) is not None
+    assert load_ckpt(repo / "ws", scan_for(repo), _step("F-1")) is not None
 
 
 # resume semantics
@@ -260,7 +290,7 @@ def test_resume_skips_checkpointed(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     repo.mkdir()
     _write_case(repo, "F-done")
     _write_case(repo, "F-new")
-    save_ckpt(repo / "ws", run_id_for(repo), _step("F-done"), _result("F-done"))
+    save_ckpt(repo / "ws", scan_for(repo), _step("F-done"), _result("F-done"))
 
     seen: list[str] = []
     monkeypatch.setattr(_run, "_validate_one", _spy(seen))
@@ -275,7 +305,7 @@ def test_no_resume_revalidates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     repo = tmp_path / "repo"
     repo.mkdir()
     _write_case(repo, "F-done")
-    save_ckpt(repo / "ws", run_id_for(repo), _step("F-done"), _result("F-done"))
+    save_ckpt(repo / "ws", scan_for(repo), _step("F-done"), _result("F-done"))
 
     seen: list[str] = []
     monkeypatch.setattr(_run, "_validate_one", _spy(seen))
@@ -290,7 +320,7 @@ def test_resume_unsafe_case_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     repo.mkdir()
     fid = "routers/exec.py:49"
     _write_case(repo, fid, dirname="routers_exec")
-    save_ckpt(repo / "ws", run_id_for(repo), _step(fid), _result(fid))
+    save_ckpt(repo / "ws", scan_for(repo), _step(fid), _result(fid))
 
     seen: list[str] = []
     monkeypatch.setattr(_run, "_validate_one", _spy(seen))
@@ -311,7 +341,7 @@ def test_resumed_case_without_a_verdict_is_reported_failed(
     repo = tmp_path / "repo"
     repo.mkdir()
     _write_case(repo, "F-1")  # remediated, unjudged
-    save_ckpt(repo / "ws", run_id_for(repo), _step("F-1"), _result("F-1"))
+    save_ckpt(repo / "ws", scan_for(repo), _step("F-1"), _result("F-1"))
 
     seen: list[str] = []
     monkeypatch.setattr(_run, "_validate_one", _spy(seen))
@@ -338,7 +368,7 @@ def test_resumed_case_reuses_the_persisted_verdict(
         Verdict(decision=Decision.PARTIALLY_FIXED, rationale="partial", score=0.6)
     ).write(d / "finding_case.json")
     _own(repo, "F-1", d)
-    save_ckpt(repo / "ws", run_id_for(repo), _step("F-1"), _result("F-1"))
+    save_ckpt(repo / "ws", scan_for(repo), _step("F-1"), _result("F-1"))
 
     seen: list[str] = []
     monkeypatch.setattr(_run, "_validate_one", _spy(seen))
@@ -429,7 +459,7 @@ def test_resume_after_engine_upgrade_revalidates(
     repo.mkdir()
     _write_case(repo, "F-1")
     stale = _run._step_key("F-1", model="a-previous-model", backend="harness:deepagents")
-    save_ckpt(repo / "ws", run_id_for(repo), stale, _result("F-1"))
+    save_ckpt(repo / "ws", scan_for(repo), stale, _result("F-1"))
 
     seen: list[str] = []
     monkeypatch.setattr(_run, "_validate_one", _spy(seen))
@@ -444,7 +474,7 @@ def test_resume_ignores_foreign_tracking_id(tmp_path: Path, monkeypatch: pytest.
     repo.mkdir()
     _write_case(repo, "F-1")
     # Park a result for a *different* finding under F-1's step key.
-    save_ckpt(repo / "ws", run_id_for(repo), _step("F-1"), _result("OTHER"))
+    save_ckpt(repo / "ws", scan_for(repo), _step("F-1"), _result("OTHER"))
 
     seen: list[str] = []
     monkeypatch.setattr(_run, "_validate_one", _spy(seen))
@@ -476,7 +506,7 @@ def test_validation_run_resume_default() -> None:
     """ValidationRun defaults resume to False."""
     run = ValidationRun(
         repo=Path("."), workspace_root=Path("ws"),
-        config=SimpleNamespace(), run_id="abc",
+        config=SimpleNamespace(), scan_id="abc",
         provenance=Provenance(), policy=ScoringPolicy(),
     )
     assert run.resume is False
@@ -554,7 +584,7 @@ def test_measured_stamp_leaves_tokens_absent_when_unreported() -> None:
     assert stamp.total_tokens is None
 
 
-# A session that hangs past step_validate.timeout must not sink the whole run.
+# A session that hangs past the validation session timeout must not sink the whole run.
 
 
 def test_run_continues_past_a_hung_session_timeout(
@@ -570,12 +600,6 @@ def test_run_continues_past_a_hung_session_timeout(
     timeout and ValidationSessionError wrapping run for real. _BACKSTOP_GRACE_S is
     shrunk so the test does not wait out the real 2x TIMEOUT_STOP_GRACE_SECONDS grace.
     """
-    import asyncio
-
-    from vvaharness.backends.harness import HarnessResult, HarnessSessionInit
-    from vvaharness.validation.config import load_config
-    from vvaharness.validation.session import launcher as launcher_mod
-
     monkeypatch.setattr(launcher_mod, "_BACKSTOP_GRACE_S", 0.02)
 
     repo = tmp_path / "repo"
@@ -594,6 +618,19 @@ def test_run_continues_past_a_hung_session_timeout(
             yield HarnessSessionInit(session_id="s")
             if self._hang:
                 await asyncio.sleep(10)
+                return
+            if getattr(options, "response_model", None) is PersonaReport:
+                # deepagents: the host-driven panel runs each persona as its own session
+                yield HarnessResult(
+                    subtype="success",
+                    session_id="s",
+                    result_text="done",
+                    structured=PersonaReport(
+                        persona="any", tracking_id="F-2",
+                        gates=[{"gate_name": g, "status": "pass", "summary": "ok"}
+                               for g in FIX_VALIDATION_GATES],
+                    ),
+                )
                 return
             yield HarnessResult(
                 subtype="success",
@@ -772,7 +809,7 @@ def test_already_resolved_dispatch_returns_none_without_a_verdict(
     path = _write_custom_case(repo, case_id, case)
     loaded = LoadedCase(case=case, path=path)
     run = ValidationRun(
-        repo=repo, workspace_root=repo / "ws", config=_config(), run_id="r",
+        repo=repo, workspace_root=repo / "ws", config=_config(), scan_id="r",
         provenance=Provenance(), policy=ScoringPolicy(),
     )
 
@@ -801,7 +838,7 @@ def test_genuine_patch_with_missing_touched_file_still_refused(tmp_path: Path) -
     path = _write_custom_case(repo, case_id, case)
     loaded = LoadedCase(case=case, path=path)
     run = ValidationRun(
-        repo=repo, workspace_root=repo / "ws", config=_config(), run_id="r",
+        repo=repo, workspace_root=repo / "ws", config=_config(), scan_id="r",
         provenance=Provenance(), policy=ScoringPolicy(),
     )
 

@@ -32,6 +32,7 @@ from vvaharness.backends.llm import cli
 from vvaharness.backends.llm import deepagents as _deepagents
 from vvaharness.models import ContextPackage, Finding, VulnClass
 from vvaharness.pipeline.stages import s6_verify
+from vvaharness.pipeline.stages.s6 import session as s6_session
 from vvaharness.pipeline.stages.s6.outcomes import (
     VerificationOutcome,
     VerificationOutcomes,
@@ -68,15 +69,7 @@ def _ctx() -> ContextPackage:
 def _cfg(model_node) -> SimpleNamespace:
     return SimpleNamespace(
         step6_verify=SimpleNamespace(
-            parallel=1, min_confidence=7,
-            allowed_tools=["Read", "Grep"],
-            max_budget_usd=1.0, max_turns=6,
-            # Deliberately NOT the registered default (32000): a positive
-            # assertion of this value only proves forwarding actually reads
-            # the config, rather than coincidentally matching knob()'s own
-            # fallback literal (which a hardcoded 32000 at the call site
-            # would also satisfy).
-            max_tokens=24000,
+            parallel=1, allowed_tools=["Read", "Grep"], graph_tools=False,
         ),
         models=SimpleNamespace(verify=model_node),
         sdk=SimpleNamespace(api_key="sk-test"),
@@ -115,6 +108,28 @@ def _fail_wrapper(monkeypatch):
     )
 
 
+@pytest.mark.parametrize(("handle", "graph"), [
+    (SimpleNamespace(node_count=50, edge_count=0), False),
+    (SimpleNamespace(node_count=50, edge_count=100), True),
+], ids=["degenerate", "healthy"])
+def test_s6_names_graph_tools_only_when_the_graph_can_answer(monkeypatch, handle, graph):
+    _fail_registry(monkeypatch)
+    cfg = _cfg(SimpleNamespace(id="claude-test", via="deepagents"))
+    cfg.step6_verify.graph_tools = True
+    captured = {}
+
+    def fake_agentic(user_prompt, **kw):
+        captured.update(kw)
+        return _TP_REPLY
+
+    monkeypatch.setattr(_deepagents, "agentic", fake_agentic)
+    ctx = _ctx()
+    ctx.graph_handle = handle
+    s6_verify.run([_finding()], ctx, cfg)
+    assert captured["system_prompt"] == build_system_prompt(graph=graph)
+    assert captured["graph_first"] is graph
+
+
 def test_deepagents_via_routes_through_wrapper(monkeypatch):
     _fail_registry(monkeypatch)
     node = SimpleNamespace(id="claude-test", via="deepagents")
@@ -140,8 +155,8 @@ def test_deepagents_via_routes_through_wrapper(monkeypatch):
     # Equality, not identity: _dispatch passes a fresh list(tools) per session.
     assert captured["allowed_tools"] == ["Read", "Grep"]
     assert captured["cwd"] == "/nonexistent-repo"
-    assert captured["max_budget_usd"] == 1.0
-    assert captured["max_turns"] == 6
+    assert captured["max_budget_usd"] == s6_session._MAX_BUDGET_USD
+    assert captured["max_turns"] == 100
     assert captured["tag"] == "s6 verify[1] f0"
     assert captured["graph_name"] == "s6-verify"
     assert captured["sdk_cfg"] is cfg.sdk
@@ -152,10 +167,10 @@ def test_deepagents_via_routes_through_wrapper(monkeypatch):
     assert captured["tool_builder"] is None
     assert captured["fact_tools"] == ()
     assert "FINDING f0" in captured["user_prompt"]
-    # 24000, the fixture's configured value (see _cfg), reaches the native
-    # deepagents leg too — dispatch_agentic's deepagents branch forwards
-    # max_output_tokens verbatim, unlike its via:sdk/openai legacy_kw arm.
-    assert captured["max_output_tokens"] == 24000
+    # Hardcoded _MAX_TOKENS reaches the native deepagents leg too —
+    # dispatch_agentic's deepagents branch forwards max_output_tokens
+    # verbatim, unlike its via:sdk/openai legacy_kw arm.
+    assert captured["max_output_tokens"] == s6_session._MAX_TOKENS
 
 
 def test_legacy_via_keeps_exact_kwargs(monkeypatch):
@@ -197,37 +212,9 @@ def test_legacy_via_keeps_exact_kwargs(monkeypatch):
                              "effort"}
     assert captured["model"] is node
     assert captured["response_model"] is VerificationOutcomes
-    # 24000, the fixture's configured value, not the registered default
-    # (32000) — proves the config is actually read, not coincidentally
-    # matched by a hardcoded literal at the call site.
-    assert captured["max_output_tokens"] == 24000
+    # Hardcoded _MAX_TOKENS; a config override has no effect.
+    assert captured["max_output_tokens"] == s6_session._MAX_TOKENS
     assert captured["cache_prefix"] is None  # bare ctx: no shared prefix to hoist
-
-
-def test_explicit_null_max_tokens_overlay_still_dispatches_the_registered_default(
-    monkeypatch,
-):
-    """`step6_verify.max_tokens: null` (an operator overlay that explicitly
-    unsets a key that HAS a registered default) must resolve to that
-    default, not to None — knob(), not getattr, is what _dispatch reads it
-    with. getattr(s6, "max_tokens", 32000) would look identical for a config
-    that never mentions the key, but silently return None (and let
-    deepagents fall back to its own, DIFFERENT internal ceiling) for this
-    one, since the attribute exists on the namespace with value None."""
-    _fail_wrapper(monkeypatch)
-    node = SimpleNamespace(id="claude-test", via="sdk")
-    cfg = _cfg(node)
-    cfg.step6_verify.max_tokens = None  # explicit null, not absent
-    captured = {}
-
-    def fake_agentic(user_prompt, **kw):
-        captured.update(kw)
-        return _TP_REPLY
-
-    monkeypatch.setattr(_deepagents.registry, "agentic", fake_agentic)
-    s6_verify.run([_finding()], _ctx(), cfg)
-
-    assert captured["max_output_tokens"] == 32000
 
 
 def test_deepagents_unparseable_reply_drops_as_verify_error(monkeypatch):
@@ -241,7 +228,7 @@ def test_deepagents_unparseable_reply_drops_as_verify_error(monkeypatch):
     # A verdict token keeps the reply repairable (the repair gate requires
     # one before the re-ask), while the shape still never parses.
     monkeypatch.setattr(_deepagents, "agentic",
-                        lambda *_a, **_k: "INCONCLUSIVE at best — no JSON.")
+                        lambda *_a, **_k: "TRUE_POSITIVE at best — no JSON.")
 
     def fake_prompt(user_prompt, **kw):
         repair_tags.append(kw.get("tag"))

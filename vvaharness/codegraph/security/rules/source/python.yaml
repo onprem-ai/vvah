@@ -1,0 +1,57 @@
+# Copyright 2026 Visa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+rules:
+- id: py.source.request-params
+  kind: source
+  file_requires: (?i)\b(flask|django|fastapi|starlette)\b
+  query: |
+    (attribute object: (identifier) @o (#match? @o "^request$")
+               attribute: (identifier) @a (#match? @a "^(args|form|values|GET|POST|data|json|params|query_params|cookies|headers|META|files|body)$")) @source
+  cite: https://flask.palletsprojects.com/en/stable/api/#flask.Request.args
+- id: py.source.os-environ
+  kind: source
+  query: |
+    (attribute object: (identifier) @o (#eq? @o "os")
+               attribute: (identifier) @a (#eq? @a "environ")) @source
+  cite: https://docs.python.org/3/library/os.html#os.environ
+- id: py.source.sys-argv
+  kind: source
+  query: |
+    (attribute object: (identifier) @o (#eq? @o "sys")
+               attribute: (identifier) @a (#eq? @a "argv")) @source
+  cite: https://docs.python.org/3/library/sys.html#sys.argv
+- id: py.source.http-server-path
+  kind: source
+  file_requires: BaseHTTPRequestHandler
+  query: |
+    (attribute object: (identifier) @o (#eq? @o "self")
+               attribute: (identifier) @a (#eq? @a "path")) @source
+  cite: https://docs.python.org/3/library/http.server.html#http.server.BaseHTTPRequestHandler.path
+- id: py.source.aiohttp-request
+  kind: source
+  file_requires: aiohttp
+  query: |
+    [(attribute object: (identifier) @o1 (#match? @o1 "^(request|req)$")
+                attribute: (identifier) @a1 (#match? @a1 "^(match_info|query|rel_url|cookies|headers|content|raw_path|path_qs)$"))
+     (call function: (attribute object: (identifier) @o2 (#match? @o2 "^(request|req)$")
+                                attribute: (identifier) @a2 (#match? @a2 "^(post|json|text|read|multipart)$")))] @source
+  cite: https://docs.aiohttp.org/en/stable/web_reference.html#request-and-base-request
+- id: py.source.tornado-arguments
+  kind: source
+  file_requires: tornado
+  query: |
+    (call function: (attribute object: (identifier) @o (#eq? @o "self")
+                               attribute: (identifier) @a (#match? @a "^(get_argument|get_arguments|get_query_argument|get_body_argument|get_cookie|get_secure_cookie)$"))) @source
+  cite: https://www.tornadoweb.org/en/stable/web.html#tornado.web.RequestHandler.get_argument

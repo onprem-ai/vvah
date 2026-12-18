@@ -35,7 +35,10 @@ from langchain_core.tools import tool
 import vvaharness.backends.harness.deepagents.evidence_gate as eg
 from vvaharness.backends.harness.deepagents.evidence_gate import EvidenceGate
 from vvaharness.backends.harness.deepagents.model_call_budget import ModelCallBudget
+from vvaharness.backends.harness.deepagents.tool_budget import ToolCallBudget
+from vvaharness.codegraph.security.view import SecurityView
 from vvaharness.pipeline.stages import s2
+from vvaharness.pipeline.stages.replay import RecordTranscript
 from vvaharness.pipeline.stages.s4 import session as s4s
 from vvaharness.util.counters import COUNTERS
 
@@ -235,6 +238,9 @@ def _order(middleware) -> tuple[ModelCallBudget, EvidenceGate]:
     budget = next(m for m in middleware if isinstance(m, ModelCallBudget))
     gate = next(m for m in middleware if isinstance(m, EvidenceGate))
     assert middleware.index(budget) < middleware.index(gate)  # first entry is outermost
+    # A tool budget outside the call budget withdraws its spent tools before the evidence turn
+    assert all(middleware.index(t) < middleware.index(budget)
+               for t in middleware if isinstance(t, ToolCallBudget))
     return budget, gate
 
 
@@ -249,10 +255,15 @@ def test_s2_puts_the_call_budget_outside_the_gate_and_links_them(monkeypatch):
     cfg = SimpleNamespace(
         step2=SimpleNamespace(baseline="none", max_model_calls=4),
         models=SimpleNamespace(threatmodel=SimpleNamespace(id="m", via="deepagents")))
-    ctx = make_ctx(graph_handle=SimpleNamespace(node_count=50, edge_count=100))
+    ctx = make_ctx(graph_handle=SimpleNamespace(node_count=50, edge_count=100,
+                                                security_view=SecurityView()))
     s2.run("/nonexistent-repo", "repo", cfg, [], [], ctx=ctx)
-    budget, gate = _order(list(seen["parent_middleware"]))
+    middleware = list(seen["parent_middleware"])
+    budget, gate = _order(middleware)
     assert budget._gate is gate
+    # Inside the gate, as in S4, S6 and S8: a deadline replay then sees every re-ask and nudge
+    recorder = next(m for m in middleware if isinstance(m, RecordTranscript))
+    assert middleware.index(gate) < middleware.index(recorder)
 
 
 def test_s4_puts_the_call_budget_outside_the_gate_and_links_them():
@@ -274,8 +285,19 @@ def test_s6_puts_the_call_budget_outside_the_gate_and_links_them():
     cfg.step6_verify.graph_tool_budget = 4
     cfg.step6_verify.max_model_calls = 6
     healthy = SimpleNamespace(node_count=50, edge_count=100)
-    _, _, middleware = s6s._tool_setup(SimpleNamespace(graph_handle=healthy), cfg,
-                                       cfg.step6_verify)
+    _, _, middleware = s6s._tool_setup(SimpleNamespace(graph_handle=healthy), cfg, 1)
+    budget, gate = _order(list(middleware))
+    assert budget._gate is gate
+
+
+def test_s8_puts_the_call_budget_outside_the_gate_and_links_them():
+    from vvaharness.pipeline.stages.s8 import session as s8s
+
+    cfg = SimpleNamespace(step8=SimpleNamespace(max_turns=6, graph_tool_budget=4,
+                                                require_graph=True, evidence_gate_refusals=2))
+    ctx = make_ctx(graph_handle=SimpleNamespace(node_count=50, edge_count=100,
+                                                security_view=SecurityView()))
+    _, _, middleware = s8s._tools(ctx, cfg, True)
     budget, gate = _order(list(middleware))
     assert budget._gate is gate
 

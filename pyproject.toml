@@ -18,14 +18,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vvaharness"
-version = "1.6.0"
+version = "1.7.0"
 description = "Visa's open-source harness for autonomous vulnerability discovery and validation, using large language models"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
-# Declared so tests/test_packaging_rules.py can assert both are in the sandbox image's
+# Declared so tests/test_packaging_rules.py can assert each is in the sandbox image's
 # build context; setuptools' default globs skip a missing one without failing.
-license-files = ["LICENSE", "NOTICE"]
+license-files = ["LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.md"]
 dependencies = [
     "pydantic>=2.13.5,<3",
     "pydantic-settings>=2.15.0,<3",
@@ -92,7 +92,8 @@ dependencies = [
 [project.optional-dependencies]
 # Dev tooling: `pip install '.[dev]'` to run the test suite + the static
 # undefined-name gate (pyflakes).
-dev = ["pytest>=9.1.1,<10", "pyflakes>=4.0.1,<5", "ruff>=0.16.9,<0.17", "pyright>=1.1.414,<2",
+dev = ["pytest>=9.1.1,<10", "pytest-cov>=7.0.0,<8", "pyflakes>=4.0.1,<5", "ruff>=0.16.9,<0.17",
+       "pyright>=1.1.414,<2",
        "jsonschema>=4.26.0,<5"]  # SARIF 2.1.0 schema-compliance test
 # Whole-invocation containment (`sandbox: {via: docker}`); opt-in, so the default install
 # never pulls in docker-py for a capability most runs don't use.
@@ -110,14 +111,19 @@ vvaharness = [
     "py.typed",
     "context_graph_sdk/extractors/queries/*.scm",
     "config/profiles/*.yaml",
+    "diffscan/*.yaml",
+    "dedup/reconcile.md",
     "exploit_verification/payloads/templates/*.yaml",
-    # Explicit allowlist — do NOT use a broad rules/*.yaml glob. Org-specific
-    # overlays (for example a *.kb.yaml built from your own review history)
-    # must live OUTSIDE the package and be referenced by path, never packaged.
-    # See vvaharness/rules/__init__.py.
-    "rules/generic.kb.yaml",
-    "sdk/README.md",
-    "validation/prompts/*.md",
+    # Nothing under rules/ ships as data — do NOT add a broad rules/*.yaml glob. Org-specific
+    # overlays (for example a *.kb.yaml built from your own review history) must live
+    # OUTSIDE the package and be referenced by path, never packaged; tests/test_packaging_rules.py
+    # enforces this. CweGuidance's own guidance is MITRE data, not a hand-written
+    # corpus: `vvaharness setup` builds it into ~/.vvaharness/reference/mitre.db, outside the package.
+    # The shipped security rule set. Unlike rules/ above, this subtree is dedicated -- only
+    # ruleset.py reads it, nothing else ever shares the directory -- so a glob here can't
+    # smuggle in an unrelated overlay the way rules/*.yaml could; see tests/test_packaging_rules.py.
+    "codegraph/security/rules/README.md",
+    "codegraph/security/rules/**/*.yaml",
     "validation/subagents/*.md",
     "validation/claude_config/**/*",
     # The detection lenses. Without these entries an installed build ships an
@@ -126,7 +132,6 @@ vvaharness = [
     # `__pycache__` stays out; `test_packaging.py` fails if a new skill asset
     # extension appears without a pattern here.
     "skills/*/SKILL.md",
-    "skills/*/probe.sh",
 ]
 
 # These files intentionally remain canonical under the repository-level
@@ -144,6 +149,20 @@ vvaharness = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
+# Opt-in: `uv run pytest --cov` (plain `pytest` stays fast, no instrumentation by default).
+[tool.coverage.run]
+source = ["vvaharness"]
+branch = true
+
+[tool.coverage.report]
+skip_covered = false
+exclude_lines = [
+    "pragma: no cover",
+    "if TYPE_CHECKING:",
+    "raise NotImplementedError",
+    "^\\s*\\.\\.\\.$",
+]
+
 # Lint gate: per-package ``ruff.toml`` files, one per package held to the standard.
 # Deliberately NOT configured here: a root ``[tool.ruff]`` would become the nearest
 # config for every package not yet held to the standard.
@@ -154,9 +173,8 @@ testpaths = ["tests"]
 # reportMissingImports for packages that are in fact installed.
 [tool.pyright]
 include = ["vvaharness/validation", "vvaharness/backends/harness", "vvaharness/models",
-           "vvaharness/remediation_agent", "vvaharness/detect", "vvaharness/codegraph",
-           "vvaharness/context_graph_sdk",
-           "vvaharness/api.py",
+           "vvaharness/remediation_agent", "vvaharness/codegraph",
+           "vvaharness/diffscan", "vvaharness/context_graph_sdk", "vvaharness/api.py",
            "vvaharness/orchestrator/artifacts.py", "vvaharness/orchestrator/case_ids.py",
            "vvaharness/orchestrator/findings_json.py",
            "vvaharness/util/pricing.py", "vvaharness/util/stage_telemetry.py"]

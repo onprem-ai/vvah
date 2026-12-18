@@ -13,177 +13,127 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 -->
-# Security Skills
 
-vvaharness gives its model sessions specialist security knowledge where a
-decision is made: a session opens one playbook for the weakness family in front
-of it. Code also adds fixed checklists: a threat-model baseline per repository
-kind, CWE false-positive checks, and the S6 out-of-scope rules.
+# Skills
 
-- **Fewer false positives.** Each playbook names the real mitigations and the
-  traps that look like a bug but are not.
-- **Consistent coverage.** Repositories of the same kind get the same checks.
-- **Bounded prompt cost.** A session pays for a playbook body only when it opens one.
-- **No target pollution.** The playbooks exist in the target only for the scan.
+Skills are written security knowledge that vvaharness puts in front of a model session as prompt text. This page lists the skills, says when each reaches a session, and shows how to add or change one, for developers and operators who need to know why a session saw a given lens.
 
-> Skills are prompt knowledge, not separate detectors. The configured model
-> still reads the code and makes every verdict. A skill adds no findings itself.
+> [!NOTE]
+> A skill is prompt text, not a detector. The model still reads the code and gives every verdict. A skill tells it what to look for, which defences count, and which traps look like a bug.
 
 ## Key concepts
 
 | Term | Meaning |
 |---|---|
-| Skill | A directory `vvaharness/skills/<name>/` with a `SKILL.md`: YAML frontmatter (`name`, `description`) and a Markdown body. |
-| Lens / method | A lens covers one weakness family: what to look for, the real mitigations and the false-positive traps. Most lenses also set a hard gate: the evidence a finding needs. A method is a procedure, such as a sweep for siblings of a confirmed defect. |
-| Probe | An optional read-only POSIX `sh` script (`probe.sh`) next to a `SKILL.md`. It greps a whole family in one call and prints labelled `path:line` hits. An empty section is evidence that a pattern is absent. |
+| Skill | A folder `vvaharness/skills/<name>/` with one `SKILL.md`: YAML front matter (`name`, `description`, `metadata.kind`, and for a lens `metadata.cwes`) and a body. |
+| Lens | A skill with `kind: detection` for one weakness family: what to look for, the defences that count, the false-positive traps, and usually a hard gate (the evidence a finding needs). Its `metadata.cwes` is the only CWE-to-skill map. |
+| Method | A skill with `kind: procedure`, such as the S2 threat-model walk, with no CWEs. |
+
+The folder holds 19 skills: 15 lenses and 4 methods (`vvaharness.skills.skill_names()`).
 
 ## How a skill reaches a session
 
-The harness decides deterministically which skills a session can see. The
-model decides which skill to open, bounded by the prompt.
+Code decides which skills a session sees. *Inlined*: the body is part of the stage prompt, on every route, with no model call. *Listed natively*: the session sees each name and description and opens a body with one `read_file` call, on `via: deepagents` only (`cli`, `sdk` and `openai` get no native list).
 
-| Lifecycle step | What happens | Why |
-|---|---|---|
-| 1. Copy | On the first S2 or S4 session, the harness copies the packaged skills to `<target>/.vvaharness/skills/`, once per repository root per scan, under a lock. | Session tools are jailed to the target root, so the skills must be inside it. |
-| 2. Refuse unsafe copies | The copy is skipped when `.vvaharness` is a symlink, when `.vvaharness/skills` already exists, or when a write fails. The stage then gets none of the packaged skills. Rename the target's own `.vvaharness/skills` before the scan to get them. | The harness never writes through a link and never overwrites content that the target owns. |
-| 3. Keep out of scope | The scope walk excludes `.vvaharness`; the read tools exempt it from the inventory jail. On `sdk` and `openai`, a repo-wide `Grep` skips skill files unless its path names `.vvaharness`. | Playbook text holds sink patterns. It must never count as target code. |
-| 4. Delete | When the scan returns, fails or is interrupted, the harness deletes the copy, and `.vvaharness` too if the scan created it. A force-killed scan (`kill -9`) cannot delete its copy: remove `<target>/.vvaharness/skills/` before the next scan. | The target tree is the same after the scan as before it. |
-
-| Stage | Skills offered | How the model selects one | Switch |
+| Stage | Inlined | Listed natively (`via: deepagents`) | Switch |
 |---|---|---|---|
-| S2 threat model | The primary tool-using session. Replay and JSON-repair calls are tool-free and get none. | The skill list (name and description) is the only pointer. The S2 prompt does not name skills. | `step2.skills` (default `true`) |
-| S4 deep dive | Every investigation-unit session. | The system prompt names all skills and their path. It says to read at most one lens, only when neither the prompt nor `CweGuidance` gives the family's false-positive checks, and to name the skill in the rationale. The absence method and sibling sweep are already in the prompt. | `step4.skills` (default `true`) |
-| Every other stage | None of the packaged detection skills. S6 uses fixed prompt fragments; S11 ships its own `validation-scoring` skill in its staged workspace. | — | — |
+| S2 threat model | `threat-modeling`, in the system prompt. | All skills except `threat-modeling`, `code-exploration` and `attack-chains`. | `step2.skills` (default `true`) controls the native list only. |
+| S4 deep dive | `sibling-instances` in the cached system prompt, and in each unit's first message up to 2 lenses for its CWEs, the first CWE first. A batched session inlines the union, up to 4. | All skills except `sibling-instances` and `attack-chains`. | `step4.skills` (default `true`) controls the native list only. |
+| S8 chain review | `attack-chains`, in the system prompt. | None. | None. |
+| Other stages | None. S6 uses fixed prompt fragments, and S11's personas get their rules in their prompts. | None. | None. |
 
-Only `deepagents` lists the skills natively: every session and sub-agent sees
-each name and description, and reads a body on demand. On other routes S4 can
-still open a skill through the path in its prompt, but S2 has no pointer, so use
-a `deepagents` role when skills matter. The plain `via: cli` leg WARNs once that
-it forwards neither the skill root nor the shell.
+### How S4 picks a lens
 
-> **Probes need a shell, and every shipped profile turns it off.** A probe runs
-> only with `step2.bash` or `step4.bash` set to `true` on a route that grants a
-> shell: `deepagents` (adds `execute`) or the `cli` tool bridge when `Bash` is
-> also in `allowed_tools`; `sdk` and `openai` never grant one (see
-> [security.md](security.md)). Shell commands are not path-jailed, so keep
-> `bash: false` unless you trust the target. With the shell off, the lens text
-> still applies and the model searches with `Grep`.
+1. For each CWE of the unit, in order, S4 takes the lens that lists it in `metadata.cwes`.
+2. If none does, S4 walks the MITRE Research Concepts parents, nearest first, up to 10 levels and never into a Pillar. The first level where a lens lists an id wins. See [MITRE CWE and CAPEC reference data](architecture.md#mitre-cwe-and-capec-reference-data).
+3. S4 removes duplicates and keeps the first 2 lenses for a unit.
+
+> [!IMPORTANT]
+> Step 2 reads the MITRE reference database that `vvaharness setup` builds. Without it, only a CWE that a lens lists itself selects a lens ([setup and doctor](USER_GUIDE.md#check-readiness-with-setup-and-doctor)).
+
+To see what a session got, read the console. S4 prints `[s4] <label>: skills applied: sibling-instances, <lenses>` per session, and one `[s4] lenses` line with the counts `without`, `cut by session cap` and `broad cwe` (the counters `s4_units_without_lens`, `s4_units_lens_cut_by_session_cap` and `s4_units_broad_cwe`).
+
+### The temporary copy in the target
+
+Native listing needs the skill files inside the target, because session tools cannot read outside it.
+
+1. **Copy.** The first S2 or S4 session of a scan copies the packaged skills to `<target>/.vvaharness/skills/`, once per target root, on every route, when `step2.skills` or `step4.skills` is `true`.
+2. **Skip.** The copy is skipped when `.vvaharness` is a symlink, when `.vvaharness/skills` exists, or when a write fails: the harness never writes through a link or over content the target owns. A skipped copy logs one WARN, bumps `skills_inject_failed`, and the sessions run without the native list.
+3. **Keep out of scope.** The scope walk excludes `.vvaharness`, and the read tools exempt it from the inventory jail. On `sdk` and `openai`, a repository-wide `Grep` skips it.
+4. **Delete.** When the scan returns, fails or is interrupted, the harness deletes the copy, and `.vvaharness` too if the scan created it. If a delete fails, for example because another process holds a file open, the scan warns `WARN [skills]`, bumps `skills_cleanup_failed` and keeps its result.
+
+> [!WARNING]
+> A force-killed scan (`kill -9`) or a failed delete leaves its copy, and the next scan then skips its own copy and logs the WARN above. Remove the leftover `<target>/.vvaharness/skills/` first. If the target owns that folder, rename it instead: removal deletes the owner's content.
 
 ## Skill catalog
 
-`vvaharness.skills.skill_names()` returns the packaged set. "When it is
-selected" paraphrases the trigger in the skill's description where it states
-one, else the body. ✓ means the skill ships a `probe.sh`.
+The four methods are `threat-modeling` (S2: walk every entry point, handler, template and config file, one threat per CWE per site), `attack-chains` (S8: what each finding gives an attacker and which findings feed each other), `sibling-instances` (S4: sweep for other sites of a confirmed weakness) and `code-exploration` (an inventory that accounts for every file; listed natively in S4 only). The 15 lenses, with their `metadata.cwes`:
 
-| Skill | Kind | What it looks for or does | When it is selected | Probe | Stages |
-|---|---|---|---|---|---|
-| `access-control` | lens | IDOR/BOLA, missing or wrong authorization, horizontal and vertical privilege escalation, multi-tenant isolation bypass. | The unit decides who may read or change a record: object IDs from a request, role checks, tenant scoping. | | S2, S4 |
-| `batch-etl` | lens | Unvalidated bulk input, injection through generated statements, trust in data that an upstream job wrote. | Batch or ETL paths: bulk files, scheduled jobs, generated SQL. | | S2, S4 |
-| `client-side` | lens | DOM XSS, secrets and build-inlined env in bundles, tokens in `localStorage`, `postMessage` with no origin check, prototype pollution, security decisions made only in the frontend. | `frontend/`, `public/`, `static/`, `src/components/`, bundler config, or `.js`/`.jsx`/`.ts`/`.tsx`/`.vue`/`.svelte`/`.html` files. | ✓ | S2, S4 |
-| `code-exploration` | method | A written inventory of the whole tree, grouped by directory, that accounts for every file (templates, container and CI config, migrations) and reports coverage gaps. | First, when the session must map a repository, find entry points, decide scope, or conclude that something is absent. | ✓ | S2, S4 |
-| `crypto` | lens | Weak hashes and ciphers, unsalted password storage, predictable randomness, bad key or IV handling, disabled certificate verification. | The code hashes, encrypts, signs, makes tokens or opens TLS connections. | | S2, S4 |
-| `csrf` | lens | State-changing requests without a verified CSRF token, unsafe `SameSite`, CORS that trusts a reflected origin with credentials. | State-changing routes, cookies or CORS settings. | | S2, S4 |
-| `deserialization` | lens | `pickle`, `yaml.load`, native object streams, and decoders that create attacker-chosen classes. | Untrusted bytes become objects. | | S2, S4 |
-| `hardcoded-creds` | lens | Credentials, keys, tokens and signing secrets in source, config, manifests or deployment files. | Config, constants or deployment files. | | S2, S4 |
-| `iac` | lens | Over-permissive IAM, exposed services, container escape, secrets in manifests, unpinned supply chain, disabled controls. | Terraform, Dockerfiles, Kubernetes/Helm, compose, CloudFormation, Ansible or CI pipelines. | ✓ | S2, S4 |
-| `injection` | lens | SQL, NoSQL, OS command, LDAP, XPath, XXE, CRLF, SSTI, open redirect, path traversal, SSRF, server-emitted XSS and ReDoS, under a source/sink/no-defence gate. | A request value can reach a query, shell, interpreter, parser or file path. | ✓ | S2, S4 |
-| `log-injection` | lens | Forged log records, injected control characters, sensitive values written to logs. | Request values reach log calls. | | S2, S4 |
-| `logic-bug` | lens | Missing validation on amounts and quantities, races and TOCTOU, workflow steps that can be skipped or replayed. | Money or quantities, or multi-step or concurrent workflows. | | S2, S4 |
-| `missing-controls` | lens | Absent controls (rate limit, session invalidation, cookie flags, debug off, protected secrets or PII), checked at every site where the control belongs. | The claim is that a control is missing. | ✓ | S2, S4 |
-| `sensitive-data` | lens | PII, credentials or internals in responses, logs, error pages, templates, caches, headers or debug routes, or stored unprotected. No injection path is needed. | The unit returns, logs, caches or stores data that can be sensitive. | ✓ | S2, S4 |
-| `sibling-instances` | method | After a confirmed weakness, greps the whole repository with two or three phrasings of the same pattern and judges each hit on its own evidence. | Only after a confirmation. Never for a refuted or speculative class. | | S2, S4 |
-| `ssrf` | lens | Outbound fetches whose URL, scheme, host or port comes from a request (CWE-918). | Avatar-by-URL, webhooks, URL previews, render-to-PDF, import-from-URL, feed ingest, OAuth discovery, "test connection" probes, proxy passthrough, or fetch helpers whose bodies are not visible. | ✓ | S2, S4 |
-| `templates` | lens | Stored and reflected XSS in server-rendered templates of every dialect, context-confusion bugs, SSTI, template-layer disclosure, forms with no CSRF token. Anchors the finding on the template line. | `templates/`, `views/`, template files, or a render call. | ✓ | S2, S4 |
+| Lens | Covers | CWE ids |
+|---|---|---|
+| `access-control` | IDOR, missing authorization, privilege escalation. | 285, 639, 862, 863, 269, 306, 807, 425, 287, 915 |
+| `batch-etl` | Bulk input, generated statements, upstream trust. | 1236, 345 |
+| `client-side` | DOM XSS, secrets in bundles, browser token storage, `postMessage`, prototype pollution. | 1321, 922, 353, 602, 346, 1022 |
+| `crypto` | Weak hashes and ciphers, predictable randomness, bad keys or IVs, disabled certificate checks. | 327, 328, 326, 330, 916, 759, 760, 295, 329 |
+| `csrf` | Missing tokens, unsafe `SameSite`, reflected-origin CORS. | 352, 1275, 942 |
+| `deserialization` | `pickle`, `yaml.load`, native object streams. | 502 |
+| `hardcoded-creds` | Secrets in source or config. | 798, 259, 321, 547 |
+| `iac` | Over-permissive IAM, exposed services, container escape. | 250, 732, 1104, 1395, 1188 |
+| `injection` | SQL, NoSQL, OS command, LDAP, XPath, XXE, CRLF, template injection, open redirect, path traversal, ReDoS. | 89, 78, 77, 94, 90, 643, 611, 93, 113, 601, 22, 943, 1333, 917, 434 |
+| `log-injection` | Forged log records. | 117 |
+| `logic-bug` | Unvalidated amounts, races, skippable or replayable workflow steps. | 362, 367, 841, 1284, 837, 799 |
+| `missing-controls` | Absent controls (rate limit, session invalidation, cookie flags), checked at every site. | 307, 770, 613, 384, 614, 1004, 489, 319, 1021, 523, 400, 521 |
+| `sensitive-data` | PII, credentials or internals in responses, logs, errors, caches or headers. | 200, 209, 532, 312, 359, 598, 215, 524, 256, 522 |
+| `ssrf` | Outbound fetches whose target comes from a request. | 918 |
+| `templates` | XSS in server-rendered templates, template injection, forms without a CSRF token. | 79, 1336, 80, 116 |
 
 ## Threat-model baselines (S2)
 
-A baseline is a fixed list of threat categories that S2 must dispose of. S2
-classifies the repository into one or more kinds from files, manifests and
-entry points (`vvaharness/rules/repo_kinds.py`), so two scans of the same tree
-get the same **minimum baseline** block: every item for every kind found.
+A baseline is a fixed list of threat items that S2 must answer, so two scans of the same tree ask the same minimum questions. S2 classifies the repository into one or more kinds and adds each kind's items.
 
-| Kind | Chosen when | Baseline items |
+| Kind | Chosen when | Items |
 |---|---|---|
-| `web-api` | A network or framework entry point exists, an API artefact exists, or a manifest names a web framework (unless the tree holds only templates). | 10: OWASP A01, A02, A03, A04, A05, A07, A08, A10, XSS, CSRF |
-| `web-template` | The tree holds templates and no other source language, and `web-api` does not apply. | 4: unescaped output XSS, SSTI, forms without CSRF tokens, secrets in markup |
-| `mobile` | `AndroidManifest.xml`, `Info.plist` or `Podfile` exists, or a manifest names `com.android`. | 5: OWASP Mobile M1, M3, M5, M8, M9 |
-| `iac` | A Terraform, container, compose or CI file exists, or Kubernetes/Helm, CloudFormation or Ansible YAML sits under its conventional directory (`k8s/`, `helm/`, `cfn/`, `ansible/`, `playbooks/` and the like). | 5: IAM/RBAC, network exposure, secrets, privileged containers, TLS and storage encryption |
-| `native` | C, C++, Rust or Objective-C is present. | 6: CWE-119/787, 416, 190, 134, 362, 78 |
-| `library` | None of the kinds above applies. | 4: injection, unsafe deserialization, path traversal, ReDoS |
+| `web-api` | A network or framework entry point or an API artefact exists, or a manifest names a web framework (and the tree is not templates only). | 10: eight OWASP categories, XSS, CSRF |
+| `web-template` | The tree holds templates and no other source language, and `web-api` does not apply. | 4: output escaping, template injection, CSRF, secrets in markup |
+| `mobile` | `AndroidManifest.xml`, `Info.plist` or `Podfile` exists, or a manifest names `com.android`. | 5 OWASP Mobile categories |
+| `iac` | A Terraform, Dockerfile, compose or CI file, or Kubernetes, Helm, CloudFormation or Ansible files. | 5: IAM, exposure, secrets, privileged containers, encryption |
+| `native` | C, C++, Rust or Objective-C is present. | 6: memory safety, format string, race, command injection |
+| `library` | None of the above applies. | 4: injection, deserialization, path traversal, ReDoS |
 
-- **Every item needs a disposition**: a threat whose evidence starts with
-  `baseline: <ID>`, or an `open_questions` entry that starts with `<ID>: `.
-  S2 sees structure, not code, so silence is not evidence of absence.
-- **The audit runs before the threat cap**, because baseline threats often rank
-  last and would be cut first.
-- **Undisposed items are visible** in Pipeline Diagnostics and the S2 error
-  record `baseline_items_undisposed`, so a gap never looks like full coverage.
+Every item needs a disposition: a threat whose evidence starts with `baseline: <ID>`, or an `open_questions` entry that starts with `<ID>: `. A gap stays visible: Pipeline Diagnostics lists the undisposed ids and the detected kinds, and the error log records `baseline_items_undisposed`.
 
-`step2.baseline` is `auto` (classify, the default), `owasp` (always the
-`web-api` list) or `none`.
+`step2.baseline` is `auto` (classify, the default), `owasp` (always the `web-api` list) or `none`. Set `owasp` in a `config.local.yaml` overlay for a web service that `auto` missed ([Configuration](USER_GUIDE.md#5-configuration)).
 
 ## CWE knowledge and prompt fragments
 
 | Source | Stage | What it gives |
 |---|---|---|
-| CWE pairs in the system prompt | S4 | Weaknesses that occur together at one location (for example missing `HttpOnly` with missing `Secure`), and the most specific CWE to report. Inline in the cached prefix, so no tool call. |
-| `CweGuidance` tool | S4 | One entry (sources, sinks, sanitizers, non-sanitizers, false-positive checks) from the CWE knowledge base `vvaharness/rules/generic.kb.yaml` (24 distinct CWEs). `step4.cwe_tools` turns it on; `step4.cwe_tool_budget` caps calls per session. The prompt says to call it only for a CWE that the pairs do not cover. |
-| `EXCLUSION_RULES` | S6 | Out-of-scope rules A–F: no real attacker, no security impact, wrong layer, handled elsewhere, noise floor, and the rule that an intentionally vulnerable target is still scanned at full strength. |
-| Absence method | S4 | Enumerate every site where a control belongs before you call it missing. |
-| Shell duty | S2, S4 | Narrow, read-only shell and probe use. Present only when the stage's `bash` key is `true`. |
-
-## Language classification
-
-Language data decides which files count as source and which detectors run. It
-does not select a skill. The code graph is a separate parser set (17 languages).
-
-| Table (`vvaharness/lang/detect.py`) | Content | Effect |
-|---|---|---|
-| `EXT_TO_LANG` | 134 extensions → 42 language keys (`web-template` is one). | S0 detects languages. S1 takes the most common one as primary when the code graph gives none, and vetoes any automatic exclusion that drops a whole language extension. S2 lists them and derives the `native` and `web-template` kinds. S3 tags each unit, most common first. S5 runs each detector only on its languages (`python`, `javascript`, `typescript`, `web-template`). |
-| `LANG_DISPLAY` | 47 display names: the 42 keys plus 5 that content or path sniffing finds (`ansible`, `dockerfile`, `github-actions`, `jenkins`, `kubernetes`). | Names languages in output. |
-| `VVAH_LANGUAGES` | 6 names: `python`, `java`, `javascript`, `typescript`, `go`, `csharp`. | The `step0.languages` allowlist accepts these and their aliases without a warning. |
+| CWE pairs | S4 | Weaknesses that occur together at one site, and the most specific CWE to report. Inline in the cached prefix. |
+| `CweGuidance` tool | S4 | For one CWE id: name, description, mitigations, related CWEs and up to 2 attack patterns. `step4.cwe_tools` (default `true`) enables it, and `step4.cwe_tool_budget` (default 8, plus 2 per extra batched unit; a whole number of 1 or more) caps calls per session. |
+| Attack pattern block | S6 | Only for a finding whose file a declared design control covers (`inject.controls_file`): up to 2 patterns with up to 3 preconditions each. A control that removes a precondition can ground a refutation; a precondition alone never does. |
+| Exclusion rules | S6 | Out-of-scope rules A to F, such as no real attacker or no security impact. An intentionally vulnerable target is still scanned at full strength. |
 
 ## Adding or changing a skill
 
-A skill change is a change to the product source: maintainers make it, and it
-ships in a release. To ask for a new skill, file a feature request.
+A skill is product source: no config key loads an extra skill folder.
 
-1. **Create `vvaharness/skills/<name>/SKILL.md`.** Keep the lowercase, single-hyphen
-   directory name equal to the frontmatter `name`; the loader warns on a mismatch.
-2. **Write the description as the trigger**: the family and the code shapes
-   that should open it, under 1024 characters (the skills loader truncates a
-   longer one on `via: deepagents`).
-3. **Write the body for a hard gate**: finding criteria, real sanitizers, traps.
-4. **Add a probe only for a greppable family**: POSIX `sh`, read-only, `grep` (not `rg`),
-   labelled sections. Name it in `SKILL.md` as `sh .vvaharness/skills/<name>/probe.sh`.
-5. **Register the name** in the S4 list in `vvaharness/pipeline/stages/s4/prompts.py`.
-6. **Ship it.** `pyproject.toml` packages only `skills/*/SKILL.md` and `skills/*/probe.sh`.
-
-Check that the name is listed and the probe exits cleanly and writes nothing:
+1. **Create `vvaharness/skills/<name>/SKILL.md`.** Use a lowercase hyphenated name equal to the front matter `name` (the loader warns on a mismatch).
+2. **Write the description as the trigger.** Name the weakness family and the code shapes that should open the skill, in under 1024 characters: the loader cuts a longer one.
+3. **Write the body for a hard gate:** the evidence a finding needs, the defences that count and the traps.
+4. **Declare `metadata`.** A lens sets `kind: detection` and `cwes: "CWE-…"`. A method sets `kind: procedure` and no CWEs. One CWE belongs to one lens only, and a rule family's CWEs must resolve to exactly one lens.
+5. **Ship it.** The package ships `skills/*/SKILL.md` only: put no other file in the folder.
+6. **Run the checks,** which read the MITRE database that `vvaharness setup` builds.
 
 ```bash
 uv run python -c "from vvaharness import skills; print(skills.skill_names())"
-sh vvaharness/skills/<name>/probe.sh path/to/sample-repo
-uv run --extra dev pytest tests/test_packaging.py tests/test_skill_lifecycle.py tests/test_skill_coverage.py -k "skill or runtime_asset" -q
+uv run --extra dev pytest tests/test_skill_cwe_map.py tests/test_rule_families.py tests/test_skill_lifecycle.py tests/test_skill_coverage.py tests/test_packaging.py -q
 ```
 
-> [!TIP]
-> Change a lens to fix a recurring false positive or a missed class that you can
-> show in code. A longer body costs tokens on every later turn of each session
-> that opens it.
+> [!NOTE]
+> The skill coverage test pins phrases in several lens bodies: keep them. A longer body costs tokens on every later turn.
 
 ## Limitations
 
-| Limitation | Effect | What to do |
-|---|---|---|
-| The model chooses the lens. | Two runs can open different lenses for the same unit. The at-most-one rule is a prompt instruction, not a counted budget. | Read the S4 rationale. It names the skill used. |
-| Skills are English playbooks for common ecosystems. | A family or framework outside a lens gets the general S4 method and `CweGuidance`, but no specialist traps. | Add or extend a lens. |
-| Repository kinds come from file and manifest signals. | An unusual layout can get the fallback `library` baseline. | Read "Repository kind(s) detected" in Pipeline Diagnostics. Set `step2.baseline: owasp` in a `config.local.yaml` overlay ([USER_GUIDE.md](USER_GUIDE.md#5-configuration)) for a missed web service (it uses only the `web-api` list). |
-
-## Further reading
-
-- [architecture.md](architecture.md) — stages, routes, trust boundaries and outputs.
-- [models.md](models.md) — routes and model roles.
-- [USER_GUIDE.md](USER_GUIDE.md) — `step2` and `step4` keys and profiles.
-- [security.md](security.md) — the shell posture and tool jail.
-- [AGENTS.md](../AGENTS.md) — the operating manual.
+- Lenses follow the unit's CWEs, so a unit with a wrong CWE gets the wrong lens: read its `cwes` in the task manifest and the `[s4] lenses` line.
+- A family or framework outside a lens gets only the general S4 method and `CweGuidance`: add or extend a lens.
+- An unusual layout can get the `library` baseline: check "Repository kind(s) detected" in Pipeline Diagnostics, and set `step2.baseline: owasp`.

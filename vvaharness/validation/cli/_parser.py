@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import cast
 
 from vvaharness.config import Config as HarnessConfig
+from vvaharness.util.config import effort_tier
 from vvaharness.validation.config.overrides import ValidateOverrides
 from vvaharness.validation.constants.artifacts import VALIDATABLE_STATES
 
@@ -60,7 +61,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             f"Cap to the top-N validatable findings ({_VALIDATABLE_HELP}) "
-            "by CVSS; overrides step_validate.max_findings"
+            "by CVSS; overrides the built-in cap"
         ),
     )
     parser.add_argument(
@@ -90,21 +91,7 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-# step_validate scalar knobs forwarded as typed overrides into the validation config layer.
-_TUNABLE_ATTRS: tuple[str, ...] = (
-    "effort", "max_turns", "max_budget_usd", "max_findings", "timeout", "max_model_calls",
-    "orchestrator_max_model_calls",
-)
-
-
 def _tunable_overrides(cfg: HarnessConfig) -> ValidateOverrides:
-    """Collect present ``step_validate`` knobs as overrides (getattr for a missing section)."""
-    block = getattr(cfg, "step_validate", None)
-    if block is None:
-        return ValidateOverrides()
-    overrides: dict[str, object] = {}
-    for attr in _TUNABLE_ATTRS:
-        value = getattr(block, attr, None)
-        if value is not None:
-            overrides[attr] = value
-    return cast("ValidateOverrides", overrides)
+    """``step_validate.effort`` as a typed override when it names a tier; caps stay built-in."""
+    effort = effort_tier(cfg, "step_validate.effort")
+    return cast("ValidateOverrides", {"effort": effort} if effort else {})

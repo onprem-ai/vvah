@@ -28,10 +28,188 @@ from vvaharness.models.scan._sections_pipeline import (
 )
 
 if TYPE_CHECKING:  # typing only: report.py imports this module at runtime
+    from vvaharness.models.scan.findings import RankedFinding
     from vvaharness.models.scan.metrics import ScanMetrics
-    from vvaharness.models.scan.report import FinalReport
+    from vvaharness.models.scan.report import DiffScanSummary, FinalReport
 
 log = logging.getLogger(__name__)
+
+
+#: Business-language phrase per ``force_full_reason`` code: names the raw code the way
+#: an operator would say it.
+_FULL_REASON_PHRASES: dict[str, str] = {
+    "dependency_manifest": "a dependency manifest changed",
+    "security_posture": "a security-relevant file changed",
+    "change_ratio": "the changed-file ratio exceeded the configured cap",
+    "graph_degenerate": "the code graph could not be built reliably",
+    "no_reference": "no prior scan was available to compare against",
+    "operator_override": "requested with --force-full",
+    "reference_stale": "the prior scan's reference commit is not reachable from HEAD",
+    "closure_truncated": "the code-graph neighborhood search was truncated",
+    "policy_unavailable": "the diff-scan policy file could not be loaded",
+}
+
+#: Business-language phrase per ``carry_reason``: a carried-forward finding's wording
+#: varies by WHY it carried.
+_CARRY_REASON_PHRASES: dict[str, str] = {
+    "region_unchanged": ("re-examined, not re-reported, but its code is unchanged — "
+                         "prior verdict kept"),
+    "region_unknown": ("its file's changes could not be mapped to a line region this "
+                       "scan — prior verdict kept, unverified"),
+    "uncovered": "its file was in scope, but no analysis unit actually investigated it this scan",
+    "out_of_scope": "its file was outside this scan's examined scope entirely",
+    "degraded": "this scan is degraded, so no resolution claim is made on its behalf",
+    "other_engine": ("it came from an engine this scan does not rerun, so its absence "
+                     "here is no sign it was fixed — prior verdict kept"),
+    "not_in_inventory": ("its file isn't part of this scan's walked inventory at all "
+                         "(excluded by config, or a file type this scan never covers)"),
+    "title_mismatch": ("its code changed and was re-examined; a finding of the same weakness "
+                       "is still reported nearby under another title, so no fix is claimed — "
+                       "prior verdict kept"),
+}
+_DEFAULT_CARRY_PHRASE = ("not re-examined in this scan because the code it affects was "
+                        "unchanged (or outside this scan's examined scope)")
+
+
+def _render_full_scan_fallback(ds: DiffScanSummary) -> list[str]:
+    """``## Diff scan``'s ``mode == "full"`` branch -- a fallback's business-language reason."""
+    if ds.force_full_reason:
+        phrase = _FULL_REASON_PHRASES.get(ds.force_full_reason, ds.force_full_reason)
+        return [(f"This was a full scan ({phrase} — `{ds.force_full_reason}`), "
+                "not a diff scan — every file in scope was examined."), ""]
+    return ["This was a full scan, not a diff scan — every file in scope was examined.", ""]
+
+
+def _render_base_widened_note(ds: DiffScanSummary) -> list[str]:
+    """The base-widening disclosure line: present only when the effective base was widened."""
+    if not ds.base_widened:
+        return []
+    req = (ds.requested_base_sha or "")[:12] or "the requested base"
+    eff = (ds.base_sha or "")[:12] or "the reference scan's commit"
+    return [(f"- The scan base was widened from `{req}` to `{eff}` (the prior "
+            "scan's own commit), so changes since the reference stay in scope.")]
+
+
+def _render_new_count_lines(ds: DiffScanSummary) -> list[str]:
+    """The ``new`` bullet, with the changed/unchanged-region split sub-bullets when known."""
+    out = [(f"- **{ds.new_count}** new finding(s) — detected this scan, no match "
+           "in the prior scan.")]
+    if ds.new_count and (ds.new_in_changed_region_count or ds.new_in_unchanged_region_count):
+        out.append(f"  - {ds.new_in_changed_region_count} in changed code "
+                   "(introduced or touched by this diff)")
+        out.append(f"  - {ds.new_in_unchanged_region_count} newly detected in unchanged "
+                   "code (not introduced by this change)")
+    return out
+
+
+def _render_resolved_list(ds: DiffScanSummary) -> list[str]:
+    """The itemized "findings resolved since the prior scan" block; empty when none."""
+    if not ds.resolved:
+        return []
+    out = [("Findings resolved since the prior scan (their region was actually "
+           "re-examined and the issue is gone):"), ""]
+    for r in ds.resolved:
+        cwe = f" ({r.cwe})" if r.cwe else ""
+        out.append(f"- `{_md_cell(r.file)}:{r.line}` {_md_cell(r.title)}{cwe}")
+    out.append("")
+    return out
+
+
+def _carried_count(report: FinalReport) -> int:
+    return sum(1 for rf in report.findings if rf.carried_forward)
+
+
+def _render_carried_forward_note(report: FinalReport) -> list[str]:
+    """The "N previously reported finding(s) were not re-examined" lead-in; empty when none."""
+    carried = _carried_count(report)
+    if not carried:
+        return []
+    return [(f"{carried} previously reported finding(s) were not re-examined in this "
+            "scan because the code they affect was unchanged (or outside this scan's "
+            "examined scope). Their last known status is carried forward below, not "
+            "re-verified."), ""]
+
+
+def _render_diff_scan(report: FinalReport) -> list[str]:
+    """The ``## Diff scan`` section: business-language mode, counts and carry/skip reasons."""
+    # Business language because this document is read by humans, not
+    # machines -- the audit-only coverage-bucket fields stay in findings.json
+    # only. Carried-forward
+    # findings (``existing`` with ``detected_this_scan: false``) get their own
+    # subsection here, never mixed into the main ``## Findings`` list, so a
+    # reader can't mistake a reproduced prior verdict for fresh work.
+    ds = report.diff_scan
+    if ds is None:
+        return []
+    out = ["## Diff scan", ""]
+    if ds.mode == "full":
+        out.extend(_render_full_scan_fallback(ds))
+        return out
+    base = ds.base_ref or ds.base_sha or "the base"
+    out.append(f"This scan examined only the files changed since `{base}` "
+               "plus their code-graph neighborhood, not the whole repository.")
+    out.append("")
+    out.extend(_render_base_widened_note(ds))
+    out.extend(_render_new_count_lines(ds))
+    carried = _carried_count(report)
+    out.append(f"- **{ds.existing_count}** existing finding(s) — "
+               f"{ds.existing_count - carried} matched to the prior scan, {carried} carried "
+               "forward and not re-examined.")
+    out.append(f"- **{ds.resolved_count}** resolved finding(s) — matched to the prior scan, "
+               "and this scan actually examined the code that produced them, confirming "
+               "they are gone.")
+    out.append(f"- **{ds.regressed_count}** regressed finding(s) — matched to the prior scan, "
+               "but severity or weakness class got worse.")
+    out.append("")
+    out.extend(_render_carried_forward_note(report))
+    out.extend(_render_resolved_list(ds))
+    out.append("")
+    return out
+
+
+def split_findings(report: FinalReport, *, posture_channel: bool
+                   ) -> tuple[list[tuple[int, RankedFinding]], list[tuple[int, RankedFinding]]]:
+    """``(main, posture)``, 1-based positions preserved so chain step indices still resolve."""
+    # A carried-forward (not re-examined this scan) finding goes to neither bucket -- it gets
+    # its own subsection via :func:`_render_carried_forward`, never the main/posture split, so
+    # a reproduced prior verdict can't read as this scan's own fresh work.
+    main: list[tuple[int, RankedFinding]] = []
+    posture: list[tuple[int, RankedFinding]] = []
+    for i, rf in enumerate(report.findings, 1):
+        if rf.carried_forward:
+            continue
+        (posture if posture_channel and rf.finding.channel == "posture" else main).append((i, rf))
+    return main, posture
+
+
+def _render_carried_forward(report: FinalReport) -> list[str]:
+    """``## Carried forward — not re-examined``, kept apart from ``## Findings``."""
+    # These rows are a prior scan's reproduced verdict, not this scan's own
+    # detection output -- mixing them into the main findings list would make a
+    # stale verdict read as freshly confirmed. The wording per row varies
+    # by ``carry_reason``.
+    carried = [(i, rf) for i, rf in enumerate(report.findings, 1) if rf.carried_forward]
+    if not carried:
+        return []
+    out = [
+        "## Carried forward — not re-examined",
+        "",
+        ("_These findings were reported by a prior scan and reproduced here unchanged — "
+         "this scan did not look at the code that produced them, so their status is "
+         "carried forward, not re-verified._"),
+        "",
+    ]
+    for i, rf in carried:
+        f = rf.finding
+        cwe = f" ({f.cwe})" if f.cwe else ""
+        assert rf.diff is not None  # noqa: S101 — carried_forward guarantees diff is set
+        reason = rf.diff.carry_reason
+        phrase = _CARRY_REASON_PHRASES.get(reason, _DEFAULT_CARRY_PHRASE) if reason else \
+            _DEFAULT_CARRY_PHRASE
+        out.append(f"- **#{i}** `{_md_cell(f.file)}:{f.line_start}` {_md_cell(f.title)}{cwe} "
+                   f"— [{rf.severity.value.upper()}] — {phrase}")
+    out.append("")
+    return out
 
 
 def _render_metrics(report, *, unreachable_appendix: bool = True) -> list[str]:
@@ -95,29 +273,22 @@ def _render_metrics(report, *, unreachable_appendix: bool = True) -> list[str]:
     return lines
 
 def _render_verification(report: FinalReport, *, posture_channel: bool = True) -> list[str]:
-    """The ## Verification funnel, with every term needed to reconcile raw -> reported."""
+    """The ## Verification funnel, every term to reconcile raw -> reported, then Since last scan."""
     drops = report.dropped
     by_reason = Counter(d.reason for d in drops)
-    fp, unc, dup = (by_reason["FALSE_POSITIVE"], by_reason["UNCONFIRMED"],
-                    by_reason["DUPLICATE"])
+    fp, unc = by_reason["FALSE_POSITIVE"], by_reason["UNCONFIRMED"]
     # Undetermined verifications are NOT confirmed FPs; counted apart, not folded into FP
-    verr = report._undetermined_drop_count()
-    # "+s6" marks a verifier-discovered row (s6/outcomes.py:discovered), the one the ledger
-    # check excludes. Never a DUPLICATE row: s7 copies chunk_id, so a confirmed discovery it
-    # later collapses would otherwise read as dropped on re-verify.
-    reverify_dropped = sum(1 for d in drops
-                           if d.reason != "DUPLICATE" and d.chunk_id.endswith("+s6"))
-    # canonical_idx is None only on s5's pre-verification collapse ("DUP (pre-verify)")
-    dup_pre = sum(1 for d in drops
-                  if d.reason == "DUPLICATE" and d.canonical_idx is None)
+    verr = report._verifier_error_count()
+    # An S4 merge happened before the raw count, so neither number may hold it
+    dup = sum(1 for d in drops if d.reason == "DUPLICATE" and not d.merged_in_investigation)
+    dup_pre = sum(1 for d in drops if d.merged_before_verification)
+    s4_merged = sum(1 for d in drops if d.merged_in_investigation)
+    s4_capped = sum(1 for d in drops if d.capped_in_investigation)
     verified_tp, verified_fp = report._verified_tp_fp()
     _tp_plus_fp = verified_tp + verified_fp
     # Spelled out: Scan Health counts undetermined outcomes as verdicts too
     rate = (f"{verified_tp / _tp_plus_fp * 100:.1f}%" if _tp_plus_fp
             else "n/a (no TRUE_POSITIVE/FALSE_POSITIVE verdicts)")
-    m = report.metrics
-    discovered = m.discovered_true_positive_count if m else 0
-    clones = m.repeat_clone_true_positive_count if m else 0
     # The Findings heading counts the main list only when posture findings are split out
     n_posture = (sum(1 for rf in report.findings if rf.finding.channel == "posture")
                  if posture_channel else 0)
@@ -129,21 +300,16 @@ def _render_verification(report: FinalReport, *, posture_channel: bool = True) -
         (f"- Verified true positives: {verified_tp} → {len(report.findings)} "
          f"reported after dedup{split}"),
     ]
-    if discovered + clones:
-        # Omitted at 0: an s8 checkpoint predating the fields reads 0 and must not claim it
-        out.append(f"  - of which {discovered} verifier-discovered and {clones} repeat-site "
-                   "clone(s) — minted during verification, so not in the raw count")
     out.extend([
         f"- False positives (dropped): {fp}",
         f"- Unconfirmed (dropped — verifier confidence below the gate): {unc}",
-        f"- Verifier errors or inconclusive (excluded — undetermined, not confirmed clean): {verr}",
+        f"- Verifier errors (excluded — undetermined, not confirmed clean): {verr}",
     ])
-    if reverify_dropped:
-        out.append("- Verifier-discovered findings dropped on re-verify (inside the three "
-                   f"dropped counts above, not in the raw count): {reverify_dropped}")
     out.extend([
         (f"- Duplicates collapsed (all passes): {dup} — {dup_pre} before verification, "
          f"{dup - dup_pre} after"),
+        (f"- Removed in investigation, before the raw count: {s4_merged + s4_capped} "
+         f"({s4_merged} merged, {s4_capped} over the cap)"),
         f"- Verifier confirmation rate: {rate}",
         ("  - True positives as a share of the verifier's true- and false-positive "
          "verdicts on candidates the harness itself produced; the harness grading its "
@@ -185,6 +351,7 @@ _RELENT_STAGES: tuple[tuple[str, str], ...] = (
     ("s2", "S2 threat model"),
     ("s4", "S4 deep-dive"),
     ("s6", "S6 verification"),
+    ("s8", "S8 chain review"),
 )
 
 
@@ -214,8 +381,8 @@ def _relent_line(m: ScanMetrics, prefix: str, label: str, relented: int) -> str:
             f"(`{prefix}_evidence_gate_rejected_relented`={relented}).")
     unsatisfiable = getattr(m, f"{prefix}_evidence_gate_rejected_relented_unsatisfiable", 0)
     if unsatisfiable:
-        line += (f" {unsatisfiable} of those came on the model-call budget's final turn, "
-                 "with the tools that could supply it withdrawn "
+        line += (f" {unsatisfiable} of those came on the model-call budget's final turn or "
+                 "after a tool budget ran out, with the tools that could supply it withdrawn "
                  f"(`{prefix}_evidence_gate_rejected_relented_unsatisfiable`).")
     final = getattr(m, f"{prefix}_model_call_budget_final_turn", 0)
     if final:
@@ -237,10 +404,10 @@ def _relent_lines(m: ScanMetrics | None) -> list[str]:
 
 
 def _unranked_lines(report: FinalReport) -> list[str]:
-    """One bullet with S8's ranked/omitted split, present only when a finding went unranked."""
+    """One bullet with S8's ranked/omitted split, present only when a chain step got no entry."""
     ranked, by_design, feeder_missed = report.unranked_split()
     total = ranked + by_design + feeder_missed
-    if not (by_design or feeder_missed):
+    if not feeder_missed:
         return []
     line = f"- S8 ranked {ranked} of {total} finding(s)"
     if by_design:
@@ -311,13 +478,11 @@ def _coverage_degraded_lines(report, reasons: tuple[str, ...]) -> list[str]:
             f"verdicts were undetermined ({n / total * 100:.0f}%); those "
             "findings are neither confirmed nor cleared.")
     if "zero_analysis" in reasons:
-        # s6_discovered rows are a model's judgement, so naming only a detector would understate
-        _all_detector = all(rf.finding.origin == "detector"
-                            for rf in report.findings)
-        _source = ("from a deterministic detector, not a reviewed "
+        _all_detector = bool(report.findings) and all(rf.finding.origin == "detector"
+                                                      for rf in report.findings)
+        _source = ("from injected detector findings, not a reviewed "
                    "analysis" if _all_detector else
-                   "from detectors and the verifier's re-verify wave, "
-                   "not a reviewed analysis")
+                   "from injected findings, not a reviewed analysis")
         if m.deepdive_skipped:
             _source = "from external input and downstream processing, not S4 deep-dive analysis"
         out.append(
@@ -347,18 +512,10 @@ def _render_scope_appendix(report) -> list[str]:
             out.append(f"- `{_md_cell(d).replace(chr(96), chr(0x2CB))}/`")
         out.append("")
 
+    from vvaharness.scope.walk import excluded_total  # keeps vvaharness.models a leaf
+
     ex = m.excluded or {}
-    dd_dropped = (ex.get("config_dedup") or {}).get("dropped") or 0
-    if dd_dropped or any(ex.get(k) for k in ("dirs", "exts", "globs",
-                                             "oversize", "symlinks",
-                                             "symlink_targets")):
-        n_total = (sum((ex.get("dirs") or {}).values())
-                   + sum((ex.get("exts") or {}).values())
-                   + sum((ex.get("globs") or {}).values())
-                   + (ex.get("oversize") or 0)
-                   + sum((ex.get("symlinks") or {}).values())
-                   + sum((ex.get("symlink_targets") or {}).values())
-                   + dd_dropped)
+    if n_total := excluded_total(ex):
         out.append(f"### Excluded from scan ({n_total} files)")
         out.append("")
         if ex.get("dirs"):

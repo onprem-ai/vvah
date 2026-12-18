@@ -208,6 +208,16 @@ def _owned(repo: Path):
     return owned_cases(run_id_for(repo))
 
 
+def test_owned_cases_follow_the_resume_chain(repo: Path) -> None:
+    """A resumed scan owns the S10 records its ancestors wrote."""
+    from vvaharness.orchestrator import store
+    from vvaharness.remediation_agent.provenance import owned_cases
+    first = run_id_for(repo)
+    _own(repo, "f-crit", repo / "security-remediation" / "f-crit")
+    resumed = store.start_scan(first, resumed_from=first)
+    assert {case for case, _ in owned_cases(resumed)} == {"f-crit"}
+
+
 def test_owned_filter_rejects_a_planted_case_with_no_store_row(
     repo: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

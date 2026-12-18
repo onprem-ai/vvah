@@ -12,11 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Sandbox registry: maps `via` strings to lazy `Sandbox` factory callables.
-
-Each factory imports its own client library inside the function body, so selecting `none`
-never imports `docker`.
-"""
+"""Sandbox registry: maps `via` strings to lazy `Sandbox` factory callables."""
+# Each factory imports its own client library inside the function body, so selecting `none`
+# never imports `docker`.
 
 from __future__ import annotations
 
@@ -43,11 +41,9 @@ class _NoSandbox:
         """Nothing to verify; this backend never runs anything."""
 
     def run(self, argv: Sequence[str], env: Mapping[str, str], timeout: float | None) -> int:
-        """Never called: `entry.maybe_contain` returns `None` before reaching a real backend.
-
-        Raises:
-            RuntimeError: Always.
-        """
+        """Never called: `entry.maybe_contain` returns `None` before reaching a real backend."""
+        # Raises:
+        #     RuntimeError: Always.
         msg = "NoSandbox.run() should never be called; sandboxing was not requested"
         raise RuntimeError(msg)
 
@@ -56,11 +52,9 @@ class _NoSandbox:
 
 
 def _make_docker() -> Sandbox:
-    """Build the Docker backend, translating a missing optional extra into a clear refusal.
-
-    Raises:
-        SandboxUnavailableError: If the `docker` distribution is not installed.
-    """
+    """Build the Docker backend, translating a missing optional extra into a clear refusal."""
+    # Raises:
+    #     SandboxUnavailableError: If the `docker` distribution is not installed.
     try:
         from vvaharness.backends.sandbox.docker.backend import (  # noqa: PLC0415 — lazy: docker is optional
             DockerSandbox,
@@ -79,11 +73,9 @@ _BACKENDS: dict[str, Callable[[], Sandbox]] = {
 
 
 def get_sandbox(via: str | None) -> Sandbox:
-    """Return a fresh `Sandbox` instance for the given *via* selector.
-
-    Raises:
-        ValueError: If *via* is not a registered backend key.
-    """
+    """Return a fresh `Sandbox` instance for the given *via* selector."""
+    # Raises:
+    #     ValueError: If *via* is not a registered backend key.
     key = via or "none"
     factory = _BACKENDS.get(key)
     if factory is None:
@@ -93,11 +85,9 @@ def get_sandbox(via: str | None) -> Sandbox:
 
 
 def register_sandbox(via: str, factory: Callable[[], Sandbox]) -> None:
-    """Add a third-party `Sandbox` backend under *via*.
-
-    Raises:
-        ValueError: If *via* collides with a built-in backend name.
-    """
+    """Add a third-party `Sandbox` backend under *via*."""
+    # Raises:
+    #     ValueError: If *via* collides with a built-in backend name.
     if via in _BACKENDS:
         msg = f"{via!r} is already a built-in sandbox backend"
         raise ValueError(msg)

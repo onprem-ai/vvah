@@ -23,7 +23,8 @@ from vvaharness.models import (
     _vector_span,
 )
 from vvaharness.models.scan._render import _confidence_label
-from vvaharness.report.cwe import cwe_for, cwe_name
+from vvaharness.models.scan.findings import verified_on_its_own
+from vvaharness.report.cwe import also_cwe_line, cwe_for, cwe_help_uri, cwe_label
 
 __all__ = ["render_finding_md"]
 
@@ -42,10 +43,7 @@ def render_finding_md(finding: Finding, index: int) -> str:
 def _cwe_label(finding: Finding) -> tuple[str, str]:
     """Return (resolved CWE id, human label) for *finding*, both "" when unclassified."""
     cwe = cwe_for(finding.cwe, finding.vuln_class)
-    if not cwe:
-        return "", ""
-    name = cwe_name(cwe)
-    return cwe, f"{cwe}: {name}" if name else cwe
+    return (cwe, cwe_label(cwe)) if cwe else ("", "")
 
 
 def _cvss_text(finding: Finding) -> str:
@@ -63,9 +61,10 @@ def _metadata_lines(finding: Finding) -> list[str]:
     cwe, label = _cwe_label(finding)
     lines = [f"**Class:** {label or finding.vuln_class.value}"]
     if cwe:
-        number = cwe.split("-")[-1]
-        lines.append(f"**CWE:** {label} - "
-                     f"https://cwe.mitre.org/data/definitions/{number}.html")
+        lines.append(f"**CWE:** {label} - {cwe_help_uri(cwe)}")
+    if (also := also_cwe_line(finding.tags, finding.cwe)):
+        # The fix must close every confirmed CWE of the finding, not the main one alone
+        lines.append(also)
     lines.append(f"**File:** `{finding.file}:{finding.line_start}-{finding.line_end}`")
     lines.append(f"**CVSS 3.1:** {_cvss_text(finding)}")
     # Taint refs are the s4 evidence gate; kept with metadata so the gate assessment can cite them.
@@ -78,15 +77,19 @@ def _metadata_lines(finding: Finding) -> list[str]:
 
 
 def _duplicate_lines(finding: Finding) -> list[str]:
-    """The other call sites dedup collapsed into this finding -- each needs the same fix."""
-    if not finding.duplicates:
-        return []
-    refs = ", ".join(
-        f"`{d.file}:{d.line_start}"
-        + (f"-{d.line_end}`" if d.line_end and d.line_end != d.line_start else "`")
-        for d in finding.duplicates
-    )
-    return [f"**Also at:** {refs}"]
+    """The other locations merged into this finding: those S6 verified on their own each need the fix, the rest each need a check."""
+    confirmed = [d for d in finding.duplicates if verified_on_its_own(d)]
+    unverified = [d for d in finding.duplicates if not verified_on_its_own(d)]
+    lines = []
+    for label, sites in (("Also confirmed at", confirmed), ("Also at", unverified)):
+        if sites:
+            refs = ", ".join(
+                f"`{d.file}:{d.line_start}"
+                + (f"-{d.line_end}`" if d.line_end and d.line_end != d.line_start else "`")
+                for d in sites
+            )
+            lines.append(f"**{label}:** {refs}")
+    return lines
 
 
 def _narrative_lines(finding: Finding) -> list[str]:

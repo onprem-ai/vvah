@@ -22,13 +22,18 @@ dropping Bash from the list removes it from every persona.
 
 import pytest
 
-from vvaharness.backends.harness.claude.facts import mcp_name
-from vvaharness.backends.harness.claude.options import _to_agent_definition
-from vvaharness.backends.harness.deepagents.options.subagents import _subagent_tool_names
+from vvaharness.backends.harness.claude.facts import build_fact_mcp, mcp_name
+from vvaharness.backends.harness.claude.options import (
+    _to_agent_definition,
+    build_streaming_sdk_options,
+)
+from vvaharness.validation.cli._model import _apply_model_env
 from vvaharness.validation.config import load_config
 from vvaharness.validation.config.settings import _parse_tools
 from vvaharness.validation.constants.artifacts import ENV_VALIDATE_TOOLS
 from vvaharness.validation.constants.tools import FACT_TOOLS
+from vvaharness.validation.models import Manifest
+from vvaharness.validation.session.launcher import _personas, build_persona_options
 from vvaharness.validation.subagents import load_agents
 
 _PERSONAS = ("security-architect", "penetration-tester", "cross-repo-analyzer")
@@ -38,10 +43,7 @@ _FACT_TOOLS = set(FACT_TOOLS)
 
 _SHIPPED_PROFILES = (
     "vvaharness/config/profiles/default.yaml",
-    "vvaharness/config/profiles/full.yaml",
-    "vvaharness/config/profiles/sdk.yaml",
     "vvaharness/config/profiles/semgrep.yaml",
-    "vvaharness/config/profiles/taint.yaml",
 )
 
 
@@ -70,7 +72,6 @@ def test_no_override_keeps_frontmatter_tools() -> None:
 
 
 def test_validate_tools_in_overrides(tmp_path) -> None:
-    from vvaharness.validation.cli._model import _apply_model_env
     cfg_path = tmp_path / "p.yaml"
     cfg_path.write_text(
         "models:\n  validate:\n    orchestrator: {id: gpt-5.5, via: deepagents}\n"
@@ -104,40 +105,36 @@ def test_override_with_bash_does_not_grant_bash() -> None:
 @pytest.mark.parametrize("profile_path", _SHIPPED_PROFILES)
 def test_shipped_profile_grants_fact_tools_on_both_routes(profile_path, tmp_path) -> None:
     """Every shipped profile's step_validate.allowed_tools, run through the full
-    _apply_model_env -> load_config -> build_validation_options chain, must still grant
-    every persona all 5 fact tools on both the SDK route (mcp__facts__-prefixed names)
-    and the deepagents route (bare names via _subagent_tool_names)."""
-    from vvaharness.validation.cli._model import _apply_model_env
-    from vvaharness.validation.models import Manifest
-    from vvaharness.validation.session.launcher import build_validation_options
-
+    _apply_model_env -> load_config -> build_persona_options chain, must still grant
+    every persona session all 5 fact tools on both the SDK route (mcp__facts__-prefixed
+    names published over MCP) and the deepagents route (bare names built by the builder)."""
     rc, overrides = _apply_model_env(profile_path)
     assert rc == 0
     config = load_config(overrides=overrides)
     assert config.agent.validate_tools == ("Read", "Grep", "Glob")
 
-    options = build_validation_options(
-        config=config, manifest=Manifest(case_id="T", session_id="s"),
-        workspace=tmp_path, output_dir=tmp_path / "out", system_prompt=None,
-    )
+    personas = _personas(config)
+    assert [p.name for p in personas] == list(_PERSONAS)
+    for persona in personas:
+        options = build_persona_options(
+            config, Manifest(case_id="T", session_id="s"), tmp_path, tmp_path / "out", persona)
 
-    for name in _PERSONAS:
-        subagent = options.agents[name]
-
-        sdk_tools = set(_to_agent_definition(subagent, bridged_tools=FACT_TOOLS).tools or [])
+        server, names = build_fact_mcp(options.fact_tool_specs)
+        sdk_tools = set(build_streaming_sdk_options(
+            options, fact_server=server, fact_tool_names=names).allowed_tools or [])
         assert {mcp_name(t) for t in FACT_TOOLS}.issubset(sdk_tools), (
-            f"{profile_path}: {name} missing fact tools on SDK route: {sdk_tools}"
+            f"{profile_path}: {persona.name} missing fact tools on SDK route: {sdk_tools}"
         )
 
-        deepagents_tools = set(_subagent_tool_names(subagent, options))
+        deepagents_tools = {t.name for t in options.tool_builder(
+            options, allowed_tools=options.tool_policy.allowed_tools)}
         assert _FACT_TOOLS.issubset(deepagents_tools), (
-            f"{profile_path}: {name} missing fact tools on deepagents route: "
+            f"{profile_path}: {persona.name} missing fact tools on deepagents route: "
             f"{deepagents_tools}"
         )
 
 
 def test_absent_tools_not_in_overrides(tmp_path) -> None:
-    from vvaharness.validation.cli._model import _apply_model_env
     cfg_path = tmp_path / "p.yaml"
     cfg_path.write_text(
         "models:\n  validate:\n    orchestrator: {id: gpt-5.5, via: deepagents}\n"

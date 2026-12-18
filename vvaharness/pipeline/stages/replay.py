@@ -25,6 +25,7 @@ from uuid import uuid4
 
 from langchain.agents.middleware.types import AgentMiddleware
 
+from vvaharness.backends.harness.models import CoverageUnmetError
 from vvaharness.backends.llm import cli as _cli
 from vvaharness.backends.llm.deepagents import release_pinned_session
 from vvaharness.backends.llm.deepagents import resume_agentic as _resume_agentic
@@ -38,6 +39,7 @@ from vvaharness.backends.llm.models import (
 from vvaharness.util import console, logs
 from vvaharness.util.counters import COUNTERS
 from vvaharness.util.events import Event
+from vvaharness.util.repo_text import REPO_TEXT_IS_DATA
 
 log = logs.get_logger(__name__)
 
@@ -48,9 +50,11 @@ __all__ = [
     "S8_REPLAY_INSTRUCTION",
     "RecordTranscript",
     "Transcript",
+    "clock_armed",
     "deadline_bound",
     "pinned_session",
     "replay_prompt",
+    "reraise_unless_clocked",
     "resume_or_replay",
     "run_with_deadline",
     "session_id_for",
@@ -69,6 +73,7 @@ _PREAMBLE = (
     "verbatim.\n\n"
     "You have no tools and no further turns. Report from this transcript alone, and keep "
     "every conclusion it already establishes — losing them is the only failure mode here.\n"
+    + "\n" + REPO_TEXT_IS_DATA + "\n"
 )
 
 S2_REPLAY_INSTRUCTION = _PREAMBLE + (
@@ -84,16 +89,15 @@ S4_REPLAY_INSTRUCTION = _PREAMBLE + (
 )
 
 S6_REPLAY_INSTRUCTION = _PREAMBLE + (
-    "Report the verification outcomes NOW, one per finding id you were given. A finding the "
-    "transcript never reached is `inconclusive`, never a silent omission.\n"
+    "Report the verification outcomes NOW, one per finding id you were given. There are only two "
+    "verdicts, TRUE_POSITIVE and FALSE_POSITIVE. A finding the transcript never reached gets "
+    "confidence 0, which holds it as unconfirmed; never omit it and never guess a refutation.\n"
 )
 
-# s8 is the one stage whose output cannot cost a true positive: hydrate_report ranks the findings it
-# was GIVEN, so an empty chain list still ships all of them. So this re-ask asks for less, not more.
 S8_REPLAY_INSTRUCTION = _PREAMBLE + (
-    "Report the chain analysis NOW. Emit only the chains the transcript already evidenced and the "
-    "findings whose severity it already decided to change — an unfinished chain is worth less than "
-    "no chain, so drop it rather than guessing the rest of its links.\n"
+    "Report the chain judgements NOW. Keep every chain the transcript already assessed or "
+    "proposed, with its steps, step likelihoods and reasons. A listed rule chain the transcript "
+    "never reached is left out, never guessed.\n"
 )
 
 
@@ -264,6 +268,17 @@ def run_with_deadline(call: Callable[[], _T], *, seconds: float | None, stage: s
         ) from exc
 
 
+def clock_armed(*seconds: float | None) -> bool:
+    """Whether any of a stage's wall clocks is set; with none, a timeout is a dead connection."""
+    return any(s is not None and s > 0 for s in seconds)
+
+
+def reraise_unless_clocked(exc: BaseException, *seconds: float | None) -> None:
+    """Re-raise *exc* when none of *seconds* is a set stage clock, so nothing resumes or replays."""
+    if not clock_armed(*seconds):
+        raise exc
+
+
 def deadline_bound(existing: float | None, deadline: int, effort: str | None, *,
                    via: str) -> float | None:
     """The session timeout to hand a route so its own clock stops before the stage *deadline*."""
@@ -275,7 +290,7 @@ def deadline_bound(existing: float | None, deadline: int, effort: str | None, *,
     # The cli leg and its MCP bridge fold a None effort to the process-global cli.effort first
     tier = _cli._effective_effort(effort) if via == "cli" else effort
     net = float(deadline - TIMEOUT_STOP_GRACE_SECONDS)
-    scaled = effort_scaled_seconds(net, tier, kind=ClockKind.SESSION) or net
+    scaled = effort_scaled_seconds(net, tier, kind=ClockKind.SESSION)
     bound = net * (net / scaled)
     return bound if existing is None or existing > bound else existing
 
@@ -321,8 +336,8 @@ def resume_or_replay(session_id: str, replay: Callable[[], str], *, model: objec
         out = _resume_agentic(session_id, instruction, model=model, cfg=cfg, tag=f"{tag} resume",
                               timeout=timeout)
     # dispatch_or_retry_unforced owns the single refusal resend; a replay here would be a second,
-    # uncounted one
-    except ModelRefusal:
+    # uncounted one. An unmet coverage gate is a verdict on the session, not a lost resume.
+    except (ModelRefusal, CoverageUnmetError):
         raise
     # Deliberately broad otherwise: a resume is an optimisation, so any other failure must degrade
     # to the transcript re-ask.

@@ -21,7 +21,6 @@ guard.
 from __future__ import annotations
 
 import socket
-from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 
 import pytest

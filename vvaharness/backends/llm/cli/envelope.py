@@ -22,15 +22,16 @@ from vvaharness.backends.llm import cache as _cache
 from vvaharness.backends.llm.models import (
     ANTHROPIC_STOP_REFUSAL,
     CLI_CONTINUED_REPLIES_COUNTER,
+    MODEL_REFUSAL_EVENT,
     EnvelopeResult,
     GuardrailBlocked,
     model_refusal,
     refusal_category,
+    refusal_event_category,
 )
 from vvaharness.util import logs
 from vvaharness.util.counters import COUNTERS
 from vvaharness.util.events import Event
-from vvaharness.util.json_extract import extract_json
 
 # Token accounting is shared with the SDK backend (util/tokens.py); re-exported for legacy imports
 from vvaharness.util.tokens import TOKENS, TokenUsage
@@ -125,10 +126,9 @@ def _refusal_category_of(stdout: str) -> str | None:
     category = refusal_category(refused[-1]) if refused else None
     if category is not None:
         return category
-    api = next((e.get("apiRefusalCategory") for e in reversed(events)
-                if e.get("type") == "system" and e.get("subtype") == "model_refusal_no_fallback"),
-               None)
-    return api if isinstance(api, str) else None
+    categories = (refusal_event_category(e) for e in reversed(events)
+                  if e.get("type") == "system" and e.get("subtype") == MODEL_REFUSAL_EVENT)
+    return next((c for c in categories if c), None)
 
 
 def _raise_if_refused(stop_reason: str | None, *, tag: str | None, stdout: str) -> None:
@@ -239,27 +239,6 @@ def _parse_envelope(stdout: str, *, stitch_continuations: bool = False,
     )
 
 
-_PARSED_USAGE_CACHE_KEYS = _cache.ANTHROPIC_PARSED_CACHE_KEYS
-
-
 def _note_unparsed_cache_keys(usage: dict | None) -> None:
     """Flag cache accounting the envelope reports under key names this module does not parse."""
     _cache.note_unparsed_cache_keys(usage, via="cli")
-
-
-
-
-def parse_json_response(text: str) -> dict | list:
-    """Extract the actual JSON content from a `--output-format json` wrapped response."""
-    try:
-        envelope = json.loads(text)
-        if isinstance(envelope, dict) and "result" in envelope:
-            content = envelope["result"]
-            if isinstance(content, str):
-                return json.loads(content)
-            return content
-        return envelope
-    except (json.JSONDecodeError, TypeError):
-        pass
-
-    return extract_json(text)

@@ -21,12 +21,16 @@ the redaction the artefact shares with every other one.
 """
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from vvaharness.models import (
+    DroppedFinding,
     DupLocation,
     FinalReport,
     Finding,
+    FindingDiff,
     RankedFinding,
     Severity,
 )
@@ -77,6 +81,24 @@ def test_roundtrip_keeps_what_the_markdown_parse_lost(tmp_path):
     assert finding.severity is Severity.CRITICAL
 
 
+def test_a_v151_findings_json_round_trips(tmp_path):
+    path = write_findings_json(_report(), tmp_path)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data.update(chains_dropped=2, chains_deduped=1, chains_invalid=3, unpromoted_links=[[0, 1]])
+    data["findings"][0]["finding"].update(severity_prose_mismatch="model said low",
+                                          is_repeat_clone=True)
+    data["chains"] = [{"title": "t", "steps": [0, 0], "severity": "high", "narrative": "n",
+                       "blocked_by_controls": ["waf"]}]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    dumped = read_findings_json(tmp_path).model_dump(mode="json")
+    assert {k: dumped[k] for k in ("chains_dropped", "chains_deduped", "chains_invalid",
+                                   "unpromoted_links")} == {
+        "chains_dropped": 2, "chains_deduped": 1, "chains_invalid": 3,
+        "unpromoted_links": [[0, 1]]}
+    finding = dumped["findings"][0]["finding"]
+    assert (finding["severity_prose_mismatch"], finding["is_repeat_clone"]) == (
+        "model said low", True)
+    assert dumped["chains"][0]["blocked_by_controls"] == ["waf"]
 def test_a_symlinked_findings_json_is_refused_not_followed(tmp_path):
     """The state artifacts dir is writable by a contained scan and the name is fixed, so a plain
     read would follow a link swapped in at it and hand an arbitrary host file to remediation."""
@@ -272,7 +294,7 @@ def test_symlinked_slug_raises_on_remediate_one(tmp_path):
     finding = Finding(title="SQLi", file="app/db.py", line_start=10, vuln_class="injection")
     target = RemediationTarget(finding=finding, index=1)
     (rem_dir / target.slug).symlink_to(outside, target_is_directory=True)
-    layout = Layout(rem_dir=rem_dir, ckpt_dir=repo / "checkpoints", run_id="run-1")
+    layout = Layout(rem_dir=rem_dir, ckpt_dir=repo / "checkpoints", scan_id="run-1")
 
     with pytest.raises(UnsafeArtifactDir, match="symbolic link"):
         remediate_one(
@@ -312,3 +334,33 @@ def test_case_ids_are_stamped_inline_by_the_typed_emitter(tmp_path):
     stamped = [r["partialFingerprints"][FINGERPRINT_KEY] for r in results]
     assert stamped == [rf.finding.case_id for rf in report.findings]
     assert len(set(stamped)) == 3          # the collision was disambiguated
+
+
+def test_schema_2_0_carries_the_new_fields_and_a_1_0_file_still_loads(tmp_path):
+    report = _report()
+    report.dropped = [DroppedFinding(file="a.py", line=3, vuln_class="injection", title="t",
+                                     chunk_id="u1", reason="DUPLICATE")]
+    report.findings[0].diff = FindingDiff(state="existing", detected_this_scan=True,
+                                          examined_scope="in_scope", match_tier=0)
+    path = write_findings_json(report, tmp_path)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["schema_version"] == "2.0"
+    finding = data["findings"][0]["finding"]
+    assert {k: finding[k] for k in ("repeat_site_lines", "alias_of", "same_control_as", "tags",
+                                    "alias_finding_ids")} == {
+        "repeat_site_lines": [], "alias_of": "", "same_control_as": "", "tags": [],
+        "alias_finding_ids": []}
+    assert data["dropped"][0]["survivor_verdict"] == ""
+    assert data["findings"][0]["diff"]["link_tier"] == ""
+
+    data["schema_version"] = "1.0"
+    for key in ("repeat_site_lines", "alias_of", "same_control_as", "tags", "alias_finding_ids",
+                "content_id", "place_id"):
+        del data["findings"][0]["finding"][key]
+    del data["dropped"][0]["survivor_verdict"]
+    del data["findings"][0]["diff"]["link_tier"]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    loaded = read_findings_json(tmp_path)
+    old = loaded.findings[0].finding
+    assert (old.tags, old.alias_finding_ids, old.content_id, loaded.dropped[0].survivor_verdict,
+            loaded.findings[0].diff.link_tier) == ([], [], "", "", "")

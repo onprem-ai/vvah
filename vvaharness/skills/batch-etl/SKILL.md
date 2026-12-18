@@ -1,6 +1,9 @@
 ---
 name: "batch-etl"
 description: "Find defects specific to batch and ETL paths: unvalidated bulk input, injection through generated statements, and trust placed in upstream-written data."
+metadata:
+  kind: detection
+  cwes: "CWE-1236 CWE-345"
 ---
 
 <!--

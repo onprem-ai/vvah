@@ -20,6 +20,7 @@ import os
 import threading
 from typing import TYPE_CHECKING
 
+from langchain.agents.middleware.types import AgentMiddleware
 from langgraph.graph.state import CompiledStateGraph
 
 from vvaharness.backends.harness.deepagents.force_verdict_only import ForceVerdictOnly
@@ -42,6 +43,13 @@ from vvaharness.backends.harness.deepagents.options.subagents import (
     _tool_policy,
     get_subagent_specs,
 )
+from vvaharness.backends.harness.deepagents.profiles import (
+    GRAPH_FIRST_STAGES,
+    stage_excluded_natives,
+    stage_skills_exclude,
+)
+from vvaharness.backends.harness.deepagents.skills_listing import DETECTION_SKILLS_PROMPT
+from vvaharness.backends.harness.deepagents.tool_order import GraphToolsFirst
 from vvaharness.backends.harness.deepagents.tools import session_tool_names
 from vvaharness.backends.harness.models import READ_TOOLS, StreamingOptions
 
@@ -72,7 +80,7 @@ def _permitted_tool_calls(
                  | _middleware_tool_names(options))
     if options.agents:
         permitted |= frozenset({SUBAGENT_DISPATCH_TOOL})
-    return permitted
+    return permitted - stage_excluded_natives(options.graph_name)
 
 
 def _extra_excluded_tools(options: StreamingOptions) -> frozenset[str] | None:
@@ -80,10 +88,35 @@ def _extra_excluded_tools(options: StreamingOptions) -> frozenset[str] | None:
     # From the SAME permitted_tool_calls as PermitTools so the two cannot drift; advertising only
     if options.permitted_tool_calls is None:
         return None
-    excluded = ALL_NATIVE_TOOLS - options.permitted_tool_calls
+    excluded = ((ALL_NATIVE_TOOLS - options.permitted_tool_calls)
+                | stage_excluded_natives(options.graph_name))
     if options.agents:
         return excluded
     return excluded | frozenset({SUBAGENT_DISPATCH_TOOL})
+
+
+def _parent_middleware(options: StreamingOptions) -> tuple[AgentMiddleware, ...]:
+    """The caller's middleware, plus graph tools listed first when the session carries any."""
+    if not options.fact_tools:
+        return options.parent_middleware
+    return (*options.parent_middleware, GraphToolsFirst(frozenset(options.fact_tools)))
+
+
+def _skills(options: StreamingOptions) -> list[str] | None:
+    """The skill sources; None, not [], for a graph-first stage so it shows no dead block."""
+    sources = _skill_sources(options.skill_root, options.cwd)
+    if not sources and options.omit_empty_skills:
+        return None
+    if sources or options.graph_name not in GRAPH_FIRST_STAGES:
+        return sources
+    return None
+
+
+def _skills_prompt(options: StreamingOptions) -> str | None:
+    """The caller's skills wording, else the detection wording on a graph-first stage."""
+    if options.skills_prompt is not None:
+        return options.skills_prompt
+    return DETECTION_SKILLS_PROMPT if options.graph_name in GRAPH_FIRST_STAGES else None
 
 
 def _build_streaming_graph(options: StreamingOptions) -> CompiledStateGraph:
@@ -99,7 +132,10 @@ def _build_streaming_graph(options: StreamingOptions) -> CompiledStateGraph:
         system_prompt=options.system_prompt,
         tools=tools,
         name=options.graph_name,
-        skills=_skill_sources(options.skill_root, options.cwd),
+        skills=_skills(options),
+        skills_prompt=_skills_prompt(options),
+        skills_exclude=options.skills_exclude | stage_skills_exclude(options.graph_name),
+        graph_first=options.graph_first,
         permissions=_filesystem_permissions(options),
         model_provider=options.model_provider,
         redact_reads=bool(subagent_specs) or not options.allow_writes,
@@ -118,7 +154,7 @@ def _build_streaming_graph(options: StreamingOptions) -> CompiledStateGraph:
         cache_markers=options.cache_markers,
         # Agentic sessions re-read the marked tail every turn; keep it on.
         cache_tail=True,
-        parent_middleware=(*options.parent_middleware,
+        parent_middleware=(*_parent_middleware(options),
                            *((ForceVerdictOnly(),) if options.force_verdict_only else ())),
         effort=options.effort,
         use_responses_api=options.use_responses_api,

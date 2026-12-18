@@ -30,8 +30,19 @@ import re
 import tomllib
 from pathlib import Path
 
+import yaml
+
 from vvaharness.agentdoc import AGENT_DOC
 from vvaharness.backends.llm.registry import DEEPAGENTS_ROLES
+from vvaharness.orchestrator.content_id import (
+    GRAPH_FAILED_COUNTER,
+    NO_FUNCTION_COUNTER,
+    NO_LINE_COUNTER,
+)
+from vvaharness.pipeline.stages.s9.typed_sarif import (
+    CONTENT_FINGERPRINT_KEY,
+    FINGERPRINT_KEY,
+)
 
 _REPO = Path(__file__).resolve().parents[1]
 _DOC_FILES = sorted((_REPO / "docs").glob("*.md")) + [
@@ -39,6 +50,9 @@ _DOC_FILES = sorted((_REPO / "docs").glob("*.md")) + [
     _REPO / "SECURITY.md",
 ]
 _DIAGNOSTICS_RENDERER = _REPO / "vvaharness/models/scan/_sections_pipeline.py"
+_ENV_TEMPLATES = (_REPO / ".env.example", _REPO / ".env.exploit.example")
+_PROFILES = sorted((_REPO / "vvaharness/config/profiles").glob("*.yaml"))
+_ISSUE_TEMPLATES = sorted((_REPO / ".github/ISSUE_TEMPLATE").glob("*.yml"))
 
 # Words that, next to "deepagents" and a role name, assert the role cannot
 # take the route. "no `deepagents`" was the models.md matrix spelling.
@@ -87,23 +101,23 @@ def test_profile_comparison_and_sdk_workflows_are_discoverable():
     user_guide = _read(_REPO / "docs/USER_GUIDE.md")
     assert "## 5. Configuration" in user_guide
     assert "### Shipped profiles and switching routes" in user_guide
-    for profile in ("default", "sdk", "full", "taint", "semgrep"):
+    for profile in ("default", "semgrep"):
         assert f"`{profile}`" in user_guide
     for path in (_REPO / "README.md", _REPO / "CHANGELOG.md"):
         text = _read(path)
         assert "Semgrep" in text
         assert "inject_findings" in text
-        assert "vvaharness/sdk/README.md" in text
+    assert "docs/sdk.md" in _read(_REPO / "README.md")
 
 
 def test_user_guide_matches_scan_and_result_contracts():
     text = _read(_REPO / "docs/USER_GUIDE.md")
     assert "For scans that proceed past the EV readiness gate, S0 runs" in text
     assert "There is no supported\n`step0.enabled` switch" in text
-    assert "Six ready profiles" in text
+    assert "Three ready profiles" in text
     assert "`semgrep.yaml`" in text
+    assert "one session processes up to 4 units" in text
     assert "`sandbox.yaml`" in text
-    assert "according to `step4.batch_size`" in text
     assert "`findings.json` | Typed `FinalReport`" in text
     assert "A `DEGRADED` marker" in text
     assert "come from `.env` only" not in text
@@ -111,7 +125,7 @@ def test_user_guide_matches_scan_and_result_contracts():
 
 
 def test_sdk_docs_describe_implemented_validation():
-    text = _read(_REPO / "vvaharness/sdk/README.md")
+    text = _read(_REPO / "docs/sdk.md")
     assert "always raises `NotImplementedError`" not in text
     assert "sdk.validate(finding, remediation, *, repo, config=None)" in text
     assert "temporary workspace" in text
@@ -120,13 +134,11 @@ def test_sdk_docs_describe_implemented_validation():
     assert "It does not seed" in text
 
 
-def test_output_contract_lists_inconclusive_as_a_distinct_drop():
+def test_output_contract_lists_the_binary_drop_reasons():
     text = _read(_REPO / "docs/architecture.md")
     discovery = text.split('"Dropped", not "refuted":', 1)[1].split("alike.", 1)[0]
-    assert "INCONCLUSIVE" in discovery
-    health = next(line for line in text.splitlines() if line.startswith("| `s6_undetermined` |"))
-    assert "`VERIFY_ERROR`, `GUARDRAIL_BLOCKED`, or `INCONCLUSIVE`" in health
-    assert "distinct reason" in health
+    assert "FALSE_POSITIVE, UNCONFIRMED, VERIFY_ERROR and GUARDRAIL_BLOCKED" in discovery
+    assert "INCONCLUSIVE" not in discovery
 
 
 def test_docs_never_claim_an_admitted_role_rejects_deepagents():
@@ -302,7 +314,7 @@ def test_e003_accepted_and_used_wording_only_labels_the_non_raising_branch():
 
 def test_docs_do_not_cite_the_deleted_store_module_or_taint_classes():
     assert not (_REPO / "vvaharness/orchestrator/store.py").exists()
-    assert (_REPO / "vvaharness/orchestrator/store/callgraph.py").is_file()
+    assert (_REPO / "vvaharness/orchestrator/store/findings.py").is_file()
     store_py = re.compile(r"(?<![\w/])store\.py|store\._split_qnode")
     for path in _DOC_FILES:
         text = _read(path)
@@ -341,6 +353,68 @@ def test_docs_never_list_the_removed_precision_property_as_pending():
                 )
 
 
+def test_env_template_states_the_shipped_ingest_verify_default():
+    """The template's upload-TLS line states the default every shipped profile resolves."""
+    pattern = re.compile(r"ingest_verify: \$\{VVAHARNESS_INGEST_VERIFY:-(\w+)\}")
+    defaults = {m.group(1) for path in _PROFILES for m in pattern.finditer(_read(path))}
+    assert len(defaults) == 1, defaults
+    text = _read(_ENV_TEMPLATES[0])
+    lines = [ln for ln in text.splitlines() if re.match(r"#?\s*VVAHARNESS_INGEST_VERIFY=", ln)]
+    assert len(lines) == 1, lines
+    assert f"(default {defaults.pop()})" in lines[0], lines[0]
+    named = set(re.findall(r"[\w.-]+\.yaml\b", text))
+    assert named <= {path.name for path in _PROFILES}, sorted(named)
+
+
+def test_issue_templates_offer_only_shipped_profiles():
+    """A bug report cannot name a profile the package does not ship."""
+    offered: set[str] = set()
+    for path in _ISSUE_TEMPLATES:
+        for item in yaml.safe_load(_read(path)).get("body", []):
+            if item.get("type") == "dropdown":
+                offered |= {o for o in item["attributes"]["options"] if o.endswith(".yaml")}
+    shipped = {path.name for path in _PROFILES}
+    assert offered and offered <= shipped, sorted(offered - shipped)
+
+
+def _heading_slugs(path: Path) -> set[str]:
+    text = _read(path)
+    slugs = {re.sub(r"[^a-z0-9 _-]", "", re.sub(r"<[^>]+>", "", m.group(1)).lower()).replace(" ", "-")
+             for m in re.finditer(r"^#{1,6}\s+(.+?)\s*$", text, re.MULTILINE)}
+    return slugs | set(re.findall(r'<a id="([^"]+)"', text))
+
+
+def test_env_templates_link_only_existing_docs():
+    """A template's `docs/<file>.md#anchor` pointer names a file, and a heading, that exist."""
+    missing: list[str] = []
+    for template in _ENV_TEMPLATES:
+        for name, anchor in re.findall(r"docs/([\w.-]+\.md)(?:#([\w-]+))?", _read(template)):
+            doc = _REPO / "docs" / name
+            if not doc.is_file() or (anchor and anchor not in _heading_slugs(doc)):
+                missing.append(f"{template.name}: docs/{name}" + (f"#{anchor}" if anchor else ""))
+    assert not missing, missing
+
+
+_LINKED_DOCS = sorted((_REPO / "docs").rglob("*.md")) + [
+    _REPO / name for name in ("README.md", "AGENTS.md", "SECURITY.md", "scripts/README.md",
+                              "vvaharness/sdk/README.md")]
+
+
+def test_every_relative_doc_link_resolves():
+    """A moved doc or a renamed heading breaks each relative link to it; nothing else notices."""
+    broken: list[str] = []
+    for path in _LINKED_DOCS:
+        text = re.sub(r"^```.*?^```", "", _read(path), flags=re.DOTALL | re.MULTILINE)
+        for target in re.findall(r"\]\(([^)\s]+)\)", text):
+            if re.match(r"[a-z]+:", target):
+                continue
+            rel, _, anchor = target.partition("#")
+            doc = path.parent / rel if rel else path
+            if not doc.exists() or (anchor and doc.suffix == ".md" and anchor not in _heading_slugs(doc)):
+                broken.append(f"{path.relative_to(_REPO)} -> {target}")
+    assert not broken, broken
+
+
 def test_release_docs_name_the_project_version():
     """The README badge, the architecture overview and the newest CHANGELOG
     entry all name the version in ``pyproject.toml``. README.md is also the
@@ -360,3 +434,13 @@ def test_release_docs_name_the_project_version():
     assert newest.group(1) == version, (
         f"CHANGELOG.md's newest entry is {newest.group(1)}, project is {version}"
     )
+
+
+def test_user_guide_names_the_published_finding_ids_and_the_no_graph_counter():
+    """A tracker reads a finding's ids by the exact keys S9 publishes, and a scan without a
+    code graph counts its findings in one counter, those of a failed query in a second; the
+    user guide must name all four."""
+    text = _read(_REPO / "docs/USER_GUIDE.md")
+    for name in (FINGERPRINT_KEY, CONTENT_FINGERPRINT_KEY, NO_FUNCTION_COUNTER, GRAPH_FAILED_COUNTER,
+                 NO_LINE_COUNTER):
+        assert f"`{name}`" in text, name

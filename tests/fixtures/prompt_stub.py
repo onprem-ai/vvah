@@ -148,9 +148,6 @@ class PromptStub:
         failed, degrade gracefully" paths in the stages that call this."""
         self.raises[stage] = exc
 
-    def clear_raise(self, stage: str) -> None:
-        self.raises.pop(stage, None)
-
     def __call__(self, user_prompt: str, *, model: Any = None, **kw) -> str:
         stage = self._stage_of(kw)
         self.calls.append({

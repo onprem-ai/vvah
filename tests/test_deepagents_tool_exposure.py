@@ -54,7 +54,12 @@ from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
 
 from fixtures.deepagents_scaffolding import HEALTHY_TEXT, patch_models
-from vvaharness.backends.harness import OneShotOptions, StreamingOptions, get_harness
+from vvaharness.backends.harness import (
+    HarnessResult,
+    OneShotOptions,
+    StreamingOptions,
+    get_harness,
+)
 from vvaharness.backends.harness.deepagents import tools as da_tools
 from vvaharness.backends.harness.deepagents.models import (
     ALL_NATIVE_TOOLS,
@@ -68,6 +73,9 @@ from vvaharness.backends.harness.models import (
     NATIVE_WRITE_TOOLS,
     ORCHESTRATION_TOOLS,
 )
+from vvaharness.validation.config import load_config
+from vvaharness.validation.models import Manifest
+from vvaharness.validation.session.launcher import _personas, build_persona_options
 
 # HEALTHY_TEXT (long enough to clear the VVAH-E003 degenerate-response floor)
 # and patch_models are shared scaffolding from fixtures/deepagents_scaffolding.py.
@@ -242,7 +250,6 @@ Traversal and absolute paths cannot reach the read operation.
         model_id="claude-test",
         repo=tmp_path,
         mode="fix",
-        sr=cfg.step_remediate,
         cfg=cfg,
         verbose=False,
         provider=None,
@@ -251,50 +258,30 @@ Traversal and absolute paths cannot reach the read operation.
 
 
 def _run_s11_validation(tmp_path, monkeypatch) -> list[frozenset[str]]:
-    """(d) S11 validation: real ``build_validation_options`` + real harness stream."""
-    from vvaharness.backends.harness import HarnessResult
-    from vvaharness.validation.config import load_config
-    from vvaharness.validation.models import Manifest
-    from vvaharness.validation.session.launcher import build_validation_options
-
-    def persona_report(name: str, call_id: str) -> AIMessage:
-        return _structured_call(
-            "PersonaReport",
-            {"persona": name, "tracking_id": "TEST-1", "gates": []},
-            call_id,
-        )
-
+    """(d) S11 validation: each real persona session (``build_persona_options``) + real stream."""
+    config = load_config()
+    personas = _personas(config)
     sink: list = []
     script = [
-        _task_call("security-architect", "t1"),
-        persona_report("security-architect", "p1"),
-        _task_call("penetration-tester", "t2"),
-        persona_report("penetration-tester", "p2"),
-        _task_call("cross-repo-analyzer", "t3"),
-        persona_report("cross-repo-analyzer", "p3"),
-        _task_call("general-purpose", "t4"),
-        AIMessage(content="sub-agent done"),
         _structured_call(
-            "ValidationOutput",
-            {"target_jira_status": "Validated", "findings": [], "synthesized_gates": []},
-            "t5",
-        ),
+            "PersonaReport",
+            {"persona": persona.name, "tracking_id": "TEST-1", "gates": []},
+            f"p{index}",
+        )
+        for index, persona in enumerate(personas)
     ]
     patch_models(monkeypatch, _recording_model(sink, script))
-    options = build_validation_options(
-        config=load_config(),
-        manifest=Manifest(jira_key="TEST-1", session_id="s1"),
-        workspace=tmp_path,
-        output_dir=tmp_path / "out",
-        system_prompt=None,
-    )
 
-    async def drain():
+    async def drain(options):
         async for message in get_harness("deepagents").run_streaming("validate", options):
             if isinstance(message, HarnessResult) and message.is_error:
                 raise AssertionError(f"validation stream errored: {message.subtype}")
 
-    asyncio.run(drain())
+    # One session per persona, in panel order (the real panel runs them concurrently).
+    for persona in personas:
+        asyncio.run(drain(build_persona_options(
+            config, Manifest(jira_key="TEST-1", session_id="s1"), tmp_path,
+            tmp_path / "out", persona)))
     return _per_request_toolsets(sink)
 
 
@@ -311,8 +298,8 @@ _FACT_TOOLS = frozenset(
 _PERSONA_SET = _NATIVE_READ | _FACT_TOOLS | {"PersonaReport"}
 
 #: shape -> (runner, ordered per-request expectation as (agent, exact tool set)).
-#: The structured-output tool names (RemediationVerdict/ValidationOutput/
-#: PersonaReport) ARE model-visible tools: ToolStrategy binds them into the
+#: The structured-output tool names (RemediationVerdict/PersonaReport) ARE
+#: model-visible tools: ToolStrategy binds them into the
 #: request, and the policy granted them via ``response_model``.
 _SHAPES = {
     "oneshot-detection(a)": (
@@ -353,19 +340,11 @@ _SHAPES = {
     "s11-validation(d)": (
         _run_s11_validation,
         [
-            ("orchestrator", _NATIVE_READ | {SUBAGENT_DISPATCH_TOOL, "ValidationOutput"}),
+            # No orchestrator: each persona is its own read-only session, offered its
+            # reads, its fact tools and its report tool -- never `task`, never a writer.
             ("security-architect", _PERSONA_SET),
-            ("orchestrator", _NATIVE_READ | {SUBAGENT_DISPATCH_TOOL, "ValidationOutput"}),
             ("penetration-tester", _PERSONA_SET),
-            ("orchestrator", _NATIVE_READ | {SUBAGENT_DISPATCH_TOOL, "ValidationOutput"}),
             ("cross-repo-analyzer", _PERSONA_SET),
-            ("orchestrator", _NATIVE_READ | {SUBAGENT_DISPATCH_TOOL, "ValidationOutput"}),
-            # fact_tools are granted to EVERY validation sub-agent by
-            # _subagent_tool_names (SessionOptions.fact_tools), so the shadowed
-            # general-purpose agent holds the read-only fact tools too — but no
-            # PersonaReport (it returns no structured report) and no task.
-            ("general-purpose", _NATIVE_READ | _FACT_TOOLS),
-            ("orchestrator", _NATIVE_READ | {SUBAGENT_DISPATCH_TOOL, "ValidationOutput"}),
         ],
     ),
 }
@@ -461,7 +440,7 @@ def test_injected_but_ungranted_tools_reach_no_model_request(tmp_path, monkeypat
         ALL_NATIVE_TOOLS
         | {SUBAGENT_DISPATCH_TOOL}
         | _FACT_TOOLS
-        | {"FixerResult", "RemediationVerdict", "ValidationOutput", "PersonaReport"}
+        | {"FixerResult", "RemediationVerdict", "PersonaReport"}
     )
     for shape, (runner, expected) in sorted(_SHAPES.items()):
         observed = runner(tmp_path / shape.replace("'", ""), monkeypatch)

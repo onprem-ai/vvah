@@ -118,8 +118,6 @@ def _cfg():
     return SimpleNamespace(
         step5_prefilter=SimpleNamespace(sink_reanchor=True,
                                         sink_reanchor_max_move_lines=40),
-        step7_dedup=SimpleNamespace(line_tolerance=10),
-        step5_detectors=SimpleNamespace(enabled=False),
     )
 
 
@@ -142,17 +140,12 @@ def test_out_of_inventory_path_causes_no_disk_io_at_all(tmp_path, monkeypatch):
     assert reads == []
 
 
-def test_excluded_test_path_is_dropped_before_any_read(tmp_path, monkeypatch):
+def test_in_scope_example_package_is_kept(tmp_path):
     root = _repo(tmp_path)
-    (root / "tests").mkdir()
-    (root / "tests" / "x.py").write_text("pass\n", encoding="utf-8")
-    ctx = ContextPackage(repo_root=str(root), language="python",
-                         all_files=["app.py", "tests/x.py"])
-    reads: list = []
-    real = enrich_mod._read_lines
-    monkeypatch.setattr(enrich_mod, "_read_lines",
-                        lambda path: reads.append(path) or real(path))
-    kept, dropped = s5.run([_finding("tests/x.py")], ctx, _cfg())
-    assert kept == []
-    assert [d.detail for d in dropped] == ["test/mock/example path"]
-    assert reads == []
+    rel = "src/main/java/com/example/demo/App.java"
+    (root / rel).parent.mkdir(parents=True)
+    (root / rel).write_text("class App {}\n", encoding="utf-8")
+    ctx = ContextPackage(repo_root=str(root), language="java", all_files=["app.py", rel])
+    kept, dropped = s5.run([_finding(rel)], ctx, _cfg())
+    assert [f.file for f in kept] == [rel]
+    assert dropped == []

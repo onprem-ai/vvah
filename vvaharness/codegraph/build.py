@@ -24,11 +24,10 @@ from vvaharness.context_graph_sdk.api import Workspace
 from vvaharness.context_graph_sdk.backends.arcadedb import ArcadeDBBackendFactory
 from vvaharness.context_graph_sdk.code_graph import CodeGraph
 from vvaharness.context_graph_sdk.plugins import GraphEnricher
-from vvaharness.util.config import knob
 from vvaharness.util.counters import COUNTERS
 
-#: `step0.min_graph_nodes_for_gate`: below 10 nodes a graph cannot answer GraphContext usefully
-_MIN_GRAPH_NODES_FOR_GATE = 10
+#: Below this many nodes a graph cannot answer the graph tools usefully.
+MIN_GRAPH_NODES_FOR_GATE = 10
 #: Harness-owned query bounds. Memory is 5 GiB because the query worker's JVM may grow its heap to
 #: arcadedb_embedded's 4 GiB default and keeps it across queries, beyond the SDK's 1 GiB RSS default
 _QUERY_LIMITS = QueryLimits(timeout_seconds=30.0, memory_bytes=5 * 1024 * 1024 * 1024,
@@ -55,10 +54,8 @@ def _enricher_names(plugins: tuple[object, ...]) -> tuple[str, ...]:
 def build_graph(repo_root: str, project_id: str, workspace_dir: Path,
                 enrichers: Iterable[GraphEnricher] = (),
                 files: Sequence[str] | None = None) -> GraphHandle:
-    """Analyze ``repo_root`` into a fresh workspace at ``workspace_dir``, running *enrichers*.
-
-    *files* is the scan's scope; without it the engine walks the repository itself.
-    """
+    """Analyze ``repo_root`` into a fresh workspace at ``workspace_dir``, running *enrichers*."""
+    # *files* is the scan's scope; without it the engine walks the repository itself.
     # Any backend or plugin failure propagates: S2/S4/S6 ground their verdicts in this graph, so a
     # scan without one is a different product, and the failure is cheapest before any model spend.
     plugins = tuple(enrichers)
@@ -77,16 +74,14 @@ def build_graph(repo_root: str, project_id: str, workspace_dir: Path,
     )
 
 
-def graph_is_degenerate(ctx: object, cfg: object = None) -> bool:
-    """True when *ctx*'s graph cannot back a `require_graph` evidence demand."""
-    # No handle, zero edges, or under min_graph_nodes_for_gate; UNMEASURED is NOT degenerate
+def graph_is_degenerate(ctx: object) -> bool:
+    """True when *ctx*'s graph cannot back a `require_graph` demand or prompts naming its tools."""
+    # No handle, an unreadable security index, zero edges, or under MIN_GRAPH_NODES_FOR_GATE;
+    # UNMEASURED is NOT degenerate
     handle = getattr(ctx, "graph_handle", None)
-    if handle is None:
+    if handle is None or getattr(handle, "edge_count", None) == 0:
         return True
-    if getattr(handle, "edge_count", None) == 0:
+    if getattr(getattr(handle, "security_view", None), "unreadable", False) is True:
         return True
     nodes = getattr(handle, "node_count", None)
-    if nodes is None:
-        return False
-    min_nodes = int(knob(cfg, "step0.min_graph_nodes_for_gate", _MIN_GRAPH_NODES_FOR_GATE))
-    return nodes < min_nodes
+    return nodes is not None and nodes < MIN_GRAPH_NODES_FOR_GATE

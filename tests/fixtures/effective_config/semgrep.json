@@ -1,0 +1,336 @@
+{
+ "batch": {
+  "git_base_url": "${GIT_BASE_URL}",
+  "git_token": "${GITHUB_TOKEN}",
+  "skip_repo_patterns": [
+   "*automation*",
+   "*-playwright*",
+   "*-selenium*",
+   "*-karate*",
+   "*perf-script*",
+   "*perf-test*",
+   "*test-buddy*",
+   "*-e2e*",
+   "*-mock-*"
+  ]
+ },
+ "cache_markers": "on",
+ "cache_min_block_tokens": null,
+ "cache_route": "anthropic",
+ "cli": {
+  "ca_cert": "${CLAUDE_CLI_CA_CERT}",
+  "effort": "high",
+  "mcp_tools": true,
+  "restricted": true,
+  "verify_ssl": true
+ },
+ "inject": {
+  "cmdb_file": "../../../inputs/cmdb.csv",
+  "controls_file": "../../../inputs/design_controls.yaml",
+  "cve_file": "../../../inputs/known_cves.json"
+ },
+ "models": {
+  "autoexclude": {
+   "id": "claude-opus-4-7",
+   "provider": "anthropic",
+   "via": "deepagents"
+  },
+  "decompose": {
+   "id": "claude-opus-4-7",
+   "provider": "anthropic",
+   "via": "deepagents"
+  },
+  "dedup": {
+   "id": "claude-opus-4-7",
+   "provider": "anthropic",
+   "via": "deepagents"
+  },
+  "deepdive": {
+   "id": "claude-opus-4-7",
+   "provider": "anthropic",
+   "via": "deepagents"
+  },
+  "exploit_verification": {
+   "attacker": {
+    "id": "claude-opus-4-7",
+    "provider": "anthropic",
+    "via": "deepagents"
+   },
+   "classify": {
+    "id": "claude-sonnet-4-6",
+    "provider": "anthropic",
+    "via": "deepagents"
+   },
+   "judge": {
+    "id": "claude-opus-4-8",
+    "provider": "anthropic",
+    "via": "deepagents"
+   },
+   "mapper": {
+    "id": "claude-sonnet-4-6",
+    "provider": "anthropic",
+    "via": "deepagents"
+   }
+  },
+  "preprocess": {
+   "id": "claude-sonnet-4-6",
+   "provider": "anthropic",
+   "via": "deepagents"
+  },
+  "remediate": {
+   "id": "claude-opus-4-8",
+   "provider": "anthropic",
+   "via": "deepagents"
+  },
+  "threatmodel": {
+   "id": "claude-opus-4-7",
+   "provider": "anthropic",
+   "via": "deepagents"
+  },
+  "validate": {
+   "cross_repo_analyzer": {
+    "id": "claude-opus-4-8"
+   },
+   "orchestrator": {
+    "id": "claude-opus-5",
+    "provider": "anthropic",
+    "via": "deepagents"
+   },
+   "penetration_tester": {
+    "id": "claude-opus-4-8"
+   },
+   "security_architect": {
+    "id": "claude-opus-4-8"
+   }
+  },
+  "verify": {
+   "id": "claude-opus-4-7",
+   "provider": "anthropic",
+   "via": "deepagents"
+  }
+ },
+ "openai": {
+  "api_key": "${OPENAI_API_KEY}",
+  "base_url": "${OPENAI_BASE_URL}",
+  "ca_cert": "${OPENAI_CA_CERT}",
+  "verify_ssl": true
+ },
+ "output": {
+  "emit_unreachable_appendix": false,
+  "ingest_token": "${VVAHARNESS_INGEST_TOKEN:-}",
+  "ingest_url": "${VVAHARNESS_INGEST_URL:-}",
+  "ingest_verify": "${VVAHARNESS_INGEST_VERIFY:-true}",
+  "posture_channel": true,
+  "preserve_on_cleanup": [
+   "security-scan",
+   "security-remediation"
+  ]
+ },
+ "pricing": {
+  "file": null
+ },
+ "refusal_retries": 1,
+ "scan_progress": {
+  "enabled": true,
+  "style": "compact"
+ },
+ "sdk": {
+  "api_key": "${ANTHROPIC_SDK_API_KEY}",
+  "base_url": "${ANTHROPIC_SDK_BASE_URL}",
+  "ca_cert": "${ANTHROPIC_SDK_CA_CERT}",
+  "cache_markers": "on",
+  "client_cert": "${ANTHROPIC_SDK_CLIENT_CERT}",
+  "plugins": [
+   {
+    "configs": [],
+    "name": "semgrep",
+    "rulesets": [
+     "p/security-audit",
+     "p/python",
+     "p/secrets"
+    ]
+   }
+  ],
+  "verify_ssl": true
+ },
+ "step0": {
+  "callgraph_detection": "rules",
+  "languages": null
+ },
+ "step1": {
+  "allowed_tools": [
+   "Read",
+   "Grep"
+  ],
+  "auto_exclude": true,
+  "auto_exclude_effort": "high",
+  "auto_exclude_protect_graph_sinks": true,
+  "auto_exclude_protect_key_material": true,
+  "auto_exclude_protect_secrets": true,
+  "auto_exclude_protect_templates": true,
+  "config_dedup": {
+   "enabled": true,
+   "keep_per_top_dir": true,
+   "min_cluster_size": 5,
+   "promote_on_insecure_value": true,
+   "promote_on_secret_hit": true
+  },
+  "exclude_dirs": [
+   ".vs",
+   ".settings",
+   ".vscode",
+   ".idea",
+   "node_modules"
+  ],
+  "exclude_exts": [
+   ".msi",
+   ".nupkg",
+   ".pdb",
+   ".lib",
+   ".aar",
+   ".ser",
+   ".pbix",
+   ".p12",
+   ".pfx",
+   ".jks",
+   ".der",
+   ".cer",
+   ".doc",
+   ".docx",
+   ".xls",
+   ".xlsx",
+   ".xlsm",
+   ".bmp",
+   ".sqlite",
+   ".db"
+  ],
+  "exclude_globs": [
+   "**/._*"
+  ],
+  "follow_symlinks": false,
+  "max_file_kb": 1024
+ },
+ "step2": {
+  "allowed_tools": [
+   "Read",
+   "Grep"
+  ],
+  "baseline": "auto",
+  "bash": false,
+  "effort": "high",
+  "empty_retry": true,
+  "graph_tools": true,
+  "planning": false,
+  "require_graph": true,
+  "skills": true
+ },
+ "step3": {},
+ "step4": {
+  "allowed_tools": [
+   "Read",
+   "Glob",
+   "Grep"
+  ],
+  "bash": false,
+  "batch_size": 4,
+  "cwe_tools": true,
+  "effort": "high",
+  "evidence_gate": true,
+  "inline_source": true,
+  "line_bucket": 5,
+  "parallel": 12,
+  "planning": false,
+  "require_graph": true,
+  "skills": true,
+  "split_retry": true
+ },
+ "step5_prefilter": {
+  "line_tolerance": 5,
+  "sink_reanchor": true,
+  "sink_reanchor_max_move_lines": 40
+ },
+ "step6_exploit_verification": {
+  "allow_state_changing_methods": true,
+  "attacker": {
+   "effort": "high",
+   "enabled": true
+  },
+  "classify": {
+   "effort": "high",
+   "parallel": 5
+  },
+  "enabled": "auto",
+  "ev_overrides_static": false,
+  "ev_replay_variants": true,
+  "judge": {
+   "effort": "high"
+  },
+  "mapper": {
+   "effort": "high",
+   "parallel": 4
+  },
+  "max_concurrency_endpoint": 4,
+  "max_concurrency_target": 8,
+  "on_auth_failure": "degrade",
+  "on_unreachable": "drop",
+  "oob": "auto",
+  "parallel": 5,
+  "rate_limit_rps": 0,
+  "safe_mode": true,
+  "store_probes": false
+ },
+ "step6_verify": {
+  "allowed_tools": [
+   "Read",
+   "Grep"
+  ],
+  "batch_size": 4,
+  "batch_wall_clock_ceiling": 900,
+  "effort": "high",
+  "graph_tools": true,
+  "inline_source": true,
+  "min_confidence": 5,
+  "parallel": 7,
+  "progress_file": false,
+  "reframe_enabled": false,
+  "require_graph": false,
+  "split_retry": true,
+  "tool_timeout_s": null,
+  "trait_stamps": true
+ },
+ "step7_dedup": {
+  "effort": "high",
+  "line_tolerance": 5,
+  "per_sink_keep": true,
+  "semantic": false
+ },
+ "step8": {
+  "chain_dedup": true,
+  "chain_quality_checks": true,
+  "severity_lift_gate": true
+ },
+ "step9": {
+  "duplicate_result_guard": true
+ },
+ "step_remediate": {
+  "allowed_tools": [
+   "Read",
+   "Grep",
+   "Edit",
+   "Write"
+  ],
+  "enabled": false,
+  "enforce_policy": true,
+  "playbook_file": null,
+  "policy_file": null
+ },
+ "step_validate": {
+  "allowed_tools": [
+   "Read",
+   "Grep"
+  ],
+  "effort": "high",
+  "enabled": false
+ },
+ "think_in_prompt": true
+}

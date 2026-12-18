@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import re
 import threading
+from bisect import bisect_right
 from collections import OrderedDict
 from typing import Callable, TypeVar
 
@@ -73,7 +74,42 @@ def _cc_network(digits: str) -> bool:
                for _, lo, hi, width, prefixes in _CARD_NETWORKS)
 
 
+def _is_pan(digits: str) -> bool:
+    """Apply the shared network and checksum gates to a digit-only candidate."""
+    return _cc_network(digits) and _luhn(digits)
+
+
 _SSN_NEVER_ISSUED_AREA = 666
+_PAN_MAX_GROUPS = 5  # 4-4-4-4-3, the widest printed layout
+
+
+_SSN_RX = re.compile(
+    r"(?<!\d)(\d{3})[-.\t \u00a0\u2009\u202f\u2007]"
+    r"(\d{2})[-.\t \u00a0\u2009\u202f\u2007](\d{4})(?!\d)"
+)
+
+
+def _pan_window(run: str, *, offset: int = 0,
+                ssn_spans: tuple[tuple[int, int], ...] = (),
+                ssn_ends: tuple[int, ...] = ()) -> tuple[int, int] | None:
+    """Span of the widest separator-aligned group window in *run* that is a real PAN, else None."""
+    groups = [g.span() for g in re.finditer(r"\d+", run)]
+    for size in range(min(len(groups), _PAN_MAX_GROUPS), 0, -1):
+        for i in range(len(groups) - size + 1):
+            window = groups[i:i + size]
+            widths = tuple(b - a for a, b in window)
+            if size > 1 and max(widths) > 4 and widths not in ((4, 6, 5), (4, 6, 4)):
+                continue
+            start, end = window[0][0], window[-1][1]
+            # SSN spans are sorted and disjoint. Only the first span ending
+            # after this start can overlap; never scan every SSN per candidate.
+            index = bisect_right(ssn_ends, start + offset)
+            if index < len(ssn_spans) and ssn_spans[index][0] < end + offset:
+                continue
+            digits = re.sub(r"\D", "", run[start:end])
+            if _is_pan(digits):
+                return start, end
+    return None
 
 
 def _ssn_valid(d: str) -> bool:
@@ -95,14 +131,14 @@ _SECRET_CODE_SHAPE = re.compile(
 # Applies to STRONG keywords too: ident.ident( never occurs in a credential; `params.get(` shipped
 _SECRET_CODE_SHAPE_DOTTED_CALL = re.compile(r"^[A-Za-z_]\w*\.\w+\(")
 
-# Digit-free on purpose: `sk_live_abc123` must carry; RESIDUAL: generic <20-char value ships
-_IDENTIFIER_SHAPE = re.compile(r"[A-Za-z]+(?:_[A-Za-z]+)+")
+# snake/CamelCase, digit-free on purpose: `sk_live_abc123` must carry; RESIDUAL: generic <20-char code name ships
+_IDENTIFIER_SHAPE = re.compile(r"[A-Za-z]+(?:_[A-Za-z]+)+|[A-Za-z][a-z]+(?:[A-Z][a-z]+)+")
 
 # Next-line `KEY=` is a SIBLING key, masking it poisons the registry; `(?!=)` spares base64 padding
 _NEXT_LINE_ENV_KEY = re.compile(r"[A-Z][A-Z0-9_]*=(?!=)")
 
 _REDACTED_TAG_FRAGMENT = r"\[redacted-[a-z0-9-]+]"
-_REDACTED_TAG_RX = re.compile(r"(?i)" + _REDACTED_TAG_FRAGMENT)
+REDACTED_TAG_RX = re.compile(r"(?i)" + _REDACTED_TAG_FRAGMENT)
 
 # Skipping a fully-matching value (`_mask` output, sample config) keeps redact idempotent
 _PLACEHOLDER_RX = re.compile(
@@ -123,7 +159,7 @@ _PATTERNS: list[tuple[str, re.Pattern, Callable[[re.Match], bool] | None]] = [
                 r"(?:\d[\s\-]?){12,18}\d"
                  # Only alphanumeric adjacency breaks standalone; punctuated paths still mask
                  r"(?![0-9A-Za-z])"),
-     lambda m: (lambda d: _cc_network(d) and _luhn(d))(re.sub(r"\D", "", m.group(0)))),
+     lambda m: _is_pan(re.sub(r"\D", "", m.group(0)))),
     ("CVV",
      re.compile(r"(?i)\b(cvv2?|cvc2?|cid|csc)\b\s*[:=]?\s*\"?(\d{3,4})\"?"),
      None),
@@ -133,8 +169,7 @@ _PATTERNS: list[tuple[str, re.Pattern, Callable[[re.Match], bool] | None]] = [
 
     ("SSN",
      # Separator class includes Unicode spaces so a split SSN isn't bypassed; \n/\r excluded to avoid spanning table rows.
-     re.compile(r"(?<!\d)(\d{3})[-.\t \u00a0\u2009\u202f\u2007]"
-                r"(\d{2})[-.\t \u00a0\u2009\u202f\u2007](\d{4})(?!\d)"),
+     _SSN_RX,
      lambda m: _ssn_valid(m.group(1) + m.group(2) + m.group(3))),
     # Keyword-gated BARE 9-digit SSN/ITIN, so arbitrary 9-digit ids/timestamps aren't masked.
     ("SSN-CTX",
@@ -171,6 +206,15 @@ _PATTERNS: list[tuple[str, re.Pattern, Callable[[re.Match], bool] | None]] = [
      re.compile(r"\bSK[0-9a-fA-F]{32}\b"),
      None),
 
+    # Fixed-prefix vendor formats; one label keeps the table short
+    ("VENDOR-TOKEN",
+     re.compile(r"\b(?:glpat-[\w-]{20,}(?:\.01\.[\w-]{9})?"
+                r"|npm_[A-Za-z0-9]{36}\b|pypi-AgEIcHlwaS5vcmc[\w-]{50,}"
+                r"|SG\.[\w-]{22}\.[\w-]{43}|sk-(?:proj|svcacct|admin)-[\w-]{40,}"
+                r"|hooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]{24}"
+                r"|AccountKey=[A-Za-z0-9+/]{86}==)"),
+     None),
+
     ("JWT",
      re.compile(r"\beyJ" + _b64u + r"{10,}\." + _b64u + r"{10,}\." + _b64u + r"{10,}\b"),
      None),
@@ -183,15 +227,33 @@ _PATTERNS: list[tuple[str, re.Pattern, Callable[[re.Match], bool] | None]] = [
      re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://[^\s:/@]+:)([^\s/@]{1,256})@"),
      None),
 
-    # Unbounded lazy body is linear-safe; a bounded cap used to FAIL OPEN on large keys (RSA-16384, multi-key bundles).
+    # Possessive runs avoid a regex stack entry per body character. Stop before
+    # another BEGIN or a valid END; a missing END must not consume report-sized memory.
     ("PRIVATE-KEY",
-     re.compile(r"-{5}BEGIN [A-Z ]*PRIVATE KEY-{5}[\s\S]*?-{5}END [A-Z ]*PRIVATE KEY-{5}"),
+     re.compile(r"-{5}BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-{5}"
+                r"(?:[^-]++|-(?!-{4}(?:BEGIN |END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-{5})))*+"
+                r"-{5}END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-{5}"),
+     None),
+    # Truncated armour: known headers only BEFORE body, then full base64 lines.
+    # Report labels and short prose words must not disappear into the key mask.
+    ("PRIVATE-KEY",
+     re.compile(r"-{5}BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-{5}"
+                r"(?:\r?\n[ \t]*(?:Proc-Type|DEK-Info|Version|Comment|Charset|Hash|MessageID):[^\r\n]*)*"
+                r"(?:\r?\n[ \t]*(?=\r?\n))?"
+                r"(?:\r?\n[ \t]*[A-Za-z0-9+/=]{32,}(?=\r?\n|$))+"
+                r"(?:\r?\n[ \t]*=[A-Za-z0-9+/]{4}(?=\r?\n|$))?"),
      None),
 
     ("SECRET",
      re.compile(
          # camelCase/UPPER_SNAKE boundaries; private_key rides beside PEM (sentinel stops re-match)
-         r"(?i)(?:\b|(?<=[a-z])|(?<=_))(pass(?:word|wd)?|passphrase|pwd"
+         r"(?i)(?:\b|(?<=[a-z])|(?<=_))"
+         # Exempt a .NET strong-name token and a snake_case count (`max_tokens=128000`). A lookahead, not a
+         # validator: a rejected match would drop the whole value and leak a secret nested after it.
+         # The exempt value must end at a separator, so a longer value still masks.
+         r"(?!token(?<=(?<![a-z0-9_])publickeytoken)=['\"]?(?:null|[0-9a-f]{16})(?=[\s'\"`,;\x00)\]}<>]|\.(?![^\s'\"`,;\x00])|$))"
+         r"(?!tokens(?<=_tokens)['\"`]?[ \t]*[:=][ \t]*['\"`]?[0-9]{1,256}(?=[\s'\"`,;\x00)\]}]|\.(?![^\s'\"`,;\x00])|$))"
+         r"(pass(?:word|wd)?|passphrase|pwd"
          # Compound *_key names BEFORE bare `secret`, or `SECRET_KEY` stops at `secret` and fails \b
          r"|(?:secret|signing|encryption|aes|jwt|hmac|master)[_-]?key|secret"
          r"|api[_-]?key|access[_-]?key|private[_-]?key"
@@ -220,7 +282,12 @@ _PATTERNS: list[tuple[str, re.Pattern, Callable[[re.Match], bool] | None]] = [
          r"(?!(?-i:[A-Z][A-Z0-9_]*=(?!=)))"
          r"(?![^\s'\"`,;\x00]{0,255}:(?:[\s'\"`,;\x00]|$)))?)"
          # \x00 excluded so SECRET never re-captures a placeholder sentinel left by an earlier pattern.
-         r"(?:[bBrRuU]{1,2}(?=['\"]))?(?P<q>['\"`]?)(?P<v>[^\s'\"`,;\x00]{6,256})(?P=q)"),
+         # Prefer the original bounded value before the spaced quoted fallback:
+         # a closing quote after `password: ` must not swallow code up to the next literal.
+         r"(?:[bBrRuU]{1,2}(?=['\"]))?(?P<q>['\"`])?"
+         r"(?P<v>[^\s'\"`,;\x00]{6,256}|"
+         r"(?(q)(?=[^\s'\"`,;\x00])[^'\"`\r\n\x00]{6,256}"
+         r"(?=(?P=q)(?!\w|\[REDACTED-))|(?!)))(?(q)(?P=q))"),
      # Matching a placeholder/sentinel value makes redact() idempotent instead of double-bracketing on a second pass.
      lambda m: not _PLACEHOLDER_RX.fullmatch(m.group("v"))
      and (m.group("op") in (":", "=") or bool(m.group("q")))
@@ -306,11 +373,9 @@ def _redact_impl(text: str, *, carry: bool = True) -> tuple[str, dict[str, int]]
     placeholders: list[str] = []
     sentinel = "\x00{}\x00"
 
-    def _mask(label: str, m: re.Match, *, span: str | None = None,
-              remember: bool = True) -> str:
+    def _mask(label: str, value: str, *, remember: bool = True) -> str:
         counts[label] = counts.get(label, 0) + 1
-        # Keep N newlines (PEM) or later line numbers shift; `span` is the part truly replaced
-        value = span if span is not None else m.group(0)
+        # Keep N newlines (PEM) or later line numbers shift.
         nl = value.count("\n")
         # `remember` is SECRET's escape hatch: a code-shaped residual must NEVER enter the registry
         if nl == 0 and remember and _rememberable(value):
@@ -321,9 +386,24 @@ def _redact_impl(text: str, *, carry: bool = True) -> tuple[str, dict[str, int]]
 
     out = text
     for label, rx, validator in _PATTERNS:
+        # Inspect the whole text: a PAN regex match may end inside an SSN or
+        # start before one. Keep valid SSN spans available to window recovery.
+        ssn_spans = tuple(
+            m.span() for m in _SSN_RX.finditer(out)
+            if _ssn_valid("".join(m.groups()))
+        ) if label == "PAN" else ()
+        ssn_ends = tuple(end for _, end in ssn_spans)
+
         def _sub(m: re.Match, _label=label, _ok=validator) -> str:
             if _ok is not None and not _ok(m):
-                return m.group(0)
+                g = m.group(0)
+                if _label == "PAN":
+                    # Window recovery owns the SSN-overlap guard.
+                    w = _pan_window(g, offset=m.start(), ssn_spans=ssn_spans,
+                                    ssn_ends=ssn_ends)
+                    if w is not None:
+                        return g[:w[0]] + _mask(_label, g[w[0]:w[1]]) + g[w[1]:]
+                return g
             if _label == "SECRET":
                 v = m.group("v")
                 quoted = bool(m.group("q"))
@@ -332,7 +412,7 @@ def _redact_impl(text: str, *, carry: bool = True) -> tuple[str, dict[str, int]]
                 if len(v_core) < 6:
                     v_core = v
                 # Idempotence #2: a placeholder-prefixed value with a tail would grow text each pass
-                if _REDACTED_TAG_RX.match(v):
+                if REDACTED_TAG_RX.match(v):
                     return m.group(0)
                 # Second check; `not q` is required or a quoted key-shaped value ships in the clear
                 if not m.group("q") and "\n" in m.group(0)[: m.start("v") - m.start(0)] and (
@@ -364,24 +444,30 @@ def _redact_impl(text: str, *, carry: bool = True) -> tuple[str, dict[str, int]]
                     return m.group(0)
                 head = m.group(0)[: m.start("v") - m.start(0)]
                 tail = v[len(v_core):] + m.group(0)[m.end("v") - m.start(0):]
-                # Masked locally, NEVER remembered: `db_password` would re-mask every later file
-                remember = not (unquoted and (
-                    _SECRET_CODE_SHAPE.match(v_core) or identifier))
-                return head + _mask(_label, m, span=v_core,
+                # Exclude routes, not arbitrary slash-prefixed secrets (e.g. base64).
+                # Quoted passphrases may contain spaces and must still carry.
+                distinctive = (len(v_core) >= 20
+                               and any(c.isupper() for c in v_core)
+                               and any(c.islower() for c in v_core)
+                               and any(c.isdigit() for c in v_core))
+                route = not distinctive and bool(re.fullmatch(r"(?:/[\w.~%-]+)+/?", v_core))
+                remember = not ((unquoted and (_SECRET_CODE_SHAPE.match(v_core) or identifier
+                                               or " " in v_core)) or route)
+                return head + _mask(_label, v_core,
                                     remember=remember) + tail
             if _label in ("SECRET-XML", "SECRET-ARG"):
                 # Relabelled "SECRET" so counts stay one vocabulary.
                 return (m.group(0)[: m.start("v") - m.start(0)]
-                        + _mask("SECRET", m, span=m.group("v"))
+                        + _mask("SECRET", m.group("v"))
                         + m.group(0)[m.end("v") - m.start(0):])
             if _label == "CVV":
-                return m.group(0)[: m.start(2) - m.start(0)] + _mask(_label, m, span=m.group(2))
+                return m.group(0)[: m.start(2) - m.start(0)] + _mask(_label, m.group(2))
             if _label == "SSN-CTX":
                 # Relabelled "SSN" so counts match the separated-SSN rule.
-                return m.group(0)[: m.start(2) - m.start(0)] + _mask("SSN", m, span=m.group(2))
+                return m.group(0)[: m.start(2) - m.start(0)] + _mask("SSN", m.group(2))
             if _label == "URL-CRED":
-                return m.group(1) + _mask(_label, m, span=m.group(2)) + "@"
-            return _mask(_label, m)
+                return m.group(1) + _mask(_label, m.group(2)) + "@"
+            return _mask(_label, m.group(0))
         out = rx.sub(_sub, out)
 
     # Value carry: mask unanchored restatements; works only as _KNOWN_VALUES persists
@@ -390,14 +476,33 @@ def _redact_impl(text: str, *, carry: bool = True) -> tuple[str, dict[str, int]]
             # Longest-first so a short value never masks inside a long one; lex tiebreak is stable
             known = sorted(_KNOWN_VALUES, key=lambda s: (-len(s), s))
         for value in known:
-            if value in out:
-                # A hit is a USE: refresh LRU here, since `_mask` refreshes only if `_rememberable`
-                with _KNOWN_LOCK:
-                    if value in _KNOWN_VALUES:
-                        _KNOWN_VALUES.move_to_end(value)
-                out = re.sub(re.escape(value),
-                              lambda m: _mask("SECRET-RESTATED", m),
-                              out)
+            # Short / low-diversity values may be ordinary identifier fragments.
+            # Distinctive secrets must also mask in prefix_SECRET_suffix strings.
+            bounded = len(value) < 20 or _class_diversity(value) < 2
+            first_word = value[0].isascii() and (value[0].isalnum() or value[0] == "_")
+            last_word = value[-1].isascii() and (value[-1].isalnum() or value[-1] == "_")
+            pos = out.find(value)
+            if pos < 0:
+                continue
+            pieces: list[str] = []
+            copied = 0
+            while pos >= 0:
+                end = pos + len(value)
+                left_word = first_word and pos > 0 and (out[pos - 1].isascii()
+                                         and (out[pos - 1].isalnum() or out[pos - 1] == "_"))
+                right_word = last_word and end < len(out) and (out[end].isascii()
+                                                and (out[end].isalnum() or out[end] == "_"))
+                if not bounded or not (left_word or right_word):
+                    pieces.append(out[copied:pos])
+                    pieces.append(_mask("SECRET-RESTATED", value))
+                    copied = end
+                    pos = out.find(value, end)
+                else:
+                    # A rejected occurrence may overlap a later, eligible one.
+                    pos = out.find(value, pos + 1)
+            if pieces:
+                pieces.append(out[copied:])
+                out = "".join(pieces)
 
     if placeholders:
         def _reinsert(m: re.Match) -> str:
@@ -428,7 +533,8 @@ def redact_counts(text: str, *, carry: bool = True) -> tuple[str, dict[str, int]
 _NO_CARRY_KEYS = frozenset({
     "file", "uri", "source_ref", "sink_ref", "chunk_id", "case_id", "ruleId",
     "partialFingerprints", "aliasFindingIds", "filePath", "file_path",
-    "filenames", "path",
+    "filenames", "path", "prior_finding_id", "priorFindingId", "content_id", "place_id",
+    "alias_finding_ids",
 })
 
 

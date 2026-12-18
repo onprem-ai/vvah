@@ -12,24 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Wire shapes for DeepAgents persona reports; FROZEN -- names match the schema personas fill."""
+"""Wire shape of one persona report; FROZEN -- names match the schema personas fill."""
 
 from __future__ import annotations
-
-from typing import NotRequired, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from vvaharness.models import EvidenceAnchor, GateStatus
 
-__all__ = ["HarnessTerminalState", "PersonaGateEntry", "PersonaReport"]
-
-
-class HarnessTerminalState(TypedDict, total=False):
-    """Backend-specific shape of the harness's terminal graph/session state."""
-
-    sdk_persona_reports: NotRequired[list[dict[str, object]]]
-    messages: NotRequired[list[object]]
+__all__ = ["PersonaGateEntry", "PersonaReport"]
 
 
 class PersonaGateEntry(BaseModel):

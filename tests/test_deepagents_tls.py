@@ -69,7 +69,12 @@ from vvaharness.backends.harness.models import (
 )
 from vvaharness.backends.harness.provider_routing import TRANSPORT_CHAT_COMPLETIONS
 from vvaharness.backends.llm import tls
-from vvaharness.backends.llm.models import EFFORT_REJECTIONS, REASONING_OFF, _tiers_key
+from vvaharness.backends.llm.models import (
+    EFFORT_REJECTIONS,
+    REASONING_OFF,
+    _tiers_key,
+    classify_effort_rejection,
+)
 from vvaharness.backends.llm.tls import coerce_verify
 from vvaharness.util.counters import COUNTERS
 
@@ -911,7 +916,7 @@ def test_s10_plugin_runner_env_is_credentials_only(
 
     options = pr._invoke_deepagents(
         "hi", model_id="claude-x", repo=tmp_path, mode="report",
-        sr=None, cfg=cfg, verbose=False, provider="anthropic",
+        cfg=cfg, verbose=False, provider="anthropic",
     )
     # Positive absence: none of the carriers this config emits on the
     # detection seam may reach the S10/S11 plugin-runner env.
@@ -1323,7 +1328,7 @@ def test_a_reasoning_off_model_is_sent_none_not_an_absent_field() -> None:
     """Omitting the field leaves the model at its own default, which is what starved s2."""
     # Assert the VALUE: an earlier test asserted absence and so passed while the bug was live.
     env = {"OPENAI_API_KEY": "sk-test"}
-    for model_id in sorted(model_building._REASONING_OFF_MODELS):
+    for model_id in sorted(model_building._CHAT_ONLY_REASONING_OFF_MODELS):
         built = model_building.build_model(model_id, env, "openai", "high", think_in_prompt=True)
         assert built._default_params.get("reasoning_effort") == "none", model_id
     # A model off the list keeps today's behaviour: no tier requested, its default untouched.
@@ -1334,7 +1339,7 @@ def test_a_reasoning_off_model_is_sent_none_not_an_absent_field() -> None:
 def test_a_rejected_reasoning_off_is_retired_and_misses_the_cache() -> None:
     """A 400 on `none` must drop the field for that model and not be served from the cache."""
     env = {"OPENAI_API_KEY": "sk-test"}
-    model_id = next(iter(sorted(model_building._REASONING_OFF_MODELS)))
+    model_id = next(iter(sorted(model_building._CHAT_ONLY_REASONING_OFF_MODELS)))
     before = model_building.build_model(model_id, env, "openai", "high", think_in_prompt=True)
     assert before._default_params.get("reasoning_effort") == "none"
     model_building._NO_REASONING_EFFORT.add((model_id, "none"))
@@ -1363,35 +1368,35 @@ def test_think_in_prompt_is_a_no_op_on_anthropic_models_that_refuse_it(model_id)
     assert on.output_config == {"effort": "high"}
 
 
-def test_is_reasoning_effort_rejection_matches_a_400_naming_the_param() -> None:
+def test_effort_rejection_matches_a_400_naming_the_param() -> None:
     """A 400 whose message names reasoning_effort is recognized as a rejection."""
     exc = _FakeRejection("Error code: 400 - {'error': {'message': \"Unknown parameter: 'reasoning_effort'\"}}")
-    assert da_client._is_reasoning_effort_rejection(exc) is True
+    assert classify_effort_rejection(exc) is not None
 
 
-def test_is_reasoning_effort_rejection_ignores_unrelated_errors() -> None:
+def test_effort_rejection_ignores_unrelated_errors() -> None:
     """A 400 about something else, or a non-400, is not a reasoning_effort rejection."""
-    assert da_client._is_reasoning_effort_rejection(_FakeRejection("bad request", 400)) is False
-    assert da_client._is_reasoning_effort_rejection(_FakeRejection("reasoning_effort", 500)) is False
+    assert classify_effort_rejection(_FakeRejection("bad request", 400)) is None
+    assert classify_effort_rejection(_FakeRejection("reasoning_effort", 500)) is None
 
 
-def test_is_reasoning_effort_rejection_matches_the_responses_api_spelling() -> None:
+def test_effort_rejection_matches_the_responses_api_spelling() -> None:
     """langchain nests the field as `reasoning.effort` on the Responses API."""
     exc = _FakeRejection(
         "Error code: 400 - {'error': {'message': \"Invalid value: 'max'. Supported values are: "
         "'low', 'medium', 'high'.\", 'param': 'reasoning.effort'}}"
     )
-    assert da_client._is_reasoning_effort_rejection(exc) is True
+    assert classify_effort_rejection(exc) is not None
 
 
-def test_is_reasoning_effort_rejection_matches_the_bare_container_name() -> None:
+def test_effort_rejection_matches_the_bare_container_name() -> None:
     """The Responses container rejected by name, not as reasoning.effort."""
     # Unmatched, S2 would return no threats.
     exc = _FakeRejection(
         "Error code: 400 - {'error': {'message': \"Unsupported parameter: 'reasoning' is not "
         "supported with this model.\", 'type': 'invalid_request_error'}}"
     )
-    assert da_client._is_reasoning_effort_rejection(exc) is True
+    assert classify_effort_rejection(exc) is not None
 
 
 def test_a_rejected_reasoning_schema_property_is_not_an_effort_rejection() -> None:
@@ -1401,21 +1406,21 @@ def test_a_rejected_reasoning_schema_property_is_not_an_effort_rejection() -> No
         "Error code: 400 - {'error': {'message': \"Invalid schema for response_format: "
         "'reasoning' is required to be in 'properties'.\", 'type': 'invalid_request_error'}}"
     )
-    assert da_client._is_reasoning_effort_rejection(exc) is False
+    assert classify_effort_rejection(exc) is None
 
 
-def test_is_reasoning_effort_rejection_matches_a_422() -> None:
+def test_effort_rejection_matches_a_422() -> None:
     """A gateway may answer the same rejection with HTTP 422."""
     exc = _FakeRejection("Error code: 422 - {'detail': 'invalid enum value for reasoning_effort'}", 422)
-    assert da_client._is_reasoning_effort_rejection(exc) is True
+    assert classify_effort_rejection(exc) is not None
 
 
 @pytest.mark.parametrize("status", [401, 403, 404, 429, 500])
-def test_is_reasoning_effort_rejection_ignores_auth_not_found_and_rate_limit_statuses(
+def test_effort_rejection_ignores_auth_not_found_and_rate_limit_statuses(
     status: int,
 ) -> None:
     """Widening past 400 must never swallow an auth, not-found or transient failure."""
-    assert da_client._is_reasoning_effort_rejection(_FakeRejection("reasoning_effort", status)) is False
+    assert classify_effort_rejection(_FakeRejection("reasoning_effort", status)) is None
 
 
 def test_drop_reasoning_effort_remembers_value_and_warns_once(capsys: pytest.CaptureFixture[str]) -> None:

@@ -16,13 +16,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from vvaharness.models import (
     LLM_REGISTRY,
+    Disposition,
     Provenance,
     Remediation,
     RemediationEvidence,
@@ -36,6 +37,7 @@ from vvaharness.remediation_agent.models import Gates, RemediationVerdict, to_ev
 from vvaharness.remediation_agent.target import RemediationTarget
 from vvaharness.util import console
 from vvaharness.util.tokens import TOKENS, Spend, reported_between
+from vvaharness.util.warn_once import warn_once
 
 __all__ = [
     "Amended",
@@ -50,6 +52,11 @@ __all__ = [
 
 #: Engine identity stamped on every attempt this module produces.
 ENGINE_ID = "vvaharness.remediation_agent"
+
+#: One-time notice per process for a repo whose symlinks force report-only.
+_WARNED_SYMLINK_ESCAPE: set[str] = set()
+#: One-time notice per repo that a non-git tree over the snapshot budget forces report-only.
+_WARNED_TREE_BUDGET: set[str] = set()
 
 
 @dataclass(frozen=True)
@@ -74,6 +81,8 @@ class GuardedCall:
     """What the guards observed around one engine call; ``pre`` is ``None`` on the denied path."""
 
     verdict: RemediationVerdict
+    #: The request the engine actually ran under: fix mode the guards refused reads report-only
+    request: EngineRequest
     snapshot: dict[str, str | None] = field(default_factory=dict)
     pre: Any = None
     meta: dict = field(default_factory=dict)
@@ -90,6 +99,8 @@ class Amended:
     remediation: Remediation
     reverted_paths: tuple[str, ...] = ()
     meta: dict = field(default_factory=dict)
+    #: The patch the post-gate reverted, kept for the human it routes the case to
+    rejected_diff: str = ""
 
 
 def call_with_guards(fn: Callable[..., Any], request: EngineRequest) -> GuardedCall:
@@ -104,17 +115,28 @@ def call_with_guards(fn: Callable[..., Any], request: EngineRequest) -> GuardedC
         _trace_policy(request, pre)
     if pre is not None and not pre.allowed:
         return _denied(request, pre, meta, started, spend_before)
+    # Every refusal to edit is decided here, before the engine runs, so its prompt, its tools and
+    # the recorded attempt all see the same mode
+    request = replace(request, mode=_symlink_safe_mode(request.repo, request.mode))
     # Content baseline BEFORE the engine runs: lets _engine_failed tell this call's own
     # in-flight edit apart from an earlier case's accepted fix on the same path.
     pre_call_dirty = artifacts.changed_files_whole_tree(request.repo)
     pre_call_snapshot = artifacts.snapshot_files(request.repo, pre_call_dirty)
-    snapshot = artifacts.snapshot_files(request.repo, _snapshot_targets(request))
+    targets = artifacts.snapshot_files(request.repo, _snapshot_targets(request))
+    snapshot = _case_snapshot(request.repo, targets, pre_call_snapshot)
+    if snapshot is None:
+        request = _refuse_fix_mode(request)
+        snapshot = targets
+    elif isinstance(snapshot, artifacts.TreeSnapshot):
+        # off git there is no dirty set: an engine crash rolls back against the whole tree too
+        pre_call_snapshot = snapshot
+    meta["mode"] = request.mode
     try:
         raw = _call_engine(fn, request, pre)
     except Exception as exc:  # noqa: BLE001 — a timeout/crash is a case outcome, not a bug
         return _engine_failed(request, exc, pre_call_dirty, pre_call_snapshot,
                               snapshot, pre, meta, started, spend_before)
-    return GuardedCall(verdict=_pr._coerce_verdict(raw, request.target),
+    return GuardedCall(verdict=_pr._coerce_verdict(raw, request.target), request=request,
                        snapshot=snapshot, pre=pre, meta=meta, started=started,
                        spend_before=spend_before,
                        pre_call_dirty=tuple(pre_call_dirty))
@@ -139,8 +161,8 @@ def _engine_failed(request: EngineRequest, exc: Exception, pre_call_dirty: list[
         finding_index=request.target.index, verdict="Not Fixed", gates=Gates(),
         changes=[], summary=f"remediation session failed: {type(exc).__name__}: {exc}")
     # An empty baseline reads every pre-existing forbidden file (all of .git) as this call's edit
-    return GuardedCall(verdict=verdict, snapshot=snapshot, pre=pre, meta=meta,
-                       started=started, spend_before=spend_before)
+    return GuardedCall(verdict=verdict, request=request, snapshot=snapshot, pre=pre,
+                       meta=meta, started=started, spend_before=spend_before)
 
 
 def harness_amend(remediation: RemediationVerdict, snapshot: dict[str, str | None], *,
@@ -151,21 +173,31 @@ def harness_amend(remediation: RemediationVerdict, snapshot: dict[str, str | Non
     """Replace the engine's self-report with what the harness can prove, reading the whole working tree rather than the reported ``changes``."""
     reverted: tuple[str, ...] = ()
     meta: dict = {}
+    rejected_diff = ""
     if pre is not None:
         post = _policy.enforce_post(request.policy_ctx, request.target, remediation, pre,
                                     repo=request.repo, before_snapshot=snapshot)
         reverted = tuple(post.reverted)
+        rejected_diff = post.rejected_diff
         meta = _post_meta(pre, post)
     diff = artifacts.derive_diff(request.repo, snapshot,
-                                 [c.file for c in remediation.changes if c.file])
+                                 [request.target.repo_ref(c.file)
+                                  for c in remediation.changes if c.file])
     evidence = to_evidence(remediation, provenance=_provenance(
         request, denied=denied, started=started, spend_before=spend_before))
     # The harness supplies mode, diff and file list; the engine couldn't know the first two and is unreliable on the third.
     contract = finalize(evidence, mode=request.mode, diff=diff,
                         files_touched=_files_touched(request.repo, evidence, snapshot,
                                                      pre_call_dirty))
+    # S10 always derives a diff, so edits it cannot show are not a fix: the runner already counts the
+    # case as not fixed, and the stored state must agree rather than read remediated (``finalize``
+    # keeps its contract for embedders that bring their own file list).
+    if contract.kind is RemediationKind.EDITS_APPLIED and not contract.diff:
+        contract = contract.model_copy(update={
+            "kind": RemediationKind.NO_ACTION, "disposition": Disposition.NOT_APPLICABLE})
     meta = _reconcile_post_meta(meta, contract)
-    return Amended(remediation=contract, reverted_paths=reverted, meta=meta)
+    return Amended(remediation=contract, reverted_paths=reverted, meta=meta,
+                   rejected_diff=rejected_diff)
 
 
 def _reconcile_post_meta(meta: dict, remediation: Remediation) -> dict:
@@ -194,17 +226,38 @@ def apply_plugin(target: RemediationTarget, out_dir: Path, *, cfg, repo: Path,
     """Remediate one *target* through the guards and persist its artefacts."""
     from vvaharness.remediation_agent import plugin_runner as _pr
 
+    # Every check below compares paths against THIS repo, so the target's file must be spelled as the repo has it
+    target.bind_repo(Path(repo))
     request = EngineRequest(target=target, repo=Path(repo), mode=mode, cfg=cfg,
                             verbose=verbose, policy_ctx=policy_ctx)
     guarded = call_with_guards(_pr._invoke, request)
-    amended = harness_amend(guarded.verdict, guarded.snapshot,
-                            request=request, pre=guarded.pre, denied=guarded.denied,
-                            started=guarded.started, spend_before=guarded.spend_before,
-                            pre_call_dirty=guarded.pre_call_dirty)
+    try:
+        amended = harness_amend(guarded.verdict, guarded.snapshot,
+                                request=guarded.request, pre=guarded.pre, denied=guarded.denied,
+                                started=guarded.started, spend_before=guarded.spend_before,
+                                pre_call_dirty=guarded.pre_call_dirty)
+    except Exception:
+        # Fail closed: an edit the harness could not finish judging must not outlive the case
+        _rollback_unjudged(guarded)
+        raise
     artifacts.write_case(out_dir, guarded.verdict, amended.remediation,
                          meta={**guarded.meta, **amended.meta}, target=target,
-                         reverted_paths=amended.reverted_paths)
+                         reverted_paths=amended.reverted_paths,
+                         rejected_diff=amended.rejected_diff)
     return amended.remediation
+
+
+def _rollback_unjudged(guarded: GuardedCall) -> None:
+    """Revert everything the engine call changed, as ``_engine_failed`` does for a crashed engine."""
+    repo = guarded.request.repo
+    now_dirty = artifacts.changed_files_whole_tree(repo)
+    new_untracked = [f for f in now_dirty if f not in set(guarded.pre_call_dirty)]
+    changed = (artifacts.changed_since_snapshot(repo, guarded.snapshot)
+               if guarded.snapshot else [])
+    to_revert = list(dict.fromkeys([*changed, *new_untracked]))
+    reverted = _policy.revert_files(repo, to_revert, guarded.snapshot) if to_revert else []
+    console.write(f"    [guard] post-call checks failed for finding {guarded.request.target.index}; "
+                  f"reverted {len(reverted)} edit(s)")
 
 
 def checkpoint_record(target: RemediationTarget, out_dir: Path,
@@ -252,7 +305,7 @@ def _base_meta(request: EngineRequest, started: datetime) -> dict:
     return {
         "severity": request.target.severity,
         "title": request.target.title,
-        "file": request.target.file,
+        "file": request.target.finding.file,
         "mode": request.mode,
         "generated": started.isoformat(),
     }
@@ -294,12 +347,68 @@ def _denied(request: EngineRequest, pre: Any, meta: dict, started: datetime,
                   f"{request.target.index} ({pre.decision.reason}) — agent skipped")
     return GuardedCall(
         verdict=verdict,
+        request=request,
         meta={**meta, "policy_action": pre.decision.action.value,
               "policy_reason": pre.decision.reason, "final_verdict": "REJECT"},
         denied=True,
         started=started,
         spend_before=spend_before,
     )
+
+
+def _case_snapshot(repo: Path, targets: dict[str, str | None],
+                   pre_call_snapshot: dict[str, str | None]) -> dict[str, str | None] | None:
+    """The case's rollback baseline over every file the engine could edit; ``None`` off git when the tree is over budget."""
+    if _policy.is_git_worktree(repo):
+        # Clean tracked files come back from the index; every path already modified or untracked
+        # needs its own copy, or rollback resets it to the index or deletes it
+        return {**pre_call_snapshot, **targets}
+    tree = artifacts.snapshot_tree(repo)
+    if tree is None:
+        return None
+    # a target that does not exist yet keeps its None entry: the fix may create it
+    return artifacts.TreeSnapshot({**targets, **tree}, tree.present)
+
+
+def _refuse_fix_mode(request: EngineRequest) -> EngineRequest:
+    """*request* in report-only mode: an edit the harness cannot snapshot it cannot roll back."""
+    if request.mode != "fix":
+        return request
+    warn_once(
+        _WARNED_TREE_BUDGET, f"tree-budget:{request.repo}",
+        "  [remediate] REFUSING fix mode: the target is not a git repository and holds more than "
+        f"{artifacts.TREE_SNAPSHOT_MAX_FILES} files or "
+        f"{artifacts.TREE_SNAPSHOT_MAX_BYTES // (1024 * 1024)} MiB, so its files cannot be "
+        "snapshotted before the edit, and an edit to one of them could be neither detected nor "
+        "reverted. Running report-only instead — scan a git checkout or a smaller --repo "
+        "subdirectory to enable fix mode.")
+    return replace(request, mode="report-only")
+
+
+def _symlink_safe_mode(repo: Path, mode: str) -> str:
+    """*mode*, downgraded to report-only when *repo* has escaping symlinks or could not be fully checked."""
+    if mode != "fix":
+        return mode
+    scan = _policy.scan_symlinks(repo)
+    if scan.escapes:
+        warn_once(
+            _WARNED_SYMLINK_ESCAPE, "fix-symlink-escape",
+            "  [remediate] REFUSING fix mode: the repository contains "
+            f"{len(scan.escapes)} symlink(s) resolving outside the checkout "
+            f"({_policy.describe_escapes(scan.escapes)}). A write through such a link lands on "
+            "the host and is invisible to the post-gate's git-status proof, so it could be "
+            "neither detected nor reverted. Running report-only instead — remove "
+            "the link(s) or scan a clean copy to enable fix mode.")
+        return "report-only"
+    if scan.incomplete:
+        warn_once(
+            _WARNED_SYMLINK_ESCAPE, "fix-symlink-unchecked",
+            "  [remediate] REFUSING fix mode: the check for symlinks resolving outside the "
+            f"checkout did not finish ({scan.incomplete}), so a link it did not reach could "
+            "carry a write onto the host. Running report-only instead — pass a smaller "
+            "--repo subdirectory, or fix the unreadable path, to enable fix mode.")
+        return "report-only"
+    return mode
 
 
 def _snapshot_targets(request: EngineRequest) -> list[str]:

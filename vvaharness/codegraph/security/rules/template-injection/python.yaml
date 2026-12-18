@@ -1,0 +1,29 @@
+# Copyright 2026 Visa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+rules:
+- id: py.template.render-string
+  kind: sink
+  family: template-injection
+  query: |
+    (call
+      function: [(identifier) @f (attribute attribute: (identifier) @f)]
+      (#match? @f "^(render_template_string|from_string|Template)$")
+      arguments: (argument_list . (_) @arg)) @call
+  file_requires: flask|jinja2|mako|django\.template
+  classify: template
+  skip_fixed: true
+  says: renders its argument as a template
+  cite: https://flask.palletsprojects.com/en/stable/api/#flask.render_template_string
+  cwe: CWE-1336

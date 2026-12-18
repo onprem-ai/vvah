@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -284,6 +285,22 @@ def test_the_local_daemon_gate_refuses_a_backslash_authority_that_misparses_as_l
     assert daemon.local_daemon("tcp://10.0.0.5\\@127.0.0.1:2375") is False
 
 
+@pytest.mark.parametrize(("uid", "warned"), [(0, True), (501, False)])
+def test_a_root_invoker_is_warned_that_the_container_runs_as_uid_0(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], uid: int, warned: bool
+) -> None:
+    """Root runs on, warned rather than refused (CI and Docker-in-Docker invoke as root), so the
+    warning is the whole guard: it must name uid 0 and what to do instead."""
+    monkeypatch.setattr(daemon.os, "getuid", lambda: uid)
+    confined = SimpleNamespace(info=lambda: {"SecurityOptions": ["name=seccomp,profile=builtin"]})
+    daemon.warn_weak_isolation(confined)
+    err = capsys.readouterr().err
+    assert ("runs as uid 0" in err) is warned
+    if warned:
+        assert "run vvaharness as an unprivileged user" in err
+    assert "seccomp" not in err
+
+
 def test_run_before_preflight_refuses(tmp_path: Path) -> None:
     del tmp_path
     with pytest.raises(SandboxUnavailableError, match="before a successful preflight"):
@@ -518,6 +535,12 @@ def test_the_sidecar_describes_neither_itself_nor_the_run_upstream() -> None:
     for line in ("httpd_suppress_version_string on", f"visible_hostname {egress.PROXY_HOSTNAME}",
                  "forwarded_for delete", "pinger_enable off", "cache_mem 0 MB"):
         assert line in conf
+
+
+def test_the_sidecar_caps_its_descriptor_table() -> None:
+    """Regression guard: with no cap squid sized its descriptor table from the container's
+    open-files limit and aborted in `xcalloc` on a host that sets it to 1073741816."""
+    assert "max_filedescriptors 65536" in egress.squid_conf(_MEDIATED_NETWORK).splitlines()
 
 
 @pytest.mark.parametrize("host", ["gw.corp .com", "*.smith.langchain.com", "a;b.com", "-x.com"])
@@ -845,6 +868,41 @@ def test_a_run_that_ends_at_once_still_relays_its_output(
     finally:
         sandbox.teardown()
     assert b"contained output" in capsysbinary.readouterr().out
+
+
+class _AttachStream:
+    """docker-py's attach stream as `pumping` sees it: iterable, with a `close` and the HTTP
+    response whose file holds the socket open."""
+
+    def __init__(self, *, fail_close: bool = False) -> None:
+        self.closed: list[str] = []
+        self._fail_close = fail_close
+        self._response = SimpleNamespace(close=lambda: self._close("response"))
+
+    def __iter__(self):
+        return iter([(b"contained output\n", None)])
+
+    def _close(self, what: str) -> None:
+        self.closed.append(what)
+        if self._fail_close:
+            raise OSError("socket already gone")
+
+    def close(self) -> None:
+        self._close("stream")
+
+
+@pytest.mark.parametrize("fail_close", [False, True])
+def test_pumping_closes_the_attach_stream_when_the_block_ends(fail_close: bool) -> None:
+    """Regression guard: the attach socket was left to garbage collection, freed at interpreter
+    shutdown after its file, so every `egress: none` run ended with "I/O operation on closed
+    file". The response goes first, since its file keeps the socket open; a close that fails
+    must not mask the run."""
+    from vvaharness.backends.sandbox.docker import stream
+
+    frames = _AttachStream(fail_close=fail_close)
+    with stream.pumping(SimpleNamespace(attach=lambda **_kw: frames)):
+        pass
+    assert frames.closed == ["response", "stream"]
 
 
 def _dead_pid() -> int:

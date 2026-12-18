@@ -1,0 +1,39 @@
+# Copyright 2026 Visa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+rules:
+- id: py.session.identity-without-rotation
+  kind: sink
+  family: session-fixation
+  repo_lacks: (?i)regenerate|rotate_token|cycle_key|session\.clear\(\)|new_session|invalidate\(|session\.flush\(|\blogin\(\s*request\b|login_user\(
+  query: |
+    (assignment
+      left: (subscript value: (_) @recv (#match? @recv "(?i)session$")
+                       subscript: (string) @key (#match? @key "(?i)user|uid|account|auth|logged|login|member")) @call)
+  show: session identity set without rotating the session
+  says: the session is bound to a user without issuing a new session identifier
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html#renew-the-session-id-after-any-privilege-level-change
+  cwe: CWE-384
+- id: py.session.id-from-input
+  kind: sink
+  family: session-fixation
+  query: |
+    (assignment
+      left: (subscript subscript: (string) @key (#match? @key "(?i)sess(ion)?_?id|^.sid.$|^.session.$"))
+      right: [(identifier) (subscript) (call) (attribute)] @arg) @call
+  unless: (?i)uuid|token_hex|token_urlsafe|urandom|secrets\.|random|generate|new_session|hashlib|\.hex\(\)
+  show: session identifier taken from a variable
+  says: a session identifier cookie is set from a value that is not freshly generated here
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html#session-id-generation-and-verification-permissive-and-strict-session-management
+  cwe: CWE-384

@@ -396,3 +396,14 @@ def test_api_remediate_auto_config_inside_repo_falls_back(monkeypatch, tmp_path,
 
     assert loaded == [str(_packaged_default())]
     assert "ignoring config inside the scan target" in capsys.readouterr().err
+
+
+def test_refusal_warnings_strip_terminal_controls_from_the_path(tmp_path, capsys):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    cfg = tmp_path / "con\x1b[2Jfig.yaml"
+    trusted_config(str(cfg), repo, explicit=False)
+    trusted_config(str(cfg), repo, explicit=True)
+    err = capsys.readouterr().err
+    assert "holds the scan target" in err and "sits above the scan target" in err
+    assert "\x1b" not in err

@@ -36,6 +36,7 @@ import pytest
 from vvaharness.backends.llm import cli as claude_cli
 from vvaharness.remediation_agent import plugin_runner
 from vvaharness.remediation_agent.models import RemediationVerdict
+from vvaharness.util import write_jail
 
 
 @pytest.fixture(autouse=True)
@@ -52,11 +53,14 @@ def _caps(monkeypatch, **over):
             "json_schema": True, "tools": True, "disallowed_tools": True,
             "permission_prompts": True, "strict_mcp_config": True,
             "setting_sources": True, "disable_slash_commands": True,
+            "settings": True,
             "permission_modes": {"acceptEdits", "auto", "default", "dontAsk",
                                  "manual", "plan", "bypassPermissions"},
             "probed": True}
     caps.update(over)
     monkeypatch.setattr(claude_cli.discovery, "_cli_capabilities", lambda: caps)
+    # /repo does not exist; the hook's own self-test runs for real in tests/test_write_jail.py
+    monkeypatch.setattr(write_jail, "_require_blocking", lambda command, root: None)
 
 
 def _verdict_envelope():
@@ -107,7 +111,7 @@ def _run(monkeypatch, mode="fix", allowed_tools=None, stdout=None):
     cfg = _cfg(allowed_tools)
     raw = plugin_runner._invoke_cli(
         "FIX THIS", cfg=cfg, repo=Path("/repo"), mode=mode,
-        sr=cfg.step_remediate, verbose=False, tag="t")
+        verbose=False, tag="t")
     return seen["cmd"], raw
 
 
@@ -149,7 +153,7 @@ def test_an_old_binary_omits_the_schema_and_names_what_is_lost(monkeypatch, caps
     _caps(monkeypatch, json_schema=False)
     cfg = _cfg()
     plugin_runner._invoke_cli("FIX", cfg=cfg, repo=Path("/repo"), mode="fix",
-                              sr=cfg.step_remediate, verbose=False, tag="t")
+                              verbose=False, tag="t")
     assert "--json-schema" not in seen["cmd"]
     assert "not schema-validated" in capsys.readouterr().err
 
@@ -212,6 +216,28 @@ def test_fix_mode_auto_approves_edits_and_hard_denies_prompts(monkeypatch):
     assert "--add-dir" not in cmd
 
 
+def test_fix_mode_installs_the_write_jail_for_the_repo(monkeypatch):
+    """--restricted confines writes by path; the hook refuses one that resolves outside."""
+    cmd, _ = _run(monkeypatch, mode="fix")
+    settings = json.loads(_flag_values(cmd, "--settings")[0])
+    (entry,) = settings["hooks"]["PreToolUse"]
+    assert {"Edit", "Write"} <= set(entry["matcher"].split("|"))
+    assert entry["hooks"][0]["command"] == write_jail.hook_command(Path("/repo").resolve())
+
+
+def test_report_mode_installs_no_write_jail(monkeypatch):
+    cmd, _ = _run(monkeypatch, mode="report-only")
+    assert "--settings" not in cmd
+
+
+def test_fix_mode_refuses_a_binary_that_cannot_carry_the_write_jail(monkeypatch):
+    _capture(monkeypatch)
+    _caps(monkeypatch, settings=False)
+    with pytest.raises(RuntimeError, match="--settings"):
+        plugin_runner._invoke_cli("FIX", cfg=_cfg(), repo=Path("/repo"), mode="fix",
+                                  verbose=False, tag="t")
+
+
 def test_report_mode_gets_no_writer_and_no_accept_edits(monkeypatch):
     """report-only must not be able to edit the target at all."""
     cmd, _ = _run(monkeypatch, mode="report")
@@ -258,7 +284,7 @@ def test_each_flag_degrades_independently_with_a_named_warning(monkeypatch, caps
     _caps(monkeypatch, **{cap: False})
     cfg = _cfg()
     plugin_runner._invoke_cli("FIX", cfg=cfg, repo=Path("/repo"), mode="fix",
-                              sr=cfg.step_remediate, verbose=False, tag="t")
+                              verbose=False, tag="t")
     assert flag not in seen["cmd"]
     err = capsys.readouterr().err
     assert "WARN" in err and cap.replace("_", "-") in err
@@ -274,9 +300,11 @@ def test_fix_mode_announces_the_missing_redaction_split_once(monkeypatch, capsys
     cfg = _cfg()
     for _ in range(2):
         plugin_runner._invoke_cli("FIX", cfg=cfg, repo=Path("/repo"), mode="fix",
-                                  sr=cfg.step_remediate, verbose=False, tag="t")
+                                  verbose=False, tag="t")
     err = capsys.readouterr().err
-    assert err.count("via:deepagents-only") == 1, "notice must fire once per process"
+    assert err.count("UNREDACTED, secrets included") == 1, "notice must fire once per process"
+    # the CLI's native reads reach the provider raw, so the notice must never say otherwise
+    assert "still redacted" not in err
     # And no fake subagent was smuggled in to paper over it.
     assert "--agents" not in seen["cmd"]
 
@@ -284,7 +312,7 @@ def test_fix_mode_announces_the_missing_redaction_split_once(monkeypatch, capsys
 def test_report_mode_makes_no_redaction_claim(monkeypatch, capsys):
     """report-only never edits, so the split is irrelevant there — stay quiet."""
     _run(monkeypatch, mode="report")
-    assert "via:deepagents-only" not in capsys.readouterr().err
+    assert "UNREDACTED" not in capsys.readouterr().err
 
 
 # ── routing ──────────────────────────────────────────────────────────────────

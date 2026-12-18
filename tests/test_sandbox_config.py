@@ -18,19 +18,26 @@ from __future__ import annotations
 
 import os
 import re
+import sqlite3
 import sys
+import tempfile
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
 from vvaharness.backends.sandbox.config import (
     CONTAINER_WORKDIR,
+    REFERENCE_TARGET,
     REPO_TARGET,
     STATE_TARGET,
     env_policy,
     host_paths_note,
+    image_route_message,
+    image_unrunnable_roles,
     level_of,
     load_sandbox_config,
+    reference_copy,
     refuse_split_overlay,
     requested,
     spec_from,
@@ -1650,3 +1657,173 @@ def test_the_host_paths_note_maps_each_container_path_the_run_printed(tmp_path: 
     assert "/workspace/.git" not in note
     assert "re-run the same command here with --resume" in note
     assert "--resume" not in host_paths_note(spec.mounts, "remediate")
+
+
+def _reference_db(path: Path, tables: tuple[str, ...] | None = None) -> Path:
+    """A SQLite file holding *tables*, by default every table `vvaharness setup` creates."""
+    from vvaharness.orchestrator.store.reference import TABLES
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    names = tables if tables is not None else (*(name for name, _ in TABLES), "meta")
+    with closing(sqlite3.connect(path)) as con:
+        for name in names:
+            con.execute(f"CREATE TABLE {name} (x TEXT)")
+        con.commit()
+    return path
+
+
+@pytest.fixture
+def scratch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """This test's own temp directory, so the copy directories it leaves behind can be counted."""
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    return scratch
+
+
+def test_a_contained_run_is_given_a_copy_of_the_reference_db_never_the_original(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scratch: Path,
+) -> None:
+    """Regression guard: the container's HOME is tmpfs, so the default DB path did not exist
+    there and every contained run ran without MITRE data. The run gets a copy, as the one file."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    original = _reference_db(tmp_path / "custom" / "mitre.db")
+    (original.parent / "beside.txt").write_text("not for the container\n")
+    monkeypatch.setenv("VVAHARNESS_MITRE_DB", str(original))
+
+    with reference_copy() as copy:
+        assert copy is not None
+        assert copy.read_bytes() == original.read_bytes()
+        assert copy.stat().st_mode & 0o777 == 0o644
+        spec = spec_from(_cfg(SandboxFs.READ_ONLY), repo, {}, reference=copy)
+        # The copy's private directory is mounted (a single-file bind with a space in its path
+        # is empty on Docker Desktop), and it holds the copy and nothing else.
+        mount = next(m for m in spec.mounts if m.target == REFERENCE_TARGET.parent)
+        assert mount.source == copy.parent
+        assert [p.name for p in copy.parent.iterdir()] == [copy.name]
+        assert not mount.writable
+        sources = {m.source for m in spec.mounts}
+        assert original not in sources
+        assert original.parent not in sources
+    assert not copy.exists()
+    assert list(scratch.iterdir()) == []
+
+
+def test_no_reference_db_on_the_host_mounts_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scratch: Path,
+) -> None:
+    """The contained run then warns and continues, exactly as a host run without one does."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setenv("VVAHARNESS_MITRE_DB", str(tmp_path / "absent.db"))
+
+    with reference_copy() as copy:
+        assert copy is None
+        spec = spec_from(_cfg(), repo, {}, reference=copy)
+    assert not {REFERENCE_TARGET, REFERENCE_TARGET.parent} & {m.target for m in spec.mounts}
+    assert list(scratch.iterdir()) == []
+
+
+def test_a_reference_db_inside_the_state_directory_still_reaches_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scratch: Path,
+) -> None:
+    """No mount may come from inside the state directory, and `VVAHARNESS_STATE_DIR=~/.vvaharness`
+    puts the default DB there. The copy is mounted, so the run is neither refused nor without it."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    state = tmp_path / "state"
+    monkeypatch.setenv("VVAHARNESS_STATE_DIR", str(state))
+    monkeypatch.setenv("VVAHARNESS_MITRE_DB",
+                       str(_reference_db(state / "reference" / "mitre.db")))
+
+    with reference_copy() as copy:
+        assert copy is not None
+        spec = spec_from(_cfg(), repo, {}, reference=copy)
+        assert _targets(spec)[str(REFERENCE_TARGET.parent)] == "ro"
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        pytest.param(lambda p: (p.parent.mkdir(parents=True), p.write_text("PRIVATE KEY\n")),
+                     id="not-sqlite"),
+        pytest.param(lambda p: _reference_db(p, ("runs", "findings")), id="another-sqlite-db"),
+    ],
+)
+def test_a_file_that_is_not_the_reference_db_never_reaches_the_container(
+    make, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scratch: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A mis-set VVAHARNESS_MITRE_DB naming a key, or the state DB holding every target's
+    findings (a SQLite file too, so the header alone cannot tell), must not be shown to an
+    untrusted target. The run continues without MITRE data, and says why."""
+    wrong = tmp_path / "elsewhere" / "file"
+    make(wrong)
+    monkeypatch.setenv("VVAHARNESS_MITRE_DB", str(wrong))
+
+    with reference_copy() as copy:
+        assert copy is None
+    err = capsys.readouterr().err
+    assert "is not a MITRE reference database" in err
+    assert f"VVAHARNESS_MITRE_DB={wrong}" in err
+    assert list(scratch.iterdir()) == []
+
+
+def test_the_host_paths_note_leaves_out_the_deleted_reference_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scratch: Path,
+) -> None:
+    """The note prints after the run, when the copy it would name is already gone."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setenv("VVAHARNESS_MITRE_DB", str(_reference_db(tmp_path / "ref" / "mitre.db")))
+    with reference_copy() as copy:
+        spec = spec_from(_cfg(), repo, {}, reference=copy)
+    assert str(REFERENCE_TARGET) not in host_paths_note(spec.mounts, "scan")
+
+
+# ── model routes the image cannot run ─────────────────────────────────────────
+
+def _routed(**models: object) -> Config:
+    return Config({"sandbox": {"via": "docker"}, "models": models})
+
+
+def test_the_image_cannot_run_a_cli_role_or_s11_on_sdk() -> None:
+    """The image has no `claude` CLI: `via: cli` runs it, and S11 on `via: sdk` resolves it on
+    PATH. A role naming no `via:` is a `cli` role, so it is caught too, bare string or not."""
+    cfg = _routed(
+        deepdive={"id": "claude-opus-4-7", "via": "cli"},
+        verify={"id": "claude-haiku-4-5"},
+        threatmodel="claude-sonnet-4-6",
+        validate={"orchestrator": {"id": "claude-opus-4-7", "via": "sdk"}},
+    )
+    assert image_unrunnable_roles(cfg) == {
+        "deepdive": "cli", "verify": "", "threatmodel": "", "validate": "sdk"}
+
+
+def test_the_image_runs_sdk_deepagents_and_openai_roles() -> None:
+    """`claude-agent-sdk` carries its own CLI for every stage but S11."""
+    cfg = _routed(
+        deepdive={"id": "claude-opus-4-7", "via": "sdk"},
+        verify={"id": "claude-haiku-4-5", "via": "deepagents"},
+        chain={"id": "gpt-5", "via": "openai"},
+        validate={"orchestrator": {"id": "claude-opus-4-7", "via": "deepagents"}},
+    )
+    assert image_unrunnable_roles(cfg) == {}
+
+
+def test_the_route_message_names_each_role_and_the_ways_out() -> None:
+    message = image_route_message({"deepdive": "cli", "verify": ""})
+    assert "models.deepdive (via: cli)" in message
+    assert "models.verify (no via:, so cli)" in message
+    assert "the image has no `claude` CLI" in message
+    assert "via: deepagents" in message and "via: sdk" in message and "via: openai" in message
+    assert "--no-sandbox" in message
+    assert "Install" not in message
+
+
+def test_the_route_message_does_not_offer_sdk_for_s11() -> None:
+    """S11 on `via: sdk` needs the CLI too, so `sdk` is no way out for it."""
+    message = image_route_message({"validate": "sdk"})
+    assert "or via: openai (S11 runs the `claude` CLI on via: sdk too)" in message
+    assert "via: sdk or via: openai" not in message

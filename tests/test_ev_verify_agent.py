@@ -33,6 +33,7 @@ from vvaharness.exploit_verification.executor import EvResponse
 import vvaharness.exploit_verification.executor._core as core_mod
 from vvaharness.exploit_verification.mapping import EndpointMatch
 from vvaharness.exploit_verification.options import EVOptions
+from vvaharness.exploit_verification.settings import EV_MODULES
 from vvaharness.backends.llm import deepagents as _da_backend
 from vvaharness.exploit_verification.verify import _da_attacker
 from vvaharness.exploit_verification.verify import agent
@@ -41,20 +42,6 @@ from vvaharness.exploit_verification.verify import run as run_mod
 from vvaharness.exploit_verification.verify.model import Verdict
 from vvaharness.report.cvss import score as cvss_score
 from test_ev_config import ev_block
-
-
-# ── fake model messages ──────────────────────────────────────────────────────
-
-def _text(t):
-    return SimpleNamespace(type="text", text=t)
-
-
-def _tool(id, name, inp):
-    return SimpleNamespace(type="tool_use", id=id, name=name, input=inp)
-
-
-def _msg(stop, content):
-    return SimpleNamespace(stop_reason=stop, content=content, usage=None)
 
 
 # ── loop mechanics (agent.run_loop in isolation) ─────────────────────────────
@@ -210,7 +197,7 @@ def test_no_endpoint_is_inconclusive():
 
 
 def test_one_request_budget_is_shared_across_a_findings_mapped_endpoints(monkeypatch):
-    """`max_requests_per_finding` is per FINDING, spanning every endpoint it maps to — not
+    """The per-finding request cap is per FINDING, spanning every endpoint it maps to — not
     per endpoint. verify_candidate threads one budget through each verify_finding call, so a
     finding that confirms on none of its endpoints cannot exceed the single cap however many
     endpoints it maps to. Without the shared budget each endpoint would spend a fresh cap."""
@@ -222,7 +209,7 @@ def test_one_request_budget_is_shared_across_a_findings_mapped_endpoints(monkeyp
     monkeypatch.setattr(core_mod, "_send", fake_send)
 
     cfg = SimpleNamespace(models=SimpleNamespace(verify="m"),
-                          step6_exploit_verification=ev_block(**{"max_requests_per_finding": 3}))
+                          step6_exploit_verification=ev_block(max_requests_per_finding=3))
     ep1 = EndpointHint(method="GET", path="/greet", query_params={"name": "guest"})
     ep2 = EndpointHint(method="GET", path="/hello", query_params={"name": "guest"})
     matches = [EndpointMatch(endpoint=ep1, method="GET", param="name", location="query"),
@@ -675,7 +662,7 @@ def test_each_purpose_resolves_its_own_model():
     cfg = _models(attacker=_node("sdk", "atk"), judge=_node("cli", "jdg"),
                   classify=_node("openai", "cls"), mapper=_node("cli", "map"))
     got = {p: run_mod._model_id(run_mod._ev_model(cfg, p))
-           for p in run_mod._EV_PURPOSES}
+           for p in EV_MODULES}
     assert got == {"attacker": "atk", "judge": "jdg",
                    "classify": "cls", "mapper": "map"}
 
@@ -740,7 +727,7 @@ def test_run_loop_routes_a_deepagents_attacker_to_the_da_runner(monkeypatch):
     assert captured["system"] == "SYS" and captured["user"] == "USER"
     assert captured["max_turns"] == 7 and captured["repo_root"] == "/repo"
     assert captured["cfg"] is cfg
-    assert captured["effort"] is None                    # no EV block -> no tier
+    assert captured["effort"] == "high"                  # no EV block -> the registered tier
     assert captured["http_out"] == "HTTP 200 ok"        # http_request -> handler
     assert captured["extra_out"] == "PATH-JSON"          # other -> extra_dispatch
     assert "unknown tool" in captured["unknown_out"]     # unrecognised -> error string
@@ -765,7 +752,7 @@ def test_the_retired_single_model_field_is_ignored():
     cfg = SimpleNamespace(
         models=SimpleNamespace(deepdive=_node("sdk", "deep")),
         step6_exploit_verification=ev_block(model="deepdive"))
-    assert all(run_mod._ev_model(cfg, p) is None for p in run_mod._EV_PURPOSES)
+    assert all(run_mod._ev_model(cfg, p) is None for p in EV_MODULES)
 
 
 def test_no_attacker_keeps_the_judge_and_drops_only_the_loop(monkeypatch):
@@ -1016,6 +1003,106 @@ def test_the_probe_agent_cannot_self_report_mechanism_only():
     assert "mechanism_only" not in Verdict.schema_json_compact()
 
 
+# ── a blind defect's callback is the property the response never shows ──────
+#
+# A blind SSRF or blind command execution never shows its consequence in a response, so a
+# judge reading only response bytes rules it mechanism-only, or confirms and scores no
+# impact. A callback only the defect produces (oracle.is_oob_proof) stands over exactly
+# those two readings, and turns a "refuted" into INCONCLUSIVE. Nothing else changes: a
+# hint, an XXE or deserialization callback, or a judge that cannot rule decides as before.
+
+def _tell(subtype, evidence, confidence):
+    return lambda *a, **k: Verdict(status="CONFIRMED", subtype=subtype,
+                                   confidence=confidence, evidence=evidence)
+
+
+_SSRF_PROOF = _tell("ssrf", run_mod.oracle._OOB_SSRF_EVIDENCE, "high")
+_CMD_PROOF = _tell("cmd", run_mod.oracle._OOB_CMD_EVIDENCE, "high")
+
+
+@pytest.mark.parametrize("proof", [_SSRF_PROOF, _CMD_PROOF], ids=["ssrf", "cmd"])
+def test_a_callback_proof_stands_over_mechanism_only(monkeypatch, proof):
+    _judge_says(monkeypatch, verdict="insufficient_evidence", mechanism_confirmed=True,
+                evidence="identical 202 to the baseline; the proof is the callback")
+    monkeypatch.setattr(run_mod.oracle, "confirm", proof)
+    v = run_mod.verify_finding(_finding(), _match(), _opts(), AuthConfig(), cfg=_cfg())
+    assert v.status == "CONFIRMED" and v.method == "deterministic-backed"
+    assert v.reason_source == "rule" and not v.mechanism_only
+    assert v.cvss_vector == "" and v.cvss_score is None      # no impact score is invented
+    assert "confirmed on the callback itself" in v.evidence
+
+
+def test_a_callback_proof_stands_over_a_zero_impact_score(monkeypatch):
+    _judge_says(monkeypatch, cvss_vector="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N",
+                cvss_score=0.0)
+    monkeypatch.setattr(run_mod.oracle, "confirm", _SSRF_PROOF)
+    v = run_mod.verify_finding(_finding(), _match(), _opts(), AuthConfig(), cfg=_cfg())
+    assert v.status == "CONFIRMED" and v.cvss_vector == "" and v.cvss_score is None
+
+
+def test_a_callback_proof_keeps_a_judge_score_it_did_give(monkeypatch):
+    # The ordinary confirm path, untouched: the judge's own non-zero vector is kept
+    _judge_says(monkeypatch)
+    monkeypatch.setattr(run_mod.oracle, "confirm", _SSRF_PROOF)
+    v = run_mod.verify_finding(_finding(), _match(), _opts(), AuthConfig(), cfg=_cfg())
+    assert v.status == "CONFIRMED" and v.cvss_score == 4.3
+
+
+def test_a_refuted_callback_proof_is_inconclusive_not_refuted(monkeypatch):
+    _judge_says(monkeypatch, verdict="refuted", evidence="the request was rejected")
+    monkeypatch.setattr(run_mod.oracle, "confirm", _SSRF_PROOF)
+    v = run_mod.verify_finding(_finding(), _match(), _opts(), AuthConfig(), cfg=_cfg())
+    assert v.status == "INCONCLUSIVE"
+    assert "neither a confirmation nor a refutation" in v.evidence
+
+
+def test_a_callback_proof_does_not_override_nothing_observed(monkeypatch):
+    # insufficient_evidence WITHOUT mechanism_confirmed: the judge saw no behaviour at all
+    _judge_says(monkeypatch, verdict="insufficient_evidence", mechanism_confirmed=False)
+    monkeypatch.setattr(run_mod.oracle, "confirm", _SSRF_PROOF)
+    v = run_mod.verify_finding(_finding(), _match(), _opts(), AuthConfig(), cfg=_cfg())
+    assert v.status == "INCONCLUSIVE"
+
+
+def test_a_callback_proof_does_not_stand_in_for_a_missing_ruling(monkeypatch):
+    _judge_says(monkeypatch)
+    monkeypatch.setattr(run_mod.judge, "judge", lambda *a, **k: None)
+    monkeypatch.setattr(run_mod.oracle, "confirm", _SSRF_PROOF)
+    v = run_mod.verify_finding(_finding(), _match(), _opts(), AuthConfig(), cfg=_cfg())
+    assert v.status == "INCONCLUSIVE"
+
+
+@pytest.mark.parametrize("tell", [
+    _tell("cmd", "OOB callback received, but without the shell-computed value", "low"),
+    _tell("deser", "OOB callback received from the deserialization payload", "low"),
+    _tell("xxe", "OOB callback received from the XXE payload", "low"),
+    _tell("ssrf", "cloud metadata content fetched: ami-1234abcd", "high"),
+], ids=["cmd-hint", "deser-hint", "xxe-hint", "ssrf-in-band"])
+@pytest.mark.parametrize("reply", [
+    {"verdict": "insufficient_evidence", "mechanism_confirmed": True},
+    {"cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N", "cvss_score": 0.0},
+], ids=["mechanism-only", "zero-impact"])
+def test_only_a_callback_proof_overrides_the_judge(monkeypatch, tell, reply):
+    _judge_says(monkeypatch, **reply)
+    monkeypatch.setattr(run_mod.oracle, "confirm", tell)
+    v = run_mod.verify_finding(_finding(), _match(), _opts(), AuthConfig(), cfg=_cfg())
+    assert v.status == "INCONCLUSIVE"
+
+
+@pytest.mark.parametrize("tell, hint", [
+    (_SSRF_PROOF, False),
+    (_tell("deser", "OOB callback received from the deserialization payload", "low"), True),
+], ids=["proof", "hint"])
+def test_the_judge_is_told_whether_a_tell_is_a_hint(monkeypatch, tell, hint):
+    _judge_says(monkeypatch)
+    seen = {}
+    monkeypatch.setattr(run_mod.judge, "judge",
+                        lambda *a, **k: seen.update(k) or {"verdict": "insufficient_evidence"})
+    monkeypatch.setattr(run_mod.oracle, "confirm", tell)
+    run_mod.verify_finding(_finding(), _match(), _opts(), AuthConfig(), cfg=_cfg())
+    assert seen["tell_hint"] is hint
+
+
 # ── a confirm says why it matters, in plain language ─────────────────────────
 
 def test_a_confirm_carries_the_plain_consequence(monkeypatch):
@@ -1203,7 +1290,7 @@ def test_the_attacker_prompt_keeps_the_tell_it_must_adapt_from():
 # callee's signature default equals the shipped default, so nothing looks wrong until a
 # tuned profile has no effect.
 
-def test_attacker_knobs_reach_the_loop(monkeypatch):
+def test_the_attacker_turn_cap_comes_from_the_profile_and_the_result_cap_from_code(monkeypatch):
     seen: dict = {}
     monkeypatch.setattr(run_mod, "_ev_model",
                         lambda cfg, purpose: SimpleNamespace(id="claude-x", via="sdk"))
@@ -1222,7 +1309,7 @@ def test_attacker_knobs_reach_the_loop(monkeypatch):
                               "attacker.max_tool_result_chars": 333}))
     run_mod.verify_finding(_finding(), _match(), _opts(), AuthConfig(), cfg=cfg)
     assert seen["max_turns"] == 4
-    assert seen["max_tool_result_chars"] == 333
+    assert "max_tool_result_chars" not in seen
 
 
 def test_the_attacker_block_can_switch_the_loop_off(monkeypatch):
@@ -1240,7 +1327,7 @@ def test_the_attacker_block_can_switch_the_loop_off(monkeypatch):
     run_mod.verify_finding(_finding(), _match(), _opts(), AuthConfig(), cfg=cfg)
 
 
-def test_judge_knobs_reach_the_ruling(monkeypatch):
+def test_the_judge_rules_on_its_own_caps_not_the_profiles(monkeypatch):
     seen: dict = {}
     _loop_that_lands(monkeypatch)
 
@@ -1253,8 +1340,7 @@ def test_judge_knobs_reach_the_ruling(monkeypatch):
                           step6_exploit_verification=ev_block(**{
                               "judge.max_tokens": 444, "judge.max_records": 5}))
     run_mod.verify_finding(_finding(), _match(), _opts(), AuthConfig(), cfg=cfg)
-    assert seen["max_tokens"] == 444
-    assert seen["max_records"] == 5
+    assert seen.get("max_tokens") is None and seen.get("max_records") is None
 
 
 # ── the DeepAgents attacker runner (verify._da_attacker) ──────────────────────

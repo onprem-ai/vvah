@@ -1,6 +1,8 @@
 ---
 name: code-exploration
-description: Exhaustive repository exploration procedure — Glob the whole tree into a written inventory, group it by directory, and account for every file including templates, Dockerfiles, compose and k8s manifests, nginx/uwsgi/gunicorn config, CI workflows, dotfiles, SQL migrations, static assets and __init__.py. Load FIRST, before any lens, when you are asked to map a repository, enumerate its attack surface, find entry points, decide what is in scope, or conclude that something is absent. Covers reading paginated files to the last line, following handler-to-template and handler-to-model edges with GraphImporters / GraphNeighbors, and reporting coverage gaps honestly.
+description: Exhaustive repository exploration procedure — Glob the whole tree into a written inventory, group it by directory, and account for every file including templates, Dockerfiles, compose and k8s manifests, nginx/uwsgi/gunicorn config, CI workflows, dotfiles, SQL migrations, static assets and __init__.py. Load FIRST, before any lens, when you are asked to map a repository, enumerate its attack surface, find entry points, decide what is in scope, or conclude that something is absent. Covers reading paginated files to the last line, following handler-to-template and handler-to-model edges with InspectCode / TraceImpact, and reporting coverage gaps honestly.
+metadata:
+  kind: procedure
 ---
 
 <!--
@@ -66,8 +68,8 @@ Those gaps are where findings hide, and the two shapes below are why. Both are i
    directory, with a count. Not "I looked around".
 2. **The file was opened and read to its last line.** Not a `Grep` hit with two lines of
    context. Not the first page of a paginated `Read`.
-3. **A repo-relative path and a real `line_start..line_end`** copied from the numbered `Read`
-   output, plus exactly one most-specific CWE id.
+3. **A repo-relative path and a real `line_start..line_end`** taken from the line numbers the
+   `Read` result shows (section 3 says how), plus exactly one most-specific CWE id.
 4. **For any absence claim** — no auth, no escaping, no rate limit, no TLS — name the files
    you opened looking for the control. An absence asserted against an unread directory is not
    a finding, it is the shape of one.
@@ -77,8 +79,13 @@ Those gaps are where findings hide, and the two shapes below are why. Both are i
 `Glob` first, always, and never start from the file you were handed.
 
 ```
-**/*            → every path, dotfiles included; this is the inventory
+**/*            → every path; some Glob tools leave out names that start with a dot
+**/.*           → dotfiles, such as .env and .dockerignore
+**/.*/**/*      → files inside dot-directories, such as .github/workflows/
 ```
+
+Run all three; together they are the inventory. Leave `.vvaharness/` out of it: that
+directory holds this session's skill files, not the code under review.
 
 Then split the inventory by directory and write the group list down as your plan. The shape of
 that plan, for a mid-sized Flask-style application, is a census like:
@@ -97,17 +104,16 @@ are mid-pass.
 
 Three ways the inventory itself lies, all of which you must check for:
 
-- **`Glob` truncates at 500 hits**, appending `... (N more)`. If you see that line, your
-  inventory is a prefix — narrow by subtree (`routes/**`, `frontend/**`) until every group
-  returns whole.
+- **`Glob` can cut a large result short.** It then ends with a note that more paths exist or
+  that the search stopped early, and your inventory is a prefix — narrow by subtree
+  (`routes/**`, `frontend/**`) until every group returns whole.
 - **Scope exclusions are invisible in `Glob` but loud in `Read`.** A path outside the scan
-  scope returns `ERROR: path '<p>' is excluded from the scan scope (not in the scanned file
-  inventory)`. That is a third state, neither read nor unread — record it as excluded, not as
-  clean.
+  scope returns an error that says it is excluded from the scan scope. That is a third state,
+  neither read nor unread — record it as excluded, not as clean.
 - **Do not substitute a graph node list for the inventory.** The graph walk skips the entire
   dot-namespace — files like `.dockerignore`, `.prettierrc` and `.pylintrc` exist in the tree
-  and none is a file node. `Glob` returns them. Glob is the inventory; the graph is an index
-  over part of it.
+  and none is a file node. `Glob` returns them when the pattern names the dot (`**/.*`). Glob is
+  the inventory; the graph is an index over part of it.
 
 ## 2. The file classes a source-only sweep skips
 
@@ -116,12 +122,14 @@ Glob them by name.
 
 **Templates and views** — `**/*.html`, `**/*.jinja2`, `**/*.j2`, `**/*.jsx`, `**/*.tsx`,
 `**/*.vue`, `**/*.erb`, `**/*.jsp`, `**/*.twig`, `**/*.hbs`, `**/*.ejs`, `**/*.blade.php`.
-The escape decision lives here, not in the handler. `Grep` templates for `| safe`,
-`safe_columns`, `autoescape false`, `{{{`, `html_safe`, `raw(`, `dangerouslySetInnerHTML`,
-`v-html`. That grep is usually short — a handful of lines across the whole template tree —
-and each line it returns is a location where escaping was switched off deliberately, in the
-form `{{ note.text | safe }}` or `render_table(rows, safe_columns=['text'])`. Short is not the
-same as empty: read every hit.
+The escape decision lives here, not in the handler. `Grep` the templates (pass their pattern as
+`glob`) for `safe`, `safe_columns`, `autoescape false`, `html_safe`, `raw`,
+`dangerouslySetInnerHTML` and `v-html`: `safe` also finds the `| safe` filter, and `raw` finds
+`raw(`. Triple-brace output needs braces, which a regular-expression search may reject, so find
+it by reading the templates a handler renders. These searches are usually short — a handful of
+lines across the whole template tree — and each line it returns is a location where escaping
+was switched off deliberately, in the form `{{ note.text | safe }}` or
+`render_table(rows, safe_columns=['text'])`. Short is not the same as empty: read every hit.
 
 **Container and orchestration** — `Dockerfile*`, `**/Dockerfile`, `docker-compose*.y*ml`,
 `**/*.tf`, `**/*.tfvars`, `k8s/**`, `**/*deployment*.y*ml`, `**/values.yaml`,
@@ -171,24 +179,23 @@ expect:
 
 ## 3. READ TO THE END
 
-`Read` is paginated — `read(file_path, offset=0, limit=2000)` — and its output is byte-capped,
-so a large file returns a **prefix**. A file read halfway produces exactly the same false
-"absent" conclusion as a file never read, and produces it with more confidence.
+`Read` returns one page at a time, and a large file can also be cut at a size limit. A file
+read halfway produces exactly the same false "absent" conclusion as a file never read, and
+produces it with more confidence.
 
-- Watch the tail of every `Read` for `... [truncated]` or
-  `…[truncated N chars to fit context — re-read a specific line range with Read offset/limit
-  if you need more]`. Either marker means you hold a prefix.
-- **Continue from the last line number you were shown.** `offset` is a 0-based line index and
-  output is `cat -n` style, so a first page ending at displayed line 2000 continues at
-  `offset: 2000`. Repeat until the tail carries no truncation marker.
-- **Confirm you reached the end**: a `Read` whose `offset` is past the final line returns
-  `(file is empty or offset past EOF)`. That, or a page shorter than `limit` with no truncation
-  marker, is the proof the file is finished. Assumption is not proof.
-- **One exception, and it is a trap.** The reader only decodes the first 800,000 characters of
-  a file and caps each rendered page at 200,000. On a file larger than that, the EOF marker is
-  a *false* end-of-file — it means you exhausted the window, not the file. `Grep` the file for
-  a construct you expect near its end; if it hits at a line your pages never reached, record
-  the file as partially read in your coverage report.
+- **Pass `offset` and `limit` yourself**, for example `limit: 1000`. The default page can be
+  short.
+- **A page may not be the end** when it returns as many lines as your `limit`, shows a
+  `next offset`, or carries a note that output was cut. Call `Read` again with `offset` set
+  to the last line number you were shown, and repeat.
+- **Take line numbers from the result.** When its lines carry no numbers, the header
+  `lines A-B` above them gives the first one, A; count down from there.
+- **Confirm you reached the end**: a page with fewer lines than your `limit` and no such note,
+  or a call that says the offset is past the end of the file. Assumption is not proof.
+- **One exception, and it is a trap.** On a very large file a reader can stop at a size limit
+  and still look finished. `Grep` the file for a construct you expect near its end; if it hits
+  at a line your pages never reached, record the file as partially read in your coverage
+  report.
 - Narrow with `offset`/`limit` only *after* you have seen the whole file once. `Grep` is for
   locating, never for concluding.
 
@@ -205,18 +212,21 @@ scope. Both are mandatory.
   and any serializer that returns it.
 - **A config key a handler reads puts the config file in scope**; a template that `extends` or
   `include`s another puts the parent in scope.
-- **Use the graph with its real signatures; do not guess.**
-  `GraphImporters(file)` → the files that import `file`.
-  `GraphNeighbors(file, function)` → `{"callers": [...], "callees": [...]}`; it needs BOTH
-  arguments, an exact path and an exact function name.
-  `GraphCommunityOf(file)` → the module name, which you then hand to
-  `GraphSinksInCommunity(community)` for the sinks already known in that cluster.
+- **Use the graph with its real signatures; do not guess.** The first three take `file` plus
+  `symbol` (`name` or `Class.method`), or `file` plus just a `line`.
+  `TraceReach` → the entry point and call path that reach the function, or why none was found.
+  `InspectCode` → its callers, callees, overrides and dangerous calls, with how each argument is
+  built.
+  `TraceImpact` → what it ends up running (`direction="downstream"`), or what ends up calling it
+  (`"upstream"`) and the entry points among those, as far as the walk limit in its description.
+  `FindSinks(path, kind)` → the confirmed dangerous calls under a file or directory, capped, with
+  a `total` that counts every match.
   `CweGuidance(cwe_id)` once you have a class in hand.
-- **An empty graph answer is a signal, not an all-clear.** `GraphImporters` reads module-level
-  import edges only. A module imported from inside a function body — the `def init():`
-  registration shape above — has no module-level importer, so the graph correctly reports none
-  while the module is plainly live. When the graph says a live module has no importer, go read
-  the `__init__.py` yourself.
+- **An empty graph answer is a signal, not an all-clear.** The graph sees calls it can resolve
+  plus same-name imports. A function registered by decorator, by name or by reflection — the
+  `def init():` registration shape above — can come back `dispatch-unresolved` while it is
+  plainly live. When the graph says a live function has no caller, go read the registration
+  yourself.
 - Graph hits *add to* the inventory-driven sweep, never replace it. Templates, YAML, `.conf`
   and dotfiles are reachable only by `Glob`.
 

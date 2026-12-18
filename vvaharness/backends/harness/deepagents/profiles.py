@@ -12,20 +12,27 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Harness profiles for the OpenAI-compatible models deepagents ships none for."""
+"""Harness profiles for the OpenAI-compatible models deepagents ships none for, and the graph-first detection stages."""
 
 from __future__ import annotations
 
 import threading
 
 from deepagents.profiles import HarnessProfile, register_harness_profile
+from deepagents.profiles.harness.harness_profiles import _ensure_harness_profiles_loaded
+
+from vvaharness.backends.harness.models import Provider
 
 __all__ = [
-    "PER_MODEL_PROFILE_KEYS",
+    "GRAPH_FIRST_PROVIDERS",
+    "GRAPH_FIRST_STAGES",
     "PROFILED_PROVIDERS",
     "STAGE_PROFILE_KEYS",
     "register_vvah_harness_profiles",
+    "stage_excluded_natives",
     "stage_profile_suffix",
+    "stage_skills_exclude",
+    "stage_tool_descriptions",
 ]
 
 # ruff: noqa: E501
@@ -45,27 +52,10 @@ _REFLECT_IN_WRITING = """\
 After each batch of tool results, state to yourself what you now know that you did not before, and what is still unverified. Let that decide the next batch. Do not proceed to the final answer while a load-bearing claim is still unverified.
 </tool_result_reflection>"""
 
-_REFLECT_WITHOUT_WRITING = """\
-<tool_result_reflection>
-After each batch of tool results, settle what you now know that you did not before, and what is still unverified, and let that decide the next batch — but do not write that stocktake out. It is a decision, not a deliverable, and on this route everything you write is generated text that the answer has to be reached through. Do not proceed to the final answer while a load-bearing claim is still unverified.
-</tool_result_reflection>"""
-
 _ENUMERATE_DO_NOT_SUMMARISE = """\
 <enumerate_do_not_summarise>
 When the output schema asks for a list, the list is the deliverable and its length is part of the answer. One broad item that folds several distinct cases together is a worse answer than several narrow items, and anything you fold in is lost — nothing downstream can recover it. Exhaust the cases you have evidence for before you stop. Do not stop at the first few because they feel representative, and do not merge two cases because they happen to share a file.
 </enumerate_do_not_summarise>"""
-
-_BEAT_THE_CLOCK = """\
-<the_clock_is_part_of_the_task>
-You are on a wall clock and it is shorter than this work takes if you narrate it. A session that runs out of time is not trimmed at the end — it is cut off and restarted from its own transcript, so every second spent on text you did not have to produce is paid twice and the second pass starts from nothing. Three habits cost the whole budget and buy no coverage: writing your reasoning out rather than reasoning and moving on, restating a tool result you have already been shown, and spending a turn per file where one batch would have answered the question. Cite what you read as `path:line` and go on.
-
-None of this is licence to answer with less. The number of items you emit is set by the evidence and is never reduced to make the clock; a short answer that omits half the repo is the expensive outcome, not the cheap one. Shorten the path to the answer, never the answer.
-</the_clock_is_part_of_the_task>"""
-
-_DO_NOT_NARRATE = """\
-<do_not_narrate>
-Everything you write before the final answer is taken out of the room the answer itself has to fit in, and a reply cut off mid-structure is discarded whole rather than truncated. So do not restate, quote or paraphrase code you have read — cite it as `path:line` and move on. Do not narrate your plan or your progress. Do not summarise your own tool results back to yourself in writing. This shortens the sentences and never the list: the number of items is set by the evidence and is never reduced to save room.
-</do_not_narrate>"""
 
 _INVESTIGATION_FLOOR = "\n\n".join(
     (
@@ -78,11 +68,105 @@ _INVESTIGATION_FLOOR = "\n\n".join(
 
 PROFILED_PROVIDERS: tuple[str, ...] = ("openai",)
 
-_PER_MODEL_SUFFIX: dict[str, str] = {}
+_GRAPH_FIRST = """\
+<investigate_with_the_graph>
+Never describe code you have not established. Code relationships — who calls a function, what it calls, whether an entry point reaches it, which untrusted inputs reach which dangerous calls — are answered by the graph tools in one deterministic call each: FindSources and FindSinks map inputs, dangerous calls and weakness sites under a path; TraceReach, InspectCode and TraceImpact answer reach, callers, callees and downstream effects for one function. Ask the graph first. Use read_file for what the graph does not model — templates, settings and configuration, deployment and CI files — or for a function body when the graph answer leaves the question open. If a tool returned nothing, that is a fact about your query, not about the repo: query differently before you conclude something is absent.
+</investigate_with_the_graph>"""
 
-PER_MODEL_PROFILE_KEYS: tuple[str, ...] = tuple(_PER_MODEL_SUFFIX)
+#: S8 has only InspectCode and TraceImpact of the graph tools, so its block names no others
+_S8_GRAPH_FIRST = """\
+<investigate_with_the_graph>
+Base every link between two findings on code you have read or a tool result. Who calls a function, how its dangerous calls are built and what it can call into are answered by the graph tools in one deterministic call each: InspectCode gives a function's callers and how each of its dangerous calls is built; TraceImpact gives everything a function can call into. Ask the graph first. Use read_file and grep for what the graph does not model — templates, settings and configuration, and the route or registration of a function the graph shows no caller for — or for a function body when the graph answer leaves the question open. If a tool returned nothing, that is a fact about your query, not about the repo: query differently before you conclude something is absent.
+</investigate_with_the_graph>"""
 
-_STAGE_SUFFIX: dict[str, dict[str, str]] = {}
+_GRAPH_FIRST_BY_STAGE: dict[str, str] = {"s8-chain": _S8_GRAPH_FIRST}
+
+_STAGE_LINE: dict[str, str] = {
+    "s2-threatmodel": (
+        "<map_breadth_first>\nYou are modelling the whole repository. Open with FindSources(path=\"\") "
+        "and FindSinks(path=\"\"), issued together. Their rows are capped, but `total` counts every "
+        "match, and FindSinks also counts every site in `by_kind` and `by_category`: where a count "
+        "exceeds the rows returned, call again with a narrower `path` (FindSinks also takes "
+        "`category` or `kind`). Map the breadth this way before you read any single file.\n"
+        "</map_breadth_first>"),
+    "s4-deepdive": (
+        "<confirm_with_the_graph>\nThe unit's source is in front of you. Settle reach and callers with "
+        "TraceReach and InspectCode on the implicated function rather than reading the callers' files, "
+        "and use FindSinks on the unit's directory for sibling sites.\n</confirm_with_the_graph>"),
+    "s6-verify": (
+        "<confirm_with_the_graph>\nEach finding's source is in front of you. Settle whether an attacker "
+        "reaches it with TraceReach (a status other than reached means no path was found, not "
+        "that none exists) and who calls it with InspectCode, rather than walking "
+        "caller files by hand.\n</confirm_with_the_graph>"),
+    "s8-chain": (
+        "<confirm_with_the_graph>\nEach finding's reach and the rule links are in front of you. "
+        "Use InspectCode and TraceImpact to decide whether a request-path hop the rule links do "
+        "not show is real. The scan checks every hop in code after your reply, and a hop it "
+        "cannot confirm ships as unproven: spend no calls trying to confirm a hand-off hop.\n"
+        "</confirm_with_the_graph>"),
+}
+
+GRAPH_FIRST_STAGES: tuple[str, ...] = tuple(_STAGE_LINE)
+
+GRAPH_FIRST_PROVIDERS: tuple[str, ...] = tuple(p.value for p in Provider)
+
+
+def _graph_first_suffix(stage: str) -> str:
+    """The graph-first suffix for one detection stage: the shared block, its stage line, then the floor's habits."""
+    return "\n\n".join((_GRAPH_FIRST_BY_STAGE.get(stage, _GRAPH_FIRST), _STAGE_LINE[stage],
+                        _PARALLEL_TOOL_CALLS, _REFLECT_IN_WRITING, _ENUMERATE_DO_NOT_SUMMARISE))
+
+
+_STAGE_SUFFIX: dict[str, dict[str, str]] = {
+    stage: {key: _graph_first_suffix(stage) for key in GRAPH_FIRST_PROVIDERS} for stage in GRAPH_FIRST_STAGES
+}
+
+_READ_FILE_USAGE = (
+    "Paths are absolute from the repository root (e.g. /app/views.py). Pass `limit` large enough to "
+    "read the whole file in one call, e.g. limit=1000. A header such as "
+    "`@@ lines 1-120 of 340 | next offset 120 @@` sits above the file's lines. Take line numbers "
+    "from the lines when they carry them, else count from the header's first line number. A "
+    "`next offset` means the file goes on; call read_file again at that offset."
+)
+
+_READ_FILE_DESCRIPTION = (
+    "Read a file the code graph does not model: a template, settings or configuration module, a "
+    "Dockerfile, compose or CI file, or a function body the graph answer leaves open. For who calls "
+    "what, what reaches what, and where inputs and dangerous calls are, use the graph tools instead. "
+    + _READ_FILE_USAGE
+)
+
+_GREP_USAGE = (
+    "`path` narrows the search to a directory or file, `glob` to a file pattern; output_mode "
+    "\"files_with_matches\" lists paths, \"content\" shows lines."
+)
+
+_GREP_DESCRIPTION = (
+    "Search file contents for a LITERAL string (not a regex) the code graph does not index: a "
+    "setting name, a template filter, a configuration key, a string constant. For callers, callees "
+    "and reach, use the graph tools instead. " + _GREP_USAGE
+)
+
+_STAGE_TOOL_DESCRIPTIONS: dict[str, dict[str, str]] = {
+    stage: {"read_file": _READ_FILE_DESCRIPTION, "grep": _GREP_DESCRIPTION} for stage in GRAPH_FIRST_STAGES
+}
+
+#: A graph-first stage whose graph cannot answer keeps the same tool guidance, minus the graph
+_FILE_TOOL_DESCRIPTIONS: dict[str, str] = {
+    "read_file": "Read a file from the repository. " + _READ_FILE_USAGE,
+    "grep": "Search file contents for a LITERAL string (not a regex). " + _GREP_USAGE,
+}
+
+_STAGE_EXCLUDED_NATIVES: dict[str, frozenset[str]] = {
+    "s2-threatmodel": frozenset({"ls"}),
+    "s6-verify": frozenset({"ls"}),
+    "s8-chain": frozenset({"ls"}),
+}
+
+_STAGE_SKILLS_EXCLUDE: dict[str, frozenset[str]] = {
+    "s2-threatmodel": frozenset({"threat-modeling", "code-exploration", "attack-chains"}),
+    "s4-deepdive": frozenset({"sibling-instances", "attack-chains"}),
+}
 
 STAGE_PROFILE_KEYS: tuple[str, ...] = tuple(_STAGE_SUFFIX)
 
@@ -90,28 +174,41 @@ _REGISTERED = False
 _LOCK = threading.Lock()
 
 
-def stage_profile_suffix(stage: str | None, registry_key: str) -> str | None:
+def stage_profile_suffix(stage: str | None, registry_key: str, *,
+                         graph_first: bool = True) -> str | None:
     """The suffix overriding `registry_key`'s for this stage, or None to leave it in place."""
-    by_model = _STAGE_SUFFIX.get(stage or "")
-    return by_model.get(registry_key) if by_model else None
+    by_provider = _STAGE_SUFFIX.get(stage or "")
+    suffix = by_provider.get(registry_key.partition(":")[0]) if by_provider else None
+    # Without a usable graph the stage keeps the floor's habits, with no graph block or stage line
+    if suffix is None or graph_first:
+        return suffix
+    return _INVESTIGATION_FLOOR
 
 
-def _stage_keyed_models() -> frozenset[str]:
-    """Every `provider:model` key any stage overrides, so the swap has a registration to replace."""
-    return frozenset(key for by_model in _STAGE_SUFFIX.values() for key in by_model)
+def stage_tool_descriptions(stage: str | None, *, graph_first: bool = True) -> dict[str, str]:
+    """Native tool descriptions this stage replaces, keyed by native tool name."""
+    described = _STAGE_TOOL_DESCRIPTIONS.get(stage or "", {})
+    return dict(_FILE_TOOL_DESCRIPTIONS if described and not graph_first else described)
+
+
+def stage_excluded_natives(stage: str | None) -> frozenset[str]:
+    """Native tools this stage neither advertises nor permits, whatever its reads imply."""
+    return _STAGE_EXCLUDED_NATIVES.get(stage or "", frozenset())
+
+
+def stage_skills_exclude(stage: str | None) -> frozenset[str]:
+    """Skills this stage's listing leaves out: those its prompt carries, and S8's attack-chains procedure."""
+    return _STAGE_SKILLS_EXCLUDE.get(stage or "", frozenset())
 
 
 def register_vvah_harness_profiles() -> None:
-    """Register the investigation floor per provider and per stage-keyed model, then the overrides."""
+    """Register the investigation floor per provider."""
     global _REGISTERED
     with _LOCK:
         if _REGISTERED:
             return
+        _ensure_harness_profiles_loaded()
         profile = HarnessProfile(system_prompt_suffix=_INVESTIGATION_FLOOR)
         for key in PROFILED_PROVIDERS:
             register_harness_profile(key, profile)
-        for key in sorted(_stage_keyed_models() - set(_PER_MODEL_SUFFIX)):
-            register_harness_profile(key, profile)
-        for key, suffix in _PER_MODEL_SUFFIX.items():
-            register_harness_profile(key, HarnessProfile(system_prompt_suffix=suffix))
         _REGISTERED = True

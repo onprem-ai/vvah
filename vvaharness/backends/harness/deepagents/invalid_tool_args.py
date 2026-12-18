@@ -58,11 +58,7 @@ def _record_invalid_call(
 def _repair_message(
     message: AIMessage, existing_tool_message_ids: frozenset[str], counted_ids: set[str]
 ) -> tuple[AIMessage, list[ToolMessage]]:
-    """*message* with every invalid tool call moved into ``tool_calls`` with ``args={}``.
-
-    An id-less call is left in ``invalid_tool_calls`` untouched: ``ToolMessage`` requires a
-    ``tool_call_id``, and langchain's own repair skips exactly this case the same way.
-    """
+    """*message* with each invalid tool call that has an id moved to ``tool_calls``, ``args={}``."""
     repaired_ids: set[str] = set()
     new_tool_calls = list(message.tool_calls)
     remaining_invalid: list[InvalidToolCall] = []

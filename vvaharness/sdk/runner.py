@@ -47,6 +47,10 @@ class ScanOptions:
     resume: bool = False
     application_id: str | None = None
     repo_name: str | None = None
+    diff_base: str | None = None
+    diff_reference: str | Path | None = None
+    diff_file: str | Path | None = None
+    force_full: bool = False
     #: An existing ``semgrep --json`` report whose findings stand in for S2-S4 discovery.
     semgrep_report: Path | str | None = None
     extra_argv: tuple[str, ...] = field(default_factory=tuple)
@@ -60,11 +64,16 @@ class ScanOptions:
             argv += ["--semgrep-report", str(self.semgrep_report)]
         for flag, value in (("--stop-after", self.stop_after),
                             ("--application-id", self.application_id),
-                            ("--repo-name", self.repo_name)):
+                            ("--repo-name", self.repo_name),
+                            ("--diff-base", self.diff_base),
+                            ("--diff-reference", str(self.diff_reference)
+                             if self.diff_reference else None),
+                            ("--diff-file", str(self.diff_file) if self.diff_file else None)):
             if value:
                 argv += [flag, value]
         resume = ["--resume"] if self.resume else []
-        return argv + resume + list(self.extra_argv)
+        force_full = ["--force-full"] if self.force_full else []
+        return argv + resume + force_full + list(self.extra_argv)
 
 
 @dataclass(frozen=True)
@@ -81,11 +90,9 @@ class ScanResult:
 
 
 def scan(options: ScanOptions) -> ScanResult:
-    """Runs one scan through ``vvaharness scan``'s own entry point, returning its outcome.
-
-    A profile with a ``sandbox:`` block runs the scan in its container, as the CLI would; any
-    other scan runs in this process.
-    """
+    """Runs one scan through ``vvaharness scan``'s own entry point, returning its outcome."""
+    # A profile with a ``sandbox:`` block runs the scan in its container, as the CLI would; any
+    # other scan runs in this process.
     from vvaharness.cli._sandbox import maybe_contain
     from vvaharness.orchestrator import entry
     argv = options.argv()

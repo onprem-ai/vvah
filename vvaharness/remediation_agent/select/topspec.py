@@ -56,27 +56,18 @@ def parse_top_arg(args: Sequence[str]) -> int | str | None:
     return _coerce_top_value(raw, source="--top")
 
 
-def cfg_top_n_findings(cfg) -> int | str | None:
-    """Read the profile-driven top-N cap from ``step_remediate.top_n_findings``."""
-    # None ONLY when step_remediate is absent; garbage degrades to the wildcard, never raises here
-    sr = getattr(cfg, "step_remediate", None)
-    if sr is None:
-        return None
-    raw = getattr(sr, "top_n_findings", None)
-    if raw is None:
-        # Key absent but block present → no cap (remediate everything).
-        return ALL_FINDINGS
-    try:
-        return _coerce_top_value(str(raw), source="top_n_findings")
-    except ValueError:
-        # null / 0 / negative / unparseable in a profile → wildcard rather than crashing the run.
-        return ALL_FINDINGS
+_TOP_N_FINDINGS = 5
 
 
-def resolve_top(cli_top: int | str | None, cfg) -> int | None:
+def cfg_top_n_findings() -> int:
+    """The default top-N remediation cap when no ``--top`` is given."""
+    return _TOP_N_FINDINGS
+
+
+def resolve_top(cli_top: int | str | None) -> int | None:
     """Resolve the effective top-N cap for :func:`select_top_by_cvss`: a positive int, or ``None``."""
     # CLI wins; ALL_FINDINGS collapses to None here so callers never see the sentinel
-    chosen = cli_top if cli_top is not None else cfg_top_n_findings(cfg)
+    chosen = cli_top if cli_top is not None else cfg_top_n_findings()
     if isinstance(chosen, int):
         return chosen
     # None ("flag/key absent") or the ALL_FINDINGS wildcard → no cap.

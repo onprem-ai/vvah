@@ -1,6 +1,9 @@
 ---
 name: "csrf"
 description: "Find state-changing requests that a third-party origin can forge: missing or unverified CSRF tokens, unsafe SameSite, and CORS that trusts a reflected Origin with credentials."
+metadata:
+  kind: detection
+  cwes: "CWE-352 CWE-1275 CWE-942"
 ---
 
 <!--

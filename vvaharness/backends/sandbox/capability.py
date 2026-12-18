@@ -12,11 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""What each level requires, checked against what a backend declares it can enforce.
-
-This table is the honesty contract: a backend that cannot enforce the requested level
-refuses rather than running under-contained.
-"""
+"""What each level requires, checked against what a backend declares it can enforce."""
+# This table is the honesty contract: a backend that cannot enforce the requested level
+# refuses rather than running under-contained.
 
 from __future__ import annotations
 
@@ -59,11 +57,9 @@ def _names(gap: Capability) -> str:
 
 
 def assert_supports(via: str, level: SandboxLevel, capabilities: Capability) -> None:
-    """Raise `CapabilityError` unless *via* can enforce *level*.
-
-    Raises:
-        CapabilityError: If *capabilities* lacks anything `REQUIRED[level]` names.
-    """
+    """Raise `CapabilityError` unless *via* can enforce *level*."""
+    # Raises:
+    #     CapabilityError: If *capabilities* lacks anything `REQUIRED[level]` names.
     gap = missing(level, capabilities)
     if gap is Capability.NOTHING:
         return

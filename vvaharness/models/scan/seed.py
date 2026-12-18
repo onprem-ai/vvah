@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The seed s0 emits: deterministic entry points, sinks, and taint paths."""
+"""The seed s0 emits: deterministic entry points and sinks."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -25,8 +25,6 @@ class SeedPackage:
     """s0's output, merged into ``ContextPackage`` by s1 when present."""
     entry_points: list[EntryPoint] = field(default_factory=list)
     unsafe_sinks: list[Sink] = field(default_factory=list)
-    # Each hop is "rel/path:line"; NO producer fills this, so it is always empty (s3's only input)
-    taint_paths: list[list[str]] = field(default_factory=list)
     languages: list[str] = field(default_factory=list)
     # s0's full walk, so the tree is stat'd once; empty when s0 is off and s1 walks itself
     all_files: list[str] = field(default_factory=list)
@@ -34,4 +32,4 @@ class SeedPackage:
 
     def __bool__(self) -> bool:
         """True if s0 found anything worth merging into s1's output."""
-        return bool(self.entry_points or self.unsafe_sinks or self.taint_paths)
+        return bool(self.entry_points or self.unsafe_sinks)

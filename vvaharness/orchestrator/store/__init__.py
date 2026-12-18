@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""orchestrator.store — single-file SQLite state store under ``$VVAHARNESS_STATE_DIR`` holding per-run checkpoint blobs, callgraph snapshots, and run metadata."""
+"""orchestrator.store — single-file SQLite state store under ``$VVAHARNESS_STATE_DIR`` holding repos, their scans, and each scan's checkpoints, threats and findings."""
 from __future__ import annotations
 
 from vvaharness.orchestrator.store._db import (
@@ -21,124 +21,127 @@ from vvaharness.orchestrator.store._db import (
     _REPLAY_MAX_BYTES,
     _SCHEMA_VERSION,
     _SYMLINK_ERRNOS,
-    LEGACY_INSTANCE_ID,
-    InstanceStatus,
+    CHAIN_CTE,
     StateIntegrityError,
     StoreError,
     _create_db_file_safe,
-    _tighten_mode,
-    begin_instance,
-    check_run_id,
+    check_repo_id,
     connect,
     contained_state_dir,
     contained_state_location,
     db_location,
     db_path,
-    delete_run,
-    delete_run_graphs,
-    delete_steps,
+    delete_repo,
+    delete_repo_files,
+    ensure_scan,
     ensure_state_dir,
-    finish_instance,
-    is_known_instance_id,
-    is_run_id,
-    latest_instance_with_step,
-    new_instance_id,
+    is_repo_id,
+    is_scan_id,
+    latest_scan,
+    pre_upgrade_copies,
     prune_contained_states,
+    prune_steps,
     purge_contained_state,
-    purge_run_artifacts,
-    register_instance,
-    register_run,
-    reset_run,
-    run_exists,
+    purge_repo_artifacts,
+    purge_scan_artifacts,
+    register_repo,
+    repo_exists,
     run_lock,
+    scan_head,
     state_artifacts_dir,
     state_artifacts_root,
     state_root,
     steps_with_prefix,
     within_state_root,
 )
-from vvaharness.orchestrator.store._schema import _DDL, _DDL_V2, _DDL_V3
-
-# This process's scan instance. Lives on the PACKAGE (not _db) so the suite's
-# `monkeypatch.setattr(store, "_CURRENT_INSTANCE", None)` reset is seen by the accessors
-# below — and so _db/replays default-resolve through the same one source of truth.
-_CURRENT_INSTANCE: str | None = None
-
-
-def current_instance_id() -> str:
-    """This process's instance, or the legacy sentinel when nobody began one."""
-    return _CURRENT_INSTANCE or LEGACY_INSTANCE_ID
-
-
-def set_current_instance(instance_id: str | None) -> None:
-    """Pin the instance every unqualified read/write in this process uses."""
-    global _CURRENT_INSTANCE  # process-wide scan identity — intentional module state
-    _CURRENT_INSTANCE = instance_id
-from vvaharness.orchestrator.store.callgraph import load_callgraph, save_callgraph
+from vvaharness.orchestrator.store._schema import _DDL, RECORDED_DROP_REASONS
+from vvaharness.orchestrator.store.candidates import CandidateRow, record_candidates
+from vvaharness.orchestrator.store.findings import (
+    FindingRow,
+    baseline_scans,
+    finding_key,
+    findings_for_scan,
+    finish_scan,
+    record_findings,
+    recorded_scans,
+    start_scan,
+    weakness_group,
+)
 from vvaharness.orchestrator.store.replays import (
-    delete_replays,
-    latest_replay_instance,
+    latest_replay_scan,
     load_ev_probes,
     load_replays,
     prune_replays,
     save_ev_probes,
     save_replays,
 )
+from vvaharness.orchestrator.store.threats import (
+    load_threats,
+    threats_for_scan,
+    save_threats,
+    threat_site_key,
+)
 
 __all__ = [
+    "CHAIN_CTE",
+    "RECORDED_DROP_REASONS",
     "_DDL",
-    "_DDL_V2",
-    "_DDL_V3",
     "_O_NOFOLLOW",
     "_PERM_WARNED",
     "_POSIX",
     "_REPLAY_MAX_BYTES",
     "_SCHEMA_VERSION",
     "_SYMLINK_ERRNOS",
-    "LEGACY_INSTANCE_ID",
-    "InstanceStatus",
+    "CandidateRow",
+    "FindingRow",
     "StateIntegrityError",
     "StoreError",
     "_create_db_file_safe",
-    "_tighten_mode",
-    "begin_instance",
-    "check_run_id",
+    "baseline_scans",
+    "check_repo_id",
     "connect",
     "contained_state_dir",
     "contained_state_location",
-    "current_instance_id",
     "db_location",
     "db_path",
-    "delete_replays",
-    "delete_run",
-    "delete_run_graphs",
-    "delete_steps",
+    "delete_repo",
+    "delete_repo_files",
+    "ensure_scan",
     "ensure_state_dir",
-    "finish_instance",
-    "is_known_instance_id",
-    "is_run_id",
-    "latest_instance_with_step",
-    "latest_replay_instance",
-    "load_callgraph",
+    "finding_key",
+    "findings_for_scan",
+    "finish_scan",
+    "is_repo_id",
+    "is_scan_id",
+    "latest_replay_scan",
+    "latest_scan",
     "load_ev_probes",
     "load_replays",
-    "new_instance_id",
+    "load_threats",
+    "pre_upgrade_copies",
     "prune_contained_states",
     "prune_replays",
+    "prune_steps",
     "purge_contained_state",
-    "purge_run_artifacts",
-    "register_instance",
-    "register_run",
-    "reset_run",
-    "run_exists",
+    "purge_repo_artifacts",
+    "purge_scan_artifacts",
+    "record_candidates",
+    "record_findings",
+    "recorded_scans",
+    "register_repo",
+    "repo_exists",
     "run_lock",
-    "save_callgraph",
     "save_ev_probes",
     "save_replays",
-    "set_current_instance",
+    "save_threats",
+    "scan_head",
+    "start_scan",
     "state_artifacts_dir",
     "state_artifacts_root",
     "state_root",
     "steps_with_prefix",
+    "threat_site_key",
+    "threats_for_scan",
+    "weakness_group",
     "within_state_root",
 ]

@@ -33,6 +33,7 @@ import pytest
 from vvaharness.orchestrator import batch
 from vvaharness.orchestrator.case_rollup import EXIT_NOT_REMEDIATED
 from vvaharness.orchestrator.scan import ScanOutcome
+from vvaharness.orchestrator.scan.core import _scan_outcome
 
 
 @pytest.fixture(autouse=True)
@@ -88,6 +89,18 @@ def test_other_nonzero_codes_are_still_degraded() -> None:
         row = batch._outcome_status(ScanOutcome(None, 0, code))
         assert row["status"] == "DEGRADED", code
         assert row["error"] == f"a scan stage exited {code}; see the per-repo log"
+
+
+def test_a_degraded_outcome_names_its_reason() -> None:
+    report = SimpleNamespace(findings=[], degraded_reason="s4 halted early")
+    outcome = _scan_outcome(None, report, rem_rc=1, degraded_rc=1)
+    row = batch._outcome_status(outcome)
+
+    assert outcome.exit_code == 1
+    assert row["status"] == "DEGRADED"
+    assert row["error"] == (
+        "remediation (S10) did not process every finding; "
+        "report degraded: s4 halted early; see the per-repo log")
 
 
 def test_a_clean_outcome_is_untouched() -> None:

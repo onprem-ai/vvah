@@ -15,8 +15,28 @@
 """Agentic s4 prompts: one scan-constant SYSTEM prompt, one per-unit INITIAL prompt."""
 from __future__ import annotations
 
+import posixpath
+from collections import Counter
+
+from vvaharness.backends.harness.models import GRAPH_TOOL_NAME_NOTE, NATIVE_SHELL_TOOL
+from vvaharness.codegraph.security.categories import (
+    MISSING_CONTROL,
+    carries_flow,
+    category_order,
+    site_category,
+    weakness_class,
+)
+from vvaharness.codegraph.security.ruleset import FAMILIES
 from vvaharness.codegraph.tools import GRAPH_TOOL_NAMES, graph_tool_names
 from vvaharness.models.scan.work import InvestigationUnit
+from vvaharness.pipeline.stages.file_tools import file_tool_facts
+from vvaharness.skills import skill_body, skills_for
+from vvaharness.util.repo_text import REPO_TEXT_IS_DATA, quoted
+
+_FILE_TOOLS = file_tool_facts(("Read", "Grep", "Glob"))
+
+_MAX_LENSES = 2
+_MAX_BATCH_LENSES = 4
 
 #: Said up front, this keeps the schema's required-field retry off the normal path.
 _CWE_CLAUSE = (
@@ -27,41 +47,51 @@ _CWE_CLAUSE = (
     'that id; where your analysis disagrees, use the id your evidence actually supports.'
 )
 
-#: One location often carries 2-3 distinct classes; a blanket finding is tracked and fixed as only one
+#: One location often carries 2-3 distinct controls; a blanket finding is tracked and fixed as only one
 _BREADTH_CLAUSE = (
-    'One location often holds MORE THAN ONE distinct weakness. Report a SEPARATE finding for '
-    'each distinct weakness class you have evidence for at a location, each with its own cwe '
-    'and its own line_start/line_end spanning that specific construct. Do not fold two '
-    'different classes into one broad finding, and do not split one class into near-duplicate '
-    'findings. "Evidence for" is the bar — report what the code shows, not what could '
-    'conceivably be wrong here.'
+    'One location often holds MORE THAN ONE distinct weakness. Report a SEPARATE finding entry '
+    'for each distinct control you have evidence is missing or broken at a location, each with '
+    'its own cwe, title, description and line_start/line_end spanning that specific construct. '
+    'When several CWE ids name ONE control (one fix closes all of them), report one finding '
+    'and put the other ids in `alias_cwes`. Do not fold two different controls into one broad '
+    'finding, and do not split one control into near-duplicate findings. "Evidence for" is the '
+    'bar — report what the code shows, not what could conceivably be wrong here.'
 )
 
 #: Inlined in the cached prefix, so the common pairs cost no CweGuidance round trip
 _CWE_PAIRS = (
-    'WEAKNESSES THAT TRAVEL IN PAIRS. At one location these co-occur far more often than not. '
-    'When you confirm the first, check for the second and put it in `also_cwes`:\n'
-    '  - a cookie set without HttpOnly (CWE-1004) is usually also set without Secure (CWE-614), '
-    'and often without SameSite (CWE-1275)\n'
-    '  - a route with no CSRF token (CWE-352) frequently also has no authorization check '
-    '(CWE-862) — these are different defects, not two names for one\n'
-    '  - a login endpoint with no rate limit or lockout (CWE-307) commonly also leaks which '
-    'accounts exist (CWE-204) and may use a weak password policy (CWE-521)\n'
-    '  - a weak or unsalted password hash is CWE-916 / CWE-759 / CWE-328 depending on which '
-    'property fails; pick the one your evidence supports and name the others only if they '
-    'independently hold\n'
-    '  - user input reaching a template is CWE-79, and reaching a template *engine* is CWE-1336; '
-    'reaching `eval`/`exec` is CWE-95, not the broader CWE-94\n'
-    '  - a request built from user-controlled host or URL is CWE-918, and if it also follows '
-    'redirects to an attacker-chosen target, CWE-601\n'
-    'Prefer the most specific id your evidence supports. A parent id where the child is provable '
-    'reads as a weaker finding downstream, and the grader may not accept it.'
+    'WEAKNESSES THAT TRAVEL TOGETHER. At one location these co-occur far more often than not, so '
+    'when you confirm one, check for the other. The rule: the same control under another id goes '
+    'into `alias_cwes`; a different control is its own finding entry, with its own title, '
+    'description and lines. Examples of each, not a complete list.\n'
+    'Same control, one finding with `alias_cwes`:\n'
+    '  - a cookie set without HttpOnly (CWE-1004), Secure (CWE-614) and SameSite (CWE-1275)\n'
+    '  - a weak or unsalted password hash, which CWE-916, CWE-759 and CWE-328 each name: the id '
+    'your evidence fits best as `cwe`, the others in `alias_cwes`\n'
+    'Different controls, separate finding entries:\n'
+    '  - a route with no CSRF token (CWE-352) and no authorization check (CWE-862)\n'
+    '  - user input reaching a template *engine* (CWE-1336) and unescaped output in the page '
+    '(CWE-79)\n'
+    '  - a hard-coded credential (CWE-798) and a password stored in plain text (CWE-256)\n'
+    '  - session fixation (CWE-384) and a session cookie without its flags (CWE-1004, CWE-614, '
+    'CWE-1275)\n'
+    '  - a login endpoint with no rate limit or lockout (CWE-307) that also leaks which accounts '
+    'exist (CWE-204) or allows weak passwords (CWE-521)\n'
+    '  - a request built from a user-controlled host or URL (CWE-918) that also follows '
+    'redirects to an attacker-chosen target (CWE-601)\n'
+    'Input reaching `eval`/`exec` is CWE-95, not the broader CWE-94.\n'
+    'Prefer the most specific id your evidence supports. The id you give names the finding\'s '
+    'rule in the report and SARIF, and it is part of the key that deduplicates the finding. '
+    'A parent id where the child is provable files the finding '
+    'under a broader rule and can miss the same defect reported under the child id.'
 )
 
 _CWE_TOOL_DUTY = (
     'The pairs above cover the common cases. Call `CweGuidance` only for a CWE those lines do '
-    'not address, and address that entry\'s FP CHECKS in your rationale. Each call re-sends this '
-    'whole session, so do not look up what you have just been told.'
+    'not address, and in your rationale address whether its listed mitigations are in place. '
+    'Its attack patterns are context: their prerequisites describe the typical case and are '
+    'not required for the finding to hold. Each call re-sends this whole '
+    'session, so do not look up what you have just been told.'
 )
 
 #: Plugin graph tools are advertised by ``graph_tool_names()`` but no static clause can name them,
@@ -77,16 +107,21 @@ _PLUGIN_TOOL_DUTY_TAIL = (
 )
 
 _GRAPH_TOOL_DUTY = (
-    'You have six graph tools and native Read/Grep/Glob. Use `GraphImpact` to check '
-    'whether a function is actually reachable before you rely on that in a verdict — do not '
-    'assume reachability from `GraphImporters`, which only lists files that import a file. '
-    'Use `GraphNeighbors` or `GraphCommunityOf` '
-    'to see the call context around a function without reading every file that might call it. '
-    'Use `GraphSinksInCommunity` to check whether other sinks share this unit\'s call '
-    'neighbourhood. Use `GraphContext` for a node\'s full surroundings in one call, and '
-    '`GraphImpact` for what is reachable FROM a node when you weigh blast radius. Reading a '
-    'file to answer what a graph tool answers deterministically costs more and gives you a '
-    'weaker answer.'
+    'You have five graph tools, `ReadFiles` and native Read/Grep/Glob. Use `TraceReach` to check whether an '
+    'entry point actually reaches a function before you rely on that in a verdict. Use '
+    '`InspectCode` for a function\'s callers, callees, dangerous calls and confirmed taint '
+    'sources with how each argument is built, without reading every file that might call it. '
+    'Use `TraceImpact` for what a function ends up running, up to the walk limit its '
+    'description states, when you weigh blast radius, '
+    '`FindSinks` for the other dangerous calls under this unit\'s directories (each with any '
+    'confirmed untrusted input, `tainted_from`, that reaches it), `FindSources` for '
+    'confirmed untrusted-input entry points and the dangerous calls each one reaches, and '
+    '`ReadFiles` to read multiple files in one call when neither `FindSinks` nor `FindSources` '
+    'flagged a file you need to understand — prefer it over individual Read calls. It reads files and does not replace the graph tools. A '
+    'graph-confirmed chain is still evidence to weigh, not a fact to take on faith -- the graph '
+    'itself can be wrong (dynamic dispatch, framework routing). Reading a file to answer what a '
+    'graph tool answers deterministically costs more and gives you a weaker answer. '
+    + GRAPH_TOOL_NAME_NOTE
 )
 
 _VERDICT_CLAUSE = (
@@ -120,17 +155,14 @@ _FP_DISCIPLINE = (
 )
 
 _READ_COMPLETELY_CLAUSE = (
-    '## The source you need is already here; do not re-fetch it\n'
-    'The SOURCE CODE block in your first user message carries every file in FILES, whole. '
-    'Reading it there costs '
-    'nothing. Calling Read on a path that is already in that block spends a turn to obtain bytes '
-    'you were handed, and every such duplicate is re-sent on every later turn of this session — '
-    'it is the single most expensive mistake available to you here.\n'
-    'Call Read only for: a path NOT in FILES that the evidence points you to, or a file the block '
-    'explicitly marks as truncated. In those cases finish the file — when a result ends with a '
-    'marker like `@@ lines 1-100 of 340 | next offset 100 @@` you have seen a fraction, so call '
-    'Read again at that offset until you reach the end. Silence in the part you read is not '
-    'evidence of absence in the part you did not.'
+    '## Never fetch source you already hold, and finish any file you do read\n'
+    'When your first user message has a SOURCE CODE block, it carries every file in FILES, '
+    'whole. Reading it there costs nothing; calling Read on a path already in that block spends '
+    'a turn on bytes you were handed, and every duplicate is re-sent on every later turn of this '
+    'session. When there is no SOURCE CODE block, nothing was inlined: Read each path in FILES.\n'
+    'Either way, call Read only for a path the block does not carry, and finish every file you '
+    'open: read it page by page, as the File tools section says, to its last line. Silence in '
+    'the part you read is not evidence of absence in the part you did not.'
 )
 
 _ABSENCE_METHOD = (
@@ -155,20 +187,10 @@ _ABSENCE_METHOD = (
     'low.'
 )
 
-_SKILL_DUTY = (
-    '## Load a lens only when this prompt has not already given you one\n'
-    'Per-family lenses live under `.vvaharness/skills/<name>/SKILL.md`: the FP traps, the '
-    'sanitizers that genuinely mitigate, and the patterns worth grepping for in ONE weakness '
-    'family.\n'
-    '  access-control, batch-etl, client-side, code-exploration, crypto, csrf, deserialization,\n'
-    '  hardcoded-creds, iac, injection, log-injection, logic-bug, missing-controls,\n'
-    '  sensitive-data, sibling-instances, ssrf, templates\n'
-    'Read AT MOST ONE, and only when you need the family-specific FP checks and neither this '
-    'prompt nor `CweGuidance` has already given them to you. A skill body is large and stays in '
-    'your context for the rest of the session, so a lens you did not need is paid for on every '
-    'later turn. The absence method and the sibling sweep are already above — do not spend a call '
-    'fetching them. Name any skill you did load in your rationale.'
-)
+def _sibling_duty() -> str:
+    """The sibling-instance sweep, rendered from its packaged skill so the cached prefix carries it."""
+    return skill_body("sibling-instances")
+
 
 _SURFACE_INLINED = (
     '  1. SURFACE — the source above already carries this unit\'s files. Work from it. Call Read '
@@ -178,17 +200,17 @@ _SURFACE_INLINED = (
 )
 
 _SURFACE_TO_READ = (
-    '  1. SURFACE — no source was inlined, so Read every path in FILES, each to its end. A '
-    'paginated result is a prefix: call Read again at the stated offset until you reach the last '
-    'line. A weakness in the part you did not read is one you will report as absent.\n'
+    '  1. SURFACE — no source was inlined, so Read every path in FILES, each to its end, page by '
+    'page as the File tools section says. A weakness in the part you did not read is one you '
+    'will report as absent.\n'
 )
 
 
 #: Reachability first: one graph call when the tools are registered, else callers found by name
 _BUDGETED_REACHABILITY_GRAPH = (
-    '  1. REACHABILITY — one `GraphContext` on the implicated symbol returns callers, callees, '
-    'imports and call paths together. An unreachable sink is not a finding, and this is the one '
-    'question no amount of reading the file answers.\n'
+    '  1. REACHABILITY — one `TraceReach` on the implicated function returns the entry point '
+    'and call path that reach it, or why none was found. An unreachable sink is not a finding, '
+    'and this is the one question no amount of reading the file answers.\n'
 )
 
 _BUDGETED_REACHABILITY_NO_GRAPH = (
@@ -198,23 +220,47 @@ _BUDGETED_REACHABILITY_NO_GRAPH = (
 )
 
 
-def _budgeted_sweep(budget: int, inlined: bool, graph: bool) -> str:
-    """The coverage passes rewritten as a spend plan when model calls are hard-capped."""
-    lookups = max(0, budget - 1)
+def _site_question(step: int, graph: bool) -> str:
+    """The step that replaces reachability when no site here is decided by tainted input."""
+    control = ("`InspectCode` on the handler gives its callers and entry point; read the "
+               "handler's own lines for its decorators" if graph else
+               "one repo-wide Grep for where the control would be registered (middleware, a "
+               "decorator, a settings key) shows whether it is applied centrally")
     return (
-    f'YOU HAVE {budget} MODEL CALLS FOR THIS UNIT, and the last one is reserved: every tool '
-    f'except the outcome report is withdrawn on it. So you have {lookups} call(s) that may use '
-    'tools, then you report. Plan the spend before you spend it.\n'
+        f'  {step}. EACH SITE\'S QUESTION — no site here is decided by tainted input reaching it, '
+        f'so answer the question its category asks instead. For a missing control, {control}; '
+        'check the app setup, base classes and settings before calling it absent. For a setting, '
+        'find the value the deployed configuration really uses. For a secret or weak crypto, '
+        'find what it protects.\n'
+    )
+
+
+def _budgeted_sweep(budget: int, inlined: bool, graph: bool, scope: str = "UNIT",
+                    reach: bool = True, metered: bool = True) -> str:
+    """The coverage passes rewritten as a spend plan when a model-call budget is set."""
+    lookups = max(0, budget - 1)
+    # Only a metered route reserves the last call and withdraws tools on it; elsewhere it is a plan
+    allowance = (
+        f'YOU HAVE {budget} MODEL CALLS FOR THIS {scope}, and the last one is reserved: every tool '
+        f'except the outcome report is withdrawn on it. So you have {lookups} call(s) that may use '
+        'tools, then you report. Plan the spend before you spend it.\n' if metered else
+        f'YOUR BUDGET IS {budget} MODEL CALLS FOR THIS {scope}. Make the last one the outcome '
+        f'report, so you have {lookups} call(s) that may use tools. Plan the spend before you '
+        'spend it.\n')
+    return (
+    allowance
     + ('The source above already carries every file in FILES. You do not need a single Read.\n'
        if inlined else
        'No source was inlined, so one of your lookups must be the Read — prefer one call that '
        'batches what you need.\n')
     + 'Spend the lookups on what the prompt above cannot tell you, in this order of value:\n'
-    + (_BUDGETED_REACHABILITY_GRAPH if graph else _BUDGETED_REACHABILITY_NO_GRAPH)
-    + '  2. BREADTH IN ONE CALL — a lens under `.vvaharness/skills/` that ships a `probe.sh` runs '
-    'that whole weakness family across the tree in a single `execute`, and its empty sections are '
-    'evidence of absence. One `grep -rEn "pat1|pat2|pat3"` does the same for patterns you choose. '
-    'Prefer either over several narrow lookups.\n'
+    + ((_BUDGETED_REACHABILITY_GRAPH if graph else _BUDGETED_REACHABILITY_NO_GRAPH)
+       if reach else _site_question(1, graph))
+    + '  2. SIBLINGS IN ONE CALL — for anything you confirm, issue one repo-wide Grep for each of '
+    'two or three phrasings of the same construct, all in this one call, and ask for matching '
+    'lines. Together they return the other sites with their paths and lines. Judge each hit on '
+    'its own evidence and report each separate place with its own fix as its own finding, or as '
+    '`repeat_lines` when the prose is identical.\n'
     'Then report EVERY distinct weakness you have evidence for — the claim you were handed plus '
     'anything else the code in front of you shows: injection, authorization, crypto, secrets, '
     'deserialization, sensitive data in logs or responses, request forgery, cookie and transport '
@@ -226,8 +272,8 @@ def _budgeted_sweep(budget: int, inlined: bool, graph: bool) -> str:
 
 
 _REACHABILITY_GRAPH = (
-    '  2. REACHABILITY — one `GraphContext` call on the implicated symbol returns its callers, '
-    'callees, imports and call paths together. Prefer it over several Reads. An unreachable sink '
+    '  2. REACHABILITY — one `TraceReach` call on the implicated function returns the entry '
+    'point and call path that reach it. Prefer it over several Reads. An unreachable sink '
     'is not a finding; a caller you never looked for is how a real one is missed.\n'
 )
 
@@ -238,22 +284,23 @@ _REACHABILITY_NO_GRAPH = (
 )
 
 
-def _breadth_sweep(inlined: bool, graph: bool) -> str:
+def _breadth_sweep(inlined: bool, graph: bool, reach: bool = True) -> str:
     """The four coverage passes, worded for whether source was pre-rendered and graph tools exist."""
     return (
     'FOUR PASSES, in this order, before you report. You have no sub-agents: every pass is yours, '
     'and the todo list is what proves you made them.\n'
     + (_SURFACE_INLINED if inlined else _SURFACE_TO_READ)
-    + (_REACHABILITY_GRAPH if graph else _REACHABILITY_NO_GRAPH)
+    + ((_REACHABILITY_GRAPH if graph else _REACHABILITY_NO_GRAPH)
+       if reach else _site_question(2, graph))
     + '  3. CO-LOCATED CLASSES — having settled the claim, walk the same location for everything '
     'ELSE wrong with it: injection, authorization, crypto and randomness, secrets, '
     'deserialization, sensitive data in responses and logs, request forgery, cookie and transport '
     'flags, resource exhaustion, logic flaws on amounts and identifiers. You are anchored on your '
     'claim and will not see these unless you look deliberately.\n'
-    '  4. SIBLINGS — for anything you confirm, Grep the repo for two or three phrasings of the '
-    'same pattern and judge each hit on its own evidence. A weak hash in one function is usually '
-    'the same weak hash in three. Each site is its own finding with its own cwe, file and '
-    'line_start.\n'
+    '  4. SIBLINGS — for anything you confirm, issue one repo-wide Grep for each of two or three '
+    'phrasings of the same pattern, all in one turn, and judge each hit on its own evidence. A '
+    'weak hash in one function is usually the same weak hash in three. Each site is its own '
+    'finding with its own cwe, file and line_start.\n'
     'A session that confirms one weakness and makes none of these passes has reported a fraction '
     'of what is there. Make them even when the claim looks narrow and obvious — that is exactly '
     'the case where the rest of the surface goes unexamined.'
@@ -261,7 +308,6 @@ def _breadth_sweep(inlined: bool, graph: bool) -> str:
 
 
 _SHELL_DUTY = (
-    '## `execute` — ask a narrow question, get a narrow answer\n\n'
     'You have a POSIX shell. Available: `grep`, `sed`, `awk`, `sort`, `head`, `wc`, `python3`, and '
     'pipes. `rg`/`ripgrep` is NOT installed — use `grep`. Reach for the shell where a whole file '
     'is the wrong unit of answer:\n'
@@ -272,11 +318,7 @@ _SHELL_DUTY = (
     '  - `sed -n "120,180p" path` — exactly the span you want. Prefer it to Read once you know '
     'roughly where you are going, e.g. following a caller a grep just located.\n'
     '  - `grep -rln pat .` for filenames, `grep -rc pat .` for counts, `... | head -40` to cap a '
-    'result you expect to be wide.\n'
-    '  - Where a lens under `.vvaharness/skills/` ships a `probe.sh` beside its SKILL.md, that '
-    'SKILL.md names it: `sh .vvaharness/skills/<lens>/probe.sh` runs that family\'s whole pattern '
-    'battery in ONE turn and prints only the hits, labelled by section. A labelled section that '
-    'comes back empty is itself evidence — it is the absence, established.\n\n'
+    'result you expect to be wide.\n\n'
     'Why this matters, concretely: everything a tool returns stays in your context and is re-sent '
     'to the model on EVERY later turn of this session. A whole file read to find one line is paid '
     'again on every turn after it. Forty lines costs forty lines, once.\n\n'
@@ -284,7 +326,7 @@ _SHELL_DUTY = (
 
 #: The shell-to-graph hand-off; only true when graph tools are registered on the session.
 _SHELL_GRAPH_HANDOFF = (
-    'The shell does NOT replace the graph tools. Text search finds a NAME; `GraphContext` '
+    'The shell does NOT replace the graph tools. Text search finds a NAME; `TraceReach` '
     'resolves what actually CALLS it, which is the reachability question, and your verdict is '
     'held until a graph tool has run. Grep to locate, graph to prove reachable.\n\n'
 )
@@ -296,16 +338,18 @@ _SHELL_NOTES = (
 )
 
 
-def _shell_duty(graph: bool) -> str:
-    """The `execute` duty, handing reachability off to the graph tools only when they exist."""
-    return _SHELL_DUTY + (_SHELL_GRAPH_HANDOFF if graph else "") + _SHELL_NOTES
+def _shell_duty(graph: bool, tool: str) -> str:
+    """The shell duty under the session's shell name, handing reachability to graph tools that exist."""
+    return (f"## `{tool}` — ask a narrow question, get a narrow answer\n\n" + _SHELL_DUTY
+            + (_SHELL_GRAPH_HANDOFF if graph else "") + _SHELL_NOTES)
 
 
-def _sweep(budget: int, inlined: bool, graph: bool) -> str:
+def _sweep(budget: int, inlined: bool, graph: bool, scope: str = "UNIT",
+           reach: bool = True, metered: bool = True) -> str:
     """The budgeted spend plan when calls are capped, else the unbounded four passes."""
     if budget > 0:
-        return _budgeted_sweep(budget, inlined, graph)
-    return _breadth_sweep(inlined, graph)
+        return _budgeted_sweep(budget, inlined, graph, scope, reach, metered)
+    return _breadth_sweep(inlined, graph, reach)
 
 
 def _closing(budget: int) -> str:
@@ -324,7 +368,8 @@ _OUTPUT_EXAMPLE = (
     '   "findings": [\n'
     '     {"cwe": "CWE-306", "file": "routers/repo_credentials.py",\n'
     '      "line_start": 42, "line_end": 58, "repeat_lines": [71, 96], "sink_line": 0,\n'
-    '      "title": "Missing per-caller authentication", "severity": "high",\n'
+    '      "vuln_class": "logic-flaw", "title": "Missing per-caller authentication",\n'
+    '      "severity": "high",\n'
     '      "description": "...", "exploit_scenario": "...", "recommendation": "...",\n'
     '      "preconditions": ["Caller needs no session or bearer token — this route accepts '
     'anonymous requests"]}\n'
@@ -333,14 +378,16 @@ _OUTPUT_EXAMPLE = (
     'authoritative. Here 42-58 spans the whole construct (decorator to end of body); sink_line '
     'is 0 because a missing control has no single dangerous statement (a query executed at line '
     '55 would be "sink_line": 55); repeat_lines [71, 96] reports the SAME defect at two more '
-    'sites with the prose written once — never one 42-96 span swallowing all three. '
+    'handlers, each a separate place with its own fix, with the prose written once — never one '
+    '42-96 span swallowing all three. '
     'preconditions and exploit_scenario are likewise governed by their own schema descriptions '
     '— name the gate (unauthenticated reach, a feature flag, a specific input shape), never '
     'leave preconditions empty by default, and let exploit_scenario reach only consequences '
     'the code you read supports.\n'
     '  {"unit_id": "threat-t7", "verdict": "refuted",\n'
-    '   "rationale": "The timing difference in login() is under 2ms across 50 runs and does '
-    'not correlate with account existence — not exploitable as a side channel.",\n'
+    '   "rationale": "login() compares the hash with hmac.compare_digest and hashes a dummy '
+    'value when the user does not exist, so its work does not depend on account existence — '
+    'not exploitable as a side channel.",\n'
     '   "findings": []}\n'
     ']}'
 )
@@ -355,18 +402,17 @@ _PLAN_HEAD = (
     '"check the claim" is a bad plan. Every plan covers at least:\n'
     '  1. Account for EVERY path in FILES — one todo per file, or one todo naming a group of '
     'them. Their source is already inlined below, so this costs you no tool calls; what it buys '
-    'is that no file on your surface goes unexamined. Load the specialist skill for this weakness '
-    'family from `.vvaharness/skills/` only if this prompt does not already tell you the FP '
-    'checks for it.\n'
+    'is that no file on your surface goes unexamined. The lens for each of this unit\'s weakness '
+    'classes is already in your first message; work from it.\n'
     '  2. Locate where this threat is actually implemented — the sink, the caller that supplies '
     'the tainted value, the config or base class holding the real default. Work from the inlined '
     'source; Read only what is not there.\n'
 )
 
 _PLAN_REACHABILITY_GRAPH = (
-    '  3. Establish REACHABILITY from the call graph, not from the file list: one `GraphContext` '
-    'call returns callers, callees, imports and call paths together, and `GraphImpact` answers '
-    'whether anything reaches the symbol at all. An unreachable sink is not a finding, and a '
+    '  3. Establish REACHABILITY from the call graph, not from the file list: one `TraceReach` '
+    'call returns the entry point and call path that reach the function, and `InspectCode` its '
+    'callers and dangerous calls. An unreachable sink is not a finding, and a '
     'caller you never looked for is how a real one gets missed.\n'
 )
 
@@ -378,8 +424,9 @@ _PLAN_REACHABILITY_NO_GRAPH = (
 )
 
 _PLAN_TAIL = (
-    '  4. Decide the claim on that evidence, and address the CweGuidance FP CHECKS for the CWE '
-    'you are about to report.\n'
+    '  4. Decide the claim on that evidence, and address whether CweGuidance\'s mitigations for '
+    'the CWE you are about to report are in place; its attack patterns are context, not a '
+    'test.\n'
     '  5. Look for OTHER weakness classes at the same location. One handler routinely holds '
     'several — a missing authorization check and an injection sink and an unflagged cookie.\n'
     '  6. Look for SIBLING INSTANCES of whatever you confirm. A weak hash in one function is '
@@ -420,23 +467,27 @@ def _plugin_tool_duty() -> str:
     return _PLUGIN_TOOL_DUTY_HEAD + ", ".join(f"`{n}`" for n in extra) + _PLUGIN_TOOL_DUTY_TAIL
 
 
-def build_system_prompt(shell: bool = False, graph: bool = True) -> str:
-    """The scan-constant system prompt: the cacheable prefix, one per (shell, graph) pair."""
-    # shell must mirror step4.bash and graph real registration; the SAME graph reaches all 4 prompts
+def build_system_prompt(shell: bool = False, graph: bool = True, cwe_tool: bool = True,
+                        shell_tool: str = NATIVE_SHELL_TOOL) -> str:
+    """The scan-constant system prompt: the cacheable prefix, one per (shell, shell_tool, graph, cwe_tool)."""
+    # shell and shell_tool mirror the session's real shell (route_shell_tool), graph real registration;
+    # the SAME graph reaches all 4 prompts
     return "\n\n".join([
         c for c in (
             _ROLE,
+            REPO_TEXT_IS_DATA,
             _SCOPE_CLAUSE,
             _VERDICT_CLAUSE,
             _BREADTH_CLAUSE,
             _CWE_CLAUSE,
             _CWE_PAIRS,
-            _CWE_TOOL_DUTY,
+            _CWE_TOOL_DUTY if cwe_tool else "",
             _GRAPH_TOOL_DUTY if graph else "",
             _plugin_tool_duty() if graph else "",
-            _shell_duty(graph) if shell else "",
+            _FILE_TOOLS,
+            _shell_duty(graph, shell_tool) if shell else "",
             _ABSENCE_METHOD,
-            _SKILL_DUTY,
+            _sibling_duty(),
             _READ_COMPLETELY_CLAUSE,
             _FP_DISCIPLINE,
             _OUTPUT_EXAMPLE,
@@ -445,11 +496,18 @@ def build_system_prompt(shell: bool = False, graph: bool = True) -> str:
 
 
 def _sink_lines(unit: InvestigationUnit) -> str:
-    lines = [
-        f"  {s.file}:{s.line}  {s.function}  {s.snippet}  {', '.join(s.cwe)}"
-        for s in unit.sinks
-    ]
-    return "\nKNOWN SINKS IN THESE FILES:\n" + "\n".join(lines) + "\n"
+    """The unit's sites grouped by category, each group with its question and where to report."""
+    groups = []
+    for name in sorted({s.category for s in unit.sinks}, key=category_order):
+        c = site_category(name)
+        rows = "\n".join(f"    {s.file}:{s.line}  {s.function}  {s.snippet}  {', '.join(s.cwe)}"
+                         for s in unit.sinks if s.category == name)
+        groups.append(f"  {c.title} — {c.question} Report at {c.report_at}.\n{rows}")
+    return ("\nSITES TO ANSWER — each category asks its own question, and only an injection sink "
+            "is decided by tainted input reaching it. Answer EVERY site: a finding at it, or a "
+            "`cleared_sites` entry naming it exactly as listed (\"file:line\") with why it is not a "
+            "weakness, in a few words. A site with neither is sent back to you.\n"
+            + "\n".join(groups) + "\n")
 
 
 def _entry_point_lines(unit: InvestigationUnit) -> str:
@@ -465,23 +523,71 @@ def _cve_lines(unit: InvestigationUnit) -> str:
     return "\nKNOWN CVEs (hunt for variants/siblings):\n" + "\n".join(lines) + "\n"
 
 
-def _community_lines(unit: InvestigationUnit, graph: bool) -> str:
-    """Call-graph community names, labelled as the literal graph-tool argument when those tools exist."""
-    # Both tools are keyed by community NAME; without it the model cannot form a valid argument
+def _community_lines(unit: InvestigationUnit) -> str:
+    """The unit's call-graph community names."""
     lines = [f"  {c}" for c in unit.communities]
-    label = ("CALL-GRAPH NEIGHBOURHOODS (pass one of these strings verbatim as the `community` "
-             "argument to GraphSinksInCommunity or GraphCommunityOf)" if graph
-             else "CALL-GRAPH NEIGHBOURHOODS")
-    return f"\n{label}:\n" + "\n".join(lines) + "\n"
+    return "\nCALL-GRAPH NEIGHBOURHOODS:\n" + "\n".join(lines) + "\n"
 
 
 def _cwe_lines(unit: InvestigationUnit) -> str:
-    """The deterministically detected CWEs for these files, flagged as a floor, not the answer."""
-    # A floor on purpose: the detector matches only a few classes, so "the CWEs" would anchor the model on them
-    return (f"\nCWEs THE DETERMINISTIC SCANNER ALREADY MATCHED HERE: {', '.join(unit.cwes)}\n"
-            "  These are confirmed pattern hits, not the classification of THIS threat. The "
-            "claim above may be a different class entirely, and the scanner cannot see a weakness "
-            "that consists of something MISSING. Treat them as a floor to check, never a ceiling.\n")
+    """The unit's weakness class; a unit that folds same-class threats may list more ids, the first its own."""
+    first, *rest = unit.cwes
+    if not rest:
+        return (f"\nWEAKNESS CLASS FOR THIS UNIT: {first}\n"
+                "  This is the class this unit asks about. Settle it on the sites and sources this "
+                "unit lists. The scanner only sees what its rules "
+                "describe, so a missing control it has no rule for is yours to find.\n")
+    return (f"\nWEAKNESS CLASSES FOR THIS UNIT: {', '.join(unit.cwes)}\n"
+            "  The first is the class this unit asks about; any after it are related ids to check. "
+            "The scanner only sees what its rules describe, so a missing control it has no rule "
+            "for is yours to find.\n")
+
+
+def lens_names(cwes: list[str]) -> tuple[str, ...]:
+    """The detection skills inlined for *cwes*, at most _MAX_LENSES, the threat's own class first."""
+    return skills_for(cwes)[:_MAX_LENSES]
+
+
+def batch_lens_names(units: list[InvestigationUnit]) -> tuple[str, ...]:
+    """Each unit's own lenses, unioned in unit order and capped for the session."""
+    names = dict.fromkeys(n for u in units for n in lens_names(u.cwes))
+    return tuple(names)[:_MAX_BATCH_LENSES]
+
+
+def lens_coverage(sessions: list[list[InvestigationUnit]]) -> Counter[str]:
+    """The planned units with no lens, with a lens the session cap cut, and with a broad CWE."""
+    # Lazy: the orchestrator package imports the stages, so a module-level import would cycle
+    from vvaharness.orchestrator.store.cwe_relationships import is_broad
+    counts: Counter[str] = Counter()
+    for units in sessions:
+        kept = set(batch_lens_names(units))
+        for u in units:
+            own = lens_names(u.cwes)
+            counts["s4_units_without_lens"] += int(not own)
+            counts["s4_units_lens_cut_by_session_cap"] += int(not kept.issuperset(own))
+            counts["s4_units_broad_cwe"] += int(bool(u.cwes) and is_broad(u.cwes[0]))
+    return counts
+
+
+def lens_block(names: tuple[str, ...]) -> str:
+    """The named detection skills, inlined so the session needs no call to load one."""
+    if not names:
+        return ""
+    bodies = "\n\n".join(f"### Lens: {n}\n{skill_body(n).strip()}" for n in names)
+    return ("\nLENSES FOR THESE WEAKNESS CLASSES — the FP traps, the defences that genuinely "
+            "mitigate, and the patterns worth searching for.\n\n" + bodies + "\n")
+
+
+def _merged_claims_lines(unit: InvestigationUnit) -> str:
+    """Other threats s3 folded into this unit -- distinct CWE framings, not duplicates to skip."""
+    lines = "\n".join(f"  - {c}" for c in unit.merged_claims)
+    return (
+        "ALSO CLAIMED HERE (folded into this unit because it resolved to the same sinks -- "
+        "investigate EACH of these as its own distinct weakness, not as a restatement of CLAIM "
+        "above; a single site routinely holds more than one real CWE). When two claims name the "
+        "same control at the same statement, report one finding and put the other CWE in "
+        "`alias_cwes`:\n" + lines + "\n"
+    )
 
 
 def _file_list(unit: InvestigationUnit) -> str:
@@ -500,6 +606,69 @@ def _source_section(unit: InvestigationUnit, code: str | None) -> str:
     )
 
 
+_MAX_TRACED_SINKS = 3
+
+_INSPECT_WHY = {
+    MISSING_CONTROL: "its callers and entry point, then the handler's own lines for the "
+                     "decorator: is the control applied there?",
+    "weak-crypto": "its callers: what does this value protect?",
+    "data-exposure": "its callers: where does this output go, and what reaches it?",
+}
+
+
+def _reaches(unit: InvestigationUnit) -> bool:
+    """Whether reach decides any of this unit's sites or its own claim."""
+    return not unit.categories or any(site_category(c).reach for c in unit.categories)
+
+
+def _graph_calls(unit: InvestigationUnit) -> list[str]:
+    """Graph calls aimed at this unit's own sites, each chosen by the site's category."""
+    reached = [s for s in unit.sinks if site_category(s.category).reach]
+    inspected = [s for s in unit.sinks if s.category in _INSPECT_WHY]
+    calls = [f'TraceReach(file={quoted(s.file)}, line={s.line})  — does an entry point reach this sink?'
+             for s in reached[:_MAX_TRACED_SINKS]]
+    calls += [f'InspectCode(file={quoted(s.file)}, line={s.line})  — {_INSPECT_WHY[s.category]}'
+              for s in inspected[:_MAX_TRACED_SINKS]]
+    calls += [f'FindSinks(path="", kind="{family}")  — the other routes where this control '
+              'is weakened, across the repository'
+              for family in dict.fromkeys(s.family for s in unit.sinks
+                                          if s.category == MISSING_CONTROL and s.family)]
+    folder = posixpath.commonpath(unit.files) if len(unit.files) > 1 else (
+        posixpath.dirname(unit.files[0]) if unit.files else "")
+    family = weakness_class(unit.cwes[0]) if unit.cwes else ""
+    if family not in FAMILIES:
+        calls.append(f'FindSinks(path={quoted(folder)})  — the other sites around these files')
+        return calls
+    calls.append(f'FindSinks(path={quoted(folder)}, kind="{family}")  — every site of this class around '
+                 'these files, with any untrusted input that reaches it')
+    if carries_flow(family):
+        calls.append(f'FindSources(path={quoted(folder)})  — the untrusted inputs there and the calls '
+                     'each one reaches')
+    return calls
+
+
+def _tool_calls(unit: InvestigationUnit, graph: bool) -> str:
+    """Ready-to-make graph calls for this unit, only when the session actually has the tools."""
+    if not graph:
+        return ""
+    calls = _graph_calls(unit)
+    return "\nTOOL CALLS FOR THIS UNIT:\n" + "\n".join(f"  {c}" for c in calls) + "\n"
+
+
+def _tier_line(unit: InvestigationUnit) -> str:
+    """Tells the model what tier `unit.sinks` is when reach decides any of them, else nothing."""
+    if not any(site_category(s.category).reach for s in unit.sinks):
+        return ""
+    if unit.chain_resolved:
+        return ("\nTIER: a confirmed source reaches this sink by a call path the graph traced "
+                "-- treat that as a strong lead and confirm it against the real code, the same "
+                "as any other evidence here.\n")
+    if not unit.reach_resolved:
+        return ("\nTIER: these injection sinks are the file-level fallback, not graph-confirmed "
+                "-- establish reachability yourself before treating any as confirmed.\n")
+    return ""
+
+
 def _unit_block(unit: InvestigationUnit, code: str | None, *,
                 files_only: bool = False, graph: bool = True) -> str:
     """One unit's facts; `files_only` names its paths because a batch inlines them once."""
@@ -511,25 +680,31 @@ def _unit_block(unit: InvestigationUnit, code: str | None, *,
     extra_block = ("\n" + "\n".join(extra_lines) + "\n") if extra_lines else ""
 
     sinks_block = _sink_lines(unit) if unit.sinks else ""
+    tier_block = _tier_line(unit) if unit.sinks else ""
     eps_block = _entry_point_lines(unit) if unit.entry_points else ""
     cve_block = _cve_lines(unit) if unit.related_cves else ""
-    comm_block = _community_lines(unit, graph) if unit.communities else ""
+    comm_block = _community_lines(unit) if unit.communities else ""
     cwe_block = _cwe_lines(unit) if unit.cwes else ""
+    tools_block = _tool_calls(unit, graph)
+    absorbed_block = _merged_claims_lines(unit) if unit.merged_claims else ""
 
     return f"""UNIT: {unit.id}  SIZE: {unit.size.value}  RISK: {unit.impact}/{unit.likelihood}
 ACTOR: {unit.actor}
 CLAIM: {unit.threat}
-SURFACE (prose, from the threat model): {unit.surface}
+{absorbed_block}SURFACE (prose, from the threat model): {unit.surface}
 ASSET: {unit.asset}
-{extra_block}{sinks_block}{cwe_block}{eps_block}{comm_block}{cve_block}
+{extra_block}{sinks_block}{tier_block}{cwe_block}{eps_block}{comm_block}{cve_block}{tools_block}
 {_file_list(unit) if files_only else _source_section(unit, code)}"""
 
 
-def build_initial_prompt(unit: InvestigationUnit, code: str | None,
-                         call_budget: int = 0, graph: bool = True) -> str:
+def build_initial_prompt(unit: InvestigationUnit, code: str | None, call_budget: int = 0,
+                         graph: bool = True, gate_rule: str = "", metered: bool = True) -> str:
     """The per-unit first turn — never cached, pure formatter over InvestigationUnit fields."""
-    return (f"{_unit_block(unit, code, graph=graph)}\n\n"
-            f"{_sweep(call_budget, code is not None, graph)}\n\n"
+    rule = f"\n\n{gate_rule}" if gate_rule else ""
+    return (f"{_unit_block(unit, code, graph=graph)}\n"
+            f"{lens_block(lens_names(unit.cwes))}\n"
+            f"{_sweep(call_budget, code is not None, graph, reach=_reaches(unit), metered=metered)}"
+            f"{rule}\n\n"
             f"{_closing(call_budget)}")
 
 
@@ -538,7 +713,8 @@ def _batch_duty(units: list[InvestigationUnit]) -> str:
     ids = ", ".join(u.id for u in units)
     return (
         f"THIS SESSION CARRIES {len(units)} UNITS: {ids}\n\n"
-        "They were put together because their files overlap, so one lookup often serves several — "
+        "They were put together to share lookups: where their files overlap or they ask about the "
+        "same weakness class, one lookup often serves several — "
         "that is the point, and it is why you have them at once. What it is NOT is permission to "
         "merge them.\n\n"
         "Each unit gets its OWN entry in `outcomes`, with its own verdict, its own rationale and "
@@ -568,11 +744,15 @@ def _shared_code_section(code: str | None, n_files: int) -> str:
     )
 
 
-def build_batch_prompt(units: list[InvestigationUnit], code: str | None,
-                       n_files: int, call_budget: int = 0, graph: bool = True) -> str:
+def build_batch_prompt(units: list[InvestigationUnit], code: str | None, n_files: int,
+                       call_budget: int = 0, graph: bool = True, gate_rule: str = "",
+                       metered: bool = True) -> str:
     """The first turn for a shared session, with the batch's file text inlined exactly once."""
-    blocks = "\n\n---\n\n".join(_unit_block(u, None, files_only=True, graph=graph)
-                                for u in units)
+    rule = f"\n\n{gate_rule}" if gate_rule else ""
+    blocks = "\n\n---\n\n".join(
+        _unit_block(u, None, files_only=True, graph=graph) for u in units)
     return (f"{_batch_duty(units)}\n\n---\n\n{blocks}\n\n---\n\n"
-            f"{_shared_code_section(code, n_files)}\n\n"
-            f"{_sweep(call_budget, code is not None, graph)}\n\n{_closing(call_budget)}")
+            f"{_shared_code_section(code, n_files)}\n"
+            f"{lens_block(batch_lens_names(units))}\n"
+            f"{_sweep(call_budget, code is not None, graph, 'SESSION', any(map(_reaches, units)), metered)}"
+            f"{rule}\n\n{_closing(call_budget)}")

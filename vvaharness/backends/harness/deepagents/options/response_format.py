@@ -71,14 +71,8 @@ def _strategy_for(schema: type, model_id: str, provider: str | None) -> ToolStra
 
 
 def forcing_dropped_under_thinking(model: object, response_format: object) -> bool:
-    """True when langchain-anthropic will silently drop this build's forced ``tool_choice``.
-
-    ``ChatAnthropic.bind_tools`` deletes a forced ``any``/``tool`` choice whenever
-    ``self.thinking.type`` is ``enabled``/``adaptive`` — client-side, before the request.
-    ``ForcingChatAnthropic`` puts it back for ``adaptive``, so only ``enabled``, or ``adaptive``
-    on a plain ChatAnthropic, really loses it. Reading ``model.thinking`` (what langchain itself
-    consults) tracks whatever `build_model` actually set; a non-Anthropic model has none.
-    """
+    """True when langchain-anthropic drops this build's forced tool_choice under thinking."""
+    # Enabled thinking always; adaptive only on plain ChatAnthropic (ForcingChatAnthropic keeps it)
     if not isinstance(response_format, ToolStrategy):
         return False
     kind = _thinking_type(model)
@@ -98,11 +92,7 @@ def _model_tag(model: object) -> str:
 
 
 def _warn_tool_choice_dropped(model: object) -> None:
-    """Name, once per model, that thinking cost deepagents a forced tool_choice.
-
-    Mirrors `sdk._warn_tool_choice_dropped_for_thinking`: that route's equivalent drop already
-    prints this once per model; this hook had the counter with no console line.
-    """
+    """Name, once per model, that thinking cost deepagents its forced tool_choice."""
     tag = _model_tag(model)
     warn_once(
         _WARNED_DROPS, tag,
@@ -140,11 +130,8 @@ def submit_instructed_prompt(
     system_prompt: str | None, model: object, response_model: type | None,
     response_format: object,
 ) -> str | None:
-    """*system_prompt*, with the submit instruction appended when forcing is dropped.
-
-    Forcing is dropped client-side under manual thinking, or server-side as a learned rejection.
-    Restored adaptive-thinking forcing keeps the instruction too, but is not counted or warned.
-    """
+    """*system_prompt* plus a submit instruction when forcing drops, client- or server-side."""
+    # Restored adaptive-thinking forcing gets the instruction too, without a count or a warning
     if response_model is None:
         return system_prompt
     if forcing_dropped_under_thinking(model, response_format):

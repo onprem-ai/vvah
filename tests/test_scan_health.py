@@ -123,3 +123,17 @@ def test_an_unranked_finding_alone_produces_a_scan_health_section(tmp_path):
     assert "## Scan Health" in md
     assert ("S8 ranked 1 of 3 finding(s); 1 omitted by design (no chain role); "
             "1 feed a chain step but got no entry.") in md
+
+
+def test_findings_off_every_chain_are_healthy_and_add_no_scan_health_bullet(tmp_path):
+    findings = [_finding(t) for t in ("A", "B")]
+    ranked = [RankedFinding(finding=f, severity=Severity.HIGH, exploitability_notes=NOT_RANKED_NOTE)
+              for f in findings]
+    rep = FinalReport(repo_root=str(tmp_path), findings=ranked, chains=[],
+                      raw_findings_count=2, metrics=ScanMetrics(), summary="s")
+    assert "S8 ranked" not in rep.to_markdown()
+
+
+def test_not_ranked_note_keeps_the_v151_text_unranked_split_matches():
+    assert NOT_RANKED_NOTE == ("(no chain role found by the chaining pass; "
+                               "severity from the CVSS band)")

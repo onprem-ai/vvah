@@ -16,11 +16,12 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from vvaharness.remediation_agent.models import RemediationVerdict
 from vvaharness.remediation_agent.prompts import build_user
 from vvaharness.remediation_agent.target import RemediationTarget
+from vvaharness.util.config import knob
 from vvaharness.util.json_extract import extract_json
 
 # Read/search tools every backend supports; CLI additionally provides Bash + edit tools that fix mode uses.
@@ -28,18 +29,19 @@ _DEFAULT_TOOLS = ["Read", "Glob", "Grep"]
 
 
 def _tools(cfg) -> list[str]:
-    sr = getattr(cfg, "step_remediate", None)
-    tools = getattr(sr, "allowed_tools", None)
-    return list(tools) if tools else list(_DEFAULT_TOOLS)
+    allowed = cast("list[str] | None", knob(cfg, "step_remediate.allowed_tools", None))
+    return list(allowed or _DEFAULT_TOOLS)
 
 
 def _build_user(target: RemediationTarget, repo: Path, mode: str, *,
                 pre=None, ctx=None) -> str:
-    """Build the per-finding user prompt, injecting the playbook strategy on the ALLOW path."""
-    if pre is not None and ctx is not None and pre.strategy is not None:
+    """Deliver path policy on the ALLOW path, with a playbook strategy when available."""
+    # A playbook miss does not disable policy: the post-gate still enforces these paths.
+    if pre is not None and ctx is not None:
         return build_user(
             target, str(repo), mode=mode,
-            strategy_block=pre.strategy.as_prompt_block(),
+            strategy_block=(pre.strategy.as_prompt_block()
+                            if pre.strategy is not None else None),
             deny_paths=ctx.gate.deny_paths,
             forbid_paths=ctx.gate.forbid_patch_paths)
     return build_user(target, str(repo), mode=mode)

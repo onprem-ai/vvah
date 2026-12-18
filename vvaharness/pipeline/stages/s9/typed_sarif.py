@@ -16,28 +16,31 @@
 """Step 9's SARIF 2.1.0 emitter, built entirely from the typed ``FinalReport``."""
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 from vvaharness import __version__ as _PKG_VERSION
 from vvaharness.models import FinalReport
+from vvaharness.models.scan._coerce import _coerce_decimal
 from vvaharness.models.scan._render import _md_cell
-from vvaharness.models.scan.findings import Finding, RankedFinding
+from vvaharness.models.scan.findings import Finding, RankedFinding, verified_on_its_own
 from vvaharness.models.scan.report import finding_description_lines
 from vvaharness.models.vocab import OFFENSIVE_LABELS, SEV_RANK
 from vvaharness.pipeline.stages.s9.health import scan_health as _scan_health
 from vvaharness.report.appcontext import AppInfo
 from vvaharness.report.cvss import rating as _cvss_rating
 from vvaharness.report.cvss import score_or_sentinel as _cvss_score
-from vvaharness.report.cwe import cwe_for, cwe_label, cwe_name
-from vvaharness.report.redact import redact_counts, redact_tree
-from vvaharness.rules.cwe import norm_cwe
-from vvaharness.util import console
+from vvaharness.report.cwe import cwe_for, cwe_help_uri, cwe_label, cwe_name
+from vvaharness.report.redact import redact_counts
+from vvaharness.report.sarif_io import write_sarif_doc
+from vvaharness.rules.cwe import CWE_HOME_URL, tag_cwes
 from vvaharness.util.config import knob
 from vvaharness.util.counters import COUNTERS
 
 # Cross-artifact join: SARIF partialFingerprints <-> findings.json case_id <-> finding_case.json
 FINGERPRINT_KEY = "vvaFindingId/v1"
+
+# The statement's id (findings.json content_id): unchanged by lines added elsewhere in the file
+CONTENT_FINGERPRINT_KEY = "vvaContentId/v1"
 
 # Ids the dup guard folded in: each twin is its own case, so the survivor publishes them to join
 ALIAS_KEY = "aliasFindingIds"
@@ -80,9 +83,10 @@ def record_result_block(result, case_id: str, block, *, key: str,
 # uuid5(NAMESPACE_URL, "https://cwe.mitre.org/"); literal for cross-run joins, must stay RFC-4122
 CWE_TAXONOMY_GUID = "ec480a2c-8267-5d90-affc-401687cd64b0"
 
-_DEDUP_RELATED_MSG = ("Additional call site — collapsed during dedup; same "
-                      "root cause as the primary location and needs the same "
-                      "fix.")
+_DEDUP_RELATED_MSG = ("Additional location, reported as the same weakness and merged "
+                      "before verification; not verified on its own.")
+_CONFIRMED_RELATED_MSG = ("Additional location, verified as a finding of its own and merged "
+                          "as the same control; needs the fix.")
 _REF_RELATED_MSG = {
     "source": "Source — where untrusted input enters.",
     "sink": "Sink — where the tainted value is used unsafely.",
@@ -103,11 +107,9 @@ def _security_severity(sev: str, cvss_score: float) -> str:
 
 def _class_label(f: Finding) -> tuple[str | None, str]:
     """(effective CWE, class label) exactly as the MD renderer derives them."""
-    # TRAP: widening CWE_NAMES reshapes ruleIds and reopens alerts; norm_cwe saves the taxonomy sort
-    eff = norm_cwe(f.cwe) or cwe_for(None, f.vuln_class)
-    nm = cwe_name(eff) if eff else ""
-    label = ((f"{eff}: {nm}" if nm else eff) if eff else "") or f.vuln_class.value
-    return eff, label
+    # A CWE_NAMES change reshapes ruleIds and reopens alerts; cwe_for normalises for the sort
+    eff = cwe_for(f.cwe, f.vuln_class)
+    return eff, cwe_label(eff) or f.vuln_class.value
 
 
 def _result_message(f: Finding, score: float) -> str:
@@ -120,7 +122,7 @@ def _result_message(f: Finding, score: float) -> str:
 def _dup_result_key(f: Finding, eff: str | None,
                     msg: str) -> tuple[str, int, str, str, str, str]:
     """The duplicate-emit guard's key: what makes two results identical to a reader."""
-    # channel and origin are legs: without them a CRITICAL folds into its posture or detector twin
+    # channel and origin are legs: without them a CRITICAL folds into its posture or verification twin
     return (f.file or "unknown", f.line_start, eff or f.vuln_class.value,
             msg, f.channel or "main", f.origin or "")
 
@@ -143,8 +145,10 @@ def _ref_related_location(role: str, ref: str) -> dict:
     """A role-annotated relatedLocation from a ``file:line`` ref string."""
     uri, _, line = ref.rpartition(":")
     region: dict = {}
-    if uri and line.isdigit():
-        region = {"startLine": int(line)}
+    # SARIF lines start at 1; a line that is 0, or no decimal number, gives no region
+    number = _coerce_decimal(line) or 0
+    if uri and number > 0:
+        region = {"startLine": number}
     else:
         uri = ref
     physical: dict = {"artifactLocation": {"uri": uri}}
@@ -167,12 +171,19 @@ def _taint_code_flow(source_ref: str, sink_ref: str) -> dict | None:
                                           for s in steps]}]}
 
 
+def _minted_alias_ids(finding: Finding) -> list[str]:
+    """The alias ids of *finding* that have the minted form; a report built outside a scan skips the mint."""
+    # At call time: the orchestrator package imports this module
+    from vvaharness.orchestrator.case_ids import is_minted_case_id
+    return [i for i in finding.alias_finding_ids if is_minted_case_id(i)]
+
+
 def build_sarif(report: FinalReport, application_id: str | None,
                 app_info: AppInfo | None, *, cfg=None) -> dict:
     """The SARIF 2.1.0 document for *report*, as an insertion-ordered dict."""
     # cfg is optional at every call site, so these fallbacks must track config._STEP_DEFAULTS
-    dup_guard = knob(cfg, "step9.duplicate_result_guard", True)
-    posture_channel = knob(cfg, "output.posture_channel", True)
+    dup_guard = knob(cfg, "step9.duplicate_result_guard")
+    posture_channel = knob(cfg, "output.posture_channel")
     results = []
     rule_ids: list[str] = []          # distinct emitted ruleIds, in first-seen order
     rep_name: dict[str, str] = {}     # ruleId → first resolvable CWE name
@@ -187,7 +198,12 @@ def build_sarif(report: FinalReport, application_id: str | None,
     # Resolved BEFORE the loop or report order beats severity; aliases too, as a winner can be late
     dup_keys: list[tuple] = []
     winner_of: dict[tuple, int] = {}
-    alias_ids: dict[int, list[str]] = {}
+    # The ids of removed alias copies, guard on or off; a suppressed twin adds its own below
+    alias_ids: dict[int, list[str]] = {k: _minted_alias_ids(rf0.finding)
+                                       for k, rf0 in enumerate(report.findings)
+                                       if rf0.finding.alias_finding_ids}
+    # A suppressed twin's tags join the result that stays, as its ids do
+    twin_tags: dict[int, list[str]] = {}
     # Seeded with every PRIMARY up front, so order cannot matter; path_prefix applied producer-side
     seen_dup_sites: set[tuple[str, int, str]] = set()
     if dup_guard:
@@ -200,8 +216,11 @@ def build_sarif(report: FinalReport, application_id: str | None,
                 winner_of[dup_keys[i0]] = i0
         for i0, rf0 in enumerate(report.findings):
             won_by = winner_of[dup_keys[i0]]
-            if won_by != i0 and rf0.finding.case_id:
-                alias_ids.setdefault(won_by, []).append(rf0.finding.case_id)
+            if won_by != i0:
+                twin_ids = [rf0.finding.case_id] if rf0.finding.case_id else []
+                alias_ids.setdefault(won_by, []).extend(
+                    [*twin_ids, *_minted_alias_ids(rf0.finding)])
+                twin_tags.setdefault(won_by, []).extend(rf0.finding.tags)
             f0 = rf0.finding
             seen_dup_sites.add((f0.file or "unknown", f0.line_start,
                                 labels[i0][0] or f0.vuln_class.value))
@@ -270,11 +289,37 @@ def build_sarif(report: FinalReport, application_id: str | None,
             }],
             "properties": props,
         }
+        if rf.diff:
+            # Top-level SIBLING key, per the SARIF 2.1.0 spec -- NOT nested under
+            # properties. No "resolved" mapping exists: the SARIF output has no `absent`
+            # results, because the SARIF baseline vocabulary can't express
+            # examined_scope; a resolved finding lives in findings.json only.
+            baseline = {"new": "new", "existing": "unchanged", "regressed": "updated"}.get(rf.diff.state)
+            if baseline:
+                result["baselineState"] = baseline
+            props["vvaDiff"] = {
+                "state": rf.diff.state,
+                "detectedThisScan": rf.diff.detected_this_scan,
+                "examinedScope": rf.diff.examined_scope,
+                "matchTier": rf.diff.match_tier,
+                # All additive, all None/absent-shaped on an old
+                # tier-0-2 match or an older checkpoint.
+                "priorCwe": rf.diff.prior_cwe,
+                "priorSeverity": rf.diff.prior_severity,
+                "regionChanged": rf.diff.region_changed,
+                "priorRegionModified": rf.diff.prior_region_modified,
+                "carryReason": rf.diff.carry_reason,
+                "priorFindingId": rf.diff.prior_finding_id or None,
+                "linkTier": rf.diff.link_tier or None,
+            }
         if eff_cwe:
+            # The main CWE stays first for existing consumers; each tag follows and joins the taxonomy
+            also = tag_cwes([*f.tags, *twin_tags.get(i - 1, [])], eff_cwe)
+            eff_cwes.extend(also)
             result["taxa"] = [{
                 "toolComponent": {"name": "CWE", "guid": CWE_TAXONOMY_GUID},
-                "id": eff_cwe,
-            }]
+                "id": cid,
+            } for cid in (eff_cwe, *also)]
         related = []
         for d in f.duplicates:
             if dup_guard:
@@ -284,15 +329,17 @@ def build_sarif(report: FinalReport, application_id: str | None,
                     COUNTERS.bump("s9_sarif_dup_site_deduped")
                     continue
                 seen_dup_sites.add(gkey)
-            region: dict = {"startLine": d.line_start}
-            if d.line_end and d.line_end != d.line_start:
+            # SARIF consumers refuse a start line below 1 and a region that ends above its start
+            region: dict = {"startLine": d.line_start} if d.line_start > 0 else {}
+            if region and d.line_end > d.line_start:
                 region["endLine"] = d.line_end
             entry: dict = {
                 "physicalLocation": {
                     "artifactLocation": {"uri": d.file},
-                    "region": region,
+                    **({"region": region} if region else {}),
                 },
-                "message": {"text": _DEDUP_RELATED_MSG},
+                "message": {"text": _CONFIRMED_RELATED_MSG if verified_on_its_own(d)
+                            else _DEDUP_RELATED_MSG},
             }
             meta = {k: v for k, v in (
                 ("title", d.title),
@@ -316,15 +363,17 @@ def build_sarif(report: FinalReport, application_id: str | None,
         if posture_channel:
             props["channel"] = f.channel or "main"
         if f.origin:
-            # "detector" or "s6_discovered"; chunk_id is never emitted, so lineage is lost here
+            # A pipeline origin or a tool's own; chunk_id is never emitted, so lineage is lost here
             props["origin"] = f.origin
         if (aliases := alias_ids.get(i - 1)):
-            props[ALIAS_KEY] = aliases
+            props[ALIAS_KEY] = list(dict.fromkeys(aliases))
         if cvss_score >= 0:
             # SARIF result.rank is 0.0-100.0, so the 0-10 CVSS base score scales up
             result["rank"] = round(cvss_score * 10.0, 1)
-        if f.case_id:
-            result["partialFingerprints"] = {FINGERPRINT_KEY: f.case_id}
+        prints = {key: value for key, value in ((FINGERPRINT_KEY, f.case_id),
+                                                (CONTENT_FINGERPRINT_KEY, f.content_id)) if value}
+        if prints:
+            result["partialFingerprints"] = prints
         results.append(result)
 
     rules = []
@@ -341,11 +390,7 @@ def build_sarif(report: FinalReport, application_id: str | None,
     taxa = []
     for cid in sorted(set(eff_cwes), key=lambda c: int(c.split("-")[-1])):
         nm = cwe_name(cid)
-        n = cid.split("-")[-1]
-        taxon: dict = {
-            "id": cid,
-            "helpUri": f"https://cwe.mitre.org/data/definitions/{n}.html",
-        }
+        taxon: dict = {"id": cid, "helpUri": cwe_help_uri(cid)}
         if nm:
             taxon["name"] = nm
             taxon["shortDescription"] = {"text": nm}
@@ -355,7 +400,7 @@ def build_sarif(report: FinalReport, application_id: str | None,
         "name": "CWE",
         "organization": "MITRE",
         "shortDescription": {"text": "The MITRE Common Weakness Enumeration"},
-        "informationUri": "https://cwe.mitre.org/",
+        "informationUri": CWE_HOME_URL,
         "taxa": taxa,
     }
 
@@ -398,7 +443,7 @@ def build_sarif(report: FinalReport, application_id: str | None,
                                 "out; their findings are absent"},
         })
     if health.get("degraded"):
-        # Degradation means chain/narrative enrichment was unavailable, never missing ranking
+        # Degradation means chain building was unavailable, never missing ranking
         notifications.append({
             "level": "warning",
             "message": {"text": health.get("degraded_reason")
@@ -408,7 +453,7 @@ def build_sarif(report: FinalReport, application_id: str | None,
     if truncated:
         notifications.append({
             "level": "warning",
-            "message": {"text": f"{truncated} threat(s) exceeded the step2.max_threats cap "
+            "message": {"text": f"{truncated} threat(s) exceeded the S2 threat cap "
                                 f"and were never investigated; threatsTotal counts only the "
                                 f"{health['threats_total']} that remained"},
         })
@@ -435,6 +480,25 @@ def build_sarif(report: FinalReport, application_id: str | None,
     run_props["threatsTruncated"] = int(health.get("threats_truncated", 0) or 0)
     run_props["threatsPromoted"] = int(health.get("threats_promoted", 0) or 0)
 
+    if report.diff_scan:
+        # Informational metadata, not load-bearing -- mirrors findings.json's diff_scan
+        # block loosely (mode/counts/scan_id is enough; the full lineage/coverage detail
+        # stays in findings.json, the one artifact this is NOT an additive projection of).
+        ds = report.diff_scan
+        run_props["diffScan"] = {
+            "mode": ds.mode,
+            "scanId": ds.scan_id,
+            "newCount": ds.new_count,
+            "existingCount": ds.existing_count,
+            "resolvedCount": ds.resolved_count,
+            "regressedCount": ds.regressed_count,
+            # Fallback traceability and base widening.
+            "forceFullReason": ds.force_full_reason,
+            "baseRef": ds.base_ref,
+            "baseSha": ds.base_sha,
+            "baseWidened": ds.base_widened,
+        }
+
     return {
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
@@ -445,12 +509,6 @@ def build_sarif(report: FinalReport, application_id: str | None,
 def write_sarif(report: FinalReport, sarif_path: Path,
                 application_id: str | None, app_info: AppInfo | None,
                 *, cfg=None) -> Path:
-    """Build, redact and write the SARIF; returns the path written."""
+    """Build and write the SARIF; returns the path written."""
     doc = build_sarif(report, application_id, app_info, cfg=cfg)
-    with open(sarif_path, "w", encoding="utf-8") as fh:
-        fh.write(json.dumps(redact_tree(doc), indent=2))
-        fh.write("\n")
-    # The emitted count, not len(report.findings): the dup guard suppresses twins
-    n_results = len(doc["runs"][0]["results"])
-    console.write(f"  SARIF written: {sarif_path} ({n_results} results)")
-    return sarif_path
+    return write_sarif_doc(doc, sarif_path)

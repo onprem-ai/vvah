@@ -1,0 +1,112 @@
+# Copyright 2026 Visa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+rules:
+- id: py.entry.route-decorator
+  kind: entry
+  entry_point: http-route
+  file_requires: (?i)\b(flask|fastapi|starlette|quart|sanic|bottle|falcon|blueprint|apirouter)\b
+  query: |
+    (decorated_definition
+      (decorator
+        (call function: (attribute attribute: (identifier) @verb
+                                   (#match? @verb "^(route|get|post|put|delete|patch|api_route|websocket)$"))
+              arguments: (argument_list . (string)? @route)))
+      definition: (function_definition) @handler)
+  cite: https://flask.palletsprojects.com/en/stable/api/#flask.Flask.route
+- id: py.entry.django-view-decorator
+  kind: entry
+  entry_point: http-route
+  query: |
+    (decorated_definition
+      (decorator [(identifier) @d
+                  (call function: [(identifier) @d (attribute attribute: (identifier) @d)])]
+                 (#match? @d "^(api_view|require_http_methods|require_GET|require_POST|require_safe|csrf_exempt)$"))
+      definition: (function_definition) @handler)
+  cite: https://docs.djangoproject.com/en/stable/topics/http/decorators/
+- id: py.entry.django-urls
+  kind: entry
+  entry_point: urls.py
+  path_requires: urls\.py$
+  query: |
+    (call
+      function: (identifier) @f (#match? @f "^(path|re_path|url)$")
+      arguments: (argument_list . (_) @route . [(identifier) (attribute)] @handler))
+  show: urls.py {name}
+  cite: https://docs.djangoproject.com/en/stable/topics/http/urls/
+- id: py.entry.django-urls-class-view
+  kind: entry
+  entry_point: urls.py
+  path_requires: urls\.py$
+  query: |
+    (call
+      function: (identifier) @f (#match? @f "^(path|re_path|url)$")
+      arguments: (argument_list . (_) @route
+                   . (call function: (attribute object: (_) @handler
+                                                attribute: (identifier) @av (#eq? @av "as_view")))))
+  show: urls.py {name}
+  cite: https://docs.djangoproject.com/en/stable/topics/class-based-views/
+- id: py.entry.http-server-do-handler
+  kind: entry
+  entry_point: do-handler
+  query: |
+    (class_definition
+      superclasses: (argument_list (_) @base (#match? @base "RequestHandler$"))
+      body: (block (function_definition name: (identifier) @n
+                                        (#match? @n "^do_[A-Z]+$")) @handler))
+  show: HTTP {name}
+  cite: https://docs.python.org/3/library/http.server.html#http.server.BaseHTTPRequestHandler
+- id: py.entry.main-block
+  kind: entry
+  entry_point: cli
+  query: |
+    (if_statement
+      condition: (comparison_operator (identifier) @a (#eq? @a "__name__")
+                                      (string) @b (#match? @b "__main__"))
+      consequence: (block) @handler)
+  show: cli {path}
+  cite: https://docs.python.org/3/library/__main__.html
+- id: py.entry.cli-command
+  kind: entry
+  entry_point: cli
+  file_requires: \b(import|from)\s+(click|typer)\b
+  query: |
+    (decorated_definition
+      (decorator [(call function: (attribute attribute: (identifier) @d))
+                  (attribute attribute: (identifier) @d)]
+                 (#match? @d "^(command|group)$"))
+      definition: (function_definition) @handler)
+  show: cli {name}
+  cite: https://click.palletsprojects.com/en/stable/commands/
+- id: py.entry.celery-task
+  kind: entry
+  entry_point: task
+  file_requires: \bcelery\b
+  query: |
+    (decorated_definition
+      (decorator [(identifier) @d (attribute attribute: (identifier) @d)
+                  (call function: [(identifier) @d (attribute attribute: (identifier) @d)])]
+                 (#match? @d "^(task|shared_task)$"))
+      definition: (function_definition) @handler)
+  show: task {name}
+  cite: https://docs.celeryq.dev/en/stable/userguide/tasks.html
+- id: py.entry.lambda-handler
+  kind: entry
+  entry_point: serverless
+  query: |
+    (function_definition
+      parameters: (parameters . (identifier) @e (#eq? @e "event")
+                               . (identifier) @c (#eq? @c "context"))) @handler
+  show: lambda {name}
+  cite: https://docs.aws.amazon.com/lambda/latest/dg/python-handler.html

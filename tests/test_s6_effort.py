@@ -66,8 +66,7 @@ def _cfg(via=None, **step6) -> SimpleNamespace:
     # A bare string resolves to via: cli; pass via= to pin a route (test_s6_verify's shape)
     model = ("model-verify-test" if via is None
              else SimpleNamespace(id="model-verify-test", via=via))
-    base = {"parallel": 1, "min_confidence": 7, "allowed_tools": ["Read", "Grep"],
-            "max_budget_usd": 1.0, "max_turns": None}
+    base = {"parallel": 1, "allowed_tools": ["Read", "Grep"], "max_turns": None}
     base.update(step6)
     return SimpleNamespace(step6_verify=SimpleNamespace(**base),
                            models=SimpleNamespace(verify=model))
@@ -104,17 +103,15 @@ def test_effort_reaches_the_primary_session_only(monkeypatch):
 
 
 def test_null_effort_sends_none_and_never_retries(monkeypatch):
-    # Unset/null is today's behaviour: no effort, and a schema rejection is
-    # NOT re-dispatched inside the session -- it reaches s6_verify's own
-    # split-retry exactly as before (one singleton re-dispatch, then lands).
-    for effort in (None, "unset"):
-        COUNTERS.reset_all()
-        seen = _patch(monkeypatch, [RuntimeError(_SCHEMA_REJECTED), _TP])
-        cfg = _cfg() if effort == "unset" else _cfg(effort=None)
-        verified, _ = s6_verify.run([_finding()], _ctx(), cfg)
-        assert seen["agentic"] == [None, None]
-        assert COUNTERS.get("s6_batch_structured_split") == 1   # the split, not a retry
-        assert [f.verdict for f in verified] == ["TRUE_POSITIVE"]
+    # An explicit null sends no effort, and a schema rejection is NOT
+    # re-dispatched inside the session -- it reaches s6_verify's own
+    # split-retry (one singleton re-dispatch, then lands).
+    COUNTERS.reset_all()
+    seen = _patch(monkeypatch, [RuntimeError(_SCHEMA_REJECTED), _TP])
+    verified, _ = s6_verify.run([_finding()], _ctx(), _cfg(effort=None))
+    assert seen["agentic"] == [None, None]
+    assert COUNTERS.get("s6_batch_structured_split") == 1   # the split, not a retry
+    assert [f.verdict for f in verified] == ["TRUE_POSITIVE"]
 
 
 def test_schema_rejection_retries_once_without_thinking_and_recovers(monkeypatch):

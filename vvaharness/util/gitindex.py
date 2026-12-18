@@ -148,11 +148,7 @@ def _matches(paths: Iterable[bytes], wanted: set[str], bases: set[bytes]) -> boo
 
 
 def tracked(directory: Path, names: tuple[str, ...]) -> bool | None:
-    """True when the index of the git repository enclosing *directory* lists one of *names* there.
-
-    False when no repository exists or the index lists none of them.
-    None when a ``.git`` exists and its index is missing or cannot be classified. Never raises.
-    """
+    """True when the index of the git repository enclosing *directory* lists one of *names*; False when no repository exists or it lists none; None when the index is missing/unclassifiable. Never raises."""
     try:
         here = Path(os.path.realpath(directory))
         found = _git_dir(here)

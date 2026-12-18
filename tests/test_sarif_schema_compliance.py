@@ -56,12 +56,13 @@ def _assert_valid(doc: dict, label: str) -> None:
 
 def test_degraded_run_with_health_block_validates():
     f = Finding(chunk_id="c", file="a.py", line_start=1, vuln_class="other",
-                title="t", description="d", code_snippet="x", case_id="vvaf1_" + "0" * 32)
+                title="t", description="d", code_snippet="x", case_id="vvaf1_" + "0" * 32,
+                content_id="vvac1_" + "0" * 32)
     report = FinalReport(
         repo_root="/r", summary="s", chains=[], raw_findings_count=1,
         findings=[RankedFinding(finding=f, severity=Severity.INFO,
                                 exploitability_notes="n")],
-        degraded=True, degraded_reason="enrichment unavailable: test",
+        degraded=True, degraded_reason="chain building unavailable: test",
         metrics=ScanMetrics(total_files_in_scope=3, chunks_failed=2,
                             errors_by_stage={"s4": 1}))
     doc = build_sarif(report, "APP-1", None)
@@ -112,6 +113,7 @@ def test_stamped_and_suppressed_run_validates():
     assert results[0]["properties"]["channel"] == "posture"
     assert results[1]["properties"]["origin"] == "detector"
     assert results[1]["properties"]["dedupRelatedLocationCount"] == 1
+    assert all("baselineState" not in r for r in results)
     _assert_valid(redact_tree(doc), "stamped/suppressed synthetic")
 
 

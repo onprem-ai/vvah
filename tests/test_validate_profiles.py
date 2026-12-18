@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Every shipped profile (cli / default / full) must resolve a usable s11 validator model.
+"""Every shipped profile must resolve a usable s11 validator model.
 
 The validator runs only on an Anthropic-compatible endpoint, so models.validate (and any
 persona overrides) must resolve via sdk/cli — never openai. _apply_model_env returns 0 on

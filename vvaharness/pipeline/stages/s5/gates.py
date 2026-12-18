@@ -12,18 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""What s5 still refuses: a coordinate that does not exist, and test-path noise."""
+"""What s5 still refuses: a coordinate that does not exist."""
 from __future__ import annotations
 
 from vvaharness.models import Finding
-from vvaharness.pipeline.stages.s5.rules import EXCLUDE_PATH_RE, is_secret_class
 from vvaharness.util.counters import COUNTERS
 
 
 def reject_path(f: Finding, valid_files: set[str] | None) -> tuple[str, str] | None:
     """The path-level (reason, detail) for dropping *f*, judged with no disk I/O."""
-    if EXCLUDE_PATH_RE.search(f.file) and not is_secret_class(f):
-        return "EXCLUDED", "test/mock/example path"
     if valid_files is not None and f.file not in valid_files:
         return "EXCLUDED", "file not in repo inventory"
     return None
@@ -40,7 +37,7 @@ def reject(f: Finding, valid_files: set[str] | None,
     line = int(f.line_start or 0)
     if not 1 <= line <= len(lines):
         return "EXCLUDED", f"line {line} outside {f.file} (1-{len(lines)})"
-    # Only point both s4-born and detector rows pass through, so clamp here.
+    # A line_end written by a model or an external tool can still overrun EOF, so clamp here.
     if f.line_end > len(lines):
         f.line_end = len(lines)
         COUNTERS.bump("s5_line_end_clamped_eof")

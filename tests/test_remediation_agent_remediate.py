@@ -28,6 +28,7 @@ from pathlib import Path
 
 import pytest
 
+import vvaharness
 from vvaharness import config as config_mod
 from vvaharness.backends.harness import HarnessResult, HarnessToolUse
 from vvaharness.backends.harness.deepagents.model_call_budget import ModelCallBudget
@@ -40,9 +41,13 @@ from vvaharness.models import (
     GateStatus,
     RemediationKind,
 )
+from vvaharness.orchestrator import checkpoints
+from vvaharness.orchestrator.case_ids import case_id_for
 from vvaharness.remediation_agent import interactive, plugin_runner, prompts, remediate
+from vvaharness.remediation_agent.discovery import prepare_layout
 from vvaharness.remediation_agent.models import FixerResult, RemediationVerdict, Verdict
 from vvaharness.remediation_agent.plugin_runner.handoff import FixerDispatchGuard
+from vvaharness.remediation_agent.provenance import owned_cases
 from vvaharness.remediation_agent.report_parser import (
     DONE_MARKER,
     find_scan_dir,
@@ -109,6 +114,12 @@ def _no_model_calls(monkeypatch):
         plugin_runner, "_invoke",
         lambda finding, cfg, repo, mode, verbose=False, *, pre=None, ctx=None:
         _canned_verdict_json())
+
+
+def _edit_search_py(repo) -> None:
+    """What a fixer that really applied the canned verdict leaves on disk."""
+    target = Path(repo) / "routers" / "search.py"
+    target.write_text(target.read_text(encoding="utf-8") + "query = 'fixed'\n", encoding="utf-8")
 
 
 def _make_scan(tmp_path, *, with_report=True):
@@ -185,6 +196,28 @@ def test_build_user_carries_taint_refs_and_duplicate_sites():
     assert "**Also at:** `app/reports.py:88-90`" in user
 
 
+def test_build_user_sets_a_site_s6_verified_apart_from_the_sites_to_check():
+    """A same-control merge carries a finding S6 confirmed; the fixer must not leave it unchanged."""
+    from vvaharness.models import DupLocation, Finding
+    from vvaharness.models.scan.findings import MERGE_RULES
+    from vvaharness.remediation_agent.target import RemediationTarget
+
+    finding = Finding(
+        title="SQLi", file="app/db.py", line_start=10, vuln_class="injection",
+        duplicates=[
+            DupLocation(file="app/reports.py", line_start=88, vuln_class="injection"),
+            DupLocation(file="app/admin.py", line_start=40, vuln_class="injection",
+                        reasoning=MERGE_RULES["same_control"]),
+        ],
+    )
+    user = prompts.build_user(RemediationTarget(finding=finding, index=1), "/repo")
+    assert "**Also confirmed at:** `app/admin.py:40`" in user
+    assert "**Also at:** `app/reports.py:88`" in user
+    for system in (prompts.build_system(), prompts.build_orchestrator_system()):
+        assert '"Also confirmed at" locations were each\n    verified on their own' in system
+        assert "fix\n    every one." in system
+
+
 _VERIFIED_REPORT = """### 1. [CRITICAL] Stored query injection
 **Class:** CWE-89
 **File:** `routers/search.py:174-174`
@@ -244,7 +277,7 @@ def test_rendered_block_keeps_the_exploitability_commentary():
                       exploitability_notes=notes)
     assert f"**Exploitability:** {notes}" in render_finding_md(finding, 1)
 
-    # Omitted, not rendered empty, when the chain pass had nothing to say.
+    # Omitted, not rendered empty, when the finding has no note.
     bare = Finding(title="SQLi", file="app/db.py", line_start=10,
                    vuln_class="injection", description="d")
     assert "Exploitability" not in render_finding_md(bare, 1)
@@ -343,7 +376,7 @@ def test_default_profile_keeps_safe_tools_for_opt_in_remediation(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "profile_name", ["default.yaml", "sdk.yaml", "full.yaml", "taint.yaml"])
+    "profile_name", ["default.yaml", "semgrep.yaml"])
 def test_shipped_profiles_enable_remediation_policy(profile_name):
     profiles_dir = Path(config_mod.__file__).resolve().parent / "profiles"
     profile = config_mod.load(str(profiles_dir / profile_name))
@@ -491,19 +524,16 @@ def test_remediate_top_larger_than_findings_is_noop(tmp_path, cfg, capsys):
     assert "3/3 findings processed" in err
 
 
-def _set_top_n_findings(cfg, value):
-    """Mutate the loaded Config's step_remediate.top_n_findings in place so a
-    test can exercise the profile-driven cap without a bespoke YAML file."""
-    sr = cfg._data.setdefault("step_remediate", {})
-    sr["top_n_findings"] = value
-    return cfg
+@pytest.fixture
+def top_cap(monkeypatch):
+    """Set the hardcoded default top-N remediation cap for one test."""
+    from vvaharness.remediation_agent.select import topspec
+    return lambda value: monkeypatch.setattr(topspec, "_TOP_N_FINDINGS", value)
 
 
-def test_remediate_honors_profile_top_n_findings_without_flag(tmp_path, cfg, capsys):
-    # The standalone `remediate` command (run detached from a scan, no --top)
-    # must still apply the profile's step_remediate.top_n_findings cap.
+def test_remediate_honors_the_default_top_n_cap_without_flag(tmp_path, cfg, capsys, top_cap):
     repo = _make_scored_scan(tmp_path)
-    _set_top_n_findings(cfg, 2)
+    top_cap(2)
     assert remediate(str(repo), [], cfg=cfg) == 0
     err = capsys.readouterr().err
     assert "selecting top 2 of 3 finding(s) by CVSS score" in err
@@ -517,32 +547,20 @@ def test_remediate_honors_profile_top_n_findings_without_flag(tmp_path, cfg, cap
     assert not (rem / findings[0].slug).exists()
 
 
-def test_remediate_cli_top_overrides_profile_cap(tmp_path, cfg, capsys):
+def test_remediate_cli_top_overrides_profile_cap(tmp_path, cfg, capsys, top_cap):
     # --top on the CLI overrides a numeric profile cap for that run.
     repo = _make_scored_scan(tmp_path)
-    _set_top_n_findings(cfg, 1)               # profile says 1 ...
+    top_cap(1)               # profile says 1 ...
     assert remediate(str(repo), ["--top", "2"], cfg=cfg) == 0  # ... CLI says 2
     err = capsys.readouterr().err
     assert "selecting top 2 of 3 finding(s) by CVSS score" in err
     assert "2/2 findings processed" in err
 
 
-@pytest.mark.parametrize("wildcard", ["all", "*"])
-def test_remediate_profile_wildcard_remediates_every_finding(tmp_path, cfg,
-                                                             capsys, wildcard):
-    # top_n_findings: all/* in the profile → no cap, every finding remediated.
-    repo = _make_scored_scan(tmp_path)
-    _set_top_n_findings(cfg, wildcard)
-    assert remediate(str(repo), [], cfg=cfg) == 0
-    err = capsys.readouterr().err
-    assert "selecting top" not in err          # no narrowing
-    assert "3/3 findings processed" in err
-
-
-def test_remediate_cli_top_all_overrides_numeric_profile(tmp_path, cfg, capsys):
+def test_remediate_cli_top_all_overrides_numeric_profile(tmp_path, cfg, capsys, top_cap):
     # --top all overrides a numeric profile cap → remediate every finding.
     repo = _make_scored_scan(tmp_path)
-    _set_top_n_findings(cfg, 1)
+    top_cap(1)
     assert remediate(str(repo), ["--top", "all"], cfg=cfg) == 0
     err = capsys.readouterr().err
     assert "selecting top" not in err
@@ -558,12 +576,18 @@ def test_remediate_happy_path(tmp_path, cfg, capsys):
     assert "model:" in err  # banner printed
 
 
-def test_remediate_writes_artifacts(tmp_path, cfg):
+def test_remediate_writes_artifacts(tmp_path, cfg, monkeypatch):
     repo = _make_scan(tmp_path)
     # The canned verdict claims routers/search.py; the harness records a touched path only when
     # it resolves to a real file, so the fixture must actually contain it.
     (repo / "routers").mkdir(parents=True, exist_ok=True)
     (repo / "routers" / "search.py").write_text("query = 'x'\n", encoding="utf-8")
+
+    def apply_the_fix(finding, cfg, repo_path, mode, verbose=False, *, pre=None, ctx=None):
+        _edit_search_py(repo_path)
+        return _canned_verdict_json()
+
+    monkeypatch.setattr(plugin_runner, "_invoke", apply_the_fix)
     assert remediate(str(repo), cfg=cfg) == 0
     rem = repo / "security-remediation"
     for f in parse_findings(_SAMPLE_REPORT):
@@ -592,7 +616,7 @@ def test_finding_case_shape(tmp_path, cfg):
     f1 = parse_findings(_SAMPLE_REPORT)[0]
     path = rem / f1.slug / "finding_case.json"
     case = FindingCase.read(path)
-    assert case.case_id.endswith("routers/search.py-174")
+    assert case.case_id == case_id_for("", f1.finding)   # the id a scan would mint
     assert case.finding.cwe == "CWE-943"
     assert case.finding.line_start == 174
     assert case.finding.vuln_class_label == "CWE-943"   # folds to OTHER, wording kept
@@ -723,25 +747,25 @@ def test_synth_diff_none_when_unchanged(tmp_path):
 
 def test_remediate_reuses_scan_checkpoint_dir(tmp_path, cfg):
     """Checkpoints land in the shared scan-pipeline checkpoint store (the same
-    SQLite state store + run_id the scan pipeline uses), NOT a private
+    SQLite state store + repo_id the scan pipeline uses), NOT a private
     security-remediation/checkpoints folder."""
     from vvaharness.orchestrator.checkpoints import (
         REMEDIATE_PREFIX,
         load_ckpt,
-        run_id_for,
+        scan_for,
     )
     from vvaharness.orchestrator.store import steps_with_prefix
     from vvaharness.remediation_agent.runner import step_key_of
     repo = _make_scan(tmp_path)
     assert remediate(str(repo), cfg=cfg) == 0
-    run_id = run_id_for(repo)
+    repo_id = scan_for(repo)
     # Two halves, both needed. Enumerating proves exactly three rows exist and no stray ones;
     # deriving through step_key_of proves the rows are the ones production would look up, so
     # the test cannot silently decouple from the key if that derivation changes.
-    steps = steps_with_prefix(run_id, REMEDIATE_PREFIX)
+    steps = steps_with_prefix(repo_id, REMEDIATE_PREFIX)
     assert len(steps) == 3, steps
     assert sorted(step_key_of(t, cfg) for t in parse_findings(_SAMPLE_REPORT)) == steps
-    assert all(load_ckpt(repo / "checkpoints", run_id, s) is not None for s in steps)
+    assert all(load_ckpt(repo / "checkpoints", repo_id, s) is not None for s in steps)
     assert not (repo / "security-remediation" / "checkpoints").exists()
 
 
@@ -825,28 +849,28 @@ def test_provenance_version_matches_the_key_it_scopes(tmp_path, cfg):
 def test_remediate_prunes_rows_no_current_finding_claims(tmp_path, cfg, monkeypatch):
     """A detached ``remediate`` clears this repo's stale remediation checkpoint rows.
 
-    Nothing else does: only a fresh scan calls ``reset_run``, so without this a row written
+    Nothing else does: each scan keeps its own rows, so without this a row written
     by an earlier engine version or an earlier finding set survives for the life of the
     state DB, and a later ``--resume`` can load one whose key scheme no longer exists."""
     from vvaharness.orchestrator import checkpoints as ck
 
     repo = _make_scan(tmp_path)
-    run_id = ck.run_id_for(repo)
+    repo_id = ck.scan_for(repo)
     # A row from a vanished finding, under a well-formed but no-longer-claimed key.
     stale = ck.REMEDIATE_PREFIX + "0" * 24
-    ck.save_ckpt(repo / "checkpoints", run_id, stale, {"finding_id": "gone"})
-    assert ck.load_ckpt(repo / "checkpoints", run_id, stale) is not None
+    ck.save_ckpt(repo / "checkpoints", repo_id, stale, {"finding_id": "gone"})
+    assert ck.load_ckpt(repo / "checkpoints", repo_id, stale) is not None
 
-    # prune_stale_steps runs at most once per (run_id, prefix) per PROCESS, and other
+    # prune_stale_steps runs at most once per (repo_id, prefix) per PROCESS, and other
     # tests in this file already remediated; clear that latch so this run really prunes.
     monkeypatch.setattr(ck, "_PRUNED", set())
     assert remediate(str(repo), cfg=cfg) == 0
 
-    assert ck.load_ckpt(repo / "checkpoints", run_id, stale) is None
+    assert ck.load_ckpt(repo / "checkpoints", repo_id, stale) is None
     # ... and every finding the report DID carry kept its row.
     from vvaharness.remediation_agent.runner import step_key_of
     for target in parse_findings(_SAMPLE_REPORT):
-        assert ck.load_ckpt(repo / "checkpoints", run_id,
+        assert ck.load_ckpt(repo / "checkpoints", repo_id,
                             step_key_of(target, cfg)) is not None
 
 
@@ -859,18 +883,18 @@ def test_remediate_top_n_does_not_prune_the_findings_it_skipped(tmp_path, cfg, m
     from vvaharness.remediation_agent.runner import step_key_of
 
     repo = _make_scored_scan(tmp_path)
-    run_id = ck.run_id_for(repo)
+    repo_id = ck.scan_for(repo)
     targets = parse_findings(_SCORED_REPORT)
     # Pre-seed a row for the LOWEST-scoring finding, which --top 2 will not select.
     unselected = targets[0]
-    ck.save_ckpt(repo / "checkpoints", run_id, step_key_of(unselected, cfg),
+    ck.save_ckpt(repo / "checkpoints", repo_id, step_key_of(unselected, cfg),
                  {"finding_id": unselected.case_id})
 
     monkeypatch.setattr(ck, "_PRUNED", set())
     assert remediate(str(repo), ["--top", "2"], cfg=cfg) == 0
 
     # Survived: it is still in the report, so it is still live.
-    assert ck.load_ckpt(repo / "checkpoints", run_id,
+    assert ck.load_ckpt(repo / "checkpoints", repo_id,
                         step_key_of(unselected, cfg)) is not None
 
 
@@ -892,6 +916,7 @@ def test_apply_plugin_wires_backend_and_validates(tmp_path, cfg, monkeypatch):
     def fake_agentic(user, *, model, **kw):
         calls["model"] = model
         calls["cwd"] = kw.get("cwd")
+        _edit_search_py(kw["cwd"])
         return _canned_verdict_json()
 
     monkeypatch.setattr(plugin_runner, "agentic", fake_agentic)
@@ -973,13 +998,13 @@ def test_invoke_routes_deepagents_through_hoisted_harness(
     assert "Bash" in options.tool_policy.disallowed_tools
     assert options.agents["fixer"].response_model is FixerResult
     # The fixer subagent shares the parent's cap, so a looping fixer is bounded too
-    assert options.agents["fixer"].max_model_calls == cfg.step_remediate.max_model_calls
+    assert options.agents["fixer"].max_model_calls == plugin_runner._MAX_MODEL_CALLS
     assert options.force_verdict_only is True
     assert len(options.parent_middleware) == 2
     assert isinstance(options.parent_middleware[0], FixerDispatchGuard)
     budget = options.parent_middleware[1]
     assert isinstance(budget, ModelCallBudget)
-    assert budget._limit == cfg.step_remediate.max_model_calls
+    assert budget._limit == plugin_runner._MAX_MODEL_CALLS
     assert budget._outcome == frozenset({RemediationVerdict.__name__})
 
 
@@ -1016,6 +1041,29 @@ def test_virtualize_deepagents_prompt_preserves_finding_content(tmp_path):
     assert str(tmp_path) not in virtual
     assert "MODE: fix" in virtual
     assert "PRIMARY FILE: app/orders.py" in virtual
+
+
+@pytest.mark.parametrize("mode", ["fix", "report-only"])
+def test_invoke_deepagents_discloses_unredacted_fixer_egress_in_fix_mode_only(
+        tmp_path, cfg, monkeypatch, capsys, mode):
+    """The fixer's reads reach the provider unmasked; fix mode says so, once per process."""
+    class FakeHarness:
+        def run_streaming(self, prompt, options):
+            async def messages():
+                yield HarnessResult(subtype="success", result_text=_canned_verdict_json())
+            return messages()
+
+    monkeypatch.undo()
+    cfg._data["models"]["remediate"] = {"id": "gpt-5.5", "via": "deepagents"}
+    monkeypatch.setattr(plugin_runner, "get_harness", lambda via: FakeHarness())
+    monkeypatch.setattr(plugin_runner, "_WARNED_DEEPAGENTS_EGRESS", set())
+    finding = parse_findings(_SAMPLE_REPORT)[0]
+
+    for _ in range(2):
+        plugin_runner._invoke(finding, cfg, tmp_path, mode)
+
+    notices = capsys.readouterr().err.count("fixer reads to the model provider UNREDACTED")
+    assert notices == (1 if mode == "fix" else 0)
 
 
 def test_invoke_deepagents_report_only_is_read_only(tmp_path, cfg, monkeypatch):
@@ -1081,9 +1129,8 @@ def test_invoke_keeps_legacy_routes(tmp_path, cfg, monkeypatch, via):
 
 
 def test_invoke_sdk_forwards_timeout_to_agentic(tmp_path, cfg, monkeypatch):
-    """The via:sdk/openai raw-loop leg now threads step_remediate.timeout through to
-    agentic(), the same clock knob the deepagents/cli legs already honour (default 3600s
-    when the profile leaves it unset, mirroring _invoke_cli's own fallback)."""
+    """The via:sdk/openai raw-loop leg threads the S10 session timeout through to agentic(),
+    the same clock the deepagents/cli legs honour (3600s when the profile leaves it unset)."""
     calls = {}
     monkeypatch.undo()
     cfg._data["models"]["remediate"] = {"id": "model", "via": "sdk"}
@@ -1093,7 +1140,7 @@ def test_invoke_sdk_forwards_timeout_to_agentic(tmp_path, cfg, monkeypatch):
     )
     finding = parse_findings(_SAMPLE_REPORT)[0]
     plugin_runner._invoke(finding, cfg, tmp_path, "fix")
-    assert calls["timeout"] == 3600
+    assert calls["timeout"] == plugin_runner._TIMEOUT == 3600
 
 
 def test_invoke_sdk_report_mode_strips_edit_write_even_if_configured(
@@ -1124,11 +1171,9 @@ def test_invoke_sdk_report_mode_strips_edit_write_even_if_configured(
 
 
 def test_invoke_deepagents_times_out_on_a_hanging_session(tmp_path, cfg, monkeypatch):
-    """step_remediate.timeout bounds the deepagents fix-session wall clock too: without it,
+    """The S10 session timeout bounds the deepagents fix-session wall clock too: without it,
     _invoke_deepagents ran through plugin_runner's own _run_sync with no timeout, so a
     stalled session never raised."""
-    from types import SimpleNamespace
-
     from vvaharness.backends.harness.models import CallTimeoutError
 
     class _HangingHarness:
@@ -1140,11 +1185,11 @@ def test_invoke_deepagents_times_out_on_a_hanging_session(tmp_path, cfg, monkeyp
             return messages()
 
     monkeypatch.setattr(plugin_runner, "get_harness", lambda via: _HangingHarness())
-    sr = SimpleNamespace(timeout=0.01, max_turns=10, max_budget_usd=1.0)
+    monkeypatch.setattr(plugin_runner, "_TIMEOUT", 0.01)
     with pytest.raises(CallTimeoutError):
         plugin_runner._invoke_deepagents(
             "fix it", model_id="gpt-5.5", repo=tmp_path, mode="fix",
-            sr=sr, cfg=cfg, verbose=False)
+            cfg=cfg, verbose=False)
 
 
 def test_verbose_dumps_prompt_and_response(tmp_path, cfg, monkeypatch, capsys):
@@ -1365,16 +1410,16 @@ def test_interactive_fallback_select_then_quit(tmp_path, cfg, monkeypatch, capsy
     f1 = parse_findings(_SAMPLE_REPORT)[0]
     assert (rem / f1.slug / "evidence" / "triage.json").is_file()
     assert (rem / f1.slug / "finding_case.json").is_file()
-    from vvaharness.orchestrator.checkpoints import load_ckpt, run_id_for
+    from vvaharness.orchestrator.checkpoints import load_ckpt, scan_for
     from vvaharness.remediation_agent.runner import step_key_of
-    run_id = run_id_for(repo)
+    repo_id = scan_for(repo)
     # Derived through the production helper, never a hand-written "remediate_1": the
     # interactive loop must key checkpoints exactly as the batch loop does, or --resume in one
     # mode cannot see work done in the other.
     parsed = parse_findings(_SAMPLE_REPORT)
-    assert load_ckpt(repo / "checkpoints", run_id, step_key_of(parsed[0], cfg)) is not None
+    assert load_ckpt(repo / "checkpoints", repo_id, step_key_of(parsed[0], cfg)) is not None
     # Only the picked finding was checkpointed; the unpicked one has no row.
-    assert load_ckpt(repo / "checkpoints", run_id, step_key_of(parsed[1], cfg)) is None
+    assert load_ckpt(repo / "checkpoints", repo_id, step_key_of(parsed[1], cfg)) is None
 
 
     # the scan report is never written to; done-state lives in the case file
@@ -1397,13 +1442,13 @@ def test_interactive_fallback_select_then_quit(tmp_path, cfg, monkeypatch, capsy
 
 
 def test_interactive_ignores_profile_top_n_and_shows_full_list(
-        tmp_path, cfg, monkeypatch, capsys):
+        tmp_path, cfg, monkeypatch, capsys, top_cap):
     """Interactive mode is a manual picker, so a profile-driven
-    step_remediate.top_n_findings cap must NOT pre-truncate the list — the user
+    top-N findings cap must NOT pre-truncate the list — the user
     must see (and be able to pick) EVERY finding. Here the profile caps at 1 but
     all 3 findings must be offered; selecting "all" remediates all 3."""
     repo = _make_scored_scan(tmp_path)
-    _set_top_n_findings(cfg, 1)               # profile caps at 1 ...
+    top_cap(1)               # profile caps at 1 ...
 
     answers = iter(["all", "q"])
     monkeypatch.setattr("builtins.input", lambda *a, **k: next(answers))
@@ -2108,7 +2153,7 @@ def test_discovery_prefers_findings_json(tmp_path, capsys):
 def test_discovery_falls_back_to_md_only_when_absent(tmp_path, capsys):
     from vvaharness.remediation_agent.discovery import load_findings, locate_report
     repo = _make_scan(tmp_path)                            # MD only, no findings.json
-    report, rc = locate_report(repo)
+    report, _rc = locate_report(repo)
     targets = load_findings(repo, report, None).discovered
     assert len(targets) == 3
     assert "legacy Markdown parse" in capsys.readouterr().err
@@ -2197,19 +2242,16 @@ def test_remediate_refuses_fix_mode_when_git_sha_matches_but_no_scan_was_recorde
     assert "state store" in err
 
 
-def test_fix_mode_trusts_a_scan_recorded_under_its_own_instance(tmp_path, monkeypatch):
-    """A real scan saves `repo_identity` under the instance it began, not `legacy`. Standalone
-    remediate starts unpinned, so the trust check must adopt that instance before reading the
-    row; reading `legacy` refused fix mode after every real scan."""
+def test_fix_mode_trusts_a_scan_recorded_at_its_own_head(tmp_path):
+    """A real scan's row carries the HEAD it started at (``scans.repo_head``) plus at
+    least one checkpoint, proving a stage actually ran. Standalone remediate's own
+    unpinned ``scan_for`` mint (no ``repo_head``, no checkpoint) must never pass as
+    that proof."""
     import subprocess
 
     from vvaharness.models import FinalReport, Finding, RankedFinding, Severity
     from vvaharness.orchestrator import store
-    from vvaharness.orchestrator.checkpoints import (
-        REPO_IDENTITY_STEP,
-        run_id_for,
-        save_ckpt,
-    )
+    from vvaharness.orchestrator.checkpoints import repo_id_for, save_ckpt
     from vvaharness.orchestrator.findings_json import write_findings_json
     from vvaharness.remediation_agent.discovery import verify_report_trust
 
@@ -2231,12 +2273,10 @@ def test_fix_mode_trusts_a_scan_recorded_under_its_own_instance(tmp_path, monkey
         findings=[RankedFinding(finding=finding, severity=finding.severity,
                                 exploitability_notes="n")]), repo)
 
-    run_id = run_id_for(repo)
-    store.register_run(run_id, repo_root=str(repo))
-    save_ckpt(repo, run_id, REPO_IDENTITY_STEP, head, quiet=True, instance_id="cd" * 16)
-    # A fresh, unpinned process: an earlier test in the run may have left one pinned
-    monkeypatch.setattr(store, "_CURRENT_INSTANCE", None)
-    assert store.current_instance_id() == store.LEGACY_INSTANCE_ID
+    repo_id = repo_id_for(repo)
+    store.register_repo(repo_id, repo_root=str(repo))
+    scan_id = store.start_scan(repo_id, repo_head=head)
+    save_ckpt(repo, scan_id, "s9", "done")
 
     assert verify_report_trust(repo, "fix") is None
 
@@ -2345,8 +2385,10 @@ def test_declined_attempt_is_not_marked_done_in_session(tmp_path, cfg, monkeypat
     monkeypatch.setattr(_loop, "save_ckpt", lambda *a, **k: None)
 
     targets = parse_findings(_SAMPLE_REPORT)
-    kw = dict(report_path=None, rem_dir=tmp_path / "rem",
-              ckpt_dir=tmp_path / "ck", run_id="r", cfg=cfg, mode="fix")
+    kw = {
+        "report_path": None, "rem_dir": tmp_path / "rem",
+        "ckpt_dir": tmp_path / "ck", "scan_id": "r", "cfg": cfg, "mode": "fix",
+    }
     assert _loop._remediate_one(targets[0], **kw) is True
     assert targets[0].done is False          # declined ≠ done
     assert _loop._remediate_one(targets[1], **kw) is True
@@ -2506,3 +2548,72 @@ def test_consume_deepagents_tolerates_varied_repeated_tool_calls(tmp_path):
         result = asyncio.run(
             plugin_runner._consume_deepagents("p", _stream_options(tmp_path), verbose=False))
     assert result == {"ok": True}
+
+
+def test_the_fix_prompt_names_every_tag_of_a_finding():
+    from vvaharness.models import Finding
+    from vvaharness.remediation_agent.target import RemediationTarget
+    finding = Finding(title="Cookie flags", file="app/views.py", line_start=10,
+                      vuln_class="other", cwe="CWE-1004", tags=["CWE-614", "CWE-1275"])
+    user = prompts.build_user(RemediationTarget(finding=finding, index=1), "/repo")
+    assert "**Also CWE:** CWE-614, CWE-1275" in user
+
+
+def _another_cli_run():
+    """A new CLI invocation is a new process: its once-per-process prune guard starts empty."""
+    checkpoints._PRUNED.clear()
+
+
+def _change_engine(kind, cfg, monkeypatch):
+    if kind == "version":
+        monkeypatch.setattr(vvaharness, "__version__", vvaharness.__version__ + ".post1")
+    else:
+        cfg._data["models"]["remediate"]["id"] = "claude-sonnet-5-5"
+
+
+@pytest.mark.parametrize("kind", ["version", "model"])
+def test_a_run_under_another_engine_keeps_the_other_cases_s10_records(tmp_path, cfg,
+                                                                       monkeypatch, kind):
+    """`validate` trusts a case only while its S10 row exists, so an upgrade or a model change
+    followed by a one-finding run must not erase the record of every case it did not re-run."""
+    repo = _make_scan(tmp_path)
+    assert remediate(str(repo), cfg=cfg) == 0
+    scan_id = prepare_layout(repo).scan_id
+    assert len(owned_cases(scan_id, repo)) == 3
+
+    _change_engine(kind, cfg, monkeypatch)
+    _another_cli_run()
+    assert remediate(str(repo), ["--top", "1"], cfg=cfg) == 0
+
+    assert len(owned_cases(scan_id, repo)) == 3
+
+
+@pytest.mark.parametrize("kind", ["version", "model"])
+def test_resume_under_another_engine_says_it_reruns_those_findings(tmp_path, cfg, monkeypatch,
+                                                                    capsys, kind):
+    """Resume still reuses only this engine's results, but the re-run is announced, not silent."""
+    calls = []
+    monkeypatch.setattr(plugin_runner, "_invoke",
+                        lambda *a, **k: calls.append(1) or _canned_verdict_json())
+    repo = _make_scan(tmp_path)
+    assert remediate(str(repo), cfg=cfg) == 0
+    _change_engine(kind, cfg, monkeypatch)
+    _another_cli_run()
+    capsys.readouterr()
+
+    assert remediate(str(repo), ["--resume"], cfg=cfg) == 0
+
+    assert len(calls) == 6
+    assert "[resume] 3 finding(s) have a remediation result only from another" in (
+        capsys.readouterr().err)
+
+
+def test_resume_under_the_same_engine_does_not_warn(tmp_path, cfg, capsys):
+    repo = _make_scan(tmp_path)
+    assert remediate(str(repo), cfg=cfg) == 0
+    _another_cli_run()
+    capsys.readouterr()
+
+    assert remediate(str(repo), ["--resume"], cfg=cfg) == 0
+
+    assert "[resume]" not in capsys.readouterr().err

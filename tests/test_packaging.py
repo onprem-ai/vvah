@@ -40,8 +40,8 @@ _PKG = _REPO / "vvaharness"
 #: Extensions that are developer tooling, never read at scan time.
 _DEV_ONLY_NAMES = {"ruff.toml"}
 _DEV_ONLY_DIRS = {"__pycache__", ".ruff_cache", ".pytest_cache", ".mypy_cache"}
-#: The code-graph engine's maintainer docs: read in a source checkout, never at scan time.
-_DEV_ONLY_PATHS = ("context_graph_sdk/README.md", "context_graph_sdk/docs/")
+#: A pointer to the SDK guide under docs/: read in a source checkout, never at scan time.
+_DEV_ONLY_PATHS = ("sdk/README.md",)
 
 
 def _patterns() -> list[str]:

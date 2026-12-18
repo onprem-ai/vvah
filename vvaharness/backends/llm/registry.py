@@ -21,7 +21,6 @@ from collections.abc import Mapping
 from importlib import import_module
 from typing import Any, Final
 
-from vvaharness.backends.llm.cli import parse_json_response  # noqa: F401 — re-exported
 from vvaharness.backends.llm.models import (
     LlmBackend,
     ModelExtras,
@@ -33,20 +32,18 @@ from vvaharness.util.events import Event
 from vvaharness.util.response_quality import check_response_quality
 from vvaharness.util.scan_progress import get_active_tracker
 from vvaharness.util.tokens import TOKENS  # also re-exported
-from vvaharness.util.warn_once import warn_once
+from vvaharness.util.warn_once import tag_stage, warn_once
 
 log = logs.get_logger(__name__)
 
 # Not in _BACKENDS by design: get_backend() fails loudly; preflight.py/environment.py enforce this
 DEEPAGENTS_ROLES = frozenset({
     "remediate", "validate",          # S10/S11 — harness graph, in-stage branch
-    "preprocess",                     # S1 — harness graph (agentic), in-stage branch
     "autoexclude",                    # pre-S1 — harness graph, in-stage branch
-    "threatmodel", "decompose",       # S2/S3 — in-stage branch
+    "threatmodel",                    # S2 — in-stage branch
     "deepdive",                       # S4 — dispatch_agentic seam
     "verify",                         # S6 — dispatch_agentic seam
-    "dedup", "chain",                 # S7/S8 — in-stage branch
-    "graph_annotate",                 # S0 label — never dispatched (no annotator exists)
+    "chain",                          # S8 — dispatch_agentic seam
     "exploit_verification.classify", "exploit_verification.mapper",
     "exploit_verification.judge", "exploit_verification.attacker",
 })
@@ -81,8 +78,7 @@ def clamp_output_tokens(requested: int, model_cfg: object, *, tag: str | None = 
     if cap is None or requested <= cap:
         return requested
     model_id = getattr(model_cfg, "id", None) or str(model_cfg)
-    stage = tag.split()[0] if tag else ""
-    log.warning(Event.OUTPUT_TOKENS_CLAMPED, stage=stage or "llm", model=model_id,
+    log.warning(Event.OUTPUT_TOKENS_CLAMPED, stage=tag_stage(tag) or "llm", model=model_id,
                 requested=requested, cap=cap)
     return cap
 

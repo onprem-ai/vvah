@@ -31,6 +31,9 @@ def _default_playbook_path() -> Path:
 
 
 DEFAULT_PLAYBOOK_PATH = _default_playbook_path()
+# The post-gate's blast-radius caps when the playbook's ``policy:`` block names none
+DEFAULT_MAX_DIFF_LINES = 40
+DEFAULT_MAX_FILES_TOUCHED = 2
 RULES_DIR = DEFAULT_PLAYBOOK_PATH.parent
 
 
@@ -81,16 +84,29 @@ class Playbook:
                       "findings", exc)
             return
         self._cwe = doc.get("cwe") or {}
-        self._policy = doc.get("policy") or {}
+        policy = doc.get("policy")
+        self._policy = policy if isinstance(policy, dict) else {}
         self._loaded = True
+
+    def _cap(self, key: str, default: int) -> int:
+        # A cap that is not a whole number above zero is a typo, not a request to switch it off:
+        # keep the default so a bad playbook never loosens the gate
+        value = self._policy.get(key, default)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            log.warning("playbook policy.%s=%r is not a positive integer — using %d",
+                        key, value, default)
+            return default
+        return value
 
     @property
     def max_diff_lines(self) -> int:
-        return int(self._policy.get("max_diff_lines", 40))
+        """Most added plus removed lines one accepted patch may change."""
+        return self._cap("max_diff_lines", DEFAULT_MAX_DIFF_LINES)
 
     @property
     def max_files_touched(self) -> int:
-        return int(self._policy.get("max_files_touched", 2))
+        """Most files one accepted patch may change."""
+        return self._cap("max_files_touched", DEFAULT_MAX_FILES_TOUCHED)
 
     # ─────────────────────────────────────────────────────────── resolve
     def resolve(self, cwe: str | None, language: str,
@@ -131,15 +147,3 @@ class Playbook:
             allowed_deps=list(node.get("allowed_deps") or []),
             fix_location=loc, notes=notes,
         )
-
-    def guidance_for(self, cwe: str | None) -> str:
-        """Prose-only advice for guidance-only (policy-denied) outcomes."""
-        entry = self._cwe.get(cwe or "") or {}
-        notes = entry.get("notes") or ""
-        title = entry.get("title") or (cwe or "this finding")
-        fb = (entry.get("fallback") or {}).get("instruction", "")
-        body = notes or fb or (
-            "No safe automated fix is defined for this vulnerability class. "
-            "Review the source→sink trace and apply a context-appropriate "
-            "mitigation manually.")
-        return f"**{title}** — {body}"

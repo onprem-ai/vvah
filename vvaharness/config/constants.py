@@ -20,6 +20,19 @@ from typing import Final
 
 LOCAL_OVERLAY_NAME: Final[str] = "config.local.yaml"
 
+#: step1.config_dedup defaults. It collapses many per-environment config copies to one per shape
+#: cluster, only when the secret pattern finds nothing in them
+CONFIG_DEDUP_DEFAULTS: Final[dict] = {
+    "enabled": True,
+    "exts": (".yml", ".yaml", ".json", ".toml", ".ini",
+             ".properties", ".conf", ".cfg", ".env"),
+    "min_cluster_size": 5,
+    "keep_per_top_dir": True,
+    "promote_on_secret_hit": True,
+    "promote_on_insecure_value": True,
+    "max_file_kb": 512,
+}
+
 NO_LOCAL_CONFIG_ENV: Final[str] = "VVAHARNESS_NO_LOCAL_CONFIG"
 
 ALLOW_CWD_CONFIG_ENV: Final[str] = "VVAHARNESS_ALLOW_CWD_CONFIG"
@@ -85,6 +98,7 @@ def is_secret_var_name(name: str) -> bool:
 
 __all__ = [
     "ALLOW_CWD_CONFIG_ENV",
+    "CONFIG_DEDUP_DEFAULTS",
     "CREDENTIAL_DESTINATIONS",
     "ENDPOINT_KEYS",
     "LOCAL_OVERLAY_NAME",

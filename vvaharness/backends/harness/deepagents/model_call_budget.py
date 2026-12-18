@@ -28,15 +28,14 @@ from vvaharness.util.counters import COUNTERS
 
 
 def _final_turn_notice(limit: int) -> HumanMessage:
-    """The turn appended when the budget leaves room for the verdict and nothing else."""
+    """The turn appended when the budget leaves room for the outcome and nothing else."""
     return HumanMessage(content=(
-        f"FINAL TURN. You have used your {limit} model calls for this unit, and every tool "
-        "except the outcome report has been withdrawn — no further Read, Grep, execute or "
-        "graph call will run.\n\n"
-        "Report the outcome object NOW from the evidence you already hold. Findings you have "
-        "confirmed are kept; do not discard them because you wanted one more lookup. If a "
-        "question stayed open, say so in the rationale and set the verdict accordingly — "
-        "`inconclusive` is honest, silence is not."
+        f"FINAL TURN. You have used your {limit} model calls for this session, and every tool "
+        "except the outcome report has been withdrawn — no further file read, search or graph "
+        "call will run.\n\n"
+        "Report the outcome object NOW from the evidence you already hold. What you have "
+        "established is kept; do not drop it because you wanted one more lookup. Anything you "
+        "could not establish goes in the rationale or open questions, stated as open."
     ))
 
 
@@ -53,12 +52,10 @@ def _evidence_turn_notice(pending: frozenset[str]) -> HumanMessage:
 
 
 class ModelCallBudget(AgentMiddleware):
-    """Cap model calls per session, reserving the last one for the verdict.
-
-    With an *evidence_gate* whose required tools are still uncalled, the call that would be the
-    final turn becomes an evidence turn instead -- only those tools and the outcome stay bound --
-    and the final turn follows it, so the gate can still be satisfied: one extra call, once.
-    """
+    """Cap model calls per session, reserving the last one for the verdict."""
+    # With an *evidence_gate* whose required tools are still uncalled, the call that would be the
+    # final turn becomes an evidence turn instead -- only those tools and the outcome stay bound --
+    # and the final turn follows it, so the gate can still be satisfied: one extra call, once.
     # KNOWN RESIDUAL: CapOutputTokens' doubled retry is one uncounted call; only S4 raises VVAH-E007
     # The gate sits inside this budget, so its re-asks go uncounted too (max_rejections at most)
 
@@ -85,6 +82,11 @@ class ModelCallBudget(AgentMiddleware):
     def name(self) -> str:
         """Per-instance name; langchain asserts middleware names are unique per agent."""
         return f"{self.__class__.__name__}[{self._counter}]"
+
+    @property
+    def final_turn_issued(self) -> bool:
+        """Whether the forced final turn, with every tool but the outcome withdrawn, was sent."""
+        return self._final_turn_issued
 
     def _claim(self) -> bool:
         """Count this call, returning whether it is the last permitted one."""

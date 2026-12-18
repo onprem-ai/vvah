@@ -193,6 +193,12 @@ def is_symbol_entity(entity: EntityReference) -> bool:
     )
 
 
+def symbol_label_predicate(var: str) -> str:
+    """Cypher test over node *var* and ``$symbolLabels``: what ``is_symbol_entity`` accepts."""
+    return (f"any(label IN labels({var}) WHERE label IN $symbolLabels) "
+            f"AND (NOT 'Module' IN labels({var}) OR 'Symbol' IN labels({var}))")
+
+
 def select_symbol(
     execute: ExecuteQuery,
     selector: SymbolSelector,
@@ -225,10 +231,7 @@ def _select_entity(
         clauses.append("n.startLine <= $line AND n.endLine >= $line")
         parameters["line"] = selector.line
     if symbol_only:
-        clauses.append(
-            "('Symbol' IN labels(n) OR any(label IN labels(n) WHERE label IN $symbolLabels))"
-        )
-        clauses.append("(NOT 'Module' IN labels(n) OR 'Symbol' IN labels(n))")
+        clauses.append(f"({symbol_label_predicate('n')})")
         parameters["symbolLabels"] = sorted(SYMBOL_LABELS)
     query = (
         "MATCH (n) WHERE "

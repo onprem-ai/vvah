@@ -28,7 +28,6 @@ from pydantic import ValidationError
 
 from vvaharness.config import ConfigPolicyError, is_network_path
 from vvaharness.orchestrator import _containing_boundary, _default_config, trusted_config
-from vvaharness.orchestrator.checkpoints import adopt_run_instance, run_id_for
 from vvaharness.orchestrator.store import StateIntegrityError
 from vvaharness.util import console
 from vvaharness.validation.cli._model import (
@@ -53,7 +52,7 @@ _KNOWN_ERRORS = (
     IngestError,
     ValidationSessionError,
     ValidationError,
-    # A planted run/instance id in the container-writable state store: a refusal, not a bug.
+    # A planted repo/scan id in the container-writable state store: a refusal, not a bug.
     StateIntegrityError,
     FileNotFoundError,
     OSError,
@@ -97,11 +96,7 @@ def _network_path_error(args: ValidateArgs) -> str | None:
 
 
 def _workspace_inside_repo_error(args: ValidateArgs) -> str | None:
-    """Operator error when --workspace resolves inside --repo, else None.
-
-    Claude Code's ancestor-directory settings walk would otherwise load the target's own
-    CLAUDE.md as privileged instructions for the S11 judge.
-    """
+    """Operator error when --workspace is inside --repo: the repo's instructions would steer S11."""
     if args.workspace is None:
         return None
     if _containing_boundary(args.workspace, args.repo) is None:
@@ -155,12 +150,7 @@ class _WorkspacePlan(NamedTuple):
 
 
 def _resolve_workspace_plan(args: ValidateArgs, repo: Path) -> _WorkspacePlan:
-    """Resolve the staging root: the operator's --workspace, or a fresh temp dir.
-
-    Outside *repo* — never <repo>/security-remediation/validation. Inside the
-    repo, Claude Code's ancestor-directory settings walk would load the target's own
-    CLAUDE.md as privileged instructions for the S11 judge.
-    """
+    """Staging root: --workspace or temp dir, outside *repo* so its instructions can't steer S11."""
     if args.workspace is not None:
         return _WorkspacePlan(args.workspace.resolve(), owns_workspace=False, error=None)
     workspace_root = Path(tempfile.mkdtemp(prefix=_WORKSPACE_PREFIX)).resolve()
@@ -179,10 +169,7 @@ def _resolve_workspace_plan(args: ValidateArgs, repo: Path) -> _WorkspacePlan:
 
 
 def _preflight(args: ValidateArgs) -> tuple[int, ValidateOverrides]:
-    """Resolve the model env, then the persona/path refusals; rc=0 only when all pass.
-
-    Both refusals run before load_config, so nothing is staged and nothing spent.
-    """
+    """Resolve the model env, then persona/path refusals before load_config; rc=0 iff all pass."""
     rc, overrides = _trusted_model_env(args)
     if rc != 0:
         return rc, overrides
@@ -196,12 +183,7 @@ def _preflight(args: ValidateArgs) -> tuple[int, ValidateOverrides]:
 def _run_validation_cleaning_up(
     *, repo: Path, args: ValidateArgs, config: Config, plan: _WorkspacePlan,
 ) -> ValidationRunResult:
-    """Run validation, then remove the staging root iff we created it ourselves.
-
-    run_validation's own cleanup is skipped on its early-return paths (ingest error,
-    nothing to validate); when we own the default tempdir, remove it here so it never
-    leaks under the OS temp root, on every path including an exception.
-    """
+    """Run validation, then remove the staging root iff we created it, covering every exit path."""
     try:
         return run_validation(
             repo=repo,
@@ -228,9 +210,6 @@ def _dispatch(
     config = load_config(overrides=overrides)
     # Resolve to absolute so the Write gate and report reader agree on one path.
     repo: Path = args.repo.resolve()
-    # Standalone: adopt the instance this repo's checkpoints belong to before
-    # run_validation reads or prunes them. A no-op under an in-scan S11.
-    adopt_run_instance(run_id_for(repo))
     plan = _resolve_workspace_plan(args, repo)
     if plan.error:
         console.write(plan.error)

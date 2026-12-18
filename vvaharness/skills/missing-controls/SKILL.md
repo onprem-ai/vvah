@@ -1,6 +1,9 @@
 ---
 name: missing-controls
 description: Find weaknesses that consist of an ABSENT control — no rate limit, no session invalidation, no cookie flags, debug left on, secrets or PII stored in cleartext — by enumerating every site the control belongs and checking each.
+metadata:
+  kind: detection
+  cwes: "CWE-307 CWE-770 CWE-613 CWE-384 CWE-614 CWE-1004 CWE-489 CWE-319 CWE-1021 CWE-523 CWE-400 CWE-521"
 ---
 
 <!--
@@ -87,7 +90,7 @@ each write; `SESSION_COOKIE_HTTPONLY` / `_SECURE` / `_SAMESITE`; Django
 **Report per site.** A config-level default does not cover an explicit `set_cookie` that
 overrides it, and fixing the config does not fix the explicit writes.
 
-### Deployment and debug posture — CWE-16, CWE-215, CWE-489
+### Deployment and debug posture — CWE-215, CWE-489
 **Sites:** app entrypoints, settings modules, Dockerfiles, compose files, CI/CD manifests.
 **The holes:** `app.run(debug=True)` — the Werkzeug console is remote code execution, and
 `host="0.0.0.0"` makes it reachable; Django `DEBUG = True`; `ALLOWED_HOSTS = ["*"]`;

@@ -14,13 +14,13 @@
 
 """S11's setting-source and MCP-isolation posture is locked down here.
 
-`build_validation_options` keeps `setting_sources=("project",)` -- the validation session
-needs "project" to auto-load its own `.claude/rules/`, and a target repo's own CLAUDE.md is
-kept out of the staged workspace instead (see tests/test_validate_workspace_staging.py), so
-dropping "project" here is unnecessary. `strict_mcp_config` is never set directly in
-`launcher.py`; it is turned on by `_apply_fact_server` once `build_streaming_sdk_options` sees
-a fact server attached, and `build_validation_options` always requests a non-empty
-`fact_tool_specs`. Both properties are pinned here so a future refactor cannot silently drop
+`build_persona_options` keeps `setting_sources=("project",)` -- each persona session needs
+"project" to load the injected `.claude/settings.json` (its permission deny-list and hook), and
+a target repo's own CLAUDE.md is kept out of the staged workspace instead (see
+tests/test_validate_workspace_staging.py), so dropping "project" here is unnecessary.
+`strict_mcp_config` is never set directly in `launcher.py`; it is turned on by
+`_apply_fact_server` once `build_streaming_sdk_options` sees a fact server attached, and
+`build_persona_options` always requests a non-empty `fact_tool_specs`. Both properties are pinned here so a future refactor cannot silently drop
 either and let a scanned repo's own `.mcp.json` server load into the validation session.
 """
 from __future__ import annotations
@@ -32,22 +32,23 @@ import pytest
 from vvaharness.backends.harness.claude.options import build_streaming_sdk_options
 from vvaharness.validation.config import load_config
 from vvaharness.validation.models import Manifest
-from vvaharness.validation.session.launcher import build_validation_options
+from vvaharness.validation.session.launcher import _personas, build_persona_options
 
 facts = pytest.importorskip("vvaharness.backends.harness.claude.facts")
 
 
 def _options(workspace: Path):
-    return build_validation_options(
-        config=load_config(),
-        manifest=Manifest(jira_key="TEST-1", session_id="s1"),
-        workspace=workspace,
-        output_dir=workspace / "out",
-        system_prompt=None,
+    config = load_config()
+    return build_persona_options(
+        config,
+        Manifest(jira_key="TEST-1", session_id="s1"),
+        workspace,
+        workspace / "out",
+        _personas(config)[0],
     )
 
 
-def test_build_validation_options_keeps_project_setting_source(tmp_path: Path) -> None:
+def test_build_persona_options_keeps_project_setting_source(tmp_path: Path) -> None:
     assert _options(tmp_path).setting_sources == ("project",)
 
 
@@ -57,7 +58,7 @@ def test_streaming_sdk_options_pin_strict_mcp_config_for_validation(tmp_path: Pa
     options = _options(tmp_path)
     assert options.fact_tool_specs  # guards the assumption the rest of this test relies on
 
-    server, names, _ = facts.build_fact_mcp(options.fact_tool_specs, report_model=None)
+    server, names = facts.build_fact_mcp(options.fact_tool_specs)
     sdk_opts = build_streaming_sdk_options(options, fact_server=server, fact_tool_names=names)
 
     assert sdk_opts.strict_mcp_config is True

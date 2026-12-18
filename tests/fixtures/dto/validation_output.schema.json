@@ -106,11 +106,6 @@
           "title": "Fix Status",
           "type": "string"
         },
-        "gate_scores": {
-          "additionalProperties": true,
-          "title": "Gate Scores",
-          "type": "object"
-        },
         "justification": {
           "default": "",
           "title": "Justification",

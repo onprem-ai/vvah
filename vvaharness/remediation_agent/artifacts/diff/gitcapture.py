@@ -21,8 +21,13 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from vvaharness.remediation_agent.artifacts.diff.paths import _norm_path, _safe_repo_path
+from vvaharness.remediation_agent.artifacts.diff.paths import (
+    _norm_path,
+    _safe_repo_path,
+)
+from vvaharness.remediation_agent.artifacts.diff.snapshot import snapshot_bytes
 from vvaharness.util import logs
+from vvaharness.util.events import Event
 from vvaharness.util.git_hardening import GitHardeningError, host_git
 
 log = logs.get_logger(__name__)
@@ -36,8 +41,8 @@ def git_path(repo: Path, name: str, env: dict[str, str] | None = None) -> Path |
     except GitHardeningError:
         return None
     r = subprocess.run([*git.argv, "rev-parse", "--git-path", name],
-                       capture_output=True, text=True, timeout=15, env=env or git.env)
-    out = r.stdout.strip()
+                       capture_output=True, timeout=15, env=env or git.env)
+    out = os.fsdecode(r.stdout).strip()
     if r.returncode != 0 or not out:
         return None
     path = Path(out)
@@ -53,17 +58,20 @@ def changed_files_whole_tree(repo: Path) -> list[str]:
         # `status` compares files, so it would run a driver or fsmonitor program the target's own
         # git config names; the hardened prefix and environment turn each into a no-op.
         git = host_git(repo)
+        # Bytes, not text: git prints a path in the bytes the OS gave it, which os.fsdecode reads
+        # back as the same path on every host, whatever the locale
         chk = subprocess.run(
             [*git.argv, "rev-parse", "--is-inside-work-tree"],
-            capture_output=True, text=True, timeout=15, env=git.env)
-        if chk.returncode != 0 or chk.stdout.strip() != "true":
+            capture_output=True, timeout=15, env=git.env)
+        if chk.returncode != 0 or chk.stdout.strip() != b"true":
             return []
         top = subprocess.run(
             [*git.argv, "rev-parse", "--show-toplevel"],
-            capture_output=True, text=True, timeout=15, env=git.env)
-        if top.returncode != 0 or not top.stdout.strip():
+            capture_output=True, timeout=15, env=git.env)
+        toplevel_text = os.fsdecode(top.stdout).strip()
+        if top.returncode != 0 or not toplevel_text:
             return []
-        toplevel = Path(top.stdout.strip()).resolve()
+        toplevel = Path(toplevel_text).resolve()
         out = subprocess.run(
             # Pathspec confines the scan to repo's own subtree even when repo has no
             # .git of its own and sits nested inside a larger enclosing work tree --
@@ -72,7 +80,7 @@ def changed_files_whole_tree(repo: Path) -> list[str]:
             # not entered; a moved submodule commit is still reported
             [*git.argv, "status", "--porcelain", "-z", "--ignore-submodules=dirty",
              "--untracked-files=all", "--", "."],
-            capture_output=True, text=True, timeout=60, env=git.env)
+            capture_output=True, timeout=60, env=git.env)
         if out.returncode != 0:
             return []
     except Exception:  # noqa: BLE001 — never break a run
@@ -97,7 +105,7 @@ def changed_files_whole_tree(repo: Path) -> list[str]:
             files.append(rel)
 
     # Rename/copy's bare NUL token has no `XY ` prefix: a 3-char strip mangles it and escapes revert
-    records = out.stdout.split("\0")
+    records = os.fsdecode(out.stdout).split("\0")
     i, n = 0, len(records)
     while i < n:
         rec = records[i]
@@ -132,17 +140,19 @@ def capture_git_diff(repo: Path, files: list[str], *,
     except GitHardeningError:
         return None
     env = {**hardened.env, "LC_ALL": "C"}
-    git = [*hardened.argv, "-c", "color.ui=false"]
+    # A quoted header names no file the policy gate can read, so a non-ASCII path prints as is
+    git = [*hardened.argv, "-c", "color.ui=false", "-c", "core.quotepath=false"]
     try:
         chk = subprocess.run(
             [*git, "rev-parse", "--is-inside-work-tree"],
-            capture_output=True, text=True, timeout=15, env=env)
-        if chk.returncode != 0 or chk.stdout.strip() != "true":
+            capture_output=True, timeout=15, env=env)
+        if chk.returncode != 0 or chk.stdout.strip() != b"true":
             return None
 
         gd = subprocess.run([*git, "rev-parse", "--git-dir"],
-                            capture_output=True, text=True, timeout=15, env=env)
-        git_dir = Path(gd.stdout.strip()) if gd.returncode == 0 and gd.stdout.strip() else None
+                            capture_output=True, timeout=15, env=env)
+        git_dir_text = os.fsdecode(gd.stdout).strip()
+        git_dir = Path(git_dir_text) if gd.returncode == 0 and git_dir_text else None
         if git_dir is not None and not git_dir.is_absolute():
             git_dir = (repo / git_dir).resolve()
         real_index = (git_dir / "index") if git_dir is not None else None
@@ -150,7 +160,9 @@ def capture_git_diff(repo: Path, files: list[str], *,
         with tempfile.TemporaryDirectory() as tmp:
             tmp_index = Path(tmp) / "index"
             if real_index is not None and real_index.exists():
-                shutil.copyfile(real_index, tmp_index)
+                # copy2 keeps the index mtime, which git compares to spot an edit made in the
+                # second the index was written; a new mtime hides a same-size edit
+                shutil.copy2(real_index, tmp_index)
             scoped_env = {**env, "GIT_INDEX_FILE": str(tmp_index)}
             objects = git_path(repo, "objects", env) if baseline else None
             if objects is not None and not os.access(objects, os.W_OK):
@@ -162,6 +174,15 @@ def capture_git_diff(repo: Path, files: list[str], *,
                                "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(objects)}
 
             if baseline:
+                # --cacheinfo names its path from the git toplevel, not from -C's directory as a
+                # pathspec does, so a repo nested in a larger checkout (a monorepo) prefixes it
+                shown = subprocess.run([*git, "rev-parse", "--show-prefix"],
+                                       capture_output=True, timeout=15, env=env, check=False)
+                prefix = os.fsdecode(shown.stdout).removesuffix("\n") if shown.returncode == 0 else ""
+                if shown.returncode != 0:
+                    log.warning(Event.REMEDIATION_BASELINE_PREFIX_UNKNOWN, repo=str(repo),
+                                returncode=shown.returncode,
+                                detail=os.fsdecode(shown.stderr).strip()[:200])
                 baseline_norm = {_norm_path(k): v for k, v in baseline.items()}
                 for rel in paths:
                     if rel not in baseline_norm:
@@ -170,23 +191,37 @@ def capture_git_diff(repo: Path, files: list[str], *,
                     if old is None:
                         # Didn't exist pre-case: drop it so it diffs as a brand-new file.
                         subprocess.run([*git, "update-index", "--force-remove", "--", rel],
-                                       capture_output=True, text=True, timeout=30, env=scoped_env)
+                                       capture_output=True, timeout=30, env=scoped_env)
                         continue
-                    blob = subprocess.run([*git, "hash-object", "--no-filters", "-w", "--stdin"],
-                                          input=old, capture_output=True, text=True,
-                                          timeout=30, env=scoped_env)
-                    sha = blob.stdout.strip()
+                    # The baseline's on-disk bytes, cleaned for *rel* as `diff` cleans the worktree
+                    # side (eol, autocrlf), so a CRLF file diffs line for line. host_git has already
+                    # made every filter driver a no-op, so --path runs no target program.
+                    blob = subprocess.run([*git, "hash-object", f"--path={rel}", "-w", "--stdin"],
+                                          input=snapshot_bytes(old),
+                                          capture_output=True, timeout=30, env=scoped_env)
+                    sha = blob.stdout.decode("ascii", "replace").strip()
                     if blob.returncode == 0 and sha:
                         subprocess.run(
                             [*git, "update-index", "--add", "--cacheinfo",
-                             f"100644,{sha},{rel}"],
-                            capture_output=True, text=True, timeout=30, env=scoped_env)
+                             f"100644,{sha},{prefix}{rel}"],
+                            capture_output=True, timeout=30, env=scoped_env)
 
-            subprocess.run([*git, "add", "-N", "--", *paths],
-                           capture_output=True, text=True, timeout=30, env=scoped_env)
+            # Intent-to-add only for a path on disk: one path that matches nothing fails the
+            # whole call, and a deleted path must stay in the index so its removal shows.
+            # --no-renames: the old path of a renamed file shows as removed lines. --text: the
+            # target's own attributes (`-diff`, `binary`) or a NUL byte must not hide a line.
+            # --relative: headers name repo-relative paths, as changed_files_whole_tree does, even
+            # when repo is a subdirectory of the git toplevel (a monorepo checkout)
+            on_disk = [p for p in paths if os.path.lexists(root / p)]
+            if on_disk:
+                subprocess.run([*git, "add", "-N", "--", *on_disk],
+                               capture_output=True, timeout=30, env=scoped_env)
+            # UTF-8 on every host, not the locale's code page: a file that is not UTF-8 then gets
+            # no diff on any host, and the post-gate reverts its edit
             out = subprocess.run(
-                [*git, "diff", "--no-ext-diff", "--no-textconv", "--", *paths],
-                capture_output=True, text=True, timeout=60, env=scoped_env)
+                [*git, "diff", "--text", "--no-renames", "--no-ext-diff", "--no-textconv",
+                 "--relative", "--", *paths],
+                capture_output=True, text=True, encoding="utf-8", timeout=60, env=scoped_env)
             diff = out.stdout
             return diff if diff.strip() else None
     except Exception:  # noqa: BLE001 — diff capture must never break a run

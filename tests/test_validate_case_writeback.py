@@ -36,9 +36,14 @@ from vvaharness.models import (
     RemediationKind,
     Verdict,
 )
-from vvaharness.validation.constants.artifacts import FINDING_CASE_FILENAME
+from vvaharness.validation.constants.artifacts import (
+    FINDING_CASE_FILENAME,
+    SYNTHESIZED_GATES_FILENAME,
+    VALIDATION_REPORT_FILENAME,
+)
 from vvaharness.validation.ingest.case_loader import _is_validatable, load_case, select_cases
 from vvaharness.validation.io.case_writeback import build_verdict, write_back_verdict
+from vvaharness.validation.session.launcher import _write_workspace_json
 
 from fixtures.validation_ws import (
     ALL_FAIL as _ALL_FAIL,
@@ -47,7 +52,7 @@ from fixtures.validation_ws import (
     write_report as _write_report,
 )
 
-_PROV = Provenance(engine="vvaharness.validation", engine_version="1.6.0")
+_PROV = Provenance(engine="vvaharness.validation", engine_version="1.7.0")
 
 
 def _output_finding(**overrides: object) -> dict:
@@ -162,31 +167,28 @@ def test_write_back_failing_verdict_sets_failed(tmp_path: Path) -> None:
 def test_write_back_redacts_secret_in_narrative(tmp_path: Path) -> None:
     """A secret the agent echoed into free text is masked before it can reach the case file.
 
-    The verdict no longer carries the agent's own ``justification``: its rationale is built from
-    the gate summaries, so this drives the real host write of the whole agent payload
-    (``_write_workspace_json`` -> ``redact_tree``) and asserts on ``finding_case.json`` on disk,
-    covering both the gate text and the narrative fields that do survive onto the verdict.
+    The verdict's rationale is built from the gate summaries, so this drives the real host
+    write of both workspace documents (``_write_workspace_json`` -> ``redact_tree``) and
+    asserts on ``finding_case.json`` on disk, covering both the gate text and the narrative
+    fields that survive onto the verdict.
     """
-    from vvaharness.validation.session.launcher import _write_validation_outputs
-
     ws = tmp_path / "workspace"
     ws.mkdir()
     path = _write_case(tmp_path, "01_finding", _case("F-1"))
-    _write_validation_outputs(ws, {
-        "target_jira_status": "In Review",
+    _write_workspace_json(ws, VALIDATION_REPORT_FILENAME, {
+        "target_jira_status": "",
         "findings": [_output_finding(
-            fix_status="Not Fixed", raw_score=0.0,
             justification="still hardcodes AKIAIOSFODNN7EXAMPLE",
             conditions_for_full_fix=["rotate AKIAIOSFODNN7EXAMPLE"],
         )],
-        "synthesized_gates": [{
-            "tracking_id": "F-1",
-            "gates": [
-                {**gate, "summary": "AKIAIOSFODNN7EXAMPLE still present"}
-                for gate in _ALL_FAIL
-            ],
-        }],
     })
+    _write_workspace_json(ws, SYNTHESIZED_GATES_FILENAME, [{
+        "tracking_id": "F-1",
+        "gates": [
+            {**gate, "summary": "AKIAIOSFODNN7EXAMPLE still present"}
+            for gate in _ALL_FAIL
+        ],
+    }])
 
     case = load_case(path).case
     write_back_verdict(case, build_verdict(case, ws, provenance=_PROV), path)

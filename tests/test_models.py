@@ -18,6 +18,7 @@ Pure pydantic models — no network, no LLM, no subprocess. Deterministic.
 Focus: Finding uses line_start (not line), model defaults/validation,
 the LLM-output coercion validators, and the Severity/VulnClass enums.
 """
+import json
 import re
 
 import pytest
@@ -265,6 +266,31 @@ def test_investigation_unit_sinks_and_entry_points_are_typed_submodels():
     assert u.entry_points[0].reachable_from_unauth is True
 
 
+def _assert_canonical_site_key(key: str) -> None:
+    """Every site_key producer in the system -- `Sink.site_key()`, `EntryPoint.site_key()`,
+    `s4.outcomes._finding_site_key`'s three tiers, `s5.reanchor`'s fallback -- must emit this
+    one shape: exactly 3 non-empty colon-separated parts, `file:line:qualifier`, line numeric.
+    A key missing its line/qualifier collides with anything else sharing that bare prefix, with
+    no `cwe_conflict()`/category gate ever seeing it (that gate only runs on the qualifier) --
+    this is the exact class of bug the SQLi-over-merge and bare-`file:line` fixes both closed.
+    A future producer that regresses to a 2-part or empty-qualifier shape should fail this."""
+    parts = key.split(":")
+    assert len(parts) == 3, f"site_key must be file:line:qualifier, got {len(parts)} parts: {key!r}"
+    file, line, qualifier = parts
+    assert file, f"empty file segment: {key!r}"
+    assert line.isdigit(), f"non-numeric line segment: {key!r}"
+    assert qualifier, f"empty qualifier segment: {key!r}"
+
+
+@pytest.mark.parametrize("key", [
+    Sink(file="a.py", line=10, function="f").site_key(),
+    EntryPoint(file="a.py", function="handle", kind="network", line=42).site_key(),
+    EntryPoint(file="a.py", function="handle", kind="network").site_key(),  # line defaults to 0
+])
+def test_site_key_producers_emit_one_canonical_shape(key):
+    _assert_canonical_site_key(key)
+
+
 @pytest.mark.parametrize("field,value,expected", [
     # bare scalar where a list of strings belongs → wrapped
     ("files", "a.py", ["a.py"]),
@@ -344,7 +370,6 @@ def test_chain_round_trip_with_severity_enum():
     assert data["severity"] == "critical"
     rebuilt = Chain(**data)
     assert rebuilt.severity is Severity.CRITICAL
-    assert rebuilt.blocked_by_controls == []
 
 
 def test_dropped_finding_valid_reason():
@@ -489,7 +514,7 @@ def test_to_markdown_neutralizes_injected_precondition_bullet():
                    for ln in md.splitlines())
     assert "- ok ## Injected Heading" in md     # flattened onto one bullet
     # the undetermined-verification line is rendered (0 here, additive)
-    assert "Verifier errors or inconclusive (excluded" in md
+    assert "Verifier errors (excluded" in md
 
 
 def test_to_markdown_neutralizes_injected_cmdb_app_profile():
@@ -625,6 +650,60 @@ def test_to_markdown_also_at_refs_fold_backticks_and_sarif_keeps_the_real_path()
     assert ("bad`tick.c", 3) in dup_locs
 
 
+def test_merged_locations_claim_no_shared_root_cause_or_fix():
+    f = _minimal_finding(duplicates=[DupLocation(file="src/other.c", line_start=7,
+                                                 vuln_class=VulnClass.RACE)])
+    report = _report_with(f)
+    md = report.to_markdown()
+    from vvaharness.pipeline.stages.s9.typed_sarif import build_sarif
+    result = build_sarif(report, "app1", None)["runs"][0]["results"][0]
+    msgs = [rl["message"]["text"] for rl in result["relatedLocations"]
+            if rl.get("properties", {}).get("role") not in ("source", "sink")]
+    assert ("*1 other location(s) were reported as the same weakness and merged into this "
+            "finding before verification, and were not verified on their own; check each "
+            "location.*") in md
+    assert "Also confirmed at" not in md
+    assert msgs == ["Additional location, reported as the same weakness and merged before "
+                    "verification; not verified on its own."]
+    assert not any("same fix" in text or "same root cause" in text for text in (md, *msgs))
+
+
+def test_a_location_s6_verified_on_its_own_is_reported_as_confirmed():
+    """An S7 same-control merge carries a finding S6 verified: it needs the fix, not a check."""
+    from vvaharness.models.scan.findings import MERGE_RULES
+    f = _minimal_finding(duplicates=[
+        DupLocation(file="src/other.c", line_start=7, vuln_class=VulnClass.RACE),
+        DupLocation(file="src/conf.c", line_start=30, vuln_class=VulnClass.RACE,
+                    reasoning=MERGE_RULES["same_control"]),
+    ])
+    report = _report_with(f)
+    lines = report.to_markdown().splitlines()
+    assert "**Also confirmed at:** `src/conf.c:30`" in lines
+    assert "**Also at:** `src/other.c:7`" in lines
+    assert ("*1 other location(s) were verified as findings of their own and merged into "
+            "this one as the same control; each needs the fix.*") in lines
+    from vvaharness.pipeline.stages.s9.typed_sarif import build_sarif
+    result = build_sarif(report, "app1", None)["runs"][0]["results"][0]
+    msgs = {rl["physicalLocation"]["artifactLocation"]["uri"]: rl["message"]["text"]
+            for rl in result["relatedLocations"]
+            if rl.get("properties", {}).get("role") not in ("source", "sink")}
+    assert msgs["src/conf.c"] == ("Additional location, verified as a finding of its own and "
+                                  "merged as the same control; needs the fix.")
+    assert msgs["src/other.c"].endswith("not verified on its own.")
+
+
+def test_a_verified_repeat_of_a_merged_location_keeps_the_stronger_claim():
+    from vvaharness.models.scan.findings import MERGE_RULES, verified_on_its_own
+    from vvaharness.pipeline.stages.s5.collapse import dedup_locations
+    early = DupLocation(file="a.c", line_start=3, vuln_class=VulnClass.RACE, reasoning="duplicate")
+    other = DupLocation(file="b.c", line_start=9, vuln_class=VulnClass.RACE)
+    verified = early.model_copy(update={"reasoning": MERGE_RULES["alias_tag"]})
+    kept = dedup_locations([early, other, verified])
+    assert [(d.file, verified_on_its_own(d)) for d in kept] == [("a.c", True), ("b.c", False)]
+    # ...and an unverified repeat never downgrades a verified first entry
+    assert verified_on_its_own(dedup_locations([verified, early])[0])
+
+
 def test_to_markdown_adversarial_file_paths_are_neutralised():
     # U+2028 line separator (forged row), U+202E bidi override (visually
     # reversed path), and an embedded newline must all be folded/stripped so
@@ -679,9 +758,6 @@ def test_scan_metrics_new_fields_all_defaulted():
     assert m.s2_threats_promoted == 0
     assert m.s2_baseline_undisposed == []
     assert m.s2_repo_kinds == []
-    assert m.s3_unknown_file_ids == 0
-    assert m.s3_dropped_paths == 0
-    assert m.s3_relocated_paths == 0
     assert m.s4_findings_truncated == 0
     assert m.chunks_by_kind == {}
     assert m.s2_surface_files_dropped == 0
@@ -870,6 +946,17 @@ def test_legacy_metrics_payload_still_renders_the_legacy_trio():
     assert "Pipeline Diagnostics" not in md
 
 
+def test_site_coverage_appendix_counts_findings_cleared_swept_unclaimed():
+    m = ScanMetrics(s3_sites_enriched=10, s3_sites_swept=3, s3_sites_unclaimed=1,
+                    s4_site_answered=5, s4_site_cleared=2, s4_site_unanswered=1)
+
+    md = _report_with_metrics(m).to_markdown()
+
+    assert ("- Enriched sites: 10 in scope, 6 listed by threat units and 3 by sweep units, "
+            "**1 listed by no unit (never reviewed)**. Deep dive answered 5 with a finding, "
+            "cleared 2 and left 1 unanswered.") in md
+
+
 def test_chunks_by_kind_renders_all_five_kinds_plus_other():
     m = ScanMetrics(chunks_total=6, chunks_by_kind={
         "risk": 1, "catchall": 1, "specialist": 1,
@@ -909,24 +996,11 @@ def test_pipeline_diagnostics_threat_counters():
 
 def test_pipeline_diagnostics_step2_cap_counters():
     m = ScanMetrics(s2_frontier_files_excluded=238, s2_frontier_entry_points_excluded=8,
-                    s2_assets_truncated=3, s2_trust_boundaries_truncated=1,
                     s2_inventory_files_truncated=40)
     md = _report_with_metrics(m).to_markdown()
     assert "Threat-model prompt truncated by step2 caps:** inventory files 40" in md
     assert "Threat-model evidence excluded by step2 caps:** files 238, entry points 8" in md
     assert "sinks" not in md.split("excluded by step2 caps")[1].splitlines()[0]
-    assert "Assets truncated by step2.max_assets: 3" in md
-    assert "Trust boundaries truncated by step2.max_trust_boundaries: 1" in md
-
-
-def test_pipeline_diagnostics_chunk_and_file_counters():
-    m = ScanMetrics(
-        s3_unknown_file_ids=2, s3_dropped_paths=1, s3_relocated_paths=4,
-    )
-    md = _report_with_metrics(m).to_markdown()
-    assert "matched no known file id: 2" in md
-    assert "File references dropped (no matching file found): 1" in md
-    assert "**File references repaired by a suffix match: 4**" in md
 
 
 def test_coverage_and_degraded_coverage_lines_label_their_different_denominators():
@@ -1170,7 +1244,7 @@ def test_enrichment_unavailable_suppresses_the_exploit_chains_section():
     rf = RankedFinding(finding=f, severity=Severity.HIGH, exploitability_notes="n")
     rep = FinalReport(repo_root="/x", findings=[rf], chains=[], summary="s",
                       degraded=True, enrichment_unavailable=True,
-                      degraded_reason="chain/narrative enrichment unavailable: x")
+                      degraded_reason="chain building unavailable: x")
     assert "## Exploit Chains" not in rep.to_markdown()
 
 
@@ -1194,15 +1268,76 @@ def test_unranked_split_separates_by_design_from_feeder_misses():
     assert rep.unranked_split() == (1, 1, 1)
 
 
+def test_the_final_report_keeps_the_v151_fields():
+    from vvaharness.models.scan.findings import LinkEvidence
+
+    v151 = {
+        Chain: {
+            "blocked_by_controls", "disclosures", "entry_reachability", "link_coverage",
+            "link_evidence", "narrative", "preconditions", "quality_notes", "severity",
+            "severity_decision", "steps", "title",
+        },
+        Finding: {
+            "backfilled_refs", "case_id", "channel", "chunk_id", "code_snippet", "control_absence",
+            "cvss_rating", "cvss_score", "cvss_vector", "cwe", "description", "duplicates",
+            "ev_confidence", "ev_confidence_score", "ev_cvss_rating", "ev_cvss_score",
+            "ev_cvss_vector", "ev_evidence", "ev_method", "ev_reason_source", "ev_repro",
+            "ev_repro_detail", "ev_status", "exploit_scenario", "exploitability_notes", "file",
+            "impact", "is_repeat_clone", "line_end", "line_start", "offensive_priority",
+            "offensive_reason", "origin", "pre_anchor_line", "preconditions", "recommendation",
+            "severity", "severity_prose_mismatch", "sink_ref", "source_ref", "title", "verdict",
+            "verdict_confidence", "verdict_reason", "vsvs_rating", "vsvs_score", "vsvs_vector",
+            "vuln_class", "vuln_class_label",
+        },
+        FinalReport: {
+            "app_profile", "chains", "chains_deduped", "chains_dropped", "chains_invalid",
+            "degraded", "degraded_reason", "dropped", "enrichment_unavailable", "findings",
+            "git_sha", "metrics", "raw_findings_count", "repo_name", "repo_root", "schema_version",
+            "summary", "threat_model", "threats_without_unit", "unpromoted_links",
+            "unreachable_files",
+        },
+        LinkEvidence: {
+            "file", "from_id", "line", "mechanism", "to_id",
+        },
+        RankedFinding: {
+            "exploitability_notes", "finding", "severity",
+        },
+    }
+    for model, names in v151.items():
+        assert names <= set(model.model_fields), (model.__name__, names - set(model.model_fields))
+
+
+def test_link_evidence_reads_the_v151_input_shapes():
+    payload = json.dumps({"title": "A chain", "steps": [0, 1], "severity": "high", "narrative": "n",
+                          "link_evidence": [
+                              {"from_id": "#1", "to_id": "#2", "mechanism": "m",
+                               "file_line": "app.py:41 -> app.py:10"},
+                              {"from_id": "#1", "to_id": "#2", "mechanism": None,
+                               "file": "app.py", "line": "line 42"},
+                              {"from_id": 1, "to_id": 2, "mechanism": 5, "file": None, "line": -3},
+                              {"file": "a.py", "line": 10 ** 400}]})
+    links = Chain.model_validate_json(payload).link_evidence
+    assert [(ln.from_id, ln.mechanism, ln.file, ln.line) for ln in links] == [
+        ("#1", "m", "app.py", 41), ("#1", "", "app.py", 0), ("1", "5", "", 0), ("", "", "a.py", 0)]
+
+
+def test_blocked_by_renders_apart_from_requires():
+    chain = Chain(title="A chain", steps=[0, 1], severity=Severity.HIGH, narrative="n",
+                  preconditions=["an admin session"], blocked_by_controls=["waf"])
+    findings = [RankedFinding(finding=_minimal_finding(title=t), severity=Severity.HIGH,
+                              exploitability_notes="") for t in ("A", "B")]
+    md = FinalReport(repo_root="/x", findings=findings, chains=[chain], summary="s").to_markdown()
+    assert "  \n**Requires:** an admin session  \n**Blocked if present:** waf" in md
+
+
 def test_pipeline_diagnostics_omits_fields_left_at_default():
     # Only one counter set — every other field (all still at their zero/empty
     # default) must NOT render a row.
-    m = ScanMetrics(s3_relocated_paths=7)
+    m = ScanMetrics(s2_surface_files_dropped=7)
     md = _report_with_metrics(m).to_markdown()
-    assert "repaired by a suffix match: 7" in md
+    assert "surface paths dropped (no such in-scope file): 7" in md
     for absent in ("Threats identified", "Threats truncated", "re-promoted",
                   "Baseline checklist", "Repository kind(s)",
-                  "matched no known file id", "dropped (no matching file found)",
                   "Empty chunks dropped", "coverage backstop",
                   "Fallback chunks skipped", "Cohesion groups formed",
                   "Chunks packed into", "Deep-dive findings discarded",
@@ -1250,3 +1385,17 @@ def test_pipeline_diagnostics_surface_files_dropped_renders_the_count():
 def test_pipeline_diagnostics_surface_files_dropped_absent_when_zero():
     md = _report_with_metrics(ScanMetrics()).to_markdown()
     assert "Threat-model surface paths dropped" not in md
+
+
+def test_threats_without_unit_for_counts_a_merged_threat_as_investigated():
+    m = TaskManifest(units=[_minimal_unit(id="threat-t1", merged_threat_ids=["threat-t2"])])
+    tm = ThreatModel(threats=[_threat(1), _threat(2), _threat(3)])
+    assert m.threats_without_unit_for(tm) == ["T3"]
+
+
+def test_to_markdown_names_the_tags_and_the_main_of_an_alias():
+    tagged = _minimal_finding(cwe="CWE-1004", tags=["CWE-614", "CWE-1275"])
+    alias = _minimal_finding(cwe="CWE-614", alias_of="CWE-1004")
+    md = _report_with(tagged).to_markdown()
+    assert "**Also CWE:** CWE-614, CWE-1275" in md
+    assert "**Reported with:** CWE-1004" in _report_with(alias).to_markdown()

@@ -1,6 +1,9 @@
 ---
 name: "deserialization"
 description: "Find unsafe deserialization of untrusted data: pickle, yaml.load, native object streams, and type-confusable decoders that instantiate attacker-chosen classes."
+metadata:
+  kind: detection
+  cwes: "CWE-502"
 ---
 
 <!--

@@ -396,14 +396,8 @@ DEGRADING_SITES: dict[tuple[str, str], str] = {
     ("vvaharness/pipeline/stages/s6_verify.py", "s6_fp_premise_contradicted"):
         "a FALSE_POSITIVE whose own file contradicts its reason is held "
         "INCONCLUSIVE, not restated as refuted — a hold, not a recovered retry",
-    ("vvaharness/pipeline/stages/s7/session.py", "unit:semantic"):
-        "semantic dedup failed; deterministic-only fallback",
-    ("vvaharness/pipeline/stages/s7/outcomes.py", "unit:semantic-parse"):
-        "semantic dedup response unparseable",
-    ("vvaharness/pipeline/stages/s8_chain.py", "unit:chain"):
-        "chain failure / unparseable — report ships unranked/degraded",
-    ("vvaharness/pipeline/stages/s8_chain.py", "unit:chain-hydrate"):
-        "hydrate failure — report ships unranked/degraded",
+    ("vvaharness/pipeline/stages/s8_chain.py", "unit:chain-build"):
+        "chain building failure — report ships unranked/degraded",
     # ── Outside any stage window: no stage() context is open when these
     #    log, so they can never flip an outcome. ──
     ("vvaharness/injectors/cve_feed.py", "unclassified:inject.cves"):
@@ -426,17 +420,20 @@ DEGRADING_SITES: dict[tuple[str, str], str] = {
     ("vvaharness/orchestrator/entry.py", "empty_scope"):
         "0 files reached analysis; the run is refused with exit 2 "
         "rather than reported, so there is no stage window left to flip",
-    ("vvaharness/orchestrator/scan.py", "unclassified:s1.autoexclude"):
+    ("vvaharness/orchestrator/scan/core.py", "unclassified:s1.autoexclude"):
         "logged before s1's window opens; lands in the err0 snapshot",
-    ("vvaharness/orchestrator/scan.py", "unclassified:s2"):
+    ("vvaharness/orchestrator/scan/core.py", "unclassified:s2"):
         "outer except after the s2 window already closed the stage as error; "
         "conditional on already_logged() -- skipped entirely when a deeper "
         "s2 call site already recorded this exact exception, so it never "
         "double-counts one s2 loss as two records",
-    ("vvaharness/orchestrator/scan.py", "unclassified:s10.preflight"):
+    ("vvaharness/orchestrator/scan/core.py", "unclassified:s10.preflight"):
         "stage marked disabled; its window never opens",
-    ("vvaharness/orchestrator/scan.py", "unclassified:s11.preflight"):
+    ("vvaharness/orchestrator/scan/core.py", "unclassified:s11.preflight"):
         "stage marked disabled; its window never opens",
+    ("vvaharness/orchestrator/scan/reporting.py", "unclassified:report"):
+        "after the s10 and s11 windows closed; the rewrite failed, so the report "
+        "keeps S0-S8 token totals and the scan's own summary and exit code stand",
 }
 
 # No registry of recovered-site reasons: the classification guard below skips
@@ -444,9 +441,21 @@ DEGRADING_SITES: dict[tuple[str, str], str] = {
 # reason= stays a stored errors.jsonl field for diagnosis.
 
 
+def _errlog_binding_name(expr: ast.expr) -> str | None:
+    """The rightmost component of *expr* -- a bare ``_errlog`` name, or the tail of a
+    package-dotted chain like ``_scan._errlog`` (the monkeypatch-safe deferred-lookup
+    shape every orchestrator.scan submodule uses to reach its siblings)."""
+    if isinstance(expr, ast.Name):
+        return expr.id
+    if isinstance(expr, ast.Attribute):
+        return expr.attr
+    return None
+
+
 def _errlog_call_sites():
     """AST walk (not regex — keyword args must be read reliably) over every
-    ``_errlog.log(...)`` / ``errlog.log(...)`` call under vvaharness/."""
+    ``_errlog.log(...)`` / ``errlog.log(...)`` call under vvaharness/, bare-name or
+    package-dotted (``_scan._errlog.log(...)``) alike."""
     repo_root = PRODUCT_ROOT.parent
     for py in sorted(PRODUCT_ROOT.rglob("*.py")):
         tree = ast.parse(py.read_text(encoding="utf-8"))
@@ -454,8 +463,7 @@ def _errlog_call_sites():
             if (isinstance(node, ast.Call)
                     and isinstance(node.func, ast.Attribute)
                     and node.func.attr == "log"
-                    and isinstance(node.func.value, ast.Name)
-                    and node.func.value.id in ("_errlog", "errlog")):
+                    and _errlog_binding_name(node.func.value) in ("_errlog", "errlog")):
                 yield py.relative_to(repo_root).as_posix(), node
 
 

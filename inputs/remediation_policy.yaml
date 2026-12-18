@@ -25,7 +25,8 @@
 #       * deny  → only CWEs on the allow list are patched (pair with empty deny)
 #   - deny:  CWEs (and all their descendants) that MUST NOT be patched
 #   - allow: CWEs eligible for patch generation
-#   - Evaluation order: kill_switch → deny → deny_paths → allow → default_action
+#   - Evaluation order: kill_switch → deny → deny_paths → forbid_patch_paths
+#     → allow → default_action
 #   - Fail-closed: missing/invalid policy file ⇒ treat ALL as deny
 # ============================================================================
 
@@ -58,9 +59,11 @@ deny_paths: []
 # ----------------------------------------------------------------------------
 # Patches that TOUCH any of these paths are hard-rejected, regardless of CWE.
 # Running build/test commands against an LLM-modified build script = arbitrary
-# code execution on the scanner host. This list is matched against the diff's
-# changed-file set, not the finding location. A post-gate hit reverts the
-# offending file on disk and downgrades the verdict to guidance.
+# code execution on the scanner host. This list is matched against BOTH the
+# finding location AND the diff's changed-file set. A finding located in one
+# of these paths is skipped before the top-N cap and never gets a session; a
+# post-gate hit reverts the offending file on disk and downgrades the verdict
+# to guidance.
 # ----------------------------------------------------------------------------
 forbid_patch_paths:
   # Repository automation and version-control metadata execute with privileges

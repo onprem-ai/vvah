@@ -1,0 +1,24 @@
+# Copyright 2026 Visa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+rules:
+- id: text.transport.db-tls-disabled
+  kind: sink
+  family: cleartext-transport
+  path_requires: (?i)\.(py|js|ts|mjs|cjs|java|go|json|ya?ml|toml|ini|cfg|conf|properties)$|(^|/)\.env(?!\.(example|sample|template|dist|defaults?)$)(\.[^/]+)?$
+  pattern: (?i)\b(sslmode\s*[=:]\s*['"]?disable|useSSL\s*[=:]\s*['"]?false|ssl\s*[=:]\s*['"]?false\b|tls\s*[=:]\s*['"]?false\b|requireSSL\s*[=:]\s*['"]?false)
+  show: database or service connection with TLS disabled
+  says: a connection is configured to run without TLS
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/Transport_Layer_Security_Cheat_Sheet.html
+  cwe: CWE-319

@@ -21,7 +21,7 @@ from enum import Enum
 from pathlib import Path
 
 from vvaharness.backends.llm.registry import resolve as resolve_model
-from vvaharness.models import RemediationKind
+from vvaharness.models import Disposition, RemediationKind
 from vvaharness.orchestrator.artifacts import artifact_dir
 from vvaharness.orchestrator.checkpoints import (
     REMEDIATE_PREFIX,
@@ -49,6 +49,9 @@ log = logs.get_logger(__name__)
 __all__ = ["model_banner", "process_targets", "remediate_one", "step_key_of"]
 
 
+_SUMMARY_LIMIT = 120
+
+
 class _Result(Enum):
     FIXED = "fixed"
     NOT_FIXED = "not fixed"
@@ -66,6 +69,33 @@ def _result_for_kind(kind: RemediationKind | str | None, *,
             if value in (RemediationKind.EDITS_APPLIED.value,
                          RemediationKind.PULL_REQUEST.value)
             else _Result.NOT_FIXED)
+
+
+def _not_fixed_detail(kind: RemediationKind | str | None,
+                      disposition: Disposition | str | None) -> str:
+    """Why an attempt counts as not fixed: its disposition when it has one, else what the engine did."""
+    disp = disposition.value if isinstance(disposition, Disposition) else disposition
+    if disp:
+        return str(disp)
+    value = kind.value if isinstance(kind, RemediationKind) else kind
+    if value == RemediationKind.DIFF_PROPOSED.value:
+        return RemediationKind.DIFF_PROPOSED.value
+    return "no diff captured"
+
+
+def _incomplete_label(kind: RemediationKind | str | None,
+                      disposition: Disposition | str | None = None,
+                      summary: str | None = None) -> str:
+    """What the progress line says for an attempt with no diff: an already-resolved case is stored as remediated, so it must not read "not fixed"."""
+    value = kind.value if isinstance(kind, RemediationKind) else kind
+    if value == RemediationKind.ALREADY_RESOLVED.value:
+        return "already resolved"
+    label = f"not fixed: {_not_fixed_detail(kind, disposition)}"
+    first_line = next((line.strip() for line in redact(summary or "").splitlines()
+                       if line.strip()), "")
+    if first_line:
+        label += f" ({first_line[:_SUMMARY_LIMIT]})"
+    return label
 
 
 def model_banner(cfg) -> str:
@@ -103,13 +133,15 @@ def remediate_one(target: RemediationTarget, *, idx: int, total: int, layout: La
 
     # Skip only when a checkpoint exists AND its finding identity matches — existence alone isn't proof of completion.
     if opts.resume:
-        cached = load_ckpt(layout.ckpt_dir, layout.run_id, step)
+        cached = load_ckpt(layout.ckpt_dir, layout.scan_id, step)
         if isinstance(cached, dict) and cached.get("finding_id") == fid:
             cached_result = _result_for_kind(
                 cached.get("kind"), diff_captured=cached.get("diff_captured"))
             with stage(f"{label} — cached", n=idx, total=total) as progress:
                 if cached_result is _Result.NOT_FIXED:
-                    progress.mark_incomplete("not fixed")
+                    # The checkpoint keeps only kind and disposition, not the summary
+                    progress.mark_incomplete(_incomplete_label(
+                        cached.get("kind"), cached.get("disposition")))
             if _results is not None:
                 _results.append(cached_result)
             return True
@@ -128,11 +160,12 @@ def remediate_one(target: RemediationTarget, *, idx: int, total: int, layout: La
             # Bind the finding identity into the checkpoint so a later --resume can authenticate it.
             record = {**checkpoint_record(target, out_dir, remediation),
                       "finding_id": fid}
-            save_ckpt(layout.ckpt_dir, layout.run_id, step, record)
+            save_ckpt(layout.ckpt_dir, layout.scan_id, step, record)
             result = _result_for_kind(
                 remediation.kind, diff_captured=bool(remediation.diff))
             if result is _Result.NOT_FIXED:
-                progress.mark_incomplete("not fixed")
+                progress.mark_incomplete(_incomplete_label(
+                    remediation.kind, remediation.disposition, remediation.summary))
         if _results is not None:
             _results.append(result)
         return True
@@ -146,12 +179,14 @@ def remediate_one(target: RemediationTarget, *, idx: int, total: int, layout: La
 def process_targets(targets: list[RemediationTarget], *, layout: Layout, cfg,
                     repo_path: Path, opts: RemediateOptions,
                     report: Path | None = None,
-                    progress: MutableMapping[str, int] | None = None) -> int:
+                    progress: MutableMapping[str, int] | None = None,
+                    policy_ctx=None) -> int:
     """Walk *targets* sequentially, remediating each; returns exit code 0 when all were processed."""
     total = len(targets)
 
-    # No-op unless step_remediate.enforce_policy is true.
-    policy_ctx = _policy.build_context(cfg, repo_path)
+    # No-op unless step_remediate.enforce_policy is true; a caller that already selected with it passes it in.
+    if policy_ctx is None:
+        policy_ctx = _policy.build_context(cfg, repo_path)
     for line in _policy.policy_banner(policy_ctx):
         console.write(line)
     results: list[_Result] = []

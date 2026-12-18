@@ -146,13 +146,11 @@ def _config_no_proxy(env: dict[str, str]) -> str | None:
 
 
 def _proxy_for(var: str, env: dict[str, str]) -> str | None:
-    """The first-class proxy hook's value, env-then-ambient like :func:`_tls_fingerprint`.
-
-    A public name (``ANTHROPIC_PROXY``/``OPENAI_PROXY``), not an internal
-    carrier: the mediated sandbox forces it, and an operator may legitimately
-    export it. Set explicitly on the client rather than sniffed from the
-    environment, because an injected transport otherwise shadows it.
-    """
+    """The first-class proxy hook's value, env-then-ambient like :func:`_tls_fingerprint`."""
+    # A public name (``ANTHROPIC_PROXY``/``OPENAI_PROXY``), not an internal
+    # carrier: the mediated sandbox forces it, and an operator may legitimately
+    # export it. Set explicitly on the client rather than sniffed from the
+    # environment, because an injected transport otherwise shadows it.
     return (env.get(var) or os.environ.get(var) or "").strip() or None
 
 
@@ -315,16 +313,23 @@ _CHAT_COMPLETIONS_ONLY_MODELS: set[str] = TRANSPORT_MEMORY.chat_only
 #: set (same object), which ForceVerdictOnly and the client learn into.
 _FORCED_TOOL_CHOICE_UNSUPPORTED_MODELS: set[str] = tool_choice_rejection.UNSUPPORTED_MODELS
 
-_RESPONSES_BROKEN_MODELS: frozenset[str] = frozenset({
+#: Responses leg caps output at 4096 and drops the tool call; an absent reasoning_effort let
+#: some models spend nearly all their output budget on reasoning, so these also get `none` sent.
+_CHAT_ONLY_REASONING_OFF_MODELS: frozenset[str] = frozenset({
     "kimi-k2.6",
     "kimi-k2.7-code",
     "glm-5.2",
 })
 
 
+def _chat_only_reasoning_off(model_id: str) -> bool:
+    """Whether *model_id*, gateway namespace stripped, is in the chat-only reasoning-off set."""
+    return model_id.rsplit(_GATEWAY_NAMESPACE, 1)[-1].lower() in _CHAT_ONLY_REASONING_OFF_MODELS
+
+
 def _needs_chat_completions(model_id: str) -> bool:
     """True when *model_id*'s Responses leg caps output at 4096 and drops the tool call."""
-    return model_id.rsplit(_GATEWAY_NAMESPACE, 1)[-1].lower() in _RESPONSES_BROKEN_MODELS
+    return _chat_only_reasoning_off(model_id)
 
 #: With ``store=False`` the endpoint keeps no per-turn state; encrypted reasoning replays it.
 RESPONSES_INCLUDE_ENCRYPTED_REASONING: Final[tuple[str, ...]] = (
@@ -335,30 +340,16 @@ RESPONSES_INCLUDE_ENCRYPTED_REASONING: Final[tuple[str, ...]] = (
 def _effort_kwargs(
     model_id: str, effort: str | None, transport: str = TRANSPORT_CHAT_COMPLETIONS,
 ) -> dict[str, Any]:
-    """Return the ``reasoning_effort=`` kwarg to splice in, or ``{}`` when inapplicable.
-
-    *transport* must match the one the caller actually builds for: a tier learned on
-    Responses is invisible under the Chat key (and vice versa) -- the rejection is keyed per
-    transport in `EFFORT_REJECTIONS.tiers`/`.step_to`.
-    """
+    """The ``reasoning_effort=`` kwarg for the built transport, or ``{}``; learned per transport."""
     if model_id in EFFORT_REJECTIONS.field:
         return {}
     mapped = effort_after_rejections(model_id, _to_openai_reasoning_effort(effort), transport)
     return {} if mapped is None else {"reasoning_effort": mapped}
 
 
-#: An absent reasoning_effort leaves the model at its own default: kimi-k2.6 then spent 23,665 of
-#: 27,113 output tokens reasoning and truncated s2 against its 32,768 cap. grok-4.5 rejects `none`.
-_REASONING_OFF_MODELS: frozenset[str] = frozenset({
-    "kimi-k2.6",
-    "kimi-k2.7-code",
-    "glm-5.2",
-})
-
-
 def _reasoning_off_kwargs(model_id: str) -> dict[str, Any]:
     """``{"reasoning_effort": "none"}`` for a model that must not reason natively, else ``{}``."""
-    if model_id not in _REASONING_OFF_MODELS or model_id in EFFORT_REJECTIONS.field:
+    if not _chat_only_reasoning_off(model_id) or model_id in EFFORT_REJECTIONS.field:
         return {}
     # Keyed exactly as a mapped tier is, so one 400 retires the field for this model too.
     if (model_id, REASONING_OFF) in _NO_REASONING_EFFORT:
@@ -466,7 +457,8 @@ def _openai_effort_kwargs(
     # them.
     if model_id in EFFORT_REJECTIONS.tools_off and not resolved_transport:
         return {"reasoning_effort": REASONING_OFF}
-    # Dropping the tier is not reasoning off: _REASONING_OFF_MODELS need `none` sent explicitly.
+    # Dropping the tier is not reasoning off: _CHAT_ONLY_REASONING_OFF_MODELS need `none`
+    # sent explicitly.
     transport = TRANSPORT_RESPONSES if resolved_transport else TRANSPORT_CHAT_COMPLETIONS
     return (_reasoning_off_kwargs(model_id) if think_in_prompt
             else _effort_kwargs(model_id, effort, transport))
@@ -503,6 +495,8 @@ def build_model(
             max_retries=MODEL_MAX_RETRIES,  # 429/5xx ladder — bound in limits.py
             # Passed under the field's declared alias; only that alias is visible to a type checker.
             max_tokens_to_sample=MODEL_MAX_OUTPUT_TOKENS,
+            # Streamed, then aggregated: a gateway or proxy can cut off a long non-streamed reply
+            streaming=True,
             **_anthropic_thinking_kwargs(effort, in_prompt=think_in_prompt),
         )
         if ssl_context is not None or is_anthropic_oauth_token(token):
@@ -583,29 +577,7 @@ def _tls_fingerprint(env: dict[str, str]) -> tuple[str, ...]:
 
 
 def _loop_token() -> int | None:
-    """A collision-safe identity for the running event loop, or ``None`` outside one.
-
-    A cached ``BaseChatModel`` on the OpenAI-compatible arm carries a bound
-    ``http_async_client`` (``openai.DefaultAsyncHttpxClient``) whose connection pool lazily
-    binds its async primitives to whichever event loop is running the first time it is used.
-    ``plugin_runner._run_sync`` (S10) and ``validation.session.launcher`` (S11) each give every
-    finding/session its own ``asyncio.run()`` call, closing that loop when it returns; a model
-    cached under a prior, now-closed loop and reused under the next one raises
-    ``RuntimeError: Event loop is closed`` the moment the stale pool touches I/O — reproduced
-    identically across GLM-5.2, Kimi K2.7-code and GPT-5.5 on exactly every other call
-    (see docs/investigations/glm-kimi-s10-s11-benchmark.md).
-
-    ``id(loop)`` is not a safe key on its own: CPython reliably reuses a freed loop's address for
-    the very next loop object in a tight per-finding ``asyncio.run()`` sequence, so two genuinely
-    different loops could collide on the same raw id. Assigning each *live* loop object a
-    monotonically increasing token via a ``WeakKeyDictionary`` sidesteps that: the entry is
-    dropped (by the weakref callback) as soon as the loop itself is garbage collected, so a later,
-    unrelated loop can never inherit a stale token.
-
-    Callers with no running loop (e.g. a plain synchronous test or detection-stage call sharing
-    one long-lived loop outside S10/S11) all key on ``None``, so the one-build-per-loop split
-    introduced here never changes cache behaviour for anything that was already loop-stable.
-    """
+    """A collision-safe token for the running loop, or None outside one; keys the model cache."""
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:

@@ -22,6 +22,7 @@ cannot accumulate across turns.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator, Callable, Coroutine
 from pathlib import Path
@@ -67,11 +68,14 @@ from vvaharness.backends.harness.models import (
     StreamingOptions,
     SubagentDefinition,
 )
+from vvaharness.models import FIX_VALIDATION_GATES
 from vvaharness.remediation_agent import plugin_runner
 from vvaharness.validation.cli._model import _apply_model_env
 from vvaharness.validation.config import load_config
+from vvaharness.validation.constants.artifacts import DIFF_FILENAME, MANIFEST_FILENAME
+from vvaharness.validation.constants.paths import FIX_VALIDATION
 from vvaharness.validation.models import Manifest
-from vvaharness.validation.session.launcher import build_validation_options
+from vvaharness.validation.session import launcher as validation_launcher
 
 MODEL_ID = "claude-sonnet-4-6"
 
@@ -550,7 +554,6 @@ class TestKillSwitchThreading:
             model_id="claude-test",
             repo=tmp_path,
             mode="report-only",
-            sr=SimpleNamespace(),
             cfg=cfg,
             verbose=False,
         )
@@ -577,18 +580,144 @@ class TestKillSwitchThreading:
         assert rc == 0
         assert overrides.get("cache_markers") is True
 
-    def test_load_config_and_launcher_thread_the_flag(self, tmp_path: Path) -> None:
-        config = load_config(overrides={"cache_markers": False})
-        assert config.agent.cache_markers is False
+    def test_load_config_threads_the_flag(self) -> None:
+        assert load_config(overrides={"cache_markers": False}).agent.cache_markers is False
         assert load_config().agent.cache_markers is True
-        options = build_validation_options(
-            config=config,
-            manifest=Manifest(case_id="TEST-1", session_id="s1"),
-            workspace=tmp_path,
-            output_dir=tmp_path / "out",
-            system_prompt=None,
-        )
-        assert options.cache_markers is False
+
+    @pytest.mark.parametrize("markers", [True, False])
+    def test_every_persona_session_threads_the_flag(
+        self, tmp_path: Path, markers: bool
+    ) -> None:
+        # S11 has no orchestrator: each persona is its own top-level session.
+        config = load_config(overrides={"cache_markers": markers})
+        personas = validation_launcher._personas(config)
+        assert len(personas) == 3
+        for persona in personas:
+            options = validation_launcher.build_persona_options(
+                config,
+                Manifest(case_id="TEST-1", session_id="s1"),
+                tmp_path,
+                tmp_path / "out",
+                persona,
+            )
+            assert options.cache_markers is markers, persona.name
+
+
+# ── (d2) S11 persona sessions: one marker middleware per graph ───────────────
+
+_S11_CASE = "TEST-1"
+_S11_DIFF = "--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-eval(x)\n+ast.literal_eval(x)\n"
+
+
+def _s11_workspace(tmp_path: Path) -> Path:
+    workspace = tmp_path / "ws" / _S11_CASE
+    workspace.mkdir(parents=True)
+    (workspace / "app.py").write_text("ast.literal_eval(x)\n", encoding="utf-8")
+    (workspace / DIFF_FILENAME).write_text(_S11_DIFF, encoding="utf-8")
+    Manifest(case_id=_S11_CASE, session_id="s1").write(workspace / MANIFEST_FILENAME)
+    return workspace
+
+
+def _s11_gates(status: str = "pass") -> list[dict[str, str]]:
+    return [{"gate_name": g, "status": status, "summary": "ok"} for g in FIX_VALIDATION_GATES]
+
+
+def _persona_of(messages: list[AnyMessage]) -> str:
+    text = json.dumps([m.content for m in messages if isinstance(m, HumanMessage)])
+    return next(p for p in FIX_VALIDATION.agent_names if f"**{p}**" in text)
+
+
+class TestS11PersonaSessions:
+    @pytest.mark.parametrize("markers", [True, False])
+    def test_each_persona_graph_carries_exactly_one_instance(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, markers: bool
+    ) -> None:
+        builds: list[dict[str, object]] = []
+        real = cast("Callable[..., object]", _da_graph_builder.create_deep_agent)
+
+        def _capture(**kwargs: object) -> object:
+            builds.append(kwargs)
+            return real(**kwargs)
+
+        monkeypatch.setattr(_da_graph_builder, "create_deep_agent", _capture)
+        patch_models(monkeypatch, fake_model([AIMessage(content="ok")]))
+        config = load_config(overrides={"cache_markers": markers})
+        workspace = _s11_workspace(tmp_path)
+        manifest = Manifest(case_id=_S11_CASE, session_id="s1")
+        for persona in validation_launcher._personas(config):
+            _build_streaming_graph(validation_launcher.build_persona_options(
+                config, manifest, workspace, workspace, persona))
+        assert len(builds) == 3
+        for kwargs in builds:
+            middleware = kwargs["middleware"]
+            ours = _our_instances(middleware)
+            assert len(ours) == 1
+            assert ours[0]._enabled is markers
+            assert ours[0]._mark_tail is True  # agentic persona sessions keep the tail
+            assert isinstance(middleware, list)
+            stock = [m for m in middleware if type(m) is AnthropicPromptCachingMiddleware]
+            assert stock == []
+
+    @pytest.mark.parametrize("markers", [True, False])
+    def test_real_panel_requests_marked_only_when_enabled(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, markers: bool
+    ) -> None:
+        """Real persona graphs via launch_session: every request meets one switch-honouring
+        marker middleware, and replaying it on ChatAnthropic marks the wire iff it is on."""
+        seen: list[tuple[BlockMarkerPromptCaching, ModelRequest]] = []
+        real_should = BlockMarkerPromptCaching._should_apply_caching
+
+        def _spy(self: BlockMarkerPromptCaching, request: ModelRequest) -> bool:
+            seen.append((self, request))
+            return real_should(self, request)
+
+        monkeypatch.setattr(BlockMarkerPromptCaching, "_should_apply_caching", _spy)
+        script = [
+            AIMessage(content="", tool_calls=[{
+                "name": "PersonaReport", "id": f"p{i}", "type": "tool_call",
+                "args": {"persona": "x", "tracking_id": "x",
+                         # The first two requests split, so the tie-breaker is requested too.
+                         "gates": _s11_gates("fail" if i == 1 else "pass")}}])
+            for i in range(3)
+        ]
+        patch_models(monkeypatch, fake_model(script))
+        config = load_config(tmp_path, overrides={"cache_markers": markers})
+        workspace = _s11_workspace(tmp_path)
+        manifest = Manifest(case_id=_S11_CASE, session_id="s1")
+        code = asyncio.run(validation_launcher.launch_session(
+            config, manifest, workspace, workspace))
+        assert code == 0
+        # Snapshot first: replaying a request below re-enters the spy.
+        calls = list(seen)
+
+        # One model request per persona, each through exactly one marker middleware.
+        assert sorted(_persona_of(r.messages) for _m, r in calls) == sorted(
+            FIX_VALIDATION.agent_names)
+        for middleware, request in calls:
+            assert middleware._enabled is markers
+            assert middleware._mark_tail is True
+            on_anthropic = request.override(model=_chat_model())
+            replay = _apply_with(middleware, on_anthropic)
+            if markers:
+                assert _marker_count(_payload(replay)) == 2  # system + tail on the wire
+                last_tool = replay.tools[-1]
+                assert isinstance(last_tool, BaseTool)
+                assert (last_tool.extras or {}).get("cache_control") == EXPECTED_CACHE_CONTROL
+            else:
+                assert replay is on_anthropic  # disabled is identity
+                assert _marker_count(_payload(replay)) == 0
+
+
+def _apply_with(middleware: BlockMarkerPromptCaching, request: ModelRequest) -> ModelRequest:
+    captured: list[ModelRequest] = []
+
+    def _handler(inner: ModelRequest) -> ModelResponse:
+        captured.append(inner)
+        return ModelResponse(result=[AIMessage(content="ok")])
+
+    middleware.wrap_model_call(request, _handler)
+    assert len(captured) == 1
+    return captured[0]
 
 
 # ── (e) breakpoint budget ────────────────────────────────────────────────────

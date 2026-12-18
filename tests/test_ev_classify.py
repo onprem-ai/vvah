@@ -25,6 +25,7 @@ from types import SimpleNamespace
 import pytest
 from vvaharness.exploit_verification.classify import (
     ACTIVE_SUBTYPES,
+    LIVE_CLASSES,
     PASSIVE_SUBTYPES,
     VerifyClass,
     _tables,
@@ -234,11 +235,11 @@ def test_unknown_cwe_defaults_unclassified():
 
 # ── invariants ───────────────────────────────────────────────────────────────
 
-def test_is_live_matches_class():
-    assert classify(_f(vuln_class="injection")).is_live is True
-    assert classify(_f(vuln_class="other", cwe="CWE-942")).is_live is True
-    assert classify(_f(vuln_class="info-leak")).is_live is False
-    assert classify(_f(vuln_class="other")).is_live is False
+def test_live_classes_match_class():
+    assert classify(_f(vuln_class="injection")).cls in LIVE_CLASSES
+    assert classify(_f(vuln_class="other", cwe="CWE-942")).cls in LIVE_CLASSES
+    assert classify(_f(vuln_class="info-leak")).cls not in LIVE_CLASSES
+    assert classify(_f(vuln_class="other")).cls not in LIVE_CLASSES
 
 
 def test_subtypes_are_in_the_declared_vocabulary():
@@ -428,7 +429,7 @@ def test_skip_routes_to_static_and_never_drops_the_finding():
     f = _llmf(cwe="CWE-89", vuln_class="injection", title="SQLi in login")
     table = _table([f])
     fid = finding_id(f, 0)
-    assert table[fid].is_live                          # table wanted to attack it
+    assert table[fid].cls in LIVE_CLASSES              # table wanted to attack it
 
     out = refine([f], table, model="m",
                  call=_reply({"id": fid, "action": "skip", "reason": "not on the wire"}))

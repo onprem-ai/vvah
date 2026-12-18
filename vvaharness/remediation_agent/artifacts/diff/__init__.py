@@ -22,11 +22,17 @@ from vvaharness.remediation_agent.artifacts.diff.gitcapture import (
 )
 from vvaharness.remediation_agent.artifacts.diff.paths import (
     _norm_path,
+    _resolve_ref,
     _safe_repo_path,
 )
 from vvaharness.remediation_agent.artifacts.diff.snapshot import (
+    TREE_SNAPSHOT_MAX_BYTES,
+    TREE_SNAPSHOT_MAX_FILES,
+    TreeSnapshot,
     changed_since_snapshot,
+    snapshot_bytes,
     snapshot_files,
+    snapshot_tree,
 )
 from vvaharness.remediation_agent.artifacts.diff.synth import (
     SYNTH_HEADER,
@@ -35,12 +41,18 @@ from vvaharness.remediation_agent.artifacts.diff.synth import (
 
 __all__ = [
     "SYNTH_HEADER",
+    "TREE_SNAPSHOT_MAX_BYTES",
+    "TREE_SNAPSHOT_MAX_FILES",
+    "TreeSnapshot",
     "_norm_path",
+    "_resolve_ref",
     "_safe_repo_path",
     "capture_git_diff",
     "changed_files_whole_tree",
     "changed_since_snapshot",
     "derive_diff",
+    "snapshot_bytes",
     "snapshot_files",
+    "snapshot_tree",
     "synth_unified_diff",
 ]

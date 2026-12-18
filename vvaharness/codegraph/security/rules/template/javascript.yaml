@@ -1,0 +1,85 @@
+# Copyright 2026 Visa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+rules:
+- id: js.template.response-body
+  kind: sink
+  family: template
+  file_requires: (?i)\b(express|koa|fastify|http\.createServer)\b
+  query: |
+    (call_expression
+      function: (member_expression object: (identifier) @o (#match? @o "^(res|response|reply|ctx)$")
+                                   property: (property_identifier) @m
+                                   (#match? @m "^(send|write|end)$"))
+      arguments: (arguments . (_) @arg)) @call
+  classify: response
+  require_built: true
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/Cross_Site_Scripting_Prevention_Cheat_Sheet.html
+  cwe: CWE-79
+- id: js.dom.inner-html
+  kind: sink
+  family: template
+  query: |
+    (assignment_expression
+      left: (member_expression property: (property_identifier) @p
+                               (#match? @p "^(innerHTML|outerHTML)$"))
+      right: (_) @arg) @call
+  classify: HTML
+  require_built: true
+  cite: https://developer.mozilla.org/en-US/docs/Web/API/Element/innerHTML#security_considerations
+  cwe: CWE-79
+- id: js.dom.document-write
+  kind: sink
+  family: template
+  query: |
+    (call_expression
+      function: (member_expression object: (identifier) @d (#eq? @d "document")
+                                   property: (property_identifier) @m (#match? @m "^(write|writeln)$"))
+      arguments: (arguments . (_) @arg)) @call
+  classify: HTML
+  require_built: true
+  cite: https://developer.mozilla.org/en-US/docs/Web/API/Element/innerHTML#security_considerations
+  cwe: CWE-79
+- id: js.dom.insert-adjacent-html
+  kind: sink
+  family: template
+  query: |
+    (call_expression
+      function: (member_expression property: (property_identifier) @m (#eq? @m "insertAdjacentHTML"))
+      arguments: (arguments . (_) (_) @arg)) @call
+  classify: HTML
+  require_built: true
+  cite: https://developer.mozilla.org/en-US/docs/Web/API/Element/innerHTML#security_considerations
+  cwe: CWE-79
+- id: js.dom.dangerously-set-inner-html
+  kind: sink
+  grammars:
+  - javascript
+  - tsx
+  family: template
+  query: |
+    (jsx_attribute (property_identifier) @a (#eq? @a "dangerouslySetInnerHTML")) @call
+  says: inserts raw HTML without React escaping
+  show: dangerouslySetInnerHTML
+  cite: https://react.dev/reference/react-dom/components/common#dangerously-setting-the-inner-html
+  cwe: CWE-79
+- id: js.template.autoescape-disabled
+  kind: sink
+  family: template
+  query: |
+    (pair key: [(property_identifier) (string)] @k (#match? @k "^['\"]?autoescape['\"]?$") value: (false)) @call
+  show: "autoescape: false"
+  says: template auto-escaping is turned off for the whole engine
+  cite: https://mozilla.github.io/nunjucks/api.html#configure
+  cwe: CWE-79

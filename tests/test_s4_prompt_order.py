@@ -94,6 +94,46 @@ def test_empty_chunk_guard_leaves_non_empty_chunks_processed(monkeypatch):
     assert outcomes["chunk-real"] == "completed"
 
 
+def test_the_first_turn_states_the_graph_rule_only_when_the_session_gate_holds_on_it(monkeypatch):
+    prompts = []
+
+    def fake_dispatch_agentic(user_prompt, **kw):
+        prompts.append(user_prompt)
+        return json.dumps({"unit_id": "chunk-real", "verdict": "refuted",
+                           "rationale": "r", "findings": []})
+
+    monkeypatch.setattr(s4_session._deepagents, "dispatch_agentic", fake_dispatch_agentic)
+    ctx = _ctx(graph_handle=SimpleNamespace(node_count=50, edge_count=100))
+    cfg = _cfg()
+    s4.run([_unit("chunk-real")], ctx, cfg)
+    cfg.step4.require_graph = False
+    s4.run([_unit("chunk-real")], ctx, cfg)
+
+    armed, off = prompts
+    assert "call at least one of the graph tools (FindSinks, FindSources" in armed
+    assert "call at least one of the graph tools" not in off
+
+
+def test_the_first_turn_reserves_the_last_call_only_on_a_route_that_meters_model_calls(monkeypatch):
+    prompts = []
+
+    def fake_dispatch_agentic(user_prompt, **kw):
+        prompts.append(user_prompt)
+        return json.dumps({"unit_id": "chunk-real", "verdict": "refuted",
+                           "rationale": "r", "findings": []})
+
+    monkeypatch.setattr(s4_session._deepagents, "dispatch_agentic", fake_dispatch_agentic)
+    cfg = _cfg()
+    s4.run([_unit("chunk-real")], _ctx(), cfg)
+    cfg.models.deepdive.via = "deepagents"
+    s4.run([_unit("chunk-real")], _ctx(), cfg)
+
+    unmetered, metered = prompts
+    assert "MODEL CALLS FOR THIS UNIT" in unmetered
+    assert "the last one is reserved" not in unmetered
+    assert "the last one is reserved" in metered
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # A schema rejection raised BY THE STREAM must not lose the unit
 # ─────────────────────────────────────────────────────────────────────────────
@@ -126,10 +166,10 @@ def test_a_stream_schema_rejection_retries_once_without_thinking(monkeypatch):
 
 
 def test_the_batch_path_gets_the_same_retry(monkeypatch):
-    """`batch_size > 1` routes through investigate_batch, a separate dispatch site.
+    """Two units in one run route through investigate_batch, a separate dispatch site.
 
-    Most shipped profiles set `step4.batch_size` above 1, so this
-    -- not the single-unit path -- is where most sessions actually go.
+    The batch size is a module constant (`_BATCH_SIZE`, above 1), so this -- not the
+    single-unit path -- is where most sessions actually go.
     """
     efforts = []
 
@@ -144,7 +184,6 @@ def test_the_batch_path_gets_the_same_retry(monkeypatch):
     monkeypatch.setattr(s4_session._deepagents, "dispatch_agentic", fake_dispatch_agentic)
     cfg = _cfg()
     cfg.step4.effort = "high"
-    cfg.step4.batch_size = 2
     cfg.step4.parallel = 2
     _, outcomes = s4.run([_unit("u1"), _unit("u2")], _ctx(), cfg)
 
@@ -191,19 +230,13 @@ def _outcome_with_findings(unit_id: str, n: int) -> str:
                        "findings": [_finding_item(i, 0.5) for i in range(n)]})
 
 
-def _capped_cfg(cap: int) -> SimpleNamespace:
-    cfg = _cfg()
-    cfg.step4.max_findings_per_run = cap
-    return cfg
-
-
 def test_over_cap_call_bumps_truncation_counter_by_number_discarded(monkeypatch):
     unit = _unit("chunk-01")
+    monkeypatch.setattr(s4_session, "_MAX_FINDINGS_PER_RUN", 3)
     monkeypatch.setattr(s4_session._deepagents, "dispatch_agentic",
                         lambda *_a, **_k: _outcome_with_findings(unit.id, 5))
 
-    out = s4_session.investigate_unit(unit, _ctx(), Path("/nonexistent-repo"),
-                                             _capped_cfg(3))
+    out = s4_session.investigate_unit(unit, _ctx(), Path("/nonexistent-repo"), _cfg())
 
     assert len(out) == 3
     # The survivors are items 0/1/2 (line_start 1/21/41), not just any 3 --
@@ -212,13 +245,29 @@ def test_over_cap_call_bumps_truncation_counter_by_number_discarded(monkeypatch)
     assert COUNTERS.get("s4_findings_truncated") == 2
 
 
+def test_each_finding_over_the_cap_becomes_an_excluded_row_naming_the_cap_and_unit(monkeypatch):
+    unit = _unit("chunk-01")
+    monkeypatch.setattr(s4_session._deepagents, "dispatch_agentic",
+                        lambda *_a, **_k: _outcome_with_findings(unit.id, 52))
+    stats: dict = {}
+
+    out = s4_session.investigate_unit(unit, _ctx(), Path("/nonexistent-repo"), _cfg(), stats=stats)
+
+    assert len(out) == 50
+    rows = stats["dropped"]
+    assert [(r.reason, r.title) for r in rows] == [("EXCLUDED", "finding 50"), ("EXCLUDED", "finding 51")]
+    assert all(r.detail.startswith("investigation cap") and "chunk-01" in r.detail
+               and "50" in r.detail for r in rows)
+    assert COUNTERS.get("s4_findings_truncated") == len(rows)
+
+
 def test_under_cap_call_bumps_nothing(monkeypatch):
     unit = _unit("chunk-01")
+    monkeypatch.setattr(s4_session, "_MAX_FINDINGS_PER_RUN", 3)
     monkeypatch.setattr(s4_session._deepagents, "dispatch_agentic",
                         lambda *_a, **_k: _outcome_with_findings(unit.id, 3))
 
-    out = s4_session.investigate_unit(unit, _ctx(), Path("/nonexistent-repo"),
-                                             _capped_cfg(3))
+    out = s4_session.investigate_unit(unit, _ctx(), Path("/nonexistent-repo"), _cfg())
 
     assert len(out) == 3
     # at (not over) the cap nothing is discarded, so the key must be absent
@@ -227,16 +276,31 @@ def test_under_cap_call_bumps_nothing(monkeypatch):
     assert "s4_findings_truncated" not in COUNTERS.snapshot()
 
 
+def test_the_cap_keeps_each_first_site_before_any_repeat_site_copy(monkeypatch):
+    unit = _unit("chunk-01")
+    monkeypatch.setattr(s4_session, "_MAX_FINDINGS_PER_RUN", 3)
+    reply = {"unit_id": unit.id, "verdict": "confirmed", "rationale": "r",
+             "findings": [{**_finding_item(0, 0.5), "repeat_lines": [101, 121, 141]},
+                          _finding_item(1, 0.5)]}
+    monkeypatch.setattr(s4_session._deepagents, "dispatch_agentic",
+                        lambda *_a, **_k: json.dumps(reply))
+    stats: dict = {}
+
+    out = s4_session.investigate_unit(unit, _ctx(), Path("/nonexistent-repo"), _cfg(), stats=stats)
+
+    # The second finding keeps its first site; the kept findings stay in reported order
+    assert [(f.line_start, f.is_repeat_clone) for f in out] == [(1, False), (101, True), (21, False)]
+    assert [r.line for r in stats["dropped"]] == [121, 141]
+
+
 # ─────────────────────────────────────────────────────────────────────────────
-# The batch path applies the same line_bucket dedup and max_findings_per_run
+# The batch path applies the same same-site dedup and max_findings_per_run
 # cap as the single-unit path, per member
 # ─────────────────────────────────────────────────────────────────────────────
 
-def test_batch_path_dedups_same_bucket_findings_per_member(monkeypatch):
+def test_batch_path_dedups_same_site_findings_per_member(monkeypatch):
     dup_a = _finding_item(0, 0.5)
     dup_b = dict(dup_a)
-    dup_b["line_start"] = dup_a["line_start"] + 1   # same bucket at line_bucket=10
-    dup_b["sink_line"] = dup_b["line_start"]
 
     monkeypatch.setattr(s4_session._deepagents, "dispatch_agentic",
                         lambda *_a, **_k: json.dumps({"outcomes": [
@@ -246,7 +310,6 @@ def test_batch_path_dedups_same_bucket_findings_per_member(monkeypatch):
                              "findings": []},
                         ]}))
     cfg = _cfg()
-    cfg.step4.batch_size = 2
     cfg.step4.parallel = 2
     findings, outcomes = s4.run([_unit("u1"), _unit("u2")], _ctx(), cfg)
 
@@ -256,6 +319,7 @@ def test_batch_path_dedups_same_bucket_findings_per_member(monkeypatch):
 
 
 def test_batch_path_caps_findings_over_max_findings_per_run(monkeypatch):
+    monkeypatch.setattr(s4_session, "_MAX_FINDINGS_PER_RUN", 3)
     monkeypatch.setattr(s4_session._deepagents, "dispatch_agentic",
                         lambda *_a, **_k: json.dumps({"outcomes": [
                             {"unit_id": "u1", "verdict": "confirmed", "rationale": "r",
@@ -263,8 +327,7 @@ def test_batch_path_caps_findings_over_max_findings_per_run(monkeypatch):
                             {"unit_id": "u2", "verdict": "confirmed", "rationale": "r",
                              "findings": []},
                         ]}))
-    cfg = _capped_cfg(3)
-    cfg.step4.batch_size = 2
+    cfg = _cfg()
     cfg.step4.parallel = 2
     findings, outcomes = s4.run([_unit("u1"), _unit("u2")], _ctx(), cfg)
 
@@ -274,8 +337,8 @@ def test_batch_path_caps_findings_over_max_findings_per_run(monkeypatch):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# A reply clipped at a budget the route could not grow (step4.max_tokens ships AT
-# the 64000 ceiling) gets the same one resend without the tier
+# A reply clipped at a budget the route could not grow (the stage's output-token
+# budget sits AT the 64000 ceiling) gets the same one resend without the tier
 # ─────────────────────────────────────────────────────────────────────────────
 
 def test_an_at_cap_truncation_retries_once_without_the_tier(monkeypatch):
@@ -312,7 +375,6 @@ def test_the_batch_path_gets_the_same_truncation_retry(monkeypatch):
     monkeypatch.setattr(s4_session._deepagents, "dispatch_agentic", fake_dispatch_agentic)
     cfg = _cfg()
     cfg.step4.effort = "high"
-    cfg.step4.batch_size = 2
     cfg.step4.parallel = 2
     _, outcomes = s4.run([_unit("u1"), _unit("u2")], _ctx(), cfg)
 
@@ -338,8 +400,36 @@ def test_s4_with_no_effort_still_resamples_a_schema_rejection_once(monkeypatch):
                            "rationale": "r", "findings": []})
 
     monkeypatch.setattr(s4_session._deepagents, "dispatch_agentic", fake_dispatch_agentic)
-    _, outcomes = s4.run([_unit("chunk-real")], _ctx(), _cfg())
+    cfg = _cfg()
+    cfg.step4.effort = None
+    _, outcomes = s4.run([_unit("chunk-real")], _ctx(), cfg)
 
     assert efforts == [None, None]
     assert outcomes["chunk-real"] == "completed"
     assert COUNTERS.get("s4_structured_retry_recovered") == 1
+
+
+def test_a_units_own_finding_outranks_its_alias_proposal_of_one_cwe(monkeypatch):
+    unit = _unit("chunk-01")
+    cookie = {**_finding_item(0, 0.5), "cwe": "CWE-1004", "alias_cwes": ["CWE-614"]}
+    own = {**_finding_item(0, 0.5), "cwe": "CWE-614", "title": "cookie without Secure"}
+    reply = json.dumps({"unit_id": unit.id, "verdict": "confirmed", "rationale": "r",
+                        "findings": [cookie, own]})
+    monkeypatch.setattr(s4_session._deepagents, "dispatch_agentic", lambda *_a, **_k: reply)
+    out = s4_session.investigate_unit(unit, _ctx(), Path("/nonexistent-repo"), _cfg())
+    assert sorted((f.cwe, f.alias_of, f.title) for f in out) == [
+        ("CWE-1004", "", "finding 0"), ("CWE-614", "", "cookie without Secure")]
+
+
+def test_the_cap_counts_distinct_findings_after_the_same_site_merge(monkeypatch):
+    unit = _unit("chunk-01")
+    items = [_finding_item(0, 0.5), _finding_item(0, 0.5), _finding_item(1, 0.5),
+             _finding_item(2, 0.5), _finding_item(3, 0.5)]
+    reply = json.dumps({"unit_id": unit.id, "verdict": "confirmed", "rationale": "r",
+                        "findings": items})
+    monkeypatch.setattr(s4_session, "_MAX_FINDINGS_PER_RUN", 3)
+    monkeypatch.setattr(s4_session._deepagents, "dispatch_agentic", lambda *_a, **_k: reply)
+    out = s4_session.investigate_unit(unit, _ctx(), Path("/nonexistent-repo"), _cfg())
+    assert [f.line_start for f in out] == [1, 21, 41]
+    assert COUNTERS.get("s4_findings_truncated") == 1
+    assert COUNTERS.get("s4_unit_key_deduped") == 1

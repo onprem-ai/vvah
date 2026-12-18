@@ -22,11 +22,8 @@ from pydantic import BaseModel, ConfigDict
 
 from vvaharness.validation.constants.artifacts import (
     OUTPUTS_DIRNAME,
-    PROMPTS_DIRNAME,
     TARGETS_DIRNAME,
 )
-
-_ASSETS_ROOT = Path(__file__).resolve().parent.parent.parent
 
 
 class PathsConfig(BaseModel):
@@ -37,14 +34,12 @@ class PathsConfig(BaseModel):
     project_root: Path
     targets_dir: Path
     outputs_dir: Path
-    prompts_dir: Path
 
 
 def _build_paths(project_root: Path) -> PathsConfig:
-    """Build PathsConfig for *project_root*, resolving asset dirs from the package."""
+    """Build PathsConfig for *project_root*."""
     return PathsConfig(
         project_root=project_root,
         targets_dir=project_root / TARGETS_DIRNAME,
         outputs_dir=project_root / OUTPUTS_DIRNAME,
-        prompts_dir=_ASSETS_ROOT / PROMPTS_DIRNAME,
     )

@@ -12,186 +12,343 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-
-"""Step 8's one model call: the chaining pass, raising so run() can ship unranked."""
+"""One read-only chain review session per evidence window: tools, dispatch, reply."""
 from __future__ import annotations
 
-import re
+import json
+from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from typing import Literal
 
+from langchain.agents.middleware import AgentMiddleware
+from pydantic import BaseModel
+
+from vvaharness.backends.harness import ToolBuilder, compose_tool_builders
+from vvaharness.backends.harness.deepagents.evidence_gate import EvidenceGate, gate_rule
 from vvaharness.backends.harness.deepagents.model_call_budget import ModelCallBudget
-from vvaharness.backends.harness.models import CallTimeoutError
+from vvaharness.backends.harness.deepagents.tool_budget import ToolCallBudget
+from vvaharness.backends.harness.models import CallTimeoutError, is_halt_error
+from vvaharness.backends.llm import cli
 from vvaharness.backends.llm import deepagents as _deepagents
-from vvaharness.backends.llm.models import RESPONSE_MODEL_VIAS
+from vvaharness.backends.llm.models import (
+    RESPONSE_MODEL_VIAS,
+    GuardrailBlocked,
+    model_refusal_from,
+    plain_json_schema,
+    validate_detection_tools,
+)
 from vvaharness.backends.llm.registry import resolve
-from vvaharness.evidence import _cap_int
+from vvaharness.codegraph.build import graph_is_degenerate
+from vvaharness.codegraph.tools import build_graph_tool_builder
 from vvaharness.models import ContextPackage, Finding
 from vvaharness.pipeline.stages.replay import (
     S8_REPLAY_INSTRUCTION,
     RecordTranscript,
     Transcript,
     deadline_bound,
-    release_pinned_session,
+    pinned_session,
     replay_prompt,
+    reraise_unless_clocked,
+    resume_or_replay,
     run_with_deadline,
-    session_id_for,
 )
-from vvaharness.pipeline.stages.s8.outcomes import ChainReport
-from vvaharness.pipeline.stages.s8.prompts import SYSTEM, build_prompt, repair_prompt
-from vvaharness.util import console
-from vvaharness.util.config import knob
+from vvaharness.pipeline.stages.s6.prompts import build_shared_context
+from vvaharness.pipeline.stages.s8.links import Link, _Reach
+from vvaharness.pipeline.stages.s8.prompts import (
+    REPLY_SHAPE,
+    build_chain_prompt,
+    build_chain_system,
+    repair_prompt,
+)
+from vvaharness.pipeline.stages.s8.windows import Window, window_payload
+from vvaharness.report.redact import redact
+from vvaharness.util import console, logs
+from vvaharness.util import errlog as _errlog
+from vvaharness.util.config import effort_tier, knob
+from vvaharness.util.counters import COUNTERS
+from vvaharness.util.events import Event
+from vvaharness.util.json_extract import extract_json
 from vvaharness.util.response_quality import dispatch_or_retry_unforced, stage_floors
-from vvaharness.util.tokens import estimate_tokens
+from vvaharness.util.warn_once import warn_once
 
-# VVAH-E003 floors sit under the shortest valid reply; all-discarded: run()'s check
-MIN_RESPONSE_CHARS = 90
-MIN_RESPONSE_TOKENS = 15
-TAG = "s8 chain"
+log = logs.get_logger(__name__)
 
-#: The replay restates a transcript; it needs the smallest reasoning budget, not the stage's.
+#: The graph tools a chain review uses: callers and call paths. Reach is in the payload already.
+FACT_TOOLS = ("InspectCode", "TraceImpact")
+
+#: The replay restates a transcript; it needs the smallest reasoning budget.
 _REPLAY_EFFORT = "low"
 
-# A schema key followed by a value opener: the reply tried to answer, it is not prose or `{}`
-_REPAIRABLE_RX = re.compile(r'\b(ranked_findings|chains)"?\s*(?::|=|\bis\b)\s*[\[{]')
+#: Listed in warn_once._REGISTRY_SITES: reset per repo in a batch run
+_WARNED: set[str] = set()
 
 
-def _call_budget(s8) -> ModelCallBudget | None:
-    """s8's in-session cut: on the last permitted call every tool but ChainReport is withdrawn."""
-    # Default 1. s8 reasons over a finding table it is handed whole -- it has nothing to look up, so
-    # a second turn can only re-read what is already in the prompt. The budget is what makes the
-    # agentic seam safe to use here: the session is resumable, and still cannot spend a second call.
-    limit = _cap_int(s8, "max_model_calls", 1)
-    if limit <= 0:
-        return None
-    return ModelCallBudget(limit=limit,
-                           outcome_tools=frozenset({ChainReport.__name__}),
-                           counter="s8_model_call_budget_final_turn")
+class StepJudgement(BaseModel):
+    """One step's likelihood, its reason from that step's facts, and the context it needs."""
+
+    finding: str
+    likelihood: Literal["high", "medium", "low"]
+    reason: str
+    requires: list[str] = []
 
 
-def _agentic_leg(user: str, ctx: ContextPackage, cfg, *, session_id: str,
-                 parent_middleware: tuple, drop_thinking: bool) -> str:
-    """The agentic chaining call that the stage deadline wraps, pinned so it can be resumed."""
-    s8 = getattr(cfg, "step8", None)
-    effort = knob(cfg, "step8.effort", None) or None
-    via = resolve(cfg.models.chain).via
-    return _deepagents.dispatch_agentic(
-        user,
-        model=cfg.models.chain,
-        cfg=cfg,
-        # cwd roots the deepagents route at the scanned repo; legacy vias ignore it.
-        cwd=ctx.repo_root,
-        system_prompt=SYSTEM,
-        # 2, not 1: turn 1 is the forced ChainReport call, turn 2 is the tool result it ends on.
-        max_turns=_cap_int(s8, "max_turns", 2),
-        timeout=deadline_bound(_cap_int(s8, "timeout", 3600), _cap_int(s8, "deadline", 0),
-                               None if drop_thinking else effort, via=via),
-        max_output_tokens=int(knob(cfg, "step8.max_tokens", 64000)),
-        response_model=ChainReport if via in RESPONSE_MODEL_VIAS else None,
-        # s8 is handed its finding table whole; it has nothing to look up, so no tool is allowed.
-        allowed_tools=(),
-        parent_middleware=parent_middleware,
-        tag=TAG,
-        effort=None if drop_thinking else effort,
-        session_id=session_id,
-    )
+class ChainJudgement(BaseModel):
+    """One assessed rule chain (``rule_chain`` set) or one proposed chain."""
+
+    steps: list[str]
+    rule_chain: int | None = None
+    hops: list[str] = []
+    judgements: list[StepJudgement]
+    impact: Literal["critical", "high", "medium", "low"]
+    impact_reason: str
+    realism: Literal["realistic", "unlikely", "infeasible"]
+    realism_reason: str
+    infeasible_step: str | None = None
+    blocked_by: list[str] = []
 
 
-def _replay_max_tokens(cfg) -> int:
-    """The output cap of every no-tool re-ask: replay and json-repair restate under one clock."""
-    return _cap_int(getattr(cfg, "step8", None), "replay_max_tokens", 16000)
+class ChainJudgements(BaseModel):
+    """The chain review's reply for one window; ``chains`` is required, so prose never validates."""
+
+    chains: list[ChainJudgement]
 
 
-def _cold_call(prompt: str, ctx: ContextPackage, cfg, *, tag: str) -> str:
-    """One no-tool chain re-ask (replay or json-repair), sized and clocked like the replay leg."""
-    s8 = getattr(cfg, "step8", None)
-    # Floors are looked up by the exact tag, so the stage scope does not reach this one
-    with stage_floors(tag, min_chars=MIN_RESPONSE_CHARS, min_tokens=MIN_RESPONSE_TOKENS):
-        return _deepagents.dispatch_prompt(
+#: An empty chain list is a valid reply, so the length floor is the shortest valid one.
+_SHORTEST_REPLY = len(ChainJudgements(chains=[]).model_dump_json())
+
+
+@dataclass(frozen=True)
+class WindowResult:
+    """One reviewed window: its judgements, or None with the status that says why."""
+
+    window: Window
+    judgements: ChainJudgements | None
+    status: Literal["judged", "unparseable", "refused", "failed"]
+
+
+def chain_model(cfg) -> object:
+    """``models.chain``, else ``models.verify``: the chain review runs on the verifier's model."""
+    return getattr(cfg.models, "chain", None) or cfg.models.verify
+
+
+def _effort(cfg) -> str | None:
+    """`step8.effort`: the registered tier when unset, None for an explicit null."""
+    return effort_tier(cfg, "step8.effort")
+
+
+def _response_model(model) -> type[ChainJudgements] | None:
+    """The structured-output model, on the routes that honour one."""
+    return ChainJudgements if resolve(model).via in RESPONSE_MODEL_VIAS else None
+
+
+def _graph(ctx: ContextPackage, cfg, via: str) -> bool:
+    """Whether the session gets the graph tools: the route delivers them, the graph answers."""
+    ok, reason = _deepagents.route_carries_tools(cfg, via)
+    if not ok:
+        warn_once(_WARNED, f"no-graph:{via}",
+                  f"WARN [s8]: {reason} — the chain review runs with file reads and searches only. "
+                  f"Route models.chain (or models.verify) via: deepagents, sdk or openai to give "
+                  f"it the graph tools.")
+        return False
+    if not graph_is_degenerate(ctx):
+        return True
+    if knob(cfg, "step8.require_graph"):
+        warn_once(_WARNED, "degenerate-graph",
+                  "WARN [s8]: step8.require_graph is on but the code graph is absent or "
+                  "degenerate — the chain review runs with file reads and searches only and the "
+                  "graph-tool requirement stands down.")
+        COUNTERS.bump("evidence_gate_stood_down_degenerate_graph")
+    return False
+
+
+def _tools(ctx: ContextPackage, cfg, graph: bool
+           ) -> tuple[ToolBuilder | None, tuple[str, ...], tuple[AgentMiddleware, ...]]:
+    """The session's graph tool builder, fact-tool names and budget middleware."""
+    gate = (EvidenceGate(max_rejections=knob(cfg, "step8.evidence_gate_refusals"),
+                         counter="s8_evidence_gate_rejected",
+                         required_tools=frozenset(FACT_TOOLS))
+            if graph and knob(cfg, "step8.require_graph") else None)
+    budget = ModelCallBudget(limit=knob(cfg, "step8.max_turns"),
+                             outcome_tools=frozenset({ChainJudgements.__name__}),
+                             counter="s8_model_call_budget_final_turn", evidence_gate=gate,
+                             evidence_counter="s8_model_call_budget_evidence_turn")
+    if not graph:
+        return None, (), (budget,)
+    # Budget outside the gate: the gate then sees the final turn's withdrawn tools and accepts
+    middleware = (ToolCallBudget(frozenset(FACT_TOOLS), limit=knob(cfg, "step8.graph_tool_budget"),
+                                 counter="s8_graph_tool_budget_exhausted"), budget, gate)
+    return (compose_tool_builders(build_graph_tool_builder(ctx)), FACT_TOOLS,
+            tuple(m for m in middleware if m is not None))
+
+
+def _agentic(prompt: str, ctx: ContextPackage, cfg, tag: str, transcript: Transcript, *,
+             session_id: str, graph: bool, drop_thinking: bool) -> str:
+    """The window's tool-using session, which the stage deadline wraps."""
+    model = chain_model(cfg)
+    via = resolve(model).via
+    effort = None if drop_thinking else _effort(cfg)
+    builder, fact_tools, middleware = _tools(ctx, cfg, graph)
+    with stage_floors(tag, min_chars=_SHORTEST_REPLY, min_tokens=1):
+        return _deepagents.dispatch_agentic(
             prompt,
-            model=cfg.models.chain,
+            model=model,
             cfg=cfg,
-            cwd=ctx.repo_root,
-            system_prompt=SYSTEM,
-            max_tokens=_replay_max_tokens(cfg),
-            # replay_timeout, not the stage clock: the cli folds a None effort into an
-            # effort-scaled clock
-            timeout=_cap_int(s8, "replay_timeout", 300),
-            response_model=(ChainReport if resolve(cfg.models.chain).via in RESPONSE_MODEL_VIAS
-                            else None),
+            cwd=str(ctx.repo_root),
+            system_prompt=build_chain_system(graph, gate_rule(middleware)),
+            graph_name="s8-chain",
+            graph_first=graph,
             tag=tag,
-            effort=_REPLAY_EFFORT,
+            allowed_tools=validate_detection_tools(knob(cfg, "step8.allowed_tools"),
+                                                   config_key="step8.allowed_tools", via=via),
+            tool_builder=builder,
+            fact_tools=fact_tools,
+            response_model=_response_model(model),
+            parent_middleware=(*middleware, RecordTranscript(transcript)),
+            cache_prefix=build_shared_context(ctx) or None,
+            max_budget_usd=knob(cfg, "step8.max_budget_usd"),
+            max_turns=knob(cfg, "step8.max_turns"),
+            effort=effort,
+            max_output_tokens=knob(cfg, "step8.max_tokens"),
+            timeout=deadline_bound(None, knob(cfg, "step8.deadline"), effort, via=via),
+            session_id=session_id,
         )
 
 
-def _replay_leg(user: str, ctx: ContextPackage, cfg, transcript: Transcript) -> str:
-    """Re-asks for the chain analysis with no tools, from the transcript the killed session reached."""
-    return _cold_call(
-        replay_prompt(transcript, user, instruction=S8_REPLAY_INSTRUCTION, stage="s8"),
-        ctx, cfg, tag=f"{TAG} replay")
+def _replay(prompt: str, ctx: ContextPackage, cfg, tag: str, transcript: Transcript) -> str:
+    """Re-ask for the judgements with no tools, from the transcript the stopped session reached."""
+    model = chain_model(cfg)
+    return _deepagents.dispatch_prompt(
+        replay_prompt(transcript, prompt, instruction=S8_REPLAY_INSTRUCTION, stage="s8"),
+        model=model, cfg=cfg, cwd=str(ctx.repo_root), system_prompt=REPLY_SHAPE,
+        graph_name="s8-chain", tag=f"{tag} replay", max_tokens=knob(cfg, "step8.max_tokens"),
+        timeout=knob(cfg, "step8.replay_timeout"), response_model=_response_model(model),
+        effort=_REPLAY_EFFORT)
 
 
-def repairable(raw: object) -> bool:
-    """True when an unparseable reply carries a schema key with a value, so a re-ask can restate it."""
-    return isinstance(raw, str) and bool(_REPAIRABLE_RX.search(raw))
-
-
-def repair_fits(raw: str, cfg) -> bool:
-    """True when a restatement of *raw* fits the replay output cap the repair re-ask runs under."""
-    # A repair re-emits the whole reply; past the replay cap it would clip or outrun
-    # replay_timeout, so it is skipped rather than given the stage cap
-    return estimate_tokens(raw) <= _replay_max_tokens(cfg)
-
-
-def repair_call(raw: str, err: Exception, ctx: ContextPackage, cfg) -> str:
-    """The one json-repair re-ask: restates *raw* as a ChainReport, raising on failure."""
-    return _cold_call(repair_prompt(raw, err), ctx, cfg, tag=f"{TAG} json-repair")
-
-
-def chain_call(findings: list[Finding], ctx: ContextPackage, cfg, *,
-               labels: list[str] | None = None, allow_resend: bool = True) -> str:
-    """Returns the raw chaining reply, raising on failure; ``labels`` names each finding in the prompt so a windowed call's reply resolves against the full list. ``allow_resend=False`` vetoes the drop-tier resend, for a caller that is already sending a resend of its own (the half-window retry after an at-cap clip)."""
-    s8 = getattr(cfg, "step8", None)
-    effort = knob(cfg, "step8.effort", None) or None
-    user = build_prompt(findings, ctx, labels=labels, cfg=cfg)
-    deadline = _cap_int(s8, "deadline", 0)
-    replayed = False
-
-    def _dispatch(*, drop_thinking: bool) -> str:
-        nonlocal replayed
-        session_id = session_id_for("s8", "chain")
-        transcript = Transcript()
-        middleware: tuple = (RecordTranscript(transcript),)
-        budget = _call_budget(s8)
-        if budget is not None:
-            middleware += (budget,)
+def _dispatch(prompt: str, ctx: ContextPackage, cfg, tag: str, *, graph: bool,
+              drop_thinking: bool) -> str:
+    """Run the window's session; at the deadline, resume it for the reply, else replay it."""
+    transcript = Transcript()
+    deadline = knob(cfg, "step8.deadline")
+    with pinned_session("s8", tag.replace(" ", "-")) as session_id:
         try:
             return run_with_deadline(
-                lambda: _agentic_leg(user, ctx, cfg, session_id=session_id,
-                                     parent_middleware=middleware,
-                                     drop_thinking=drop_thinking),
-                seconds=deadline, stage=TAG, effort=effort)
-        except CallTimeoutError:
-            # s8 is a ONE-CALL stage (`_call_budget` above): a kill mid-turn leaves no completed
-            # assistant turn to continue, so a resume here would be a second full chain analysis
-            # at stage effort under a shorter clock than the one that just expired -- a cold
-            # re-run, not a continuation. Go straight to the transcript re-ask instead.
-            console.write(f"  [s8] deadline {deadline}s hit — replaying the chain analysis "
-                          f"from the transcript")
-            replayed = True
-            return _replay_leg(user, ctx, cfg, transcript)
-        finally:
-            release_pinned_session(session_id)
+                lambda: _agentic(prompt, ctx, cfg, tag, transcript, session_id=session_id,
+                                 graph=graph, drop_thinking=drop_thinking),
+                seconds=deadline, stage=tag, effort=_effort(cfg))
+        except CallTimeoutError as exc:
+            reraise_unless_clocked(exc, deadline)
+            console.write(f"  [s8] {tag}: deadline {deadline}s hit — resuming the session for "
+                          f"the judgements")
+            return resume_or_replay(
+                session_id, lambda: _replay(prompt, ctx, cfg, tag, transcript),
+                model=chain_model(cfg), cfg=cfg, instruction=S8_REPLAY_INSTRUCTION, stage="s8",
+                tag=tag, timeout=knob(cfg, "step8.resume_timeout"))
 
-    with stage_floors(TAG, min_chars=MIN_RESPONSE_CHARS, min_tokens=MIN_RESPONSE_TOKENS):
-        # Only an effort can lose the forced tool_choice (memoised model or manual thinking) and
-        # shares the output budget; with none a retry just repeats
-        # A refused chain call loses only the enrichment: s8_chain.py ships the deterministic
-        # report regardless, so the resend buys nothing here (a category, where the route reports
-        # one, is diagnostic only and gates nothing).
-        # A reply that came from the deadline replay leg above is already a cold re-ask under the
-        # same deadline; a drop-tier resend of it would be a second, identical cold re-ask, so
-        # `replayed` vetoes it. `allow_resend=False` vetoes it the same way for the half-window caller.
-        return dispatch_or_retry_unforced(
-            _dispatch, "chain", stage="s8",
-            effort=_deepagents.droppable_effort(cfg.models.chain, effort, agentic=True),
-            may_retry=lambda: allow_resend and effort is not None and not replayed,
-            resend_refusal=False)
+
+def parse_reply(raw: str) -> ChainJudgements | None:
+    """*raw* as ChainJudgements: the whole reply, else the JSON object inside prose, else None."""
+    try:
+        return ChainJudgements.model_validate_json(raw)
+    except ValueError:
+        pass
+    try:
+        return ChainJudgements.model_validate(extract_json(raw))
+    except ValueError:
+        return None
+
+
+def _judge(window: Window, findings: list[Finding], reach: _Reach, paths: list[list[Link]],
+           ctx: ContextPackage, cfg, tag: str,
+           unit_threats: Mapping[str, tuple[str, ...]] | None) -> WindowResult:
+    """One window's session, then one repair turn when its reply does not parse."""
+    model = chain_model(cfg)
+    effort = _effort(cfg)
+    graph = _graph(ctx, cfg, resolve(model).via)
+    prompt = build_chain_prompt(window_payload(window, findings, reach, paths, ctx, cfg,
+                                               unit_threats), knob(cfg, "step8.max_turns"))
+    raw = dispatch_or_retry_unforced(
+        lambda *, drop_thinking: _dispatch(prompt, ctx, cfg, tag, graph=graph,
+                                           drop_thinking=drop_thinking),
+        tag, stage="s8", effort=_deepagents.droppable_effort(model, effort, agentic=True),
+        may_retry=lambda: effort is not None)
+    parsed = parse_reply(raw)
+    if parsed is None and raw.strip():
+        COUNTERS.bump("s8_agent_repair_attempted")
+        repair_tag = f"{tag} json-repair"
+        with stage_floors(repair_tag, min_chars=_SHORTEST_REPLY, min_tokens=1):
+            parsed = parse_reply(_deepagents.dispatch_prompt(
+                repair_prompt(raw, json.dumps(plain_json_schema(ChainJudgements))),
+                model=model, cfg=cfg, cwd=str(ctx.repo_root), system_prompt=REPLY_SHAPE,
+                graph_name="s8-chain", tag=repair_tag,
+                max_tokens=knob(cfg, "step8.max_tokens"), response_model=_response_model(model)))
+    if parsed is None:
+        COUNTERS.bump("s8_agent_reply_unparseable")
+        console.write(f"  [s8] {tag}: the reply did not parse; its rule chains ship as built")
+        return WindowResult(window, None, "unparseable")
+    console.write(f"  [s8] {tag}: {len(parsed.chains)} chain judgement(s)")
+    return WindowResult(window, parsed, "judged")
+
+
+def _guarded(window: Window, findings: list[Finding], reach: _Reach, paths: list[list[Link]],
+             ctx: ContextPackage, cfg, index: int,
+             unit_threats: Mapping[str, tuple[str, ...]] | None) -> WindowResult:
+    """One window's review; any failure but a halt error leaves that window's rule chains alone."""
+    tag = f"s8 window {index}"
+    via = resolve(chain_model(cfg)).via
+    try:
+        result = _judge(window, findings, reach, paths, ctx, cfg, tag, unit_threats)
+    except Exception as e:
+        if is_halt_error(e):
+            raise
+        _errlog.log("s8", tag, e, recovered=True, findings=len(window.members))
+        refusal = e if isinstance(e, GuardrailBlocked) else model_refusal_from(
+            e, route=via, stage="s8")
+        if refusal is not None:
+            COUNTERS.bump("s8_agent_refused")
+            log.warning(Event.S8_AGENT_REFUSED, route=via, stage="s8", window=index,
+                        category=getattr(refusal, "category", None) or "")
+            warn_once(_WARNED, f"refused:{via}",
+                      f"WARN [s8]: the model on via: {via} declined a chain review; that "
+                      f"window keeps its rule chains and the scan continues.")
+            return WindowResult(window, None, "refused")
+        COUNTERS.bump("s8_agent_failed")
+        log.warning(Event.S8_AGENT_FAILED, route=via, stage="s8", window=index,
+                    error=type(e).__name__, detail=redact(str(e))[:400])
+        return WindowResult(window, None, "failed")
+    COUNTERS.bump("s8_agent_windows_run")
+    return result
+
+
+def judge_windows(windows: list[Window], findings: list[Finding], reach: _Reach,
+                  paths: list[list[Link]], ctx: ContextPackage, cfg,
+                  unit_threats: Mapping[str, tuple[str, ...]] | None = None
+                  ) -> list[WindowResult]:
+    """The first ``step8.max_windows`` windows, ``step8.parallel`` at a time, in window order."""
+    if not knob(cfg, "step8.agent_chains") or not windows:
+        return []
+    COUNTERS.bump("s8_agent_runs")
+    chosen = windows[:knob(cfg, "step8.max_windows")]
+    if skipped := len(windows) - len(chosen):
+        COUNTERS.bump("s8_agent_windows_skipped", skipped)
+        console.write(f"  [s8] chain review: {len(chosen)} of {len(windows)} windows "
+                      f"(step8.max_windows); the other {skipped} keep their rule chains")
+    pool = ThreadPoolExecutor(max_workers=knob(cfg, "step8.parallel"),
+                              thread_name_prefix="s8-chain")
+    futures = [pool.submit(_guarded, w, findings, reach, paths, ctx, cfg, n, unit_threats)
+               for n, w in enumerate(chosen, 1)]
+    try:
+        return [f.result() for f in futures]
+    except BaseException:
+        # A halt error or an interrupt: stop the sessions still running, as S4 does
+        n = cli.abort()
+        console.write(f"  [s8] chain review stopped — killed {n} running subprocess(es)")
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    finally:
+        pool.shutdown(wait=True)
+
+
+__all__ = ["FACT_TOOLS", "ChainJudgement", "ChainJudgements", "StepJudgement", "WindowResult",
+           "chain_model", "judge_windows", "parse_reply"]

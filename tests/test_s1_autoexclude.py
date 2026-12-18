@@ -20,7 +20,11 @@ import pytest
 import yaml
 
 from vvaharness.pipeline.stages.s1_autoexclude import (
-    _erases_language, _extract_yaml, _norm_list, run)
+    _erases_language,
+    _extract_yaml,
+    _norm_list,
+    run,
+)
 from vvaharness.report.redact import redact
 
 # _extract_yaml
@@ -274,7 +278,7 @@ def _cfg(**step1_extra):
     # getattr with defaults, so missing attributes are fine.
     return SimpleNamespace(
         step1=SimpleNamespace(**step1_extra),
-        models=SimpleNamespace(autoexclude=None, preprocess="stub-model"),
+        models=SimpleNamespace(autoexclude="stub-model"),
     )
 
 
@@ -414,7 +418,6 @@ def test_run_parses_fenced_yaml_through_deepagents_route(tmp_path, monkeypatch):
         step1=SimpleNamespace(),
         models=SimpleNamespace(
             autoexclude=SimpleNamespace(id="claude-sonnet-4-6", via="deepagents"),
-            preprocess="stub-model",
         ),
     )
     out = run(tmp_path / "repo", cfg, out_path=tmp_path / "overlay.yaml")
@@ -531,8 +534,7 @@ def test_stage_floor_is_scoped_to_the_dispatch(tmp_path, monkeypatch, capsys):
 
 def test_explicit_min_chars_beats_stage_floor(capsys):
     """An explicitly caller-passed min_chars wins over an active override."""
-    from vvaharness.util.response_quality import (check_response_quality,
-                                                  stage_floors)
+    from vvaharness.util.response_quality import check_response_quality, stage_floors
 
     with stage_floors("s1 autoexclude", min_chars=40, min_tokens=10):
         check_response_quality(_SHORT_VALID_REPLY.strip(),
@@ -544,8 +546,7 @@ def test_escalation_still_works_under_stage_floors():
     """3 consecutive genuinely degenerate replies inside the stage scope
     still escalate to DegenerateResponseError."""
     from vvaharness.backends.harness.models import DegenerateResponseError
-    from vvaharness.util.response_quality import (check_response_quality,
-                                                  stage_floors)
+    from vvaharness.util.response_quality import check_response_quality, stage_floors
 
     with stage_floors("s1 autoexclude", min_chars=40, min_tokens=10):
         check_response_quality("ok", stage="s1 autoexclude", output_tokens=1)
@@ -894,8 +895,6 @@ def test_vendor_build_entry_is_exempt_from_the_template_veto(tmp_path,
     """Proportionality: ONE incidental bundle `index.html` must not make a
     legitimate `frontend/dist/**` exclusion permanently impossible. A
     vendored/built path is exempt; the app's own template dir is not."""
-    from vvaharness.util.counters import COUNTERS
-
     files = {
         "app/views.py": "x = 1\n",
         "frontend/dist/index.html": "<p>built</p>\n",
@@ -908,6 +907,15 @@ def test_vendor_build_entry_is_exempt_from_the_template_veto(tmp_path,
     err = capsys.readouterr().err
     assert "entry=templates/**" in err      # real source still protected
     assert "entry=frontend/dist/**" not in err
+
+
+def test_vendored_dir_the_walk_keeps_in_scope_is_vendor_exempt(tmp_path, monkeypatch):
+    from vvaharness.util.counters import COUNTERS
+
+    files = {"app/views.py": "x = 1\n", "vendored/pages/home.html": "<p>x</p>\n"}
+    reply = "```yaml\nexclude_globs: ['vendored/**']\n```"
+    _, overlay = _run_on_tmpl_tree(tmp_path, monkeypatch, reply, files=files)
+    assert overlay["exclude_globs"] == ["vendored/**"]
     assert COUNTERS.get("s1_autoexclude_template_veto_vendor_exempt") == 1
 
 
@@ -1172,28 +1180,55 @@ def test_secret_bearing_dir_veto_keeps_secret_bearing_dir(tmp_path,
 
 
 # --------------------------------------------------------------------------
-# run() — client-sink-containment veto: a model-proposed exclude_dirs/
-# exclude_globs/exclude_exts entry must not remove a first-party JS/TS file
-# where s5's own DOM-sink detector fires. Reuses that rule and its proximity
-# gate directly, so this veto and s5 cannot disagree on what counts as a
-# client-side sink. Vendored/build JS is exempt, same as the other vetoes.
+# run() — graph-sink-containment veto: a model-proposed exclude_dirs/
+# exclude_globs/exclude_exts entry must not remove a file the security graph
+# already identified as holding a SecuritySink or SecurityEntryPoint.
 # --------------------------------------------------------------------------
 
-def test_client_sink_glob_veto_exempts_vendor_segment(tmp_path, monkeypatch,
-                                                       capsys):
-    files = {
-        "app/views.py": "x = 1\n",
-        "static/js/app.js": "document.write(location.hash);\n",
-        "assets/third_party/lib.js": "document.write(location.hash);\n",
-    }
-    reply = "```yaml\nexclude_globs: ['static/js/**', 'assets/**']\n```"
-    _, overlay = _run_on_tmpl_tree(tmp_path, monkeypatch, reply, files=files)
-    # static/js/** would remove the first-party sink file -> vetoed;
-    # assets/** only reaches the vendor-segment copy -> kept.
-    assert overlay["exclude_globs"] == ["assets/**"]
+def test_graph_sink_veto_keeps_file_with_a_real_sink(tmp_path, monkeypatch, capsys):
+    from vvaharness.codegraph.build import build_graph
+    from vvaharness.codegraph.security import SecurityEnricher
+    from vvaharness.util.counters import COUNTERS
+
+    repo = tmp_path / "repo"
+    (repo / "app").mkdir(parents=True)
+    (repo / "app" / "legacy.py").write_text(
+        "import os\ndef run(cmd):\n    os.system(cmd)\n", encoding="utf-8")
+    (repo / "other.py").write_text("x = 1\n", encoding="utf-8")
+    handle = build_graph(str(repo), "s1-graph-veto-fixture", tmp_path / "graph-ws",
+                         enrichers=(SecurityEnricher(),))
+    monkeypatch.setattr(
+        "vvaharness.backends.llm.deepagents.dispatch_prompt",
+        lambda *a, **k: "```yaml\nexclude_dirs: [app]\n```")
+    out = run(repo, _cfg(), out_path=tmp_path / "overlay.yaml", graph_handle=handle)
+    overlay = yaml.safe_load(out.read_text(encoding="utf-8"))
+    assert overlay["exclude_dirs"] == []
     err = capsys.readouterr().err
-    assert "entry=static/js/**" in err
-    assert "kind=first-party client file(s) with a DOM sink" in err
+    assert "entry=app" in err
+    assert "kind=graph-identified sink/entry-point file(s)" in err
+    assert COUNTERS.get("s1_autoexclude_graph_sink_veto") == 1
+    handle.workspace.close()
+
+
+def test_graph_sink_veto_disabled_by_knob(tmp_path, monkeypatch):
+    from vvaharness.codegraph.build import build_graph
+    from vvaharness.codegraph.security import SecurityEnricher
+
+    repo = tmp_path / "repo"
+    (repo / "app").mkdir(parents=True)
+    (repo / "app" / "legacy.py").write_text(
+        "import os\ndef run(cmd):\n    os.system(cmd)\n", encoding="utf-8")
+    (repo / "other.py").write_text("x = 1\n", encoding="utf-8")
+    handle = build_graph(str(repo), "s1-graph-veto-knob-off", tmp_path / "graph-ws",
+                         enrichers=(SecurityEnricher(),))
+    monkeypatch.setattr(
+        "vvaharness.backends.llm.deepagents.dispatch_prompt",
+        lambda *a, **k: "```yaml\nexclude_dirs: [app]\n```")
+    cfg = _cfg(auto_exclude_protect_graph_sinks=False)
+    out = run(repo, cfg, out_path=tmp_path / "overlay.yaml", graph_handle=handle)
+    overlay = yaml.safe_load(out.read_text(encoding="utf-8"))
+    assert overlay["exclude_dirs"] == ["app"]
+    handle.workspace.close()
 
 
 # --------------------------------------------------------------------------
@@ -1228,3 +1263,89 @@ def test_system_prompt_does_not_contradict_itself_on_migration_scripts():
 
     assert "migration SQL dumps" not in _SYSTEM
     assert "Database migration scripts" in _SYSTEM
+
+
+# --------------------------------------------------------------------------
+# Vendor exemption: only names the walk keeps in scope exempt an entry. A
+# target/, build/ or out/ folder that reaches the inventory holds source (the
+# walk drops it beside its build file), so it must not exempt an entry from
+# the containment vetoes.
+# --------------------------------------------------------------------------
+
+def test_markerless_target_dir_is_not_vendor_exempt_for_templates(tmp_path, monkeypatch):
+    files = {"app/views.py": "x = 1\n", "target/pages/home.html": "<p>x</p>\n"}
+    reply = "```yaml\nexclude_globs: ['target/**']\n```"
+    _, overlay = _run_on_tmpl_tree(tmp_path, monkeypatch, reply, files=files)
+    assert overlay["exclude_globs"] == []
+
+
+def test_markerless_target_dir_is_not_vendor_exempt_for_graph_sinks(tmp_path, monkeypatch):
+    from vvaharness.codegraph.build import build_graph
+    from vvaharness.codegraph.security import SecurityEnricher
+    from vvaharness.scope import scope_after
+
+    repo = tmp_path / "repo"
+    (repo / "target").mkdir(parents=True)
+    (repo / "target" / "legacy.py").write_text(
+        "import os\ndef run(cmd):\n    os.system(cmd)\n", encoding="utf-8")
+    (repo / "other.py").write_text("x = 1\n", encoding="utf-8")
+    # Built from the scan's scope, as run_graph_build does, so target/ is indexed
+    handle = build_graph(str(repo), "s1-markerless-target", tmp_path / "graph-ws",
+                         enrichers=(SecurityEnricher(),),
+                         files=scope_after(str(repo), _cfg()) or None)
+    monkeypatch.setattr(
+        "vvaharness.backends.llm.deepagents.dispatch_prompt",
+        lambda *a, **k: "```yaml\nexclude_globs: ['target/**']\n```")
+    out = run(repo, _cfg(), out_path=tmp_path / "overlay.yaml", graph_handle=handle)
+    assert yaml.safe_load(out.read_text(encoding="utf-8"))["exclude_globs"] == []
+    handle.workspace.close()
+
+
+# --------------------------------------------------------------------------
+# Scope gate: every applied cut is reported, and the aggressive-overlay
+# warning threshold is a knob.
+# --------------------------------------------------------------------------
+
+def test_applied_overlay_reports_the_files_it_removes(tmp_path, monkeypatch, capsys):
+    from vvaharness.util.counters import COUNTERS
+
+    _run_on_tree(tmp_path, monkeypatch, "```yaml\nexclude_dirs: [ext_copy]\n```")
+    assert COUNTERS.get("s1_autoexclude_files_removed") == 3
+    assert COUNTERS.get("s1_autoexclude_aggressive") == 0
+    captured = capsys.readouterr()
+    assert "removes 3 of 8 files" in captured.out + captured.err
+
+
+def test_removed_by_entry_counts_each_entry():
+    from vvaharness.pipeline.stages.s1_autoexclude import _removed_by_entry
+
+    removed = ["ext_copy/a.py", "ext_copy/b.js", "gen/c.py"]
+    assert _removed_by_entry(removed, ["ext_copy"], [".js"], ["gen/**"]) == {
+        "dirs": {"ext_copy": 2}, "exts": {".js": 1}, "globs": {"gen/**": 1}}
+
+
+def test_removed_by_entry_keeps_a_dir_and_a_glob_with_the_same_text_apart():
+    from vvaharness.pipeline.stages.s1_autoexclude import _removed_by_entry
+
+    removed = ["gen/a.py", "gen/b.py", "x/gen/c.py"]
+    assert _removed_by_entry(removed, ["gen"], [], ["gen"]) == {"dirs": {"gen": 3}}
+
+
+def test_warn_keep_ratio_knob_moves_the_aggressive_boundary(tmp_path, monkeypatch, capsys):
+    from vvaharness.util.counters import COUNTERS
+
+    # 5 of 8 files kept: quiet at the default 10% floor, aggressive at 90%
+    _run_on_tree(tmp_path, monkeypatch, "```yaml\nexclude_dirs: [ext_copy]\n```",
+                 cfg=_cfg(auto_exclude_warn_keep_ratio=0.9))
+    assert "overlay is aggressive" in capsys.readouterr().err
+    assert COUNTERS.get("s1_autoexclude_aggressive") == 1
+
+
+def test_gate_scope_discards_an_overlay_that_empties_the_scope(tmp_path):
+    from vvaharness.pipeline.stages.s1_autoexclude import gate_scope
+    from vvaharness.util.counters import COUNTERS
+
+    repo = _tree(tmp_path / "repo")
+    result = gate_scope(repo, _cfg(), dirs=[], exts=[], globs=["**/*"], max_file_kb=None)
+    assert result == ([], [], [], None, [])
+    assert COUNTERS.get("s1_autoexclude_empty_scope") == 1

@@ -26,6 +26,8 @@ import time
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 
+from vvaharness.util.private_files import private_opener
+
 _ENV_DIR = "VVAHARNESS_TRANSCRIPT_DIR"
 _UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
 _SEQ = 0
@@ -73,7 +75,8 @@ class Transcript:
     def _write(self, row: dict[str, object]) -> None:
         """Append one JSON row; a transcript failure must never break the scan."""
         try:
-            with self._lock, self.path.open("a", encoding="utf-8") as fh:
+            with self._lock, open(self.path, "a", encoding="utf-8",
+                                  opener=private_opener) as fh:
                 fh.write(json.dumps(row, default=str) + "\n")
         except (OSError, TypeError, ValueError):
             return
@@ -102,7 +105,7 @@ def open_transcript(*, tag: str | None, model: str, graph_name: str = "") -> Tra
     if root is None:
         return None
     try:
-        root.mkdir(parents=True, exist_ok=True)
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
     except OSError:
         return None
     name = f"{_next_seq():04d}-{_slug(tag or graph_name, fallback='session')}.jsonl"

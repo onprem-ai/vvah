@@ -1,0 +1,70 @@
+# Copyright 2026 Visa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+rules:
+- id: js.code.eval
+  kind: sink
+  family: code-eval
+  query: |
+    (call_expression
+      function: (identifier) @f (#eq? @f "eval")
+      arguments: (arguments . (_) @arg)) @call
+  classify: expression
+  skip_fixed: true
+  says: evaluates its argument as code
+  cite: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/eval
+  cwe: CWE-94
+- id: js.code.function-constructor
+  kind: sink
+  family: code-eval
+  query: |
+    (new_expression
+      constructor: (identifier) @c (#eq? @c "Function")
+      arguments: (arguments (_) @arg .)) @call
+  classify: expression
+  skip_fixed: true
+  says: compiles its argument as a function body
+  show: new Function
+  cite: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Function/Function
+  cwe: CWE-94
+- id: js.code.vm
+  kind: sink
+  family: code-eval
+  query: |
+    (call_expression
+       function: (member_expression object: (identifier) @o (#eq? @o "vm")
+                                    property: (property_identifier) @m
+                                    (#match? @m "^(runInNewContext|runInThisContext|runInContext|compileFunction)$"))
+       arguments: (arguments . (_) @arg)) @call
+     (new_expression
+       constructor: (member_expression object: (identifier) @o (#eq? @o "vm")
+                                       property: (property_identifier) @m (#eq? @m "Script"))
+       arguments: (arguments . (_) @arg)) @call
+  classify: expression
+  skip_fixed: true
+  says: evaluates its argument as code
+  cite: https://nodejs.org/api/vm.html#vm-executing-javascript
+  cwe: CWE-94
+- id: js.code.timer-string
+  kind: sink
+  family: code-eval
+  query: |
+    (call_expression
+      function: (identifier) @f (#match? @f "^(setTimeout|setInterval)$")
+      arguments: (arguments . [(string) (template_string) (binary_expression)] @arg)) @call
+  classify: expression
+  skip_fixed: true
+  says: evaluates a string argument as code
+  cite: https://developer.mozilla.org/en-US/docs/Web/API/Window/setTimeout#code
+  cwe: CWE-94

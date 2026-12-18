@@ -17,7 +17,6 @@
 from vvaharness.models.scan._coerce import (
     _coerce_enum,
     _coerce_int,
-    _coerce_scalar_str,
     _coerce_str_list,
     _norm,
 )
@@ -37,12 +36,13 @@ from vvaharness.models.scan.findings import (
     Chain,
     DroppedFinding,
     Finding,
+    FindingDiff,
     LinkEvidence,
     RankedFinding,
 )
 from vvaharness.models.scan.inputs import CVE, AppProfile, Control
 from vvaharness.models.scan.metrics import ScanMetrics, ScopeEntry
-from vvaharness.models.scan.report import FinalReport
+from vvaharness.models.scan.report import DiffScanSummary, FinalReport, ResolvedSummary
 from vvaharness.models.scan.seed import SeedPackage
 from vvaharness.models.scan.surface import EntryPoint, ModuleInfo, Sink
 from vvaharness.models.scan.threat import (
@@ -50,8 +50,6 @@ from vvaharness.models.scan.threat import (
     Threat,
     ThreatModel,
     TrustBoundary,
-    _cap_assets,
-    _cap_boundaries,
     _cap_threats,
 )
 from vvaharness.models.scan.work import DupLocation, InvestigationUnit, TaskManifest, UnitSize
@@ -69,15 +67,18 @@ __all__ = [
     "Chain",
     "ContextPackage",
     "Control",
+    "DiffScanSummary",
     "DroppedFinding",
     "DupLocation",
     "EntryPoint",
     "FinalReport",
     "Finding",
+    "FindingDiff",
     "InvestigationUnit",
     "LinkEvidence",
     "ModuleInfo",
     "RankedFinding",
+    "ResolvedSummary",
     "ScanMetrics",
     "ScopeEntry",
     "SeedPackage",
@@ -89,12 +90,9 @@ __all__ = [
     "TrustBoundary",
     "UnitSize",
     "VulnClass",
-    "_cap_assets",
-    "_cap_boundaries",
     "_cap_threats",
     "_coerce_enum",
     "_coerce_int",
-    "_coerce_scalar_str",
     "_coerce_str_list",
     "_demote_md_headings",
     "_md_cell",

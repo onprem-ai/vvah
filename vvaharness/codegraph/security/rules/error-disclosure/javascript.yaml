@@ -1,0 +1,27 @@
+# Copyright 2026 Visa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+rules:
+- id: js.error.exception-in-response
+  kind: sink
+  family: error-disclosure
+  query: |
+    (call_expression
+      function: (member_expression property: (property_identifier) @m (#match? @m "^(send|json|end|write|render|jsonp)$"))
+      arguments: (arguments) @args) @call
+  call_requires: \b(e|err|error|ex|exception)\.(stack|message)\b|\((err|error|e|ex|exception)\)\s*;?$|[,{]\s*(err|error|e|ex|exception)\s*[,}]|:\s*(err|error|e|ex|exception)(\.\w+)?\s*[,}]|\$\{\s*(e|err|error|ex|exception)
+  show: error detail in the response
+  says: a caught error's message or stack is sent back to the caller
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/Error_Handling_Cheat_Sheet.html
+  cwe: CWE-209

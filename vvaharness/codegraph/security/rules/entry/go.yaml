@@ -1,0 +1,67 @@
+# Copyright 2026 Visa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+rules:
+- id: go.entry.handle-func
+  kind: entry
+  entry_point: http-route
+  query: |
+    (call_expression
+      function: [(selector_expression field: (field_identifier) @verb) (identifier) @verb]
+      (#match? @verb "^(HandleFunc|Handle)$")
+      arguments: (argument_list . (interpreted_string_literal) @route (_) @handler .))
+  show: HTTP {route}
+  cite: https://pkg.go.dev/net/http#HandleFunc
+- id: go.entry.router-verb
+  kind: entry
+  entry_point: http-route
+  file_requires: gin-gonic/gin|labstack/echo|go-chi/chi|gofiber/fiber|gorilla/mux
+  query: |
+    (call_expression
+      function: (selector_expression field: (field_identifier) @verb
+                                     (#match? @verb "^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|Any|Get|Post|Put|Delete|Patch|Head|Options|All)$"))
+      arguments: (argument_list . (interpreted_string_literal) @route (_) @handler .))
+  cite: https://gin-gonic.com/en/docs/routing/http-method/
+- id: go.entry.handler-signature
+  kind: entry
+  entry_point: http-route
+  query: |
+    [(function_declaration
+       parameters: (parameter_list
+                     (parameter_declaration type: (_) @ty
+                       (#match? @ty "^\\*?(http\\.Request|gin\\.Context|echo\\.Context|fiber\\.Ctx)$")))) @handler
+     (method_declaration
+       parameters: (parameter_list
+                     (parameter_declaration type: (_) @ty
+                       (#match? @ty "^\\*?(http\\.Request|gin\\.Context|echo\\.Context|fiber\\.Ctx)$")))) @handler]
+  show: HTTP handler {name}
+  cite: https://pkg.go.dev/net/http#Handler
+- id: go.entry.lambda-start
+  kind: entry
+  entry_point: serverless
+  query: |
+    (call_expression
+      function: (selector_expression operand: (identifier) @o (#eq? @o "lambda")
+                                     field: (field_identifier) @f (#eq? @f "Start"))
+      arguments: (argument_list . (_) @handler))
+  show: lambda {name}
+  cite: https://docs.aws.amazon.com/lambda/latest/dg/golang-handler.html
+- id: go.entry.main
+  kind: entry
+  entry_point: cli
+  file_requires: (?m)^package main\b
+  query: |
+    (function_declaration name: (identifier) @n (#eq? @n "main")) @handler
+  show: cli {path}
+  cite: https://go.dev/ref/spec#Program_execution

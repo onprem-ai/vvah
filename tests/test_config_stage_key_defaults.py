@@ -37,69 +37,41 @@ from pathlib import Path
 
 import pytest
 
-from vvaharness.config import Config, _STEP_DEFAULTS, load
+from vvaharness.config import _STEP_DEFAULTS, Config, load
 
 _PROFILES_DIR = Path(__file__).resolve().parent.parent / "vvaharness" / "config" / "profiles"
 
 # The keys registered alongside this test, grouped by _STEP_DEFAULTS section.
 _NEW_KEYS: dict[str, dict[str, object]] = {
     "step2": {
-        "timeout": 1800,
-        "max_assets": 40,
-        "max_trust_boundaries": 60,
-        "max_manifest_depth": 3,
-        "max_manifests": 12,
-        "max_manifests_per_kind": 2,
-        "max_manifest_total_chars": 24000,
-        # Config-representative CONTENTS: redacted bodies for the
-        # first max_config_rep_bodies reps, capped per file.
-        "max_config_rep_chars": 2000,
-        "max_config_rep_bodies": 12,
         # allowed_tools is replace-merged (step2 has no append semantics) and
         # re-validated in the stage against {Read, Glob, Grep}.
         # A tuple, deliberately: _STEP_DEFAULTS values are assigned by object
         # into every load()'d config, so a mutable default would be shared
         # process-wide and one in-place mutation would poison later loads.
         "allowed_tools": ("Read", "Grep"),
-        "max_turns": 12,
         "graph_tools": True,
-        "graph_tool_budget": 6,
         # Kill switch for the bounded hollow-threat-model re-invocation.
         "empty_retry": True,
-        # The deadline resume's own clock, defaulting to this stage's replay_timeout
-        "resume_timeout": 300,
     },
     # The stage control knobs. Most are kill switches whose OFF state
     # restores pre-feature output, so the DEFAULT is the contract: a profile or
     # a _STEP_DEFAULTS edit that flips one silently changes what every scan
-    # ships. `reframe_enabled`, `require_graph` and `step8.hop_text` are the
-    # booleans registered OFF (opt-ins), and a profile turning one on is exactly
-    # the drift this pins. `step6_verify.max_tokens` is not a kill
-    # switch — it is an int BUDGET whose registered value (32000) is the
-    # contract being pinned: a profile or _STEP_DEFAULTS edit that raises or
-    # lowers it changes the truncation-retry math derived for this stage
-    # (see the comment beside its _STEP_DEFAULTS entry), not a feature toggle.
+    # ships. `require_graph` is the boolean registered OFF (an opt-in), and a
+    # profile turning it on is exactly the drift this pins.
     "step1": {"auto_exclude_protect_templates": True,
              "auto_exclude_protect_key_material": True,
              "auto_exclude_protect_secrets": True,
-             "auto_exclude_protect_client_sinks": True},
+             "auto_exclude_protect_graph_sinks": True},
     "step5_prefilter": {"sink_reanchor": True,
                         "sink_reanchor_max_move_lines": 40},
-    "step4": {"allowed_tools": ("Read", "Glob", "Grep"), "resume_timeout": 60,
-             "split_retry": True},
-    "step5_detectors": {"enabled": True},
-    "step6_verify": {"batch_wall_clock_ceiling": 900,
+    "step4": {"allowed_tools": ("Read", "Glob", "Grep"), "split_retry": True},
+    "step6_verify": {"batch_wall_clock_ceiling": 2400,
                      "trait_stamps": True,
-                     "reframe_enabled": False,
-                     "max_tokens": 32000,
                      "split_retry": True,
-                     "require_graph": False,
-                     "evidence_gate_refusals": 3,
-                     "resume_timeout": 60},
-    "step7_dedup": {"per_sink_keep": True},
-    "step8": {"severity_lift_gate": True, "chain_quality_checks": True,
-              "chain_dedup": True, "prompt_fact_blocks": True,
-              "resume_timeout": 300, "hop_text": False},
+                     "require_graph": False},
+    "step7_dedup": {"per_sink_keep": True, "merge_same_control": True},
+    "step8": {"chain_quality_checks": True, "chain_dedup": True},
     "step9": {"duplicate_result_guard": True},
     "output": {"posture_channel": True},
     # The `cli:` gateway block. ONLY mcp_tools is registered: the TLS/effort keys
@@ -115,9 +87,6 @@ _NEW_KEYS: dict[str, dict[str, object]] = {
     # cwd-jail every other route already has. ON is therefore the contract, and the only
     # reason to turn it off is an apiKeyHelper in user settings, which the flag ignores.
     "cli": {"mcp_tools": True, "restricted": True},
-    "step_remediate": {"timeout": 3600, "max_model_calls": 20},
-    # deepagents S11 caps: per reviewer persona, and for the orchestrator
-    "step_validate": {"max_model_calls": 60, "orchestrator_max_model_calls": 40},
 }
 
 # Top-level (not per-step) new keys. `cache_min_block_tokens` defaults to
@@ -125,19 +94,13 @@ _NEW_KEYS: dict[str, dict[str, object]] = {
 # number is wrong in both directions across the model range (512 to 4096);
 # a configured integer is an operator override for a gateway that enforces
 # its own floor. `cache_route` defaults to "auto" so behaviour without the
-# key is exactly the pre-existing host detection, fail-closed included.
+# key is exactly the host detection, fail-closed included; the shipped
+# profiles declare their regime.
 _NEW_TOP_LEVEL_KEYS: dict[str, object] = {
     "cache_min_block_tokens": None,
     "cache_markers": "on",
     "cache_route": "auto",
     "refusal_retries": 1,
-}
-
-# Pre-existing keys that are easy to confuse with the new ones and must not be
-# perturbed by registering them.
-_MUST_NOT_CHANGE = {
-    ("step2", "max_config_reps"): 80,
-    ("step2", "max_threats"): 50,
 }
 
 
@@ -172,15 +135,10 @@ _CONTROL_KNOBS: list[tuple[str, str, object]] = [
 
 # A profile in this exemption set raises the named knob on purpose; its value is
 # pinned exactly in tests/test_config_documented_values.py instead.
-_CONTROL_KNOB_EXEMPTIONS: set[tuple[str, str, str]] = {
-    ("default", "step4", "resume_timeout"),
-    ("default", "step6_verify", "resume_timeout"),
-    ("full", "step4", "resume_timeout"),
-    ("full", "step6_verify", "resume_timeout"),
-}
+_CONTROL_KNOB_EXEMPTIONS: set[tuple[str, str, str]] = set()
 
 
-@pytest.mark.parametrize("profile", ["default", "taint", "full", "sdk"])
+@pytest.mark.parametrize("profile", ["default"])
 def test_every_shipped_profile_resolves_the_control_knobs(profile):
     """Each knob resolves to its registered default through ``load()`` on every
     shipped profile. This is what the ``_STEP_DEFAULTS`` test above cannot see:
@@ -199,16 +157,12 @@ def test_every_shipped_profile_resolves_the_control_knobs(profile):
         )
 
 
-# The per-stage effort knobs, all registered and shipped as "high" (matching
-# S2/S4). Neither test above can see a dropped registration or a profile typo
-# (`efort: high`) for these: the checks below pin the registry entry itself and
-# the literal key in every shipped profile's YAML. A path is (section, [subsection,] key); the
-# nested ones are the EV roles.
+# The per-stage effort knobs, all registered as "high" (matching S2/S4). The
+# checks below pin the registry entry itself and the value every shipped profile
+# resolves to (high). A path is (section, [subsection,] key); the nested ones are the EV roles.
 _EFFORT_KNOBS: list[tuple[str, ...]] = [
     ("step1", "auto_exclude_effort"),
     ("step6_verify", "effort"),
-    ("step7_dedup", "effort"),
-    ("step8", "effort"),
     ("step6_exploit_verification", "classify", "effort"),
     ("step6_exploit_verification", "mapper", "effort"),
     ("step6_exploit_verification", "attacker", "effort"),
@@ -226,21 +180,13 @@ def test_effort_knob_registered_as_high(path):
     assert node[path[-1]] == "high"
 
 
-@pytest.mark.parametrize("profile", ["default", "taint", "full", "sdk"])
+@pytest.mark.parametrize("profile", ["default", "semgrep"])
 @pytest.mark.parametrize("path", _EFFORT_KNOBS, ids=".".join)
-def test_every_shipped_profile_carries_the_effort_knob(profile, path):
-    import yaml
-
-    node = yaml.safe_load(
-        (_PROFILES_DIR / f"{profile}.yaml").read_text(encoding="utf-8"))
-    for part in path[:-1]:
-        node = node.get(part) or {}
-    assert path[-1] in node, (
-        f"{profile}.yaml does not carry {'.'.join(path)} — the knob is "
-        f"undiscoverable there, or the key is misspelled")
-    assert node[path[-1]] == "high", (
-        f"{profile}.yaml ships {'.'.join(path)}: {node[path[-1]]!r}; the "
-        f"shipped contract is high")
+def test_every_shipped_profile_resolves_the_effort_knob_to_high(profile, path):
+    node = load(_PROFILES_DIR / f"{profile}.yaml")
+    for part in path:
+        node = getattr(node, part)
+    assert node == "high", f"{profile}.yaml resolves {'.'.join(path)} to {node!r}"
 
 
 @pytest.mark.parametrize("key,default", list(_NEW_TOP_LEVEL_KEYS.items()))
@@ -259,14 +205,6 @@ def test_refusal_retries_above_its_cap_is_refused_at_load(tmp_path, value):
         load(p)
 
 
-@pytest.mark.parametrize("section,key,expected", [
-    (section, key, expected) for (section, key), expected in _MUST_NOT_CHANGE.items()
-])
-def test_preexisting_keys_unchanged(section, key, expected):
-    """Adding the new keys must leave these pre-existing values untouched."""
-    assert _STEP_DEFAULTS[section][key] == expected
-
-
 def test_config_getattr_raises_on_unknown_key():
     """Config is NOT a permissive attribute bag: an unregistered key raises
     AttributeError rather than silently returning None. This is why the
@@ -280,13 +218,12 @@ def test_config_getattr_raises_on_unknown_key():
 def test_load_each_shipped_profile_succeeds():
     """Smoke: every shipped profile still loads through load(), including
     with the new _STEP_DEFAULTS keys merged underneath it."""
-    for profile in ("default", "taint", "full", "sdk"):
+    for profile in ("default",):
         path = _PROFILES_DIR / f"{profile}.yaml"
         assert path.is_file(), f"expected shipped profile at {path}"
         cfg = load(path)
-        # New keys are reachable through the loaded Config for every profile,
-        # even ones (taint/full/sdk) that never mention them in YAML.
-        assert cfg.step2.max_assets == 40
+        # New keys are reachable through the loaded Config for every profile.
+        assert cfg.step2.graph_tools is True
         # None -> the sdk backend's published per-model minimum applies.
         assert cfg.cache_min_block_tokens is None
         # Cache regime, per profile. Only the `via: sdk` transport reads this key:
@@ -295,17 +232,13 @@ def test_load_each_shipped_profile_succeeds():
         # hostname and withholds markers when it cannot recognise one —
         # fail-closed, and the built-in default.
         #
-        # `sdk.yaml` and `default.yaml` pre-declare `anthropic` instead. Note what
-        # that does: with `sdk.base_url` unset, `auto` already resolves to the
-        # Anthropic regime, so the declaration only bites against a gateway `auto`
-        # cannot classify, where it forces the regime rather than forfeiting
-        # caching. `full.yaml` ships via:deepagents Claude roles on the same
-        # operator-supplied endpoint yet leaves the key unset, so this is a
-        # deliberate per-profile choice and NOT derivable from which models a
-        # profile runs — which is why it is pinned here as a literal. Changing any
-        # entry means updating that profile's comment block and
+        # `default.yaml` pre-declares `anthropic` instead. Note what that does:
+        # with `sdk.base_url` unset, `auto` already resolves to the Anthropic
+        # regime, so the declaration only bites against a gateway `auto` cannot
+        # classify, where it forces the regime rather than forfeiting caching.
+        # Changing this means updating the profile's comment block and
         # docs/USER_GUIDE.md alongside.
-        expected_route = "anthropic"   # all four shipped profiles pre-declare it
+        expected_route = "anthropic"   # the shipped profile pre-declares it
         assert cfg.cache_route == expected_route, (
             f"{profile}.yaml resolves cache_route to {cfg.cache_route!r}, "
             f"expected {expected_route!r}"
@@ -326,11 +259,11 @@ def test_no_shipped_profile_advertises_specialist_lenses():
     Shipping config that looks effective and is not is the kind of defect that
     costs an external user a scan's worth of trust, so the key is gone rather
     than annotated. The coverage it claimed comes from the threat model (S2,
-    which drives one investigation unit per threat) and the deterministic
-    detector pass (`step5_detectors`). Restoring a lens list means building the
-    dispatch first, and this test then becomes a pin on the real thing.
+    which drives one investigation unit per threat). Restoring a lens list
+    means building the dispatch first, and this test then becomes a pin on
+    the real thing.
     """
-    for profile in ("default", "taint", "full", "sdk"):
+    for profile in ("default",):
         cfg = load(_PROFILES_DIR / f"{profile}.yaml")
         step3 = getattr(cfg, "step3", None)
         got = getattr(step3, "specialists", None) if step3 is not None else None
@@ -352,7 +285,7 @@ def test_no_shipped_profile_advertises_specialist_lenses():
 #
 # `step5_prefilter.pre_verify_semantic` / `pre_verify_threshold` are the same
 # defect one stage over: they advertised a pre-S6 semantic dedup pass, but
-# `s5.run` only calls `s7_dedup.prefilter` (deterministic) — `s7_dedup.run`,
+# `s5.run` only calls `s5.dedup.prefilter` (deterministic) — `s7_dedup.run`,
 # which owns the LLM pass, is invoked once, from the S7 step.
 #
 # Restoring any of these means wiring the consumer first; this test then
@@ -364,12 +297,75 @@ def test_no_shipped_profile_advertises_specialist_lenses():
 # since-removed `max_notes_chars`), and neither `evidence/gather.py` (the only
 # reader of the sibling `max_graph_*` keys) nor anything else in
 # `s2_threatmodel.py` has a function-sites concept to read it.
+#
+# Every other step2 numeric budget/limit key below is deregistered for a
+# different reason: it is still read, but no longer from config — gather.py's
+# `_Caps`, s2/__init__.py and s2/session.py now hardcode each as a module
+# constant, so a profile override would silently do nothing.
 _DEREGISTERED_STEP_KEYS: list[tuple[str, str]] = [
     ("step1", "mode"), ("step1", "call_graph"),
     ("step1", "call_graph_validate"), ("step1", "call_graph_supplement"),
     ("step1", "call_graph_rounds"), ("step1", "call_graph_max_targets"),
     ("step1", "max_turns"), ("step1", "max_budget_usd"),
     ("step2", "max_function_sites"),
+    ("step2", "max_tokens"), ("step2", "max_threats"),
+    ("step2", "max_assets"), ("step2", "max_trust_boundaries"),
+    ("step2", "max_manifest_depth"), ("step2", "max_manifests"),
+    ("step2", "max_manifests_per_kind"), ("step2", "max_manifest_total_chars"),
+    ("step2", "max_doc_chars"), ("step2", "max_manifest_chars"),
+    ("step2", "max_config_rep_chars"), ("step2", "max_config_rep_bodies"),
+    ("step2", "max_config_reps"), ("step2", "max_api_artefacts"),
+    ("step2", "max_modules"), ("step2", "max_entry_points"),
+    ("step2", "max_graph_files"), ("step2", "max_graph_sinks"),
+    ("step2", "max_graph_edges"), ("step2", "max_graph_chains"),
+    ("step2", "max_prompt_modules"), ("step2", "max_prompt_entry_points"),
+    ("step2", "max_prompt_chains"), ("step2", "max_inventory_files"),
+    ("step2", "require_graph_rejections"), ("step2", "replay_max_tokens"),
+    # step4's numeric budget/limit keys: same reason, hardcoded in s4/session.py now.
+    ("step4", "replay_max_tokens"),
+    ("step4", "max_tokens"),
+    ("step4", "evidence_gate_refusals"), ("step4", "max_extra_cwes"),
+    ("step4", "max_findings_per_run"),
+    # step6_verify's numeric budget/limit keys: same reason, hardcoded in
+    # s6/session.py now. batch_wall_clock_ceiling is NOT here: a real-time
+    # sweep thread enforces it and stays config (see s6/batching.py).
+    ("step6_verify", "max_tokens"),
+    ("step6_verify", "replay_max_tokens"),
+    ("step6_verify", "evidence_gate_refusals"), ("step6_verify", "max_budget_usd"),
+    # step0's own floor: hardcoded in codegraph/build.py now (MIN_GRAPH_NODES_FOR_GATE).
+    ("step0", "min_graph_nodes_for_gate"),
+    # auto_exclude's own token budget: hardcoded in s1_autoexclude.py now
+    # (_AUTO_EXCLUDE_MAX_TOKENS). max_file_kb stays config -- it is a scan-scope
+    # threshold the auto-exclude model itself proposes raising/lowering per repo,
+    # not an LLM-cost cap.
+    ("step1", "auto_exclude_max_tokens"),
+    # step7_dedup's semantic pass is deleted, with its token budget, switch and
+    # effort tier; only per_sink_keep stays config.
+    ("step7_dedup", "max_tokens"), ("step7_dedup", "semantic"), ("step7_dedup", "effort"),
+    # Only fed S6's removed reframe path; apply_outcome never read it.
+    ("step6_verify", "reframe_enabled"),
+    # Hardcoded at the read sites: s4_deepdive/s6_verify _BATCH_SIZE, s6_verify
+    # _MIN_CONFIDENCE, s5 _LINE_TOLERANCE.
+    ("step4", "batch_size"), ("step6_verify", "batch_size"),
+    ("step6_verify", "min_confidence"), ("step7_dedup", "line_tolerance"),
+    ("step5_prefilter", "line_tolerance"),
+    # Only gated preflight checks of two S0 roles that are never dispatched.
+    ("step0", "callgraph_detection"),
+    # Only printed a note that it had no effect: off-root symlinks are always dropped.
+    ("step1", "follow_symlinks"),
+    # S8's chain review uses max_turns as both its turn limit and its model-call budget, its
+    # replay uses max_tokens and its deadline replaces timeout, so these have no reader; the
+    # prompt-shaping toggles and the severity lift are deleted.
+    ("step8", "timeout"), ("step8", "severity_lift_gate"), ("step8", "max_model_calls"),
+    ("step8", "replay_max_tokens"), ("step8", "prompt_token_budget"),
+    ("step8", "hop_text"), ("step8", "prompt_fact_blocks"),
+    # Remediation and validation caps: hardcoded in remediation_agent and
+    # validation/constants/artifacts.py; --top / --max-findings still override.
+    ("step_remediate", "max_budget_usd"), ("step_remediate", "max_turns"),
+    ("step_remediate", "timeout"), ("step_remediate", "top_n_findings"),
+    ("step_validate", "max_turns"), ("step_validate", "max_budget_usd"),
+    ("step_validate", "max_findings"),
+    ("step2", "coverage_gate"), ("step4", "coverage_gate"),
 ]
 
 #: Profile-only dead keys: never registered, but shipped in YAML. `step0`'s
@@ -377,6 +373,8 @@ _DEREGISTERED_STEP_KEYS: list[tuple[str, str]] = [
 #: deleted annotator; the two `step5_prefilter` keys are described above.
 _REMOVED_PROFILE_KEYS: list[tuple[str, str]] = [
     ("step0", "callgraph"), ("step0", "call_graph_max_targets"),
+    # S1 makes no agentic call, so no stage reads its tool list.
+    ("step1", "allowed_tools"),
     ("step5_prefilter", "pre_verify_semantic"),
     ("step5_prefilter", "pre_verify_threshold"),
 ]
@@ -384,7 +382,7 @@ _REMOVED_PROFILE_KEYS: list[tuple[str, str]] = [
 
 @pytest.mark.parametrize("section,key", _DEREGISTERED_STEP_KEYS)
 def test_dead_key_stays_deregistered(section, key):
-    assert key not in _STEP_DEFAULTS[section], (
+    assert key not in _STEP_DEFAULTS.get(section, {}), (
         f"{section}.{key} is registered again — wire a consumer for it first, "
         f"or a configured value looks effective while changing nothing")
 
@@ -393,7 +391,7 @@ def test_dead_key_stays_deregistered(section, key):
 def test_no_shipped_profile_ships_a_dead_key(section, key):
     import yaml
 
-    for profile in ("default", "taint", "full", "sdk"):
+    for profile in ("default", "semgrep"):
         raw = yaml.safe_load(
             (_PROFILES_DIR / f"{profile}.yaml").read_text(encoding="utf-8"))
         assert key not in (raw.get(section) or {}), (

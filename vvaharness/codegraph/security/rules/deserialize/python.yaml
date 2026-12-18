@@ -1,0 +1,68 @@
+# Copyright 2026 Visa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+rules:
+- id: py.deser.pickle-family
+  kind: sink
+  family: deserialize
+  query: |
+    (call
+      function: (attribute object: (identifier) @o
+                           (#match? @o "^(pickle|cPickle|_pickle|dill|cloudpickle|joblib|marshal|shelve)$")
+                           attribute: (identifier) @m
+                           (#match? @m "^(load|loads|open|Unpickler)$"))) @call
+  says: deserializes its argument
+  cite: https://docs.python.org/3/library/pickle.html
+  cwe: CWE-502
+- id: py.deser.pickle-imported
+  kind: sink
+  family: deserialize
+  file_requires: from\s+(c?[Pp]ickle|_pickle|dill|marshal)\s+import\s+[^\n]*\bloads?\b
+  query: |
+    (call function: (identifier) @f (#match? @f "^loads?$")) @call
+  says: deserializes its argument
+  cite: https://docs.python.org/3/library/pickle.html
+  cwe: CWE-502
+- id: py.deser.yaml-load
+  kind: sink
+  family: deserialize
+  query: |
+    (call
+      function: (attribute object: (identifier) @o (#eq? @o "yaml")
+                           attribute: (identifier) @m
+                           (#match? @m "^(load|load_all|unsafe_load|unsafe_load_all)$"))) @call
+  unless: Loader\s*=\s*(yaml\.)?(Safe|CSafe|Base|Full)Loader
+  says: can construct arbitrary Python objects
+  cite: https://pyyaml.org/wiki/PyYAMLDocumentation
+  cwe: CWE-502
+- id: py.deser.yaml-imported
+  kind: sink
+  family: deserialize
+  file_requires: from\s+yaml\s+import\s+[^\n]*\b(load|load_all|unsafe_load|unsafe_load_all)\b
+  query: |
+    (call function: (identifier) @f (#match? @f "^(load|load_all|unsafe_load|unsafe_load_all)$")) @call
+  unless: Loader\s*=\s*(yaml\.)?(Safe|CSafe|Base|Full)Loader
+  says: can construct arbitrary Python objects
+  cite: https://pyyaml.org/wiki/PyYAMLDocumentation
+  cwe: CWE-502
+- id: py.deser.jsonpickle
+  kind: sink
+  family: deserialize
+  query: |
+    (call
+      function: (attribute object: (identifier) @o (#eq? @o "jsonpickle")
+                           attribute: (identifier) @m (#match? @m "^(decode|loads)$"))) @call
+  says: can construct arbitrary Python objects
+  cite: https://jsonpickle.github.io/
+  cwe: CWE-502

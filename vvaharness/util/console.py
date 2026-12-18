@@ -26,8 +26,8 @@ from rich.theme import Theme
 
 from vvaharness.report.redact import redact
 
-__all__ = ["ICON", "STATUS_STYLE", "THEME", "banner", "console", "counts", "mark", "status_row",
-           "status_table", "write"]
+__all__ = ["ICON", "STATUS_STYLE", "THEME", "banner", "clean", "console", "counts", "mark",
+           "status_row", "status_table", "write"]
 
 ICON: dict[str, str] = {"ok": "✓", "warn": "⚠", "fail": "✗", "skip": "–"}
 
@@ -66,9 +66,14 @@ _PIPED_WIDTH = 200
 _CONTROL_RX = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 
 
+def clean(text: Any) -> str:
+    """*text* with every terminal control except newline and tab replaced by a space; no redaction."""
+    return _CONTROL_RX.sub(" ", str(text))
+
+
 def _safe(text: Any) -> str:
     """Redacted *text* with every terminal control except newline and tab replaced by a space."""
-    return _CONTROL_RX.sub(" ", redact(str(text)))
+    return clean(redact(str(text)))
 
 
 def console(*, err: bool = True) -> Console:

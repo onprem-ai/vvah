@@ -83,30 +83,26 @@ def state_of(attempts: Sequence[Attempt]) -> CaseState:
 
 
 def is_no_change_claim(remediation: Remediation) -> bool:
-    """True when *remediation* legitimately made no code change — not an evidence gap.
-
-    ALREADY_RESOLVED (the vulnerability was already gone) and NO_ACTION/NOT_APPLICABLE
-    (the engine judged no fix was needed) both have an empty ``files_touched`` by design.
-    The single source of truth for selection (``case_loader._is_validatable``) and
-    execution (``_run._validate_one``) to agree on which S11 inputs can't show a patch.
-    """
+    """True when *remediation* legitimately made no code change — not an evidence gap."""
+    # ALREADY_RESOLVED (the vulnerability was already gone) and NO_ACTION/NOT_APPLICABLE
+    # (the engine judged no fix was needed) both have an empty ``files_touched`` by design.
+    # The single source of truth for selection (``case_loader._is_validatable``) and
+    # execution (``_run._validate_one``) to agree on which S11 inputs can't show a patch.
     return (remediation.kind is RemediationKind.ALREADY_RESOLVED
             or (remediation.kind is RemediationKind.NO_ACTION
                 and remediation.disposition is Disposition.NOT_APPLICABLE))
 
 
 def is_already_closed_claim(remediation: Remediation) -> bool:
-    """True when *remediation* is ALREADY_RESOLVED: S10 already counts the case as done.
-
-    ``_KIND_STATE`` maps it to ``CaseState.REMEDIATED``, the same "done" state a genuine
-    applied patch gets -- and ``discovery.completed_case_ids`` treats REMEDIATED/VALIDATED
-    as the set S10 will not re-attempt on the next scan. But every ``verdict_state`` outcome
-    resolves OUT of REMEDIATED (no ``Decision``/``disposition`` combination maps back to it),
-    so attaching ANY S11 verdict to this attempt would silently un-complete a case S10 already
-    closed, at the cost of real remediation tokens re-attempting it next scan. Unlike
-    NOT_APPLICABLE (a decline, never in the done set to begin with), this one must never
-    reach S11 at all -- see ``case_loader._is_validatable`` and ``_run._validate_one``.
-    """
+    """True when *remediation* is ALREADY_RESOLVED: S10 already counts the case as done."""
+    # ``_KIND_STATE`` maps it to ``CaseState.REMEDIATED``, the same "done" state a genuine
+    # applied patch gets -- and ``discovery.completed_case_ids`` treats REMEDIATED/VALIDATED
+    # as the set S10 will not re-attempt on the next scan. But every ``verdict_state`` outcome
+    # resolves OUT of REMEDIATED (no ``Decision``/``disposition`` combination maps back to it),
+    # so attaching ANY S11 verdict to this attempt would silently un-complete a case S10 already
+    # closed, at the cost of real remediation tokens re-attempting it next scan. Unlike
+    # NOT_APPLICABLE (a decline, never in the done set to begin with), this one must never
+    # reach S11 at all -- see ``case_loader._is_validatable`` and ``_run._validate_one``.
     return remediation.kind is RemediationKind.ALREADY_RESOLVED
 
 

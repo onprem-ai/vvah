@@ -37,10 +37,14 @@ from vvaharness.backends.llm import cli, registry
 from vvaharness.backends.llm.cli import GuardrailBlocked
 from vvaharness.models import ContextPackage, Finding, VulnClass
 from vvaharness.pipeline.stages import s6_verify
+from vvaharness.pipeline.stages.s4.outcomes import (
+    split_batch_reply as s4_split_batch_reply,
+)
 from vvaharness.pipeline.stages.s6 import batching as s6_batching
 from vvaharness.pipeline.stages.s6 import session as s6_session
 from vvaharness.pipeline.stages.s6.outcomes import (
     VerificationOutcome,
+    VerificationOutcomes,
     apply_outcome,
     parse_outcomes,
     split_batch_reply,
@@ -49,11 +53,18 @@ from vvaharness.pipeline.stages.s6.outcomes import (
 # Global-state isolation (the full suite runs every file together).
 
 @pytest.fixture(autouse=True)
-def _isolate():
+def _isolate(monkeypatch):
     # cli._ABORT is a process-global Event; a prior test (or run()'s abort
     # path) may leave it set, which would poison later sessions with
     # "aborted by user". Clear before and after every test. (errlog._path is
     # redirected by the shared tests/conftest.py fixture.)
+    # Most tests assume one session per finding and a floor of 7; _cfg can change
+    # either, and monkeypatch restores the shipped constants after every test.
+    # A doctor or preflight run in an earlier test sets the global cli.effort from the profile; at
+    # xhigh it scales a 1 s ceiling to 2 s, so pin it.
+    monkeypatch.setitem(cli.env._cfg, "effort", "high")
+    monkeypatch.setattr(s6_verify, "_BATCH_SIZE", 1)
+    monkeypatch.setattr(s6_verify, "_MIN_CONFIDENCE", 7)
     cli.reset_abort()
     yield
     cli.reset_abort()
@@ -93,14 +104,14 @@ def _cfg(via: str | None = None, **step6) -> SimpleNamespace:
     # pin the verifier role to sdk/openai for the allowlist-guard tests.
     verify_model = ("model-verify-test" if via is None
                     else SimpleNamespace(id="model-verify-test", via=via))
-    # batch_size=1 is explicit, not the registered default (12): most tests in
-    # this file assume one session per finding unless they pass batch_size=
-    # themselves, so this pins that assumption instead of leaning on
-    # s6_verify.py's own getattr fallback (which now matches the registered
-    # 12, per config._STEP_DEFAULTS).
-    step6_defaults = dict(parallel=2, min_confidence=7,
-                          allowed_tools=["Read", "Grep"],
-                          max_budget_usd=1.0, max_turns=None, batch_size=1)
+    # batch_size and min_confidence are module constants now; a test passing either
+    # sets it for that test only (the autouse fixture restores the shipped value).
+    if "batch_size" in step6:
+        s6_verify._BATCH_SIZE = step6.pop("batch_size")
+    if "min_confidence" in step6:
+        s6_verify._MIN_CONFIDENCE = step6.pop("min_confidence")
+    step6_defaults = dict(parallel=2, allowed_tools=["Read", "Grep"], max_turns=None,
+                          graph_tools=False, inline_source=False, effort=None)
     step6_defaults.update(step6)
     return SimpleNamespace(
         step6_verify=SimpleNamespace(**step6_defaults),
@@ -173,7 +184,7 @@ _GOOD_CVSS = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
 # what accepts or rejects it (report.cvss.score returns None off-grammar).
 
 def test_apply_outcome_scores_a_31_vector():
-    [f] = apply_outcome(_finding(), _voutcome(cvss_vector=_GOOD_CVSS))
+    f = apply_outcome(_finding(), _voutcome(cvss_vector=_GOOD_CVSS))
     assert f.cvss_vector == _GOOD_CVSS
     # CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H → base score 9.8 → Critical
     assert f.cvss_score == 9.8
@@ -185,7 +196,7 @@ def test_apply_outcome_withholds_a_zero_impact_vector_on_a_true_positive():
 
     # Every impact metric N: base score 0.0. A real weakness must not ship ranked
     # last by that score, so the vector/score/rating are withheld, not shipped as 0.0.
-    [f] = apply_outcome(_finding(), _voutcome(
+    f = apply_outcome(_finding(), _voutcome(
         cvss_vector="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N"))
     assert f.cvss_score is None
     assert f.cvss_vector is None
@@ -195,26 +206,26 @@ def test_apply_outcome_withholds_a_zero_impact_vector_on_a_true_positive():
 
 def test_apply_outcome_scores_a_30_vector():
     v30 = "CVSS:3.0/AV:L/AC:H/PR:L/UI:R/S:C/C:L/I:N/A:H"
-    [f] = apply_outcome(_finding(), _voutcome(cvss_vector=v30))
+    f = apply_outcome(_finding(), _voutcome(cvss_vector=v30))
     assert f.cvss_vector == v30
     assert f.cvss_score is not None
 
 
 def test_apply_outcome_refuses_a_20_vector():
     # A CVSS 2.0 style vector has no "3.[01]" prefix → must not score.
-    [f] = apply_outcome(_finding(), _voutcome(
+    f = apply_outcome(_finding(), _voutcome(
         cvss_vector="CVSS:2.0/AV:N/AC:L/Au:N/C:P/I:P/A:P"))
     assert f.cvss_score is None
     assert f.cvss_rating is None
     # Even a 3.x-shaped vector mislabelled as 2.0 must be rejected.
-    [f] = apply_outcome(_finding(), _voutcome(
+    f = apply_outcome(_finding(), _voutcome(
         cvss_vector="CVSS:2.0/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"))
     assert f.cvss_score is None
 
 
 def test_apply_outcome_refuses_a_malformed_metric():
     # X is not a valid AV value.
-    [f] = apply_outcome(_finding(), _voutcome(
+    f = apply_outcome(_finding(), _voutcome(
         cvss_vector="CVSS:3.1/AV:X/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"))
     assert f.cvss_score is None
 
@@ -290,6 +301,19 @@ def test_split_batch_reply_drops_invented_finding_ids():
     # stage's routing.
     raw = _reply(_outcome_json(fid="f0"), _outcome_json(fid="f9"))
     assert set(split_batch_reply(raw, ["f0"])) == {"f0"}
+
+
+@pytest.mark.parametrize(("split", "raw", "asked", "counter"), [
+    (s4_split_batch_reply,
+     json.dumps({"outcomes": [{"unit_id": "u9", "verdict": "refuted", "rationale": "r"}]}),
+     ["u0"], "s4_batch_unit_id_invented"),
+    (split_batch_reply, _reply(_outcome_json(fid="f9")), ["f0"], "s6_batch_finding_id_invented"),
+])
+def test_a_batch_answer_for_an_id_not_asked_is_counted(split, raw, asked, counter):
+    from vvaharness.util.counters import COUNTERS
+
+    assert split(raw, asked) == {}
+    assert COUNTERS.get(counter) == 1
 
 
 # run() — empty short-circuit
@@ -387,9 +411,10 @@ def test_run_false_positive_dropped(monkeypatch):
     assert dropped[0].detail == "input is sanitised"
 
 
-# run() — INCONCLUSIVE stays visible as VERIFY_ERROR, never a refutation
+# run() — the verdict is binary: INCONCLUSIVE is not an answer, and a reply that only says it is
+# undetermined (VERIFY_ERROR), never laundered into a refutation or a confirmation.
 
-def test_run_inconclusive_is_inconclusive_not_false_positive(monkeypatch):
+def test_run_inconclusive_is_not_a_verdict(monkeypatch):
     def fake_agentic(user, **kw):
         return _reply(_outcome_json(fid=_fid(user), verdict="INCONCLUSIVE",
                                     confidence=2, reason="file unavailable"))
@@ -397,9 +422,43 @@ def test_run_inconclusive_is_inconclusive_not_false_positive(monkeypatch):
 
     verified, dropped = s6_verify.run([_finding()], _ctx(), _cfg())
     assert verified == []
-    assert len(dropped) == 1
-    assert dropped[0].reason == "INCONCLUSIVE"
-    assert dropped[0].detail == "file unavailable"
+    assert [d.reason for d in dropped] == ["UNCONFIRMED"]
+
+
+def test_one_unknown_verdict_is_held_and_costs_the_batch_nothing():
+    from vvaharness.pipeline.stages.s6.outcomes import parse_outcomes
+    from vvaharness.util.counters import COUNTERS
+    before = COUNTERS.get("s6_verdict_unknown")
+    raw = ('{"outcomes": [{"finding_id": "f1", "verdict": "INCONCLUSIVE", "confidence": 9, "reason": "r"},'
+           ' {"finding_id": "f2", "verdict": "FALSE_POSITIVE", "confidence": 8, "reason": "r"}]}')
+    parsed = parse_outcomes(raw)
+    assert [(o.verdict, o.confidence) for o in parsed.outcomes] == [("TRUE_POSITIVE", 0), ("FALSE_POSITIVE", 8)]
+    assert COUNTERS.get("s6_verdict_unknown") == before + 1
+
+
+def test_a_verdict_in_another_spelling_keeps_its_meaning_and_a_batch_is_not_counted():
+    from vvaharness.pipeline.stages.s6.outcomes import VerificationOutcome, parse_outcomes
+    from vvaharness.util.counters import COUNTERS
+    before = COUNTERS.get("s6_verdict_unknown")
+    raw = ('{"outcomes": [{"finding_id": "f1", "verdict": "false_positive", "confidence": 9, "reason": "r"},'
+           ' {"finding_id": "f2", "verdict": "True Positive ", "confidence": 8, "reason": "r"}]}')
+    parsed = parse_outcomes(raw)
+    assert [(o.verdict, o.confidence) for o in parsed.outcomes] == [("FALSE_POSITIVE", 9), ("TRUE_POSITIVE", 8)]
+    with pytest.raises(ValueError):
+        VerificationOutcome.model_validate({"outcomes": []})
+    assert COUNTERS.get("s6_verdict_unknown") == before
+
+
+def test_the_replay_prompt_offers_two_verdicts_and_no_inconclusive():
+    from vvaharness.pipeline.stages.replay import S6_REPLAY_INSTRUCTION
+    assert "inconclusive" not in S6_REPLAY_INSTRUCTION.lower()
+
+
+def test_the_outcome_schema_offers_two_verdicts_and_no_new_findings():
+    schema = VerificationOutcomes.model_json_schema()
+    outcome = schema["$defs"]["VerificationOutcome"]["properties"]
+    assert outcome["verdict"]["enum"] == ["TRUE_POSITIVE", "FALSE_POSITIVE"]
+    assert "additional_findings" not in outcome
 
 
 # run() — an UNPARSEABLE verifier reply (primary AND repair) is UNDETERMINED
@@ -466,26 +525,28 @@ def test_members_omitted_from_a_batch_reply_are_resubmitted_as_singletons(monkey
     assert COUNTERS.get("s6_outcome_members_resubmitted") == 0
 
 
-def test_a_replayed_false_positive_below_the_gate_is_held_inconclusive():
+def test_a_verdict_below_the_gate_is_held_unconfirmed_whichever_way_it_points():
     from vvaharness.pipeline.stages.s6.outcomes import classify
     from vvaharness.util.counters import COUNTERS
     held = _voutcome(verdict="FALSE_POSITIVE", confidence=0, replayed=True)
-    assert classify(held, 7) == "INCONCLUSIVE"
-    assert COUNTERS.get("s6_replayed_fp_held") == 1
-    assert classify(_voutcome(verdict="FALSE_POSITIVE", confidence=0), 7) == "FALSE_POSITIVE"
+    assert classify(held, 7) == "UNCONFIRMED"
+    assert classify(_voutcome(verdict="FALSE_POSITIVE", confidence=0), 7) == "UNCONFIRMED"
+    assert classify(_voutcome(verdict="TRUE_POSITIVE", confidence=0), 7) == "UNCONFIRMED"
+    assert classify(_voutcome(verdict="FALSE_POSITIVE", confidence=9), 7) == "FALSE_POSITIVE"
 
     verified, dropped = [], []
     sink = s6_verify._Sink(verified, dropped, s6_verify._S6Progress(2, _cfg(), "run"), 7,
-                           {}, set(), repo_root="/tmp/repo")
+                           repo_root="/tmp/repo")
     sink._judged(_finding(line_start=10), _voutcome(confidence=9, replayed=True,
                                                     reason="reachable"))
     sink._judged(_finding(line_start=20), held)
     assert [f.verdict_reason for f in verified] == ["[replayed] reachable"]
     assert COUNTERS.get("s6_replayed_tp_shipped") == 1
-    assert [(d.reason, d.detail) for d in dropped] == [("INCONCLUSIVE", "[replayed] ok")]
+    assert [(d.reason, d.detail) for d in dropped] == [
+        ("UNCONFIRMED", f"[replayed] FALSE_POSITIVE at confidence 0/10, below gate 7: {held.reason}")]
 
 
-# A FALSE_POSITIVE whose own reason the finding's file contradicts is held INCONCLUSIVE, not
+# A FALSE_POSITIVE whose own reason the finding's file contradicts is held UNCONFIRMED, not
 # deleted; a reason naming no module is left exactly as classify() judged it.
 
 @pytest.mark.parametrize("reason", [
@@ -498,7 +559,7 @@ def test_a_replayed_false_positive_below_the_gate_is_held_inconclusive():
     "pkg.server never reaches the sink: sqlite3 isn't imported",
     "pkg.server never reaches the sink: sqlite3 is never imported",
 ])
-def test_a_false_positive_contradicted_by_an_import_is_held_inconclusive(tmp_path, reason):
+def test_a_false_positive_contradicted_by_an_import_is_held_unconfirmed(tmp_path, reason):
     from vvaharness.pipeline.stages.s5.enrich import FileCache
     from vvaharness.util.counters import COUNTERS
 
@@ -508,12 +569,14 @@ def test_a_false_positive_contradicted_by_an_import_is_held_inconclusive(tmp_pat
 
     verified, dropped = [], []
     sink = s6_verify._Sink(verified, dropped, s6_verify._S6Progress(1, _cfg(), "run"), 7,
-                           {}, set(), repo_root=str(tmp_path),
+                           repo_root=str(tmp_path),
                            inventory={"pkg/server.py"}, read_lines=cache.lines)
     sink._judged(_finding(file="pkg/server.py"),
                 _voutcome(verdict="FALSE_POSITIVE", confidence=8, reason=reason))
-    assert [d.reason for d in dropped] == ["INCONCLUSIVE"]
+    assert [d.reason for d in dropped] == ["UNCONFIRMED"]
     assert COUNTERS.get("s6_fp_premise_contradicted") == 1
+    (detail,) = [d.detail for d in dropped]
+    assert "premise is contradicted" in detail and reason in detail
 
 
 @pytest.mark.parametrize("reason, file_text", [
@@ -537,7 +600,7 @@ def test_a_false_positive_naming_no_module_stays_false_positive(tmp_path, reason
 
     verified, dropped = [], []
     sink = s6_verify._Sink(verified, dropped, s6_verify._S6Progress(1, _cfg(), "run"), 7,
-                           {}, set(), repo_root=str(tmp_path),
+                           repo_root=str(tmp_path),
                            inventory={"pkg/server.py"}, read_lines=cache.lines)
     sink._judged(_finding(file="pkg/server.py"),
                 _voutcome(verdict="FALSE_POSITIVE", confidence=8, reason=reason))
@@ -1145,6 +1208,57 @@ def test_run_refused_batch_on_an_anthropic_route_splits_so_the_innocent_member_v
     assert cli.aborted() is False
 
 
+@pytest.mark.parametrize("size,sends,verified_lines", [
+    (4, [4, 2, 2], [30, 40]),
+    (5, [5, 2, 2, 1], [30, 40, 50]),
+])
+def test_run_refused_batch_is_halved_once_and_a_refused_half_is_final(
+        monkeypatch, size, sends, verified_lines):
+    from vvaharness.backends.llm.models import ModelRefusal
+    from vvaharness.util.counters import COUNTERS
+
+    findings = [_finding(line_start=10 * (i + 1)) for i in range(size)]
+    sent: list[int] = []
+
+    def refuses_line_10(user, **kw):
+        ids = re.findall(r"FINDING (f\d+)", user)
+        sent.append(len(ids))
+        if len(ids) == size or "lines: 10-" in user:
+            raise ModelRefusal("model refused the request", route="cli", category="cyber")
+        return _reply(*(_outcome_json(fid=i, cvss=_GOOD_CVSS) for i in ids))
+    monkeypatch.setattr(registry, "agentic", refuses_line_10)
+
+    verified, dropped = s6_verify.run(findings, _ctx(), _cfg(batch_size=size, parallel=1))
+    assert sent == sends
+    assert sorted(f.line_start for f in verified) == verified_lines
+    assert sorted((d.reason, d.line) for d in dropped) == [
+        ("GUARDRAIL_BLOCKED", 10), ("GUARDRAIL_BLOCKED", 20)]
+    assert COUNTERS.snapshot().get("s6_batch_refusal_split", 0) == 1
+
+
+def test_run_member_of_a_refused_batch_is_not_resent_after_its_half_fails_otherwise(monkeypatch):
+    from vvaharness.backends.llm.models import ModelRefusal
+
+    findings = [_finding(line_start=10 * (i + 1)) for i in range(4)]
+    sent: list[int] = []
+
+    def reply(user, **kw):
+        ids = re.findall(r"FINDING (f\d+)", user)
+        sent.append(len(ids))
+        if len(ids) == 4 or (len(ids) == 1 and "lines: 10-" in user):
+            raise ModelRefusal("model refused the request", route="cli", category="cyber")
+        if len(ids) == 2 and "lines: 10-" in user:
+            raise RuntimeError("boom")
+        return _reply(*(_outcome_json(fid=i, cvss=_GOOD_CVSS) for i in ids))
+    monkeypatch.setattr(registry, "agentic", reply)
+
+    verified, dropped = s6_verify.run(findings, _ctx(), _cfg(batch_size=4, parallel=1))
+    # batch, two halves, then the failed half's two singles; the refused single is not resent
+    assert sent == [4, 2, 2, 1, 1]
+    assert sorted(f.line_start for f in verified) == [20, 30, 40]
+    assert [(d.reason, d.line) for d in dropped] == [("GUARDRAIL_BLOCKED", 10)]
+
+
 @pytest.mark.parametrize("cfg_kw,knob,sends", [
     ({}, None, 2),                    # via: cli is an Anthropic route: one identical resend
     ({"via": "openai"}, None, 1),     # gateway: never re-sent
@@ -1292,117 +1406,6 @@ def test_allowlist_guard_fires_through_run_before_any_model_call(monkeypatch):
     assert dropped == []
 
 
-# Confirmed repeat lines are checked-and-reserved across the WHOLE
-# stage: two same-file sessions each confirming the SAME new line yield
-# exactly one clone; the second claim reads as already filed.
-
-def test_same_repeat_line_from_two_batches_files_one_clone(monkeypatch):
-    from vvaharness.util.counters import COUNTERS
-
-    def fake_agentic(user, **kw):
-        # Every session confirms the identical missed site at line 99.
-        return _reply(_outcome_json(fid=_fid(user), cvss=_GOOD_CVSS,
-                                    confirmed_repeat_lines=[99]))
-    monkeypatch.setattr(registry, "agentic", fake_agentic)
-
-    # batch_size 1 puts the two same-file findings into two sessions — the
-    # exact shape that raced against the frozen input snapshot.
-    findings = [_finding(line_start=10, line_end=10),
-                _finding(line_start=20, line_end=20, title="second finding")]
-    verified, dropped = s6_verify.run(
-        findings, _ctx(), _cfg(min_confidence=7, batch_size=1))
-
-    assert dropped == []
-    clones = [f for f in verified if f.line_start == 99]
-    assert len(clones) == 1, "the same repeat line must be filed exactly once"
-    assert len(verified) == 3   # two primaries + one clone
-    assert COUNTERS.get("s6_finding_repeat_confirmed") == 1
-    assert COUNTERS.get("s6_finding_repeat_already_filed") == 1
-
-
-# A corrected primary claims its NEW line, so a sibling session's
-# "confirmed repeat" at that line is stale, not a second clone.
-
-def test_corrected_primary_line_is_reserved_for_repeat_checks():
-    filed = {10}
-
-    def reserve(line: int) -> bool:
-        if line in filed:
-            return False
-        filed.add(line)
-        return True
-
-    results = apply_outcome(
-        _finding(line_start=10, line_end=12),
-        _voutcome(corrected_line_start=55, confirmed_repeat_lines=[55, 60]),
-        reserve)
-
-    primary = results[0]
-    assert primary.line_start == 55
-    assert 55 in filed, "the corrected line must be claimed"
-    # 55 is the (corrected) primary itself — never also a clone; 60 is fresh.
-    assert [f.line_start for f in results[1:]] == [60]
-
-
-def test_repeat_clone_keeps_the_parents_origin_never_stamped_discovered():
-    """The repeat-clone fan-out (apply_outcome/_new_repeat_lines) is a
-    DIFFERENT mechanism from discovered()'s minting and must never get its
-    "s6_discovered" stamp — a repeat clone is a second sighting of the SAME
-    weakness the finding already carried, not a new one; stamping it would
-    be the actual provenance loss. It DOES get the typed `is_repeat_clone`
-    marker (never set on the primary) — the finding-ledger balance check
-    (scan.py:_ledger_imbalance) reads it to subtract clones back out."""
-    primary, clone = apply_outcome(
-        _finding(line_start=10, line_end=10, origin="detector"),
-        _voutcome(confirmed_repeat_lines=[99]))
-    assert primary.origin == "detector"
-    assert primary.is_repeat_clone is False
-    assert clone.origin == "detector"
-    assert clone.line_start == 99
-    assert clone.is_repeat_clone is True
-
-
-# A confirmed repeat line gets the SAME EOF bound `_corrections` already
-# applies to a `corrected_line_start`: a verifier can name a repeat site that
-# does not exist in the file just as easily as it can mis-place the primary.
-
-def test_confirmed_repeat_line_beyond_eof_is_not_cloned():
-    from vvaharness.util.counters import COUNTERS
-
-    results = apply_outcome(
-        _finding(line_start=10, line_end=10),
-        _voutcome(confirmed_repeat_lines=[15, 999]),
-        max_line=20)
-
-    assert [f.line_start for f in results] == [10, 15]
-    assert COUNTERS.get("s6_finding_repeat_beyond_eof") == 1
-    assert COUNTERS.get("s6_finding_repeat_confirmed") == 1
-
-
-# A repeat-site clone's identity fields (sink_ref/source_ref/
-# code_snippet/backfilled_refs) all name or show the PRIMARY's own line;
-# none of them was re-verified at the clone's site, so none may carry over
-# unverified onto it. Mirrors s4's own repeat-line fan-out
-# (s4/outcomes.py:_at_line), which never sets these on ITS clones either.
-
-def test_repeat_clone_does_not_inherit_primarys_identity_fields():
-    primary_finding = _finding(
-        line_start=10, line_end=10,
-        code_snippet="cur.execute(q)", sink_ref="src/app.py:10",
-        source_ref="src/app.py:3", backfilled_refs=["sink_ref"])
-
-    primary, clone = apply_outcome(
-        primary_finding, _voutcome(confirmed_repeat_lines=[99]))
-
-    assert primary.code_snippet == "cur.execute(q)"   # primary keeps its own evidence
-    assert primary.sink_ref == "src/app.py:10"
-    assert clone.line_start == 99
-    assert clone.code_snippet == ""
-    assert clone.sink_ref is None
-    assert clone.source_ref is None
-    assert clone.backfilled_refs == []
-
-
 # `line_end` is bounded by the SAME max_line even when the verifier
 # proposed no `corrected_line_start` at all: a span s4 reported wide (or
 # simply wrong) reaches `_corrections` untouched otherwise, since the old
@@ -1411,7 +1414,7 @@ def test_repeat_clone_does_not_inherit_primarys_identity_fields():
 def test_line_end_clamped_to_eof_even_with_no_line_correction():
     from vvaharness.util.counters import COUNTERS
 
-    [f] = apply_outcome(
+    f = apply_outcome(
         _finding(line_start=1, line_end=44),
         _voutcome(cvss_vector=_GOOD_CVSS),
         max_line=31)
@@ -1453,41 +1456,6 @@ def test_line_counter_is_backed_by_file_cache_size_cap(tmp_path):
     cfg = SimpleNamespace(step1=SimpleNamespace(max_file_kb=1))
     count = s6_verify._file_cache(str(tmp_path), cfg).line_count
     assert count("big.py") is None
-
-
-# A repeat-site clone used to be appended into `verified` with no
-# verdict line of its own (the print() in `_judged` names only `f`'s
-# coordinates, once); one line per clone, naming the primary it was
-# confirmed alongside.
-
-def test_repeat_clone_gets_its_own_verdict_log_line(monkeypatch, capsys):
-    def fake_agentic(user, **kw):
-        return _reply(_outcome_json(fid=_fid(user), cvss=_GOOD_CVSS,
-                                    confirmed_repeat_lines=[20]))
-    monkeypatch.setattr(registry, "agentic", fake_agentic)
-
-    verified, dropped = s6_verify.run([_finding()], _ctx(), _cfg())
-    assert dropped == []
-    assert len(verified) == 2
-    err = capsys.readouterr().err
-    assert "src/app.py:20 -> TRUE_POSITIVE (repeat of src/app.py:10)" in err
-
-
-def test_clone_repeats_off_discards_confirmed_repeats_with_a_counter():
-    """`clone_repeats=False` (the s6 re-verify wave's setting, via
-    `_Sink.clone_repeats`) must not fan out a clone at all — that wave
-    replaces exactly one unverified admission with one independent verdict
-    per finding (see `run()`'s docstring), and a clone would be a second,
-    never-independently-verified row the ledger's origin-based exclusion
-    does not account for."""
-    from vvaharness.util.counters import COUNTERS
-
-    [primary] = apply_outcome(
-        _finding(line_start=10, line_end=10),
-        _voutcome(confirmed_repeat_lines=[99, 100]),
-        clone_repeats=False)
-    assert primary.line_start == 10   # no clone appended
-    assert COUNTERS.get("s6_repeat_clone_reverify_discarded") == 2
 
 
 def test_out_of_range_confidence_is_clamped_not_batch_fatal():
@@ -1700,379 +1668,6 @@ def test_graded_or_sparse_confidence_is_not_flagged(monkeypatch, capsys, n, scor
     assert COUNTERS.get("s6_confidence_uniform") == 0
     assert "S6_UNIFORM_CONFIDENCE" not in capsys.readouterr().err
 
-# ── the s5 coordinate gate, re-applied to s6's reply-parsed coordinates ───────
-# s4-born findings pass s5's repo-inventory/EOF gate BEFORE s6; a
-# verifier reply's discoveries and line corrections are minted after it, so
-# the same predicate must hold at admission.
-
-def _repo_ctx(tmp_path) -> ContextPackage:
-    (tmp_path / "src").mkdir()
-    (tmp_path / "src" / "app.py").write_text(
-        "\n".join(f"x = {i}" for i in range(1, 31)) + "\n")   # 30 lines
-    return ContextPackage(repo_root=str(tmp_path), language="python",
-                          all_files=["src/app.py"])
-
-
-def _discovery(file: str, line: int, title: str = "discovered defect") -> dict:
-    return dict(cwe="CWE-89", file=file, line_start=line,
-                vuln_class="injection", title=title, severity="high",
-                description="d", exploit_scenario="e", recommendation="r")
-
-
-def test_discoveries_outside_inventory_or_eof_are_dropped(monkeypatch, tmp_path):
-    from vvaharness.util.counters import COUNTERS
-
-    ctx = _repo_ctx(tmp_path)
-
-    def fake_agentic(user, **kw):
-        return _reply(_outcome_json(
-            fid=_fid(user), cvss=_GOOD_CVSS,
-            additional_findings=[
-                _discovery("src/ghost.py", 3),          # not in inventory
-                _discovery("../../etc/passwd", 1),      # not in inventory
-                _discovery("src/app.py", 999),          # beyond EOF (30)
-                _discovery("src/app.py", 5, "real"),    # in repo, in range
-            ]))
-    monkeypatch.setattr(registry, "agentic", fake_agentic)
-
-    verified, dropped = s6_verify.run([_finding()], ctx, _cfg())
-    assert dropped == []
-    kept = [f for f in verified if "+s6" in (f.chunk_id or "")]
-    assert [(f.file, f.line_start) for f in kept] == [("src/app.py", 5)]
-    assert COUNTERS.get("s6_finding_discovered_out_of_repo") == 3
-    assert COUNTERS.get("s6_finding_discovered_kept") == 1
-
-
-def test_discoveries_without_an_inventory_stay_admitted(monkeypatch):
-    """No ctx.all_files ⇒ the gate stands down, exactly as s5's does — the
-    pre-gate behavior every existing caller and test relies on."""
-    def fake_agentic(user, **kw):
-        return _reply(_outcome_json(
-            fid=_fid(user), cvss=_GOOD_CVSS,
-            additional_findings=[_discovery("src/other.py", 7)]))
-    monkeypatch.setattr(registry, "agentic", fake_agentic)
-
-    verified, _ = s6_verify.run([_finding()], _ctx(), _cfg())
-    assert any(f.file == "src/other.py" for f in verified)
-
-
-def test_discoveries_with_virtual_root_paths_are_resolved_and_kept(monkeypatch, tmp_path):
-    """A deepagents-vfs `/src/app.py` is the inventory's `src/app.py`; the coordinate
-    gate used to exact-match the raw spelling and discard a real discovery."""
-    from vvaharness.util.counters import COUNTERS
-
-    ctx = _repo_ctx(tmp_path)
-
-    def fake_agentic(user, **kw):
-        return _reply(_outcome_json(
-            fid=_fid(user), cvss=_GOOD_CVSS,
-            additional_findings=[_discovery("/src/app.py", 5, "real")]))
-    monkeypatch.setattr(registry, "agentic", fake_agentic)
-
-    verified, dropped = s6_verify.run([_finding()], ctx, _cfg())
-    assert dropped == []
-    kept = [f for f in verified if "+s6" in (f.chunk_id or "")]
-    assert [(f.file, f.line_start) for f in kept] == [("src/app.py", 5)]
-    assert COUNTERS.get("s6_finding_discovered_out_of_repo") == 0
-    assert COUNTERS.get("s6_finding_discovered_kept") == 1
-
-
-# The independent re-verify pass over the verifier's own discoveries: a
-# finding stamped origin="s6_discovered" shipped straight from the SAME
-# session that noticed it (no independent judgement), so run() sends it
-# through a second, separate pass afterward that REPLACES its first
-# admission rather than adding to it.
-
-def test_reverify_pass_reappends_an_accepted_discovery_exactly_once(
-        monkeypatch, tmp_path):
-    ctx = _repo_ctx(tmp_path)
-    calls = {"n": 0}
-
-    def fake_agentic(user, **kw):
-        calls["n"] += 1
-        if calls["n"] == 1:
-            # The primary's own session mints the discovery.
-            return _reply(_outcome_json(
-                fid=_fid(user), cvss=_GOOD_CVSS,
-                additional_findings=[_discovery("src/app.py", 5)]))
-        # The second, independent pass judging the discovery on its own.
-        return _reply(_outcome_json(fid=_fid(user), cvss=_GOOD_CVSS,
-                                    reason="confirmed independently"))
-    monkeypatch.setattr(registry, "agentic", fake_agentic)
-
-    verified, dropped = s6_verify.run([_finding()], ctx, _cfg())
-    assert calls["n"] == 2, "the discovery must go through its own independent pass"
-    assert dropped == []
-    assert len(verified) == 2   # primary + the discovery, never duplicated
-    [discovery] = [f for f in verified if f.origin == "s6_discovered"]
-    assert discovery.verdict_reason == "confirmed independently"
-
-
-def test_reverify_pass_refuting_a_discovery_moves_it_to_dropped(
-        monkeypatch, tmp_path):
-    ctx = _repo_ctx(tmp_path)
-    calls = {"n": 0}
-
-    def fake_agentic(user, **kw):
-        calls["n"] += 1
-        if calls["n"] == 1:
-            return _reply(_outcome_json(
-                fid=_fid(user), cvss=_GOOD_CVSS,
-                additional_findings=[_discovery("src/app.py", 5)]))
-        return _reply(_outcome_json(fid=_fid(user), verdict="FALSE_POSITIVE",
-                                    confidence=8, reason="does not hold up"))
-    monkeypatch.setattr(registry, "agentic", fake_agentic)
-
-    verified, dropped = s6_verify.run([_finding()], ctx, _cfg())
-    assert calls["n"] == 2
-    assert len(verified) == 1                          # only the primary remains
-    assert not any(f.origin == "s6_discovered" for f in verified)
-    assert len(dropped) == 1
-    assert dropped[0].reason == "FALSE_POSITIVE"
-    assert dropped[0].chunk_id.endswith("+s6")
-    # len(verified) + len(dropped) is conserved across BOTH passes: the
-    # discovery moved buckets, it was never counted twice.
-    assert len(verified) + len(dropped) == 2
-    # No finding identity (file, line) appears in both lists at once.
-    verified_sites = {(f.file, f.line_start) for f in verified}
-    dropped_sites = {(d.file, d.line) for d in dropped}
-    assert verified_sites.isdisjoint(dropped_sites)
-
-
-def test_reverify_pass_discards_its_own_discoveries_with_a_counter(
-        monkeypatch, tmp_path):
-    from vvaharness.util.counters import COUNTERS
-
-    ctx = _repo_ctx(tmp_path)
-    calls = {"n": 0}
-
-    def fake_agentic(user, **kw):
-        calls["n"] += 1
-        if calls["n"] == 1:
-            return _reply(_outcome_json(
-                fid=_fid(user), cvss=_GOOD_CVSS,
-                additional_findings=[_discovery("src/app.py", 5)]))
-        # The re-verify pass's own session tries to mint a further discovery.
-        return _reply(_outcome_json(
-            fid=_fid(user), cvss=_GOOD_CVSS,
-            additional_findings=[_discovery("src/app.py", 12, "chained discovery")]))
-    monkeypatch.setattr(registry, "agentic", fake_agentic)
-
-    verified, dropped = s6_verify.run([_finding()], ctx, _cfg())
-    assert not any(f.title == "chained discovery" for f in verified)
-    assert COUNTERS.get("s6_finding_discovered_reverify_discarded") == 1
-    assert len(verified) == 2   # primary + the one original discovery only
-    assert dropped == []
-
-
-@pytest.mark.usefixtures("no_sweep_grace")
-def test_reverify_wave_inherits_wave1s_captive_worker_and_is_bounded_by_the_ceiling(
-        monkeypatch, tmp_path):
-    """`_run_wave`'s `captive` set used to start fresh on every call: a
-    worker the ceiling abandoned mid-wave-1 (still stuck inside a stalled
-    provider call) was invisible to wave 2's OWN captive tracking. At
-    `parallel=1` that made the never-started sweep unreachable for wave 2 —
-    `len(captive) >= parallel` read 0 >= 1 — so a queued re-verify batch
-    would spin on heartbeats for however long the stalled wave-1 call took,
-    instead of being bounded by the ceiling like every other queued batch.
-    Threading the residual captive set into wave 2 fixes it."""
-    import threading
-    import time as _t
-
-    ctx = _repo_ctx(tmp_path)
-    monkeypatch.setattr(s6_verify, "_HEARTBEAT_SECS", 0.05)
-    release = threading.Event()
-
-    def agentic(user, **kw):
-        fid = _fid(user)
-        if fid == "f1":
-            # Stalls past the ceiling AND the captive-write-off grace
-            # window; released only after run() returns (or the 15s
-            # safety timeout), so it stays captive throughout both waves.
-            release.wait(timeout=15)
-            return _reply(_outcome_json(fid=fid, cvss=_GOOD_CVSS))
-        if fid == "f0":
-            # src/app.py: the one file _repo_ctx's inventory carries, so
-            # the discovery clears the `_in_repo` gate.
-            return _reply(_outcome_json(
-                fid=fid, cvss=_GOOD_CVSS,
-                additional_findings=[_discovery("src/app.py", 5)]))
-        # The re-verify wave's own call for the discovery — reached only if
-        # the fix is broken and the write-off sweep never fires.
-        return _reply(_outcome_json(fid=fid, cvss=_GOOD_CVSS))
-    monkeypatch.setattr(registry, "agentic", agentic)
-
-    started = _t.monotonic()
-    try:
-        verified, dropped = s6_verify.run(
-            [_finding(file="src/a.py"), _finding(file="src/b.py")],
-            ctx, _cfg(parallel=1, batch_wall_clock_ceiling=1))
-    finally:
-        release.set()
-    elapsed = _t.monotonic() - started
-
-    assert elapsed < 6, (
-        f"took {elapsed:.1f}s — the re-verify wave must be bounded by the "
-        "ceiling's never-started sweep, not by wave 1's captive worker "
-        "finally returning")
-    assert any(d.reason == "VERIFY_ERROR" and "never started" in d.detail
-              for d in dropped)
-    # The discovery never got its independent verdict (written off instead),
-    # so it must not still be sitting in `verified` under the old admission.
-    assert not any(f.origin == "s6_discovered" for f in verified)
-
-
-def test_reverify_wave_widens_progress_total_so_it_reaches_completed(
-        monkeypatch, tmp_path):
-    """A discovery is never `record()`ed on wave 1 (only `_judged`/`fail`/
-    `_undetermined` call it; `_discoveries()` — where a discovery is
-    admitted — is not one of them), so `_S6Progress.total` never counted it
-    either — but wave 2 DOES route it through `_judged`, which DOES call
-    `record()`. Without widening `total` first, `_completed` overshoots
-    `total` and the on-disk file is stuck at `status: "running"` with a
-    negative `remaining` even though the stage finished cleanly."""
-    import json as _json
-
-    state_dir = tmp_path / "state"
-    state_dir.mkdir()
-    monkeypatch.setenv("VVAHARNESS_STATE_DIR", str(state_dir))
-    ctx = _repo_ctx(tmp_path)
-    calls = {"n": 0}
-
-    def fake_agentic(user, **kw):
-        calls["n"] += 1
-        if calls["n"] == 1:
-            return _reply(_outcome_json(
-                fid=_fid(user), cvss=_GOOD_CVSS,
-                additional_findings=[_discovery("src/app.py", 5)]))
-        return _reply(_outcome_json(fid=_fid(user), cvss=_GOOD_CVSS,
-                                    reason="confirmed independently"))
-    monkeypatch.setattr(registry, "agentic", fake_agentic)
-
-    s6_verify.run([_finding()], ctx, _cfg(progress_file=True), run_id="prog-test")
-    path = (tmp_path / "state" / "s6_progress" / "prog-test" / "s6_progress.json")
-    payload = _json.loads(path.read_text())
-    assert payload["status"] == "completed"
-    assert payload["completed"] == payload["total"] == 2   # primary + the discovery
-    assert payload["remaining"] == 0
-
-
-def test_discovered_findings_are_stamped_their_own_origin():
-    """REVISED (was: inherits the parent's origin — see the in-code rationale
-    at s6/outcomes.py:discovered() for why that was wrong). SARIF reads the
-    typed Finding.origin field for provenance, and a discovery is minted
-    DURING verification regardless of which row it was found alongside, so it
-    is stamped "s6_discovered" unconditionally — never the parent's own
-    "detector"/"" — so it is excluded from the pre-verification finding
-    count and the ledger balance check (both keyed on origin)."""
-    from vvaharness.pipeline.stages.s6.outcomes import discovered
-
-    o = _voutcome(additional_findings=[_discovery("src/app.py", 5)])
-    [from_detector] = discovered(o, _finding(origin="detector"),
-                                  repo_root="/repo", inventory={"src/app.py"})
-    assert from_detector.origin == "s6_discovered"
-    assert from_detector.chunk_id.endswith("+s6")   # countable apart from s4's
-    [from_llm] = discovered(o, _finding(), repo_root="/repo", inventory={"src/app.py"})
-    assert from_llm.origin == "s6_discovered"
-
-
-def test_discovered_keeps_correct_spelling_under_colliding_relative_root():
-    # Regression guard: a blind `_norm_rel` under repo_root="app" turns the CORRECT
-    # `app/views.py` into `views.py`, which `_in_repo` then rejects.
-    from vvaharness.pipeline.stages.s6.outcomes import discovered
-
-    o = _voutcome(additional_findings=[_discovery("app/views.py", 5),
-                                       _discovery("/app/views.py", 6)])
-    out = discovered(o, _finding(), repo_root="app", inventory={"app/views.py"})
-    assert [f.file for f in out] == ["app/views.py", "app/views.py"]
-
-
-def test_line_correction_beyond_eof_is_ignored(monkeypatch, tmp_path):
-    from vvaharness.util.counters import COUNTERS
-
-    ctx = _repo_ctx(tmp_path)
-
-    def fake_agentic(user, **kw):
-        return _reply(_outcome_json(fid=_fid(user), cvss=_GOOD_CVSS,
-                                    corrected_line_start=999))
-    monkeypatch.setattr(registry, "agentic", fake_agentic)
-
-    verified, _ = s6_verify.run([_finding()], ctx, _cfg())
-    # Fail-safe: the impossible correction is ignored, the s5-gated original
-    # line stands, and the finding still ships.
-    assert verified[0].line_start == 10
-    assert COUNTERS.get("s6_finding_line_correction_ignored") == 1
-    assert COUNTERS.get("s6_finding_line_corrected") == 0
-
-
-def test_line_correction_within_eof_still_applies(monkeypatch, tmp_path):
-    from vvaharness.util.counters import COUNTERS
-
-    ctx = _repo_ctx(tmp_path)
-
-    def fake_agentic(user, **kw):
-        return _reply(_outcome_json(fid=_fid(user), cvss=_GOOD_CVSS,
-                                    corrected_line_start=25))
-    monkeypatch.setattr(registry, "agentic", fake_agentic)
-
-    verified, _ = s6_verify.run([_finding()], ctx, _cfg())
-    assert verified[0].line_start == 25
-    assert COUNTERS.get("s6_finding_line_corrected") == 1
-
-
-# s5's deterministic sink re-anchor moves a header-anchored finding onto
-# its sink line and stamps the ORIGINAL (header) line into `pre_anchor_line`.
-# A verifier that reads "the vulnerable handler starts at its decorator" can
-# propose correcting `line_start` right back to that exact header line, with
-# no idea s5 ever moved it -- silently undoing the re-anchor. That specific
-# correction must be refused, distinctly from the ordinary EOF-bound refusal
-# above: the current (re-anchored) line_start stands.
-
-def test_line_correction_back_to_pre_anchor_line_is_rejected():
-    from vvaharness.util.counters import COUNTERS
-
-    # s5 moved this finding from its s4-reported header (line 5) to its sink
-    # (line 14) and stamped pre_anchor_line=5 accordingly.
-    finding = _finding(line_start=14, line_end=15, pre_anchor_line=5)
-    [f] = apply_outcome(finding, _voutcome(corrected_line_start=5, cvss_vector=_GOOD_CVSS))
-    assert f.line_start == 14, "the re-anchored line stands; the verifier's revert is ignored"
-    assert COUNTERS.get("s6_finding_line_correction_reverted_reanchor") == 1
-    assert COUNTERS.get("s6_finding_line_corrected") == 0
-
-
-def test_line_correction_to_a_different_line_still_applies_when_pre_anchored():
-    """The pre_anchor_line guard is specific to the EXACT header line s5 moved
-    away from -- a correction to some OTHER line (not a re-anchor revert)
-    applies normally."""
-    from vvaharness.util.counters import COUNTERS
-
-    finding = _finding(line_start=14, line_end=15, pre_anchor_line=5)
-    [f] = apply_outcome(finding, _voutcome(corrected_line_start=20, cvss_vector=_GOOD_CVSS))
-    assert f.line_start == 20
-    assert COUNTERS.get("s6_finding_line_correction_reverted_reanchor") == 0
-    assert COUNTERS.get("s6_finding_line_corrected") == 1
-
-
-# Once s6 moves or mints a line, the s4 anchor s5 stamped no longer
-# describes that row. Left in place, s7's trivial collapse would judge the
-# clone/corrected row on the primary's stale pre-move coordinate.
-
-def test_repeat_clones_reset_pre_anchor_line():
-    finding = _finding(line_start=14, line_end=15, pre_anchor_line=20)
-    primary, *clones = apply_outcome(
-        finding, _voutcome(confirmed_repeat_lines=[100, 200]))
-    assert primary.pre_anchor_line == 20      # the primary's own anchor stands
-    assert [c.line_start for c in clones] == [100, 200]
-    assert [c.pre_anchor_line for c in clones] == [0, 0]
-
-
-def test_line_correction_resets_pre_anchor_line():
-    finding = _finding(line_start=14, line_end=15, pre_anchor_line=5)
-    [f] = apply_outcome(finding, _voutcome(corrected_line_start=20, cvss_vector=_GOOD_CVSS))
-    assert f.line_start == 20
-    assert f.pre_anchor_line == 0
-
-
 # ── batch wall-clock ceiling ──────────────────────────────────────────────────
 # A stalled verifier batch could sit with no output and no bound (the
 # drain used a bare as_completed), so the stage's own duration was the only tell.
@@ -2147,7 +1742,8 @@ def test_a_disabled_ceiling_reaches_the_dispatcher_as_no_timeout(monkeypatch):
     monkeypatch.setattr(registry, "agentic", fake_agentic)
 
     for ceiling in (0, -1, 30):
-        s6_verify.run([_finding()], _ctx(), _cfg(batch_wall_clock_ceiling=ceiling))
+        s6_verify.run([_finding()], _ctx(),
+                      _cfg(batch_deadline=0, batch_wall_clock_ceiling=ceiling))
     assert seen == [None, None, 30]
 
 
@@ -2198,8 +1794,8 @@ def test_bare_null_trait_stamps_overlay_asks_and_applies(monkeypatch):
 
     verified, _ = s6_verify.run([_finding()], _ctx(), _cfg(trait_stamps=None))
 
-    on = build_system_prompt(graph=False, trait_stamps=True, reframe=False)
-    off = build_system_prompt(graph=False, trait_stamps=False, reframe=False)
+    on = build_system_prompt(graph=False, trait_stamps=True)
+    off = build_system_prompt(graph=False, trait_stamps=False)
     assert on != off
     assert seen["system"] == on, "the prompt must still carry the stamp duty"
     # And the parser side must APPLY what the prompt asked for.
@@ -2208,41 +1804,38 @@ def test_bare_null_trait_stamps_overlay_asks_and_applies(monkeypatch):
 
 
 def test_reframe_off_keeps_a_refuted_finding_dropped(monkeypatch):
-    """`reframe_enabled` ships OFF: a FALSE_POSITIVE stays a drop even when the
-    verifier offers a corrected class, so the default path is unchanged."""
+    """A FALSE_POSITIVE stays a drop even when the verifier offers a corrected class."""
     def fake_agentic(user, **kw):
         return _reply(_outcome_json(fid=_fid(user), verdict="FALSE_POSITIVE",
                                     confidence=9, reason="wrong framing",
                                     corrected_cwe="CWE-532"))
     monkeypatch.setattr(registry, "agentic", fake_agentic)
 
-    verified, dropped = s6_verify.run([_finding()], _ctx(),
-                                      _cfg(reframe_enabled=False))
+    verified, dropped = s6_verify.run([_finding()], _ctx(), _cfg())
     assert verified == []
     assert [d.reason for d in dropped] == ["FALSE_POSITIVE"]
 
 
 def test_ceiling_resolution_disables_on_any_non_positive_value():
-    """`-1` must DISABLE the ceiling (the documented `<= 0` contract), not
-    fall back to the 900s default the way `_cap_int` maps negatives."""
+    """`-1` must DISABLE the ceiling (the documented `<= 0` contract), not fall back to the registered default."""
     from types import SimpleNamespace as NS
-    assert s6_batching.ceiling_secs(NS(batch_wall_clock_ceiling=-1)) == 0
-    assert s6_batching.ceiling_secs(NS(batch_wall_clock_ceiling=0)) == 0
-    assert s6_batching.ceiling_secs(NS(batch_wall_clock_ceiling=30)) == 30
+    assert s6_batching.ceiling_secs(NS(step6_verify=NS(batch_wall_clock_ceiling=-1))) == 0
+    assert s6_batching.ceiling_secs(NS(step6_verify=NS(batch_wall_clock_ceiling=0))) == 0
+    assert s6_batching.ceiling_secs(NS(step6_verify=NS(batch_wall_clock_ceiling=30))) == 30
     # Missing / explicit null / garbage all read as the registered default.
-    assert s6_batching.ceiling_secs(NS()) == 900
-    assert s6_batching.ceiling_secs(NS(batch_wall_clock_ceiling=None)) == 900
-    assert s6_batching.ceiling_secs(NS(batch_wall_clock_ceiling="soon")) == 900
+    assert s6_batching.ceiling_secs(NS(step6_verify=NS())) == 2400
+    assert s6_batching.ceiling_secs(NS(step6_verify=NS(batch_wall_clock_ceiling=None))) == 2400
+    assert s6_batching.ceiling_secs(NS(step6_verify=NS(batch_wall_clock_ceiling="soon"))) == 2400
 
 
 @pytest.mark.parametrize(
     "s6, via, cli_effort, expected_sweep, expected_ceiling",
     [
-        (SimpleNamespace(batch_wall_clock_ceiling=900, effort="max"), "deepagents", None, 1370, 900),
-        (SimpleNamespace(batch_wall_clock_ceiling=900, effort="high"), "deepagents", None, 920, 900),
-        (SimpleNamespace(batch_wall_clock_ceiling=0, effort="max"), "deepagents", None, 0, 0),
-        (SimpleNamespace(batch_wall_clock_ceiling=900, effort=None), "cli", "max", 1370, 900),
-        (SimpleNamespace(batch_wall_clock_ceiling=900, effort=None), "sdk", "max", 920, 900),
+        (SimpleNamespace(step6_verify=SimpleNamespace(batch_wall_clock_ceiling=900, effort="max")), "deepagents", None, 1370, 900),
+        (SimpleNamespace(step6_verify=SimpleNamespace(batch_wall_clock_ceiling=900, effort="high")), "deepagents", None, 920, 900),
+        (SimpleNamespace(step6_verify=SimpleNamespace(batch_wall_clock_ceiling=0, effort="max")), "deepagents", None, 0, 0),
+        (SimpleNamespace(step6_verify=SimpleNamespace(batch_wall_clock_ceiling=900, effort=None)), "cli", "max", 1370, 900),
+        (SimpleNamespace(step6_verify=SimpleNamespace(batch_wall_clock_ceiling=900, effort=None)), "sdk", "max", 920, 900),
     ],
 )
 def test_sweep_ceiling_secs_scales_by_session_factor_plus_grace(
@@ -2374,7 +1967,7 @@ def test_s6_graph_gate_opens_on_every_route_with_a_tool_loop(via, capsys):
 
     s6s._WARNED_NO_GRAPH.clear()
     cfg = _s6_cfg(via)
-    assert s6s._graph_enabled(cfg, cfg.step6_verify) is True
+    assert s6s._graph_enabled(cfg) is True
     assert capsys.readouterr().err == ""
 
 
@@ -2383,7 +1976,7 @@ def test_s6_graph_gate_closes_and_says_why_when_the_cli_bridge_is_off(capsys):
 
     s6s._WARNED_NO_GRAPH.clear()
     cfg = _s6_cfg("cli", mcp_tools=False)
-    assert s6s._graph_enabled(cfg, cfg.step6_verify) is False
+    assert s6s._graph_enabled(cfg) is False
     err = capsys.readouterr().err
     assert "WARN [s6]" in err
     assert "cli.mcp_tools is off" in err
@@ -2396,24 +1989,25 @@ def test_s6_graph_gate_respects_the_knob_before_the_route(capsys):
 
     s6s._WARNED_NO_GRAPH.clear()
     cfg = _s6_cfg("sdk", graph_tools=False)
-    assert s6s._graph_enabled(cfg, cfg.step6_verify) is False
+    assert s6s._graph_enabled(cfg) is False
     assert capsys.readouterr().err == ""
 
 
 def test_s6_tool_setup_withholds_the_builder_on_a_closed_route():
     from types import SimpleNamespace as NS
 
+    from vvaharness.backends.harness.deepagents.model_call_budget import ModelCallBudget
     from vvaharness.pipeline.stages.s6 import session as s6s
 
     s6s._WARNED_NO_GRAPH.clear()
     cfg = _s6_cfg("cli", mcp_tools=False)
-    cfg.step6_verify.graph_tool_budget = 4
-    cfg.step6_verify.max_model_calls = 0
-    builder, names, middleware = s6s._tool_setup(NS(graph_handle=object()), cfg,
-                                                 cfg.step6_verify)
+    builder, names, middleware = s6s._tool_setup(NS(graph_handle=object()), cfg)
     assert builder is None
     assert names == ()
-    assert middleware == ()
+    # The model-call budget is hardcoded and unconditional; a closed route only
+    # withholds the graph tool builder/budget, not this one.
+    assert len(middleware) == 1
+    assert isinstance(middleware[0], ModelCallBudget)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -2435,8 +2029,8 @@ def test_s6_prompt_omits_graph_duty_when_ctx_has_no_graph_handle(monkeypatch):
 
     cfg = _cfg(via="sdk", graph_tools=True)
     s6_verify.run([_finding()], _ctx(), cfg)  # _ctx() carries no graph_handle
-    assert "GraphImporters" not in seen["system"]
-    assert "GraphNeighbors" not in seen["system"]
+    assert "TraceReach" not in seen["system"]
+    assert "InspectCode" not in seen["system"]
 
 
 def test_s6_prompt_carries_graph_duty_when_a_real_graph_is_present(monkeypatch):
@@ -2452,16 +2046,16 @@ def test_s6_prompt_carries_graph_duty_when_a_real_graph_is_present(monkeypatch):
     cfg = _cfg(via="sdk", graph_tools=True)
     healthy = NS(node_count=50, edge_count=100)
     s6_verify.run([_finding()], _ctx(graph_handle=healthy), cfg)
-    assert "GraphImporters" in seen["system"]
-    assert "GraphNeighbors" in seen["system"]
+    assert "TraceReach" in seen["system"]
+    assert "InspectCode" in seen["system"]
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# graph_tool_budget and evidence_gate_refusals are configured as a
-# PER-FINDING-IN-THE-BATCH allowance, scaled up by `members` (the batch's
-# actual finding count -- s6_verify.py's plan_batches, threaded through as
-# `_tool_setup`'s `members` argument) instead of applied as one flat cap
-# regardless of how many findings share the session.
+# The graph tool budget and the evidence-gate refusal count (`step6_verify.graph_tool_budget`,
+# `_EVIDENCE_GATE_REFUSALS`) are a PER-FINDING-IN-THE-BATCH allowance, scaled up by
+# `members` (the batch's actual finding count -- s6_verify.py's plan_batches, threaded through
+# as `_tool_setup`'s `members` argument) instead of applied as one flat cap regardless of how
+# many findings share the session.
 # ─────────────────────────────────────────────────────────────────────────────
 
 def test_s6_graph_tool_budget_scales_with_batch_size():
@@ -2469,21 +2063,21 @@ def test_s6_graph_tool_budget_scales_with_batch_size():
 
     from vvaharness.backends.harness.deepagents.tool_budget import ToolCallBudget
     from vvaharness.pipeline.stages.s6 import session as s6s
+    from vvaharness.util.config import registered_default
 
     s6s._WARNED_NO_GRAPH.clear()
     cfg = _s6_cfg("sdk")
-    cfg.step6_verify.graph_tool_budget = 4
-    cfg.step6_verify.max_model_calls = 0
 
     def budget_limit(members: int) -> int:
-        _, _, middleware = s6s._tool_setup(NS(graph_handle=object()), cfg,
-                                           cfg.step6_verify, members)
+        _, _, middleware = s6s._tool_setup(NS(graph_handle=object()), cfg, members)
         budget = next(m for m in middleware if isinstance(m, ToolCallBudget))
         return budget._limit
 
     singleton, quad = budget_limit(1), budget_limit(4)
-    assert singleton == 4  # a batch of 1 still gets the historical flat default
+    assert singleton == registered_default("step6_verify.graph_tool_budget")
     assert quad == 4 * singleton
+    cfg.step6_verify.graph_tool_budget = 7
+    assert budget_limit(1) == 7  # the configured per-finding allowance wins
 
 
 def test_s6_evidence_gate_refusals_scales_with_batch_size():
@@ -2495,19 +2089,15 @@ def test_s6_evidence_gate_refusals_scales_with_batch_size():
     s6s._WARNED_DEGENERATE_GRAPH.clear()
     cfg = _s6_cfg("sdk")
     cfg.step6_verify.require_graph = True
-    cfg.step6_verify.graph_tool_budget = 4
-    cfg.step6_verify.evidence_gate_refusals = 3
-    cfg.step6_verify.max_model_calls = 0
     healthy = NS(node_count=50, edge_count=100)
 
     def gate_max(members: int) -> int:
-        _, _, middleware = s6s._tool_setup(NS(graph_handle=healthy), cfg,
-                                           cfg.step6_verify, members)
+        _, _, middleware = s6s._tool_setup(NS(graph_handle=healthy), cfg, members)
         gate = next(m for m in middleware if isinstance(m, EvidenceGate))
         return gate._max
 
     singleton, quad = gate_max(1), gate_max(4)
-    assert singleton == 3  # a batch of 1 still gets the historical flat default
+    assert singleton == s6s._EVIDENCE_GATE_REFUSALS  # a batch of 1 still gets the flat default
     assert quad == 4 * singleton
 
 
@@ -2532,20 +2122,17 @@ def test_s6_evidence_gate_added_when_require_graph_is_on_and_graph_is_healthy():
     from types import SimpleNamespace as NS
 
     from vvaharness.backends.harness.deepagents.evidence_gate import EvidenceGate
-    from vvaharness.codegraph.tools import GRAPH_TOOL_NAMES
+    from vvaharness.codegraph.tools import GRAPH_EVIDENCE_TOOL_NAMES
     from vvaharness.pipeline.stages.s6 import session as s6s
 
     s6s._WARNED_DEGENERATE_GRAPH.clear()
     cfg = _s6_cfg("sdk")
     cfg.step6_verify.require_graph = True
-    cfg.step6_verify.graph_tool_budget = 4
-    cfg.step6_verify.max_model_calls = 0
     healthy = NS(node_count=50, edge_count=100)
-    _, _, middleware = s6s._tool_setup(NS(graph_handle=healthy), cfg,
-                                       cfg.step6_verify)
+    _, _, middleware = s6s._tool_setup(NS(graph_handle=healthy), cfg)
     gates = [m for m in middleware if isinstance(m, EvidenceGate)]
     assert len(gates) == 1
-    assert gates[0].required_tools == frozenset(GRAPH_TOOL_NAMES)
+    assert gates[0].required_tools == frozenset(GRAPH_EVIDENCE_TOOL_NAMES)
 
 
 def test_s6_evidence_gate_stands_down_on_a_degenerate_graph(capsys):
@@ -2558,10 +2145,7 @@ def test_s6_evidence_gate_stands_down_on_a_degenerate_graph(capsys):
     s6s._WARNED_DEGENERATE_GRAPH.clear()
     cfg = _s6_cfg("sdk")
     cfg.step6_verify.require_graph = True
-    cfg.step6_verify.graph_tool_budget = 4
-    cfg.step6_verify.max_model_calls = 0
-    _, _, middleware = s6s._tool_setup(NS(graph_handle=None), cfg,
-                                       cfg.step6_verify)
+    _, _, middleware = s6s._tool_setup(NS(graph_handle=None), cfg)
     gates = [m for m in middleware if isinstance(m, EvidenceGate)]
     assert len(gates) == 1
     assert gates[0].required_tools == frozenset()
@@ -2583,21 +2167,6 @@ def test_s6_asks_for_a_response_model_on_every_route():
     assert s6s._STRUCTURED_VIAS == frozenset({"deepagents", "sdk", "cli", "openai"})
     for via in ("deepagents", "sdk", "cli", "openai"):
         assert s6s._response_model(_s6_cfg(via)) is not None, via
-
-
-def test_a_replayed_verdict_mints_no_discoveries():
-    from vvaharness.util.counters import COUNTERS
-    verified: list = []
-    sink = s6_verify._Sink(verified, [], s6_verify._S6Progress(2, _cfg(), "run"), 7,
-                           {}, set(), repo_root="/tmp/repo")
-    extra = [_discovery("src/other.py", 7)]
-    sink._discoveries(_finding(), VerificationOutcome.model_validate(
-        _outcome_json(additional_findings=extra) | {"replayed": True}))
-    assert verified == []
-    assert COUNTERS.get("s6_replayed_discoveries_dropped") == 1
-    sink._discoveries(_finding(), VerificationOutcome.model_validate(
-        _outcome_json(additional_findings=extra)))
-    assert [(f.file, f.line_start) for f in verified] == [("src/other.py", 7)]
 
 
 _PRIVATE_WORKER_PROBE = """
@@ -2654,3 +2223,95 @@ def test_tool_timeout_s_unset_leaves_vendor_default_untouched(monkeypatch):
 
     s6_verify.run([_finding()], _ctx(), _cfg())
     assert observed == [before]
+
+
+
+def test_the_batch_session_clock_stops_the_route_before_batch_deadline(monkeypatch):
+    seen: list = []
+
+    def fake_agentic(user, **kw):
+        seen.append(kw.get("timeout"))
+        return _reply(_outcome_json(fid=_fid(user), cvss=_GOOD_CVSS))
+    monkeypatch.setattr(registry, "agentic", fake_agentic)
+
+    s6_verify.run([_finding()], _ctx(), _cfg(batch_deadline=200, batch_wall_clock_ceiling=0))
+    assert 0 < seen[0] < 200
+
+
+def test_a_true_positive_held_below_the_gate_says_why_and_keeps_the_verifiers_reason():
+    verified, dropped = [], []
+    sink = s6_verify._Sink(verified, dropped, s6_verify._S6Progress(1, _cfg(), "run"), 7,
+                           repo_root="/tmp/repo")
+    sink._judged(_finding(), _voutcome(verdict="TRUE_POSITIVE", confidence=3, reason="reads user input"))
+    assert verified == []
+    assert [d.detail for d in dropped] == ["TRUE_POSITIVE at confidence 3/10, below gate 7: reads user input"]
+
+
+def test_the_findings_of_one_statement_share_a_session():
+    """Five findings of one file at four per session: two on one line are verified together, whether they are apart in the input or a cut falls between them."""
+    def batched(lines: tuple[int, ...]) -> list[list[str]]:
+        items = s6_batching.label([_finding(line_start=n, line_end=n) for n in lines])
+        return [[fid for fid, _ in b] for b in s6_batching.plan_batches(items, 4)]
+    assert batched((10, 40, 20, 30, 40)) == [["f0", "f2", "f1", "f4"], ["f3"]]
+    assert batched((10, 20, 30, 40, 40)) == [["f0", "f1", "f3", "f4"], ["f2"]]
+    assert [len(b) for b in batched((40,) * 6)] == [4, 2]
+
+
+def test_a_file_fills_its_own_sessions_in_line_order_then_joins_the_nearest_folder():
+    """A file is packed alone, in line order. An unfilled session takes partners in its own folder first, then in the folders above."""
+    def sessions(places: list[tuple[str, int]]) -> list[list[tuple[str, int]]]:
+        items = s6_batching.label([_finding(file=name, line_start=n, line_end=n) for name, n in places])
+        return [[(f.file, f.line_start) for _, f in b] for b in s6_batching.plan_batches(items, 4)]
+
+    def files(counts: dict[str, int]) -> list[list[str]]:
+        places = [(name, n) for name, count in counts.items() for n in range(count)]
+        return [[name for name, _ in b] for b in sessions(places)]
+
+    lines = [[n for _, n in b] for b in sessions([("a.py", n) for n in (10, 200, 12, 210, 210, 14, 220, 16)])]
+    assert lines == [[10, 12, 14, 16], [200, 210, 210, 220]]
+    assert files({"a.py": 3, "b.py": 4, "c.py": 1}) == [["a.py"] * 3 + ["c.py"], ["b.py"] * 4]
+    assert files({"src/api/a.py": 3, "src/api/b.py": 3, "src/api/c.py": 1, "src/db/d.py": 1}) == [
+        ["src/api/a.py"] * 3 + ["src/api/c.py"], ["src/api/b.py"] * 3 + ["src/db/d.py"]]
+
+
+def test_a_same_control_judgement_holds_only_for_two_named_findings_of_one_place_in_its_session():
+    from vvaharness.util.counters import COUNTERS
+    httponly = _finding(line_start=30, line_end=30, cwe="CWE-1004", title="Cookie without HttpOnly")
+    secure = _finding(line_start=30, line_end=30, cwe="CWE-614", title="Cookie without Secure")
+    csrf = _finding(line_start=31, line_end=31, cwe="CWE-352", title="No CSRF token")
+    vague = _finding(line_start=30, line_end=30, cwe="CWE-20", title="Unvalidated input")
+    batch = [("f0", httponly), ("f1", secure), ("f2", csrf), ("f3", vague)]
+    verified, dropped = [], []
+    sink = s6_verify._Sink(verified, dropped, s6_verify._S6Progress(6, _cfg(), "run"), 7,
+                           repo_root="/tmp/repo")
+    sink.accept(batch, {"f0": _voutcome(finding_id="f0", same_control_as="f1"),
+                        "f1": _voutcome(finding_id="f1", same_control_as="f9"),
+                        "f2": _voutcome(finding_id="f2", same_control_as="f0"),
+                        "f3": _voutcome(finding_id="f3", same_control_as="f0")})
+    sink.accept(batch[:2], {"f0": _voutcome(finding_id="f0", same_control_as="f1", replayed=True),
+                            "f1": _voutcome(finding_id="f1", same_control_as="f1")})
+    # A named finding that this session refuted, or held below the gate, is no confirmed control
+    sink.accept(batch[:2], {"f0": _voutcome(finding_id="f0", same_control_as="f1"),
+                            "f1": _voutcome(finding_id="f1", verdict="FALSE_POSITIVE")})
+    sink.accept(batch[:2], {"f0": _voutcome(finding_id="f0", same_control_as="f1"),
+                            "f1": _voutcome(finding_id="f1", confidence=3)})
+    # A refuted finding names nothing, even a confirmed one
+    sink.accept(batch[:2], {"f0": _voutcome(finding_id="f0", verdict="FALSE_POSITIVE", same_control_as="f1"),
+                            "f1": _voutcome(finding_id="f1")})
+    assert [f.same_control_as for f in verified] == ["CWE-614", "", "", "", "", "", "", "", ""]
+    assert (COUNTERS.get("s6_same_control_recorded"), COUNTERS.get("s6_same_control_ignored")) == (1, 8)
+
+
+def test_a_same_control_judgement_on_a_ruled_pair_of_separate_controls_is_not_stored():
+    from vvaharness.util.counters import COUNTERS
+    stored = _finding(line_start=13, line_end=13, cwe="CWE-256", title="Password stored in plaintext")
+    hardcoded = _finding(line_start=13, line_end=13, cwe="CWE-798", title="Hard-coded credential")
+    verified, dropped = [], []
+    sink = s6_verify._Sink(verified, dropped, s6_verify._S6Progress(2, _cfg(), "run"), 7,
+                           repo_root="/tmp/repo")
+    sink.accept([("f0", stored), ("f1", hardcoded)],
+                {"f0": _voutcome(finding_id="f0"),
+                 "f1": _voutcome(finding_id="f1", same_control_as="f0")})
+    assert [(f.cwe, f.same_control_as) for f in verified] == [("CWE-256", ""), ("CWE-798", "")]
+    assert (COUNTERS.get("s6_same_control_ruled_separate"),
+            COUNTERS.get("s6_same_control_recorded")) == (1, 0)

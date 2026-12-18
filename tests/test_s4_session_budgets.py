@@ -12,9 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""s4/session.py's output-ceiling forwarding: knob(), not getattr, and the
-json-repair re-ask reuses the same configured ceiling rather than a
-hardcoded literal."""
+"""s4/session.py's dispatch wiring: what each session receives (output ceiling, turn
+and call limits, tool list, graph-gated prompts), the json-repair re-ask included,
+and fresh middleware on every attempt."""
 from __future__ import annotations
 
 import json
@@ -22,12 +22,17 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from fixtures.ctx_builders import make_ctx
 from langchain.agents.middleware import TodoListMiddleware
 
-from vvaharness.models import ContextPackage
-from vvaharness.models.scan.work import InvestigationUnit
+from vvaharness.backends.harness.models import CallTimeoutError
 from vvaharness.codegraph.tools import GRAPH_TOOL_NAMES
+from vvaharness.models import ContextPackage, Finding, VulnClass
+from vvaharness.models.scan.work import InvestigationUnit
+from vvaharness.pipeline.stages.replay import Transcript
+from vvaharness.pipeline.stages.s2 import session as s2_session
 from vvaharness.pipeline.stages.s4 import session as s4_session
+from vvaharness.pipeline.stages.s6 import session as s6_session
 
 
 def _ctx() -> ContextPackage:
@@ -56,9 +61,8 @@ def _refuted_reply(unit_id: str) -> str:
                        "rationale": "no reachable sink", "findings": []})
 
 
-def test_investigate_unit_forwards_configured_max_tokens_not_the_default(monkeypatch):
-    """48000, not the registered default (64000): proves the value is read
-    from config, not coincidentally matched by a hardcoded literal."""
+def test_investigate_unit_forwards_the_hardcoded_max_tokens(monkeypatch):
+    """The S4 output-token budget is hardcoded now (_MAX_TOKENS); a config override has no effect."""
     captured = {}
 
     def fake_dispatch_agentic(*_a, **kw):
@@ -69,28 +73,7 @@ def test_investigate_unit_forwards_configured_max_tokens_not_the_default(monkeyp
     unit = _unit()
     s4_session.investigate_unit(unit, _ctx(), Path("/nonexistent-repo"),
                                 _cfg(max_tokens=48000))
-    assert captured["max_output_tokens"] == 48000
-
-
-def test_investigate_unit_explicit_null_max_tokens_still_dispatches_default(monkeypatch):
-    """`step4.max_tokens: null` (present, explicitly unset) must resolve to
-    the registered default (64000), not to None -- knob(), not getattr, is
-    what investigate_unit reads it with. getattr(s4, "max_tokens", None)
-    looked identical for an ABSENT key but silently returned None (and let
-    deepagents fall back to its own, DIFFERENT internal 16000 ceiling) for
-    an explicit null, since the attribute exists on the namespace with
-    value None."""
-    captured = {}
-
-    def fake_dispatch_agentic(*_a, **kw):
-        captured.update(kw)
-        return _refuted_reply("threat-t1")
-
-    monkeypatch.setattr(s4_session._deepagents, "dispatch_agentic", fake_dispatch_agentic)
-    unit = _unit()
-    cfg = _cfg(max_tokens=None)  # explicit null, not absent
-    s4_session.investigate_unit(unit, _ctx(), Path("/nonexistent-repo"), cfg)
-    assert captured["max_output_tokens"] == 64000
+    assert captured["max_output_tokens"] == s4_session._MAX_TOKENS
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -144,6 +127,38 @@ def _assert_graph_tools_named(rendered: str, expected: bool) -> None:
             "registered")
 
 
+@pytest.mark.parametrize("override", [None, 3])
+@pytest.mark.parametrize(("section", "default", "build"), [
+    ("step2", 64, lambda cfg: s2_session._call_budget(cfg, None)),
+    ("step4", 50, lambda cfg: s4_session._call_budget(cfg, "InvestigationOutcome")),
+    ("step6_verify", 50, lambda cfg: s6_session._call_budget(cfg, 1)),
+])
+def test_the_session_model_call_cap_comes_from_config(section, default, build, override):
+    knobs = {} if override is None else {"max_model_calls": override}
+    cfg = SimpleNamespace(**{section: SimpleNamespace(**knobs)})
+    assert build(cfg)._limit == (default if override is None else override)
+
+
+def test_a_batched_session_with_no_call_cap_renders_the_unbudgeted_plan(monkeypatch):
+    captured = _capture_dispatch(monkeypatch, _BATCH_REPLY)
+    second = _unit().model_copy(update={"id": "threat-t2"})
+    s4_session._batch_reply([_unit(), second], _ctx(), Path("/nonexistent-repo"),
+                            _planning_cfg(max_model_calls=0))
+    assert "MODEL CALLS FOR THIS" not in captured["prompt"]
+    assert s4_session.session_call_budget(_cfg(max_model_calls=0), 2) == 0
+
+
+@pytest.mark.parametrize(("step4", "expected"), [({"max_turns": 7}, 7), ({}, 100)])
+def test_the_session_turn_limit_comes_from_config(monkeypatch, step4, expected):
+    cfg = _cfg(**step4)
+    captured = _capture_dispatch(monkeypatch, _refuted_reply("threat-t1"))
+    s4_session.investigate_unit(_unit(), _ctx(), Path("/nonexistent-repo"), cfg)
+    assert captured["max_turns"] == expected
+    captured = _capture_dispatch(monkeypatch, _BATCH_REPLY)
+    s4_session._batch_reply([_unit()], _ctx(), Path("/nonexistent-repo"), cfg)
+    assert captured["max_turns"] == expected
+
+
 @pytest.mark.parametrize("max_model_calls", [0, 3])  # the breadth and the budgeted sweep
 def test_investigate_unit_prompt_set_names_no_graph_tool_when_ctx_has_no_graph_handle(
         monkeypatch, max_model_calls):
@@ -152,7 +167,7 @@ def test_investigate_unit_prompt_set_names_no_graph_tool_when_ctx_has_no_graph_h
                                 Path("/nonexistent-repo"),
                                 _planning_cfg(max_model_calls=max_model_calls))
     rendered = _rendered_prompt_set(captured)
-    assert "You have six graph tools" not in rendered
+    assert "You have five graph tools" not in rendered
     _assert_graph_tools_named(rendered, expected=False)
     assert "CALL-GRAPH NEIGHBOURHOODS:\n  auth\n" in rendered  # the names stay as context
 
@@ -166,7 +181,7 @@ def test_investigate_unit_prompt_set_names_graph_tools_when_a_real_graph_is_pres
     s4_session.investigate_unit(_unit(communities=["auth"]), ctx, Path("/nonexistent-repo"),
                                 _planning_cfg(max_model_calls=max_model_calls))
     rendered = _rendered_prompt_set(captured)
-    assert "You have six graph tools" in rendered
+    assert "You have five graph tools" in rendered
     _assert_graph_tools_named(rendered, expected=True)
 
 
@@ -193,10 +208,10 @@ def test_investigate_batch_prompt_set_names_graph_tools_when_a_real_graph_is_pre
     _assert_graph_tools_named(_rendered_prompt_set(captured), expected=True)
 
 
-def test_investigate_unit_repair_reuses_the_configured_ceiling_not_a_literal(
+def test_investigate_unit_repair_reuses_the_full_token_ceiling_not_a_clamp(
         monkeypatch):
-    """The json-repair re-ask must reuse step4.max_tokens, not the old
-    hardcoded 8000 -- a repair re-emits the FULL outcome, so a smaller
+    """The json-repair re-ask must reuse the full _MAX_TOKENS ceiling, not a
+    smaller literal -- a repair re-emits the FULL outcome, so a smaller
     budget would turn a recoverable shape error into a real truncation."""
     repair_calls = []
 
@@ -210,16 +225,14 @@ def test_investigate_unit_repair_reuses_the_configured_ceiling_not_a_literal(
     monkeypatch.setattr(s4_session._deepagents, "dispatch_agentic", fake_dispatch_agentic)
     monkeypatch.setattr(s4_session._deepagents, "dispatch_prompt", fake_dispatch_prompt)
     unit = _unit()
-    s4_session.investigate_unit(unit, _ctx(), Path("/nonexistent-repo"),
-                                _cfg(max_tokens=48000))
+    s4_session.investigate_unit(unit, _ctx(), Path("/nonexistent-repo"), _cfg())
     assert len(repair_calls) == 1
-    assert repair_calls[0]["max_tokens"] == 48000
+    assert repair_calls[0]["max_tokens"] == s4_session._MAX_TOKENS
 
 
-def test_investigate_batch_repair_reuses_the_configured_ceiling_not_a_literal(
+def test_investigate_batch_repair_reuses_the_full_token_ceiling_not_a_clamp(
         monkeypatch):
-    """Same rule as investigate_unit's repair, for the shared-batch path
-    (used to hardcode 16000)."""
+    """Same rule as investigate_unit's repair, for the shared-batch path."""
     repair_calls = []
 
     def fake_dispatch_agentic(*_a, **_kw):
@@ -232,10 +245,9 @@ def test_investigate_batch_repair_reuses_the_configured_ceiling_not_a_literal(
     monkeypatch.setattr(s4_session._deepagents, "dispatch_agentic", fake_dispatch_agentic)
     monkeypatch.setattr(s4_session._deepagents, "dispatch_prompt", fake_dispatch_prompt)
     batch = [_unit()]
-    s4_session.investigate_batch(batch, _ctx(), Path("/nonexistent-repo"),
-                                 _cfg(max_tokens=48000))
+    s4_session.investigate_batch(batch, _ctx(), Path("/nonexistent-repo"), _cfg())
     assert len(repair_calls) == 1
-    assert repair_calls[0]["max_tokens"] == 48000
+    assert repair_calls[0]["max_tokens"] == s4_session._MAX_TOKENS
 
 
 def _assert_retry_gets_fresh_middleware(monkeypatch, run) -> None:
@@ -375,13 +387,13 @@ def test_investigate_unit_propagates_vvah_e007_uncaught_instead_of_degrading_sil
 
     def fake_dispatch_agentic(_prompt, **kw):
         budget = _model_call_budget_of(kw["parent_middleware"])
-        budget.wrap_model_call(_request(), _ok)   # spends the last slot: forced final turn
+        for _ in range(budget._limit):
+            budget.wrap_model_call(_request(), _ok)   # spends every slot: forced final turn
         return budget.wrap_model_call(_request(), _ok)   # still no outcome tool call: exhausted
 
     monkeypatch.setattr(s4_session._deepagents, "dispatch_agentic", fake_dispatch_agentic)
     with pytest.raises(ModelCallBudgetExhaustedError) as excinfo:
-        s4_session.investigate_unit(_unit(), _ctx(), Path("/nonexistent-repo"),
-                                    _cfg(max_model_calls=1))
+        s4_session.investigate_unit(_unit(), _ctx(), Path("/nonexistent-repo"), _cfg())
     assert excinfo.value.error_code == "VVAH-E007"
     assert excinfo.value.stage == "s4 threat-t1"
 
@@ -395,3 +407,116 @@ def test_investigate_unit_forwards_its_allowed_tools(monkeypatch, step4_kwargs, 
     captured = _capture_dispatch(monkeypatch, _refuted_reply("threat-t1"))
     s4_session.investigate_unit(_unit(), _ctx(), Path("/nonexistent-repo"), _cfg(**step4_kwargs))
     assert captured.get("allowed_tools") == expected
+
+
+def _clock_stubs(monkeypatch, module) -> dict:
+    """Stubs a stage's deadline, resume and tool-free replay seams; what each was given lands in the dict."""
+    seen: dict = {"prompt_timeouts": []}
+
+    def deadline(call, *, seconds, **_kw):
+        seen["deadline"] = seconds
+        raise CallTimeoutError("slow", stage="t")
+
+    monkeypatch.setattr(module, "run_with_deadline", deadline)
+    monkeypatch.setattr(module, "resume_or_replay",
+                        lambda sid, replay, **kw: seen.update(resume=kw["timeout"]) or "ok")
+    monkeypatch.setattr(module._deepagents, "dispatch_prompt",
+                        lambda prompt, **kw: seen["prompt_timeouts"].append(kw["timeout"]) or "ok")
+    return seen
+
+
+def test_s2_clocks_come_from_the_step2_config(monkeypatch):
+    seen = _clock_stubs(monkeypatch, s2_session)
+    cfg = SimpleNamespace(
+        step2=SimpleNamespace(baseline="none", deadline=111, resume_timeout=22,
+                              replay_timeout=33, timeout=44),
+        models=SimpleNamespace(threatmodel=SimpleNamespace(id="m", via="deepagents")))
+    ctx = make_ctx(graph_handle=None)
+    assert s2_session._threatmodel_call("user", cfg, "/nonexistent-repo", ctx) == "ok"
+    route = SimpleNamespace(response_model=None)
+    s2_session._replay_leg("user", cfg, "/nonexistent-repo", "sys", Transcript(), route)
+    s2_session._oneshot("p", cfg, "/nonexistent-repo", "sys", route, tag="t", effort=None)
+    assert (seen["deadline"], seen["resume"], seen["prompt_timeouts"]) == (111, 22, [33, 44])
+
+
+def test_s4_clocks_come_from_the_step4_config(monkeypatch):
+    seen = _clock_stubs(monkeypatch, s4_session)
+    cfg = SimpleNamespace(models=SimpleNamespace(deepdive="m"),
+                          step4=SimpleNamespace(deadline=111, resume_timeout=22, replay_timeout=33))
+    assert s4_session._deadline_bounded(lambda: "x", lambda: "y", cfg=cfg, tag="t",
+                                        session_id="s") == "ok"
+    s4_session._replay_call("p", Transcript(), cfg=cfg, repo_root=Path("."), tag="t",
+                            response_model=None)
+    assert (seen["deadline"], seen["resume"], seen["prompt_timeouts"]) == (111, 22, [33])
+
+
+def test_s6_clocks_come_from_the_step6_config(monkeypatch):
+    seen = _clock_stubs(monkeypatch, s6_session)
+    cfg = SimpleNamespace(
+        models=SimpleNamespace(verify="m"),
+        step6_verify=SimpleNamespace(batch_deadline=111, resume_timeout=22, replay_timeout=33))
+    finding = Finding(chunk_id="chunk-01", file="src/app.py", line_start=10, line_end=12,
+                      vuln_class=VulnClass.INJECTION, title="SQL injection in handler",
+                      description="user input flows into a raw query",
+                      code_snippet="cur.execute('SELECT ' + user_in)")
+    items = [("f0", finding)]
+    ctx = ContextPackage(repo_root="/nonexistent-repo", language="python")
+    assert s6_session._dispatch(items, ctx, cfg, [], "t") == "ok"
+    s6_session._replay_leg(items, ctx, cfg, "t", Transcript())
+    assert (seen["deadline"], seen["resume"], seen["prompt_timeouts"]) == (111, 22, [33])
+
+
+def test_s4_session_clock_stops_the_route_before_the_configured_deadline():
+    def clock(deadline: int) -> float:
+        cfg = SimpleNamespace(models=SimpleNamespace(deepdive="m"),
+                              step4=SimpleNamespace(deadline=deadline))
+        return s4_session._session_timeout(cfg, None)
+
+    assert 0 < clock(111) < 111 < clock(5000)
+
+
+def _unclocked_stubs(monkeypatch, module) -> list:
+    """A call that times out on a dead connection, and a resume seam that records any use."""
+    resumed: list = []
+
+    def dead_connection(call, **_kw):
+        raise CallTimeoutError("dead connection", stage="t")
+
+    monkeypatch.setattr(module, "run_with_deadline", dead_connection)
+    monkeypatch.setattr(module, "resume_or_replay",
+                        lambda *a, **kw: resumed.append(kw) or "resumed")
+    return resumed
+
+
+def test_s2_with_no_clock_raises_a_timeout_instead_of_replaying(monkeypatch):
+    resumed = _unclocked_stubs(monkeypatch, s2_session)
+    cfg = SimpleNamespace(
+        step2=SimpleNamespace(baseline="none", deadline=0, resume_timeout=0,
+                              replay_timeout=0, timeout=0),
+        models=SimpleNamespace(threatmodel=SimpleNamespace(id="m", via="deepagents")))
+    with pytest.raises(CallTimeoutError):
+        s2_session._threatmodel_call("user", cfg, "/nonexistent-repo", make_ctx(graph_handle=None))
+    assert resumed == []
+
+
+def test_s4_with_no_clock_raises_a_timeout_instead_of_replaying(monkeypatch):
+    resumed = _unclocked_stubs(monkeypatch, s4_session)
+    cfg = SimpleNamespace(models=SimpleNamespace(deepdive="m"),
+                          step4=SimpleNamespace(deadline=0, resume_timeout=0, replay_timeout=0))
+    with pytest.raises(CallTimeoutError):
+        s4_session._deadline_bounded(lambda: "x", lambda: "y", cfg=cfg, tag="t", session_id="s")
+    assert resumed == []
+
+
+def test_s6_with_no_clock_raises_a_timeout_instead_of_replaying(monkeypatch):
+    resumed = _unclocked_stubs(monkeypatch, s6_session)
+    cfg = SimpleNamespace(
+        models=SimpleNamespace(verify="m"),
+        step6_verify=SimpleNamespace(batch_deadline=0, resume_timeout=0, replay_timeout=0,
+                                     batch_wall_clock_ceiling=0))
+    finding = Finding(chunk_id="chunk-01", file="src/app.py", line_start=10, line_end=12,
+                      vuln_class=VulnClass.INJECTION, title="SQL injection in handler")
+    ctx = ContextPackage(repo_root="/nonexistent-repo", language="python")
+    with pytest.raises(CallTimeoutError):
+        s6_session._dispatch([("f0", finding)], ctx, cfg, [], "t")
+    assert resumed == []

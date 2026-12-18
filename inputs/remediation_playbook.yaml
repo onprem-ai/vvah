@@ -37,8 +37,10 @@ schema_version: "1.0"
 # Global policy — applies to every entry unless overridden
 # ----------------------------------------------------------------------------
 policy:
-  max_diff_lines: 40            # reject any candidate larger than this
-  max_files_touched: 2
+  # The post-gate reverts a patch over either cap and routes the finding to a human. A line
+  # counts when the patch adds or removes it; a whole-file rewrite counts every line.
+  max_diff_lines: 40            # most lines one patch may add plus remove
+  max_files_touched: 2          # most files one patch may change
   allow_new_dependencies: false # override per-strategy with `allowed_deps`
   candidates_per_finding: 3     # N patches generated, validation picks winner
   forbid_patterns:              # hard-reject if patch contains any of these

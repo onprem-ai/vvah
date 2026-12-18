@@ -152,3 +152,43 @@ def test_existing_files_are_left_as_is(_sandbox, capsys):
 
     assert (cwd / "AGENTS.md").read_text() == "custom content"
     assert "exists, left as-is" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("flag", ["--help", "-h", "help", "--HELP", "-H"])
+def test_help_prints_usage_and_runs_nothing(flag, _sandbox, monkeypatch, capsys):
+    """Regression guard: asking setup for help ran the wizard -- the MITRE download, every
+    readiness check, and with --write-env on the line a .env write."""
+    import importlib
+
+    from vvaharness.util import environment
+
+    # `vvaharness.cli` re-exports the `_setup` function, which shadows the module of that name.
+    setup_mod = importlib.import_module("vvaharness.cli._setup")
+
+    def ran(*_args, **_kwargs):
+        raise AssertionError("setup --help must not run the wizard")
+
+    monkeypatch.setattr(setup_mod, "_ensure_mitre", ran)
+    monkeypatch.setattr(setup_mod, "_prompt_for_remediation_inputs", ran)
+    monkeypatch.setattr(environment, "run_checks", ran)
+    cwd, _home = _sandbox
+
+    assert setup_mod._setup([flag, "--write-env"]) == 0
+
+    out = capsys.readouterr().out
+    assert out.startswith("usage: vvaharness setup")
+    for name in ("--config", "--refresh-mitre", "--write-env", "--install-agents"):
+        assert name in out
+    assert not (cwd / ".env").exists()
+
+
+def test_a_config_path_named_help_is_not_a_help_request():
+    """The token after `--config` is its path, so `--config help` still runs setup."""
+    import importlib
+
+    setup_mod = importlib.import_module("vvaharness.cli._setup")
+    assert not setup_mod._asks_help(["--config", "help"])
+    assert setup_mod._asks_help(["--config", "help", "help"])
+    # A flag after `--config` still asks for help, as it did before `help` was taken
+    assert setup_mod._asks_help(["--config", "--help"])
+    assert setup_mod._asks_help(["--config", "-h"])

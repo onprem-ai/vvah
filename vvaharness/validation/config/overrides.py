@@ -24,24 +24,18 @@ __all__ = ["ValidateOverrides"]
 
 
 class ValidateOverrides(TypedDict, total=False):
-    """Profile-sourced tunables consumed by ``load_config()``.
-
-    ``total=False`` because a profile sets only what it declares; every absent key falls back
-    directly to the shipped default — the ``VVAHARNESS_*`` environment is never consulted for
-    these (``_EnvScalars`` reads only its three credential/host-local scalars).
-    """
+    """Profile tunables for ``load_config()``; absent keys fall back to defaults, never env."""
 
     model: str
     via: str
     provider: str | None
     use_responses_api: bool | None
-    effort: EffortLevel
+    effort: EffortLevel | None
     max_turns: int
     max_budget_usd: float | None
     max_findings: int | None
     timeout: int
     max_model_calls: int
-    orchestrator_max_model_calls: int
     security_architect_model: str
     penetration_tester_model: str
     cross_repo_analyzer_model: str

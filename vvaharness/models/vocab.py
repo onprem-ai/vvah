@@ -34,6 +34,8 @@ __all__ = [
     "Severity",
     "VulnClass",
     "normalise_gate_name",
+    "sev_from_band",
+    "strongest",
 ]
 
 
@@ -62,6 +64,23 @@ class Severity(str, Enum):  # noqa: UP042  # StrEnum would change report render 
 
 #: The one severity ranking (0 = most severe); three hand-written copies drifted apart once
 SEV_RANK: Final[dict[Severity, int]] = {s: i for i, s in enumerate(Severity)}
+
+_BAND_TO_SEV: Final[dict[str, Severity]] = {
+    "critical": Severity.CRITICAL,
+    "high": Severity.HIGH,
+    "medium": Severity.MEDIUM,
+    "low": Severity.LOW,
+}
+
+
+def strongest(severities: list[Severity]) -> Severity:
+    """The most severe band among *severities* (lower SEV_RANK = stronger)."""
+    return min(severities, key=lambda s: SEV_RANK[s])
+
+
+def sev_from_band(rating: str | None) -> Severity | None:
+    """A CVSS rating band as a Severity; None for a missing band, so the caller falls through."""
+    return _BAND_TO_SEV.get((rating or "").strip().lower())
 
 
 #: Offensive-priority bands, kept beside the severity vocabulary they qualify.

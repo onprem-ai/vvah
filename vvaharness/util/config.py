@@ -12,16 +12,48 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""One fail-safe reader for a dotted config knob, shared by every stage."""
+"""The one reader for a dotted config knob, shared by every stage."""
 from __future__ import annotations
 
+from vvaharness.config import _STEP_DEFAULTS
 
-def knob(cfg, path: str, default):
-    """``cfg.step8.chain_dedup``-style lookup by dotted *path*, else *default*."""
-    # Silent-failure by design: no config, missing key and explicit null ALL read as *default*
+_UNSET = object()
+
+
+def registered_default(path: str):
+    """The registered default for dotted *path*; KeyError when *path* is not a registered knob."""
+    node = _STEP_DEFAULTS
+    for part in path.split("."):
+        node = node[part]
+    return node
+
+
+def _lookup(cfg, path: str):
+    """The value at dotted *path*: None for an explicit null, _UNSET when any segment is absent."""
     node = cfg
     for part in path.split("."):
-        node = getattr(node, part, None)
         if node is None:
-            return default
+            return _UNSET
+        node = getattr(node, part, _UNSET)
+        if node is _UNSET:
+            return _UNSET
     return node
+
+
+def knob(cfg, path: str, default=_UNSET):
+    """``cfg.step4.parallel``-style lookup by dotted *path*; unset or null reads the registered default, else *default*."""
+    value = _lookup(cfg, path)
+    if value is not _UNSET and value is not None:
+        return value
+    return registered_default(path) if default is _UNSET else default
+
+
+def effort_tier(cfg, path: str) -> str | None:
+    """The reasoning tier at *path*: the registered default when unset, None for an explicit null or a non-tier value."""
+    value = _lookup(cfg, path)
+    if value is _UNSET:
+        value = registered_default(path)
+    return (value.strip() or None) if isinstance(value, str) else None
+
+
+__all__ = ["effort_tier", "knob", "registered_default"]

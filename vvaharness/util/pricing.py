@@ -173,23 +173,14 @@ def _selected_source(cfg_pricing_file: str | None) -> tuple[str, str] | None:
     return None
 
 
-def load_pricing(cfg_pricing_file: str | None) -> PricingTable | None:
-    """Load the active price table, or ``None`` when costing is unavailable."""
-    # ``VVAHARNESS_PRICING_FILE`` overrides *cfg_pricing_file*.
-    selected = _selected_source(cfg_pricing_file)
-    if selected is None:
-        return None
-    raw_path, source = selected
-    return _table_from_file(Path(raw_path).expanduser(), source)
-
-
 #: Keyed on the RESOLVED (path, source), so a VVAHARNESS_PRICING_FILE change is a distinct entry
 _PRICING_CACHE: dict[tuple[str, str] | None, PricingTable | None] = {}
 _PRICING_CACHE_LOCK = threading.Lock()
 
 
 def load_pricing_cached(cfg_pricing_file: str | None) -> PricingTable | None:
-    """Memoized ``load_pricing`` — same contract, one disk read per distinct resolved table."""
+    """The active price table, or ``None`` when costing is unavailable; one disk read per table."""
+    # ``VVAHARNESS_PRICING_FILE`` overrides *cfg_pricing_file*.
     selected = _selected_source(cfg_pricing_file)
     with _PRICING_CACHE_LOCK:
         if selected not in _PRICING_CACHE:

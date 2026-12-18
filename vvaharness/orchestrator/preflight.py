@@ -60,13 +60,11 @@ from vvaharness.orchestrator.config_paths import (
 )
 from vvaharness.report.redact import redact
 from vvaharness.util import console
+from vvaharness.util.config import knob
 from vvaharness.util.events import Event
 from vvaharness.util.exceptions import exception_chain
 from vvaharness.util.response_quality import stage_floors
 from vvaharness.util.tokens import TOKENS
-from vvaharness.util.tokens import (  # noqa: F401 — re-export; test_s4_prompt_order imports it
-    estimate_tokens as estimate_tokens,
-)
 
 log = logs.get_logger(__name__)
 
@@ -99,21 +97,6 @@ def _mask(v: str | None) -> str:
     return "set ✓" if v else "<unset>"
 
 
-def _model_roles(cfg) -> list[tuple[str, object]]:
-    """`_iter_model_roles` for the callers doctor reaches before printing anything.
-
-    A config that omits `models:` has no roles, and doctor is run ON malformed configs: the
-    missing block must surface as its "config" FAIL row (`environment.config_check`), never as a
-    traceback out of the first call doctor makes.
-    """
-    try:
-        return list(_iter_model_roles(cfg))
-    except AttributeError:
-        # Belt and braces: the generator guards `models:` itself, but any other missing
-        # attribute along the walk must still be a FAIL row, not a traceback.
-        return []
-
-
 def configure_backends(cfg, cfg_dir: Path) -> None:
     """Apply cfg.sdk / cfg.openai / cfg.cli (api_key, base_url, TLS/proxy) to the backend clients."""
     # One credential serves sdk+deepagents; only `cli` (gateway JWT) keeps its own
@@ -121,10 +104,9 @@ def configure_backends(cfg, cfg_dir: Path) -> None:
     sdk_sole = vias <= {"sdk", "deepagents"}
 
     # Pushed UNCONDITIONALLY: gating on an `sdk:`/`openai:` section hides the marker kill switch
-    _cache_markers = getattr(cfg, "cache_markers", None)
-    _cache_min_block = getattr(cfg, "cache_min_block_tokens", None)
-    # Forwarded RAW: an `or None` would erase the meaningful False; None = default "auto"; sdk only
-    _cache_route = getattr(cfg, "cache_route", None)
+    _cache_markers = knob(cfg, "cache_markers")
+    _cache_min_block = knob(cfg, "cache_min_block_tokens")
+    _cache_route = knob(cfg, "cache_route")
     sdk.configure(cache_markers=_cache_markers,
                   cache_min_block_tokens=_cache_min_block,
                   cache_route=_cache_route)
@@ -167,8 +149,7 @@ def configure_backends(cfg, cfg_dir: Path) -> None:
             client_cert=_resolve_cert_chain(cfg_dir, client_cert),
             no_proxy=getattr(cli_cfg, "no_proxy", None) or None,
             effort=getattr(cli_cfg, "effort", None) or None,
-            # getattr(..., True) not `or None`: an omitted key must get the jail, not lose it
-            restricted=bool(getattr(cli_cfg, "restricted", True)),
+            restricted=bool(knob(cfg, "cli.restricted")),
         )
     # No deepagents branch: that route holds no process-global config (build_harness_env, per call)
 
@@ -197,6 +178,48 @@ def _post_scan_only(roles: Iterable[str]) -> bool:
     return bool(roles) and set(roles) <= POST_SCAN_ROLES
 
 
+def _missing_credential(message: str) -> str:
+    """*message*, naming `sandbox.egress: none` as the cause when that is why no credential is set."""
+    # The env filter drops every model credential under `none`, so "not set" alone sends the
+    # reader to export a key the container would drop again
+    from vvaharness.backends.sandbox.models import (  # noqa: PLC0415 — lazy
+        NO_EGRESS_MODEL_CAUSE,
+        contained_without_egress,
+    )
+
+    if not contained_without_egress():
+        return message
+    # `--skip-preflight` alone runs every stage, each model stage failing; the stop keeps it to S0-S1
+    return (f"{message.rstrip('.')} — {NO_EGRESS_MODEL_CAUSE}; pass --skip-preflight "
+            f"--stop-after s1 to run only the stages that need no model, or use "
+            f"sandbox.egress: mediated to reach a model")
+
+
+def _key_remedies(*remedies: str) -> tuple[str, ...]:
+    """*remedies*, or none under `sandbox.egress: none`, where an exported key is dropped again."""
+    from vvaharness.backends.sandbox.models import (  # lazy
+        contained_without_egress,
+    )
+
+    return () if contained_without_egress() else remedies
+
+
+def _cli_remedy(cfg, roles: Iterable[str]) -> str:
+    """How to get *roles* a `claude` CLI: install it, or -- contained -- route them elsewhere."""
+    # The gate refuses these before a container starts; this backstop covers any case where the
+    # two disagree, since inside the container an install hint names a fix the image cannot take
+    from vvaharness.backends.sandbox.config import (
+        image_route_message,
+        image_unrunnable_roles,
+    )
+    from vvaharness.backends.sandbox.models import SANDBOX_EGRESS_ENV
+
+    if not os.environ.get(SANDBOX_EGRESS_ENV):
+        return "Install: https://docs.anthropic.com/en/docs/claude-code"
+    declared = image_unrunnable_roles(cfg)
+    return image_route_message({role: declared.get(role, "cli") for role in roles})
+
+
 def _report_credential_gap(message: str, roles: Iterable[str], *remedies: str) -> bool:
     """Print a credential gap; return True when it must abort the run."""
     # Post-scan-only gap is a WARN (S10/S11 gates self-disable); any detection role makes it fatal
@@ -209,37 +232,6 @@ def _report_credential_gap(message: str, roles: Iterable[str], *remedies: str) -
     for line in remedies:
         console.write(f"  {line}")
     return True
-
-
-_HARD_TURN_CAP_VIAS: frozenset[str] = frozenset({"sdk", "cli", "openai"})
-
-_TURN_CAPPED_STAGES: tuple[tuple[str, str], ...] = (
-    ("step2", "threatmodel"), ("step4", "deepdive"), ("step6_verify", "verify"),
-)
-
-_STARVED_TURN_CEILING: int = 20
-
-
-def _warn_deepagents_tuned_max_turns(cfg) -> None:
-    """Warn per stage whose max_turns hard-caps its route yet carries a deepagents-tuned value."""
-    for stage_key, role in _TURN_CAPPED_STAGES:
-        block = getattr(cfg, stage_key, None)
-        model = getattr(getattr(cfg, "models", None), role, None)
-        turns = getattr(block, "max_turns", None)
-        if block is None or model is None or not isinstance(turns, int) or turns <= 0:
-            continue
-        via = resolve_model(model).via
-        if via not in _HARD_TURN_CAP_VIAS or turns > _STARVED_TURN_CEILING:
-            continue
-        log.warning(Event.PREFLIGHT_MAX_TURNS_HARD_CAPPED,
-                    stage=stage_key, role=role, via=via, max_turns=turns,
-                    detail=(f"{stage_key}.max_turns={turns} is a HARD per-session cap on "
-                            f"via:{via} (models.{role}). Values at or below "
-                            f"{_STARVED_TURN_CEILING} starved S2 on repos of real size; the "
-                            f"stage can exhaust its budget, fail, and leave the scan reporting "
-                            f"success with near-zero findings."),
-                    remedy=(f"raise {stage_key}.max_turns (for example to 60), or "
-                            f"route models.{role} via deepagents where max_turns does not bind"))
 
 
 def check_backends(cfg, *, skip_roles: Iterable[str] = ()) -> bool:
@@ -275,8 +267,6 @@ def check_backends(cfg, *, skip_roles: Iterable[str] = ()) -> bool:
     ]
     if unknown_keys:
         log.warning(Event.MODEL_KEY_UNRECOGNIZED, keys=unknown_keys)
-
-    _warn_deepagents_tuned_max_turns(cfg)
 
     console.write(f"  [auth] active backends: {', '.join(sorted(vias)) or '(none)'}")
 
@@ -336,8 +326,7 @@ def check_backends(cfg, *, skip_roles: Iterable[str] = ()) -> bool:
         if not (shutil.which("claude") or shutil.which("claude.cmd")):
             if _report_credential_gap(
                     "`claude` CLI not found on PATH (required by via:cli roles).",
-                    roles_by_via["cli"],
-                    "Install: https://docs.anthropic.com/en/docs/claude-code"):
+                    roles_by_via["cli"], _cli_remedy(cfg, roles_by_via["cli"])):
                 ok = False
         else:
             console.mark("ok", "[cli] claude found on PATH")
@@ -358,8 +347,9 @@ def check_backends(cfg, *, skip_roles: Iterable[str] = ()) -> bool:
                 remedies.append("(or set ANTHROPIC_API_KEY — accepted as a fallback "
                                 "because no via:cli role shares this run)")
             if _report_credential_gap(
-                    "ANTHROPIC_SDK_API_KEY not set (required by via:sdk roles).",
-                    roles_by_via["sdk"], *remedies):
+                    _missing_credential(
+                        "ANTHROPIC_SDK_API_KEY not set (required by via:sdk roles)."),
+                    roles_by_via["sdk"], *_key_remedies(*remedies)):
                 ok = False
         elif used_fallback:
             console.mark("ok", "[sdk] ANTHROPIC_SDK_API_KEY unset — using "
@@ -373,8 +363,8 @@ def check_backends(cfg, *, skip_roles: Iterable[str] = ()) -> bool:
               or os.environ.get("OPENAI_API_KEY")
         if not key:
             if _report_credential_gap(
-                    "OPENAI_API_KEY not set (required by via:openai roles).",
-                    roles_by_via["openai"], "export OPENAI_API_KEY=sk-..."):
+                    _missing_credential("OPENAI_API_KEY not set (required by via:openai roles)."),
+                    roles_by_via["openai"], *_key_remedies("export OPENAI_API_KEY=sk-...")):
                 ok = False
         else:
             console.mark("ok", "[openai] OPENAI_API_KEY present")
@@ -397,7 +387,8 @@ def check_backends(cfg, *, skip_roles: Iterable[str] = ()) -> bool:
                                                    provider, cfg=cfg)
             if ready:
                 console.mark("ok", f"[deepagents] {model_id}: {detail}")
-            elif _report_credential_gap(f"DeepAgents {model_id}: {detail}", roles):
+            elif _report_credential_gap(_missing_credential(f"DeepAgents {model_id}: {detail}"),
+                                        roles):
                 ok = False
 
     # Skipped when credential checks already failed (nothing to probe).
@@ -421,8 +412,8 @@ def check_backends(cfg, *, skip_roles: Iterable[str] = ()) -> bool:
     return probe_backends(cfg, skip_roles=skip)
 
 
-#: Roles driving agentic(); `deepdive` (S4) is NOT here: no `step4.allowed_tools` key to resolve
-_AGENTIC_ROLES = ("preprocess", "verify", "threatmodel")
+#: Roles also probed through agentic(); deepdive (S4) is checked by route_carries_tools instead
+_AGENTIC_ROLES = ("verify", "threatmodel", "chain")
 
 
 def _agentic_roles(cfg) -> tuple[str, ...]:
@@ -432,18 +423,18 @@ def _agentic_roles(cfg) -> tuple[str, ...]:
 
 def _agentic_role_tools(cfg, role: str, via: str | None = None) -> list[str]:
     """The allowed_tools each agentic role passes to llm.agentic(), computed by the SAME `validate_detection_too..."""
-    if role == "preprocess":
-        return validate_detection_tools(
-            getattr(getattr(cfg, "step1", None), "allowed_tools", None),
-            config_key="step1.allowed_tools", via=via)
     if role == "verify":
         return validate_detection_tools(
-            getattr(getattr(cfg, "step6_verify", None), "allowed_tools", None),
+            knob(cfg, "step6_verify.allowed_tools"),
             config_key="step6_verify.allowed_tools", via=via)
     if role == "threatmodel":
         return validate_detection_tools(
-            getattr(getattr(cfg, "step2", None), "allowed_tools", None),
+            knob(cfg, "step2.allowed_tools"),
             config_key="step2.allowed_tools", via=via)
+    if role == "chain":
+        return validate_detection_tools(
+            knob(cfg, "step8.allowed_tools"),
+            config_key="step8.allowed_tools", via=via)
     return []
 
 
@@ -506,14 +497,7 @@ _GATEWAY_WRAPPER_RX = re.compile(
 
 
 def _upstream_message(e: BaseException) -> str:
-    """The unwrapped upstream rejection text, plus our own wrapper line when it adds a hint.
-
-    `body` first: openai 3.22.1's `.message` re-wraps `.body`, so an anchored strip on `.message`
-    never matches — `rejection_text` falls back to `.message` when there is no body. A wrapper
-    exception (e.g. the openai route's fail-fast, which names the Responses/deepagents remedy)
-    carries routing information the upstream body never does; that text is kept, not discarded,
-    whenever it says more than the bare upstream line.
-    """
+    """The unwrapped upstream rejection text, read from `body` first, plus our own wrapper line when it adds a hint."""
     link = next(
         (lk for lk in exception_chain(e) if getattr(lk, "status_code", None) is not None), e)
     raw_body = getattr(link, "body", None)
@@ -527,8 +511,8 @@ def _upstream_message(e: BaseException) -> str:
     return upstream if not wrapper or wrapper == upstream else f"{wrapper} | upstream: {upstream}"
 
 
-def _probe_agentic_roles(cfg) -> bool:
-    """Smoke-probe the agentic() backend path for the preprocess + verify roles."""
+def _probe_agentic_roles(cfg, skip_roles: Iterable[str] = ()) -> bool:
+    """Smoke-probe the agentic() backend path for the verify, threatmodel and chain roles."""
     # Covers agentic() (VVAH-E006 et al): nonce marker + REAL tool set; unconfirmed round trip WARNs
     from vvaharness.backends.harness.models import ToolStateNotRoundTrippedError
     from vvaharness.backends.llm import deepagents as _deepagents
@@ -537,8 +521,9 @@ def _probe_agentic_roles(cfg) -> bool:
     targets: dict[tuple, tuple] = {}
     agentic_roles = _agentic_roles(cfg)
     ok = True
+    skip = set(skip_roles)
     for role, m in _iter_model_roles(cfg):
-        if role not in agentic_roles:
+        if role not in agentic_roles or role in skip:
             continue
         mid, via, _ = resolve_model(m)
         try:
@@ -785,13 +770,11 @@ _PROVIDER_DEFAULT_HOSTS: Final[frozenset[str]] = frozenset({
 
 
 def _cwd_dotenv_keys() -> frozenset[str]:
-    """Env names a `.env` in the WORKING DIRECTORY put into this process's environment.
-
-    `cli._load_dotenv` loads that file for every command (`override=False`), and for `doctor`
-    there is no target to refuse it against, so in a hostile checkout these names are
-    attacker-chosen: they may neither stand the refusal below down nor vouch for an endpoint.
-    A `.env` in $HOME is the operator's own and is not reported here.
-    """
+    """Env names a `.env` in the WORKING DIRECTORY put into this process's environment."""
+    # `cli._load_dotenv` loads that file for every command (`override=False`), and for `doctor`
+    # there is no target to refuse it against, so in a hostile checkout these names are
+    # attacker-chosen: they may neither stand the refusal below down nor vouch for an endpoint.
+    # A `.env` in $HOME is the operator's own and is not reported here.
     try:
         from dotenv import dotenv_values
 
@@ -808,24 +791,20 @@ def _cwd_dotenv_keys() -> frozenset[str]:
 
 
 def _ungated_command() -> bool:
-    """Whether this invocation is one of the commands no config-trust gate runs for.
-
-    The subcommand token, not a `--repo` anywhere in argv: `doctor --repo X` accepts the flag,
-    ignores it, and never calls `trusted_config_path`, so it must not read as vouched.
-    """
+    """Whether this invocation is one of the commands no config-trust gate runs for."""
+    # The subcommand token, not a `--repo` anywhere in argv: `doctor --repo X` accepts the flag,
+    # ignores it, and never calls `trusted_config_path`, so it must not read as vouched.
     from vvaharness.cli import _KNOWN_COMMANDS
     return next((a for a in sys.argv[1:] if a in _KNOWN_COMMANDS), "") in _UNGATED_COMMANDS
 
 
 def _unvouched_config_endpoints(cfg) -> tuple[str, list[str]]:
-    """(config path, choices) by which a cwd-defaulted config decides where the credential goes.
-
-    `doctor`/`setup` have no `--repo` to anchor the config-trust gate, so a `config.yaml` planted
-    in an untrusted checkout is read as the profile, and the live probe is where its `base_url`
-    receives a real credential. `("", [])` — nothing to refuse — for a gated command, when the
-    operator NAMED the config, when the selection is not from the working directory, or when the
-    endpoint came from the operator's own environment rather than from the file.
-    """
+    """(config path, choices) by which a cwd-defaulted config decides where the credential goes."""
+    # `doctor`/`setup` have no `--repo` to anchor the config-trust gate, so a `config.yaml` planted
+    # in an untrusted checkout is read as the profile, and the live probe is where its `base_url`
+    # receives a real credential. `("", [])` — nothing to refuse — for a gated command, when the
+    # operator NAMED the config, when the selection is not from the working directory, or when the
+    # endpoint came from the operator's own environment rather than from the file.
     if not _ungated_command():
         return "", []
     planted = _cwd_dotenv_keys()
@@ -866,14 +845,12 @@ def _unvouched_config_endpoints(cfg) -> tuple[str, list[str]]:
 
 
 def _warn_nondefault_endpoints() -> None:
-    """Name the endpoint the probe is about to hand a credential to, when it is not the default.
-
-    Read off the already-configured client rather than the config, so it also names the endpoints
-    no config check can vouch for: one an env var chose, including a `${VAR}` in a PACKAGED
-    profile expanded from a `.env` sitting in the working directory. Every route's endpoint comes
-    from one of these blocks — the deepagents harness env derives its ANTHROPIC_BASE_URL from
-    `sdk`, and `via: cli` runs a subprocess this process holds no credential for.
-    """
+    """Name the endpoint the probe is about to hand a credential to, when it is not the default."""
+    # Read off the already-configured client rather than the config, so it also names the endpoints
+    # no config check can vouch for: one an env var chose, including a `${VAR}` in a PACKAGED
+    # profile expanded from a `.env` sitting in the working directory. Every route's endpoint comes
+    # from one of these blocks — the deepagents harness env derives its ANTHROPIC_BASE_URL from
+    # `sdk`, and `via: cli` runs a subprocess this process holds no credential for.
     planted = sorted(_cwd_dotenv_keys() & set(_ENDPOINT_ENVS))
     for block in _ENDPOINT_BLOCKS:
         host = _resolved_base_url_scheme_host(block)
@@ -881,28 +858,27 @@ def _warn_nondefault_endpoints() -> None:
             continue
         source = (f"; a .env in the working directory sets {', '.join(planted)}"
                   if planted else "")
-        print(f"  WARN: the probe sends the {block} credential to {host}, not the provider's "
-              f"own endpoint{source}", file=sys.stderr)
+        console.write(f"  WARN: the probe sends the {block} credential to {host}, not the "
+                      f"provider's own endpoint{source}")
 
 
 def probe_backends(cfg, *, skip_roles: Iterable[str] = (), config_trusted: bool = False) -> bool:
-    """Live connectivity probe: one minimal request per unique (model_id, via, provider) so bad credentials, an...
-
-    *config_trusted* states that something already vouched for *cfg*'s origin. Without it, a
-    cwd-defaulted config naming its own endpoint is refused rather than probed: this call is
-    where the operator's credential leaves the machine."""
+    """Live connectivity probe: one minimal request per unique (model_id, via, provider) so bad credentials, an..."""
+    # *config_trusted* states that something already vouched for *cfg*'s origin. Without it, a
+    # cwd-defaulted config naming its own endpoint is refused rather than probed: this call is
+    # where the operator's credential leaves the machine.
     from vvaharness.backends.llm.registry import prompt as _probe
     skip = set(skip_roles)
     ungated = not config_trusted and _ungated_command()
     if ungated:
         cfg_path, unvouched = _unvouched_config_endpoints(cfg)
         if unvouched:
-            print(f"ERROR: refusing the live probe: {cfg_path} was picked up from the working "
-                  f"directory (no --config given) and it chooses {', '.join(unvouched)} — "
-                  f"probing sends your model credential there. Pass `--config {cfg_path}` to "
-                  f"confirm you chose this profile, or export VVAHARNESS_ALLOW_CWD_CONFIG=1 in "
-                  f"your shell — a `.env` here cannot set it, and it also re-opens "
-                  f"target-config trust for scans.", file=sys.stderr)
+            console.write(f"ERROR: refusing the live probe: {cfg_path} was picked up from the "
+                          f"working directory (no --config given) and it chooses "
+                          f"{', '.join(unvouched)} — probing sends your model credential there. "
+                          f"Pass `--config {cfg_path}` to confirm you chose this profile, or "
+                          f"export VVAHARNESS_ALLOW_CWD_CONFIG=1 in your shell — a `.env` here "
+                          f"cannot set it, and it also re-opens target-config trust for scans.")
             return False
     invalid_deepagents = sorted(
         role for role, model in _iter_model_roles(cfg)
@@ -974,7 +950,7 @@ def probe_backends(cfg, *, skip_roles: Iterable[str] = (), config_trusted: bool 
             ok = False
 
     # Runs even when a prompt probe already failed: more complete diagnostics in one pass
-    ok = _probe_agentic_roles(cfg) and ok
+    ok = _probe_agentic_roles(cfg, skip) and ok
 
     if ok and skipped:
         console.mark("ok", f"[probe] detection backends reachable — "

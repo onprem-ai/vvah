@@ -32,32 +32,40 @@ from types import SimpleNamespace
 import pytest
 
 import vvaharness.backends.harness.deepagents.client as da_client
-import vvaharness.backends.harness.deepagents.evidence_gate as evidence_gate
-import vvaharness.backends.harness.deepagents.options.model_building as model_building
-import vvaharness.backends.harness.deepagents.options.response_format as response_format
-import vvaharness.backends.harness.deepagents.tool_budget as tool_budget
 import vvaharness.backends.harness.deepagents.tools as da_tools
 import vvaharness.backends.harness.deepagents.usage as da_usage
 import vvaharness.backends.llm.cli as llm_cli
-import vvaharness.backends.llm.cli_mcp as cli_mcp
 import vvaharness.backends.llm.deepagents as da
 import vvaharness.backends.llm.openai as llm_openai
 import vvaharness.backends.llm.registry as llm_registry
-import vvaharness.backends.llm.sdk as sdk
-import vvaharness.backends.llm.tool_adapter as tool_adapter
 import vvaharness.backends.llm.tools as llm_tools
-import vvaharness.pipeline.stages.s2 as s2
+import vvaharness.codegraph.tools as graph_tools
+import vvaharness.config as config_mod
+import vvaharness.orchestrator.store.reference as store_reference
 import vvaharness.pipeline.stages.s4.session as s4_session
-import vvaharness.pipeline.stages.s4_deepdive as s4_deepdive
+import vvaharness.pipeline.stages.s5.anchor as s5_anchor
 import vvaharness.pipeline.stages.s6.session as s6_session
-from vvaharness.pipeline.stages import s6_verify
-import vvaharness.remediation_agent.plugin_runner as plugin_runner
+import vvaharness.pipeline.stages.s8.session as s8_session
 import vvaharness.util.warn_once as warn_once_mod
-import vvaharness.orchestrator.store as store
-import vvaharness.validation.config.validate_role as validate_role
-from vvaharness.orchestrator import batch
+from vvaharness import skills
+from vvaharness.backends.harness import middleware_hooks
+from vvaharness.backends.harness.deepagents import (
+    evidence_gate,
+    tool_budget,
+)
+from vvaharness.backends.harness.deepagents.options import (
+    model_building,
+    response_format,
+)
+from vvaharness.backends.llm import cli_mcp, sdk
+from vvaharness.orchestrator import batch, content_id, store
 from vvaharness.orchestrator.scan import ScanOutcome
+from vvaharness.pipeline.stages import s2, s4_deepdive
+from vvaharness.remediation_agent import plugin_runner
+from vvaharness.remediation_agent.plugin_runner import run as plugin_runner_run
+from vvaharness.util import scan_progress
 from vvaharness.util.warn_once import reset_warn_once_registries, warn_once
+from vvaharness.validation.config import validate_role
 
 # (registry set, distinctive one-shot message) — one entry per warn-once
 # scope in the process. The sets are pinned BY NAME on their owning modules,
@@ -65,6 +73,8 @@ from vvaharness.util.warn_once import reset_warn_once_registries, warn_once
 # objects in place, never re-home them.
 _SCOPES = (
     (store._PERM_WARNED, "WARNONCE-TEST perm"),
+    (store_reference._WARNED_REFERENCE, "WARNONCE-TEST reference"),
+    (skills._WARNED_INJECT, "WARNONCE-TEST skills-inject"),
     (da._NO_USAGE_WARNED_TAGS, "WARNONCE-TEST no-usage"),
     (da._WARNED_LEGACY_KW, "WARNONCE-TEST legacy-kw"),
     (da_tools._WARNED_UNKNOWN_TOOLS, "WARNONCE-TEST unknown-tool"),
@@ -79,25 +89,35 @@ _SCOPES = (
     # coverage, so repo N>1 in a batch run silently lost these diagnostics.
     (llm_openai._WARNED_DROPS, "WARNONCE-TEST openai-drops"),
     (sdk._WARNED_DROPS, "WARNONCE-TEST sdk-drops"),
-    (tool_adapter._WARNED, "WARNONCE-TEST tool-adapter"),
+    (middleware_hooks._WARNED, "WARNONCE-TEST middleware-hooks"),
     (cli_mcp._WARNED, "WARNONCE-TEST cli-mcp"),
     (da._WARNED_DROPPED_KNOBS, "WARNONCE-TEST dropped-knobs"),
     (llm_registry._WARNED_CLI_DROPPED, "WARNONCE-TEST cli-dropped"),
     (llm_cli._WARNED_CAPS, "WARNONCE-TEST caps"),
     (s2._WARNED_NO_GRAPH_TOOLS, "WARNONCE-TEST s2-no-graph-tools"),
-    (s2._WARNED_DEGENERATE_GRAPH, "WARNONCE-TEST s2-degenerate-graph"),
+    (s2.session._WARNED_DEGENERATE_GRAPH, "WARNONCE-TEST s2-degenerate-graph"),
     (s4_session._WARNED_DEGENERATE_GRAPH, "WARNONCE-TEST s4-degenerate-graph"),
     (s6_session._WARNED_NO_GRAPH, "WARNONCE-TEST s6-no-graph"),
     (s6_session._WARNED_DEGENERATE_GRAPH, "WARNONCE-TEST s6-degenerate-graph"),
+    (s8_session._WARNED, "WARNONCE-TEST s8-chain-review"),
     (model_building._INFERRED_VENDOR_WARNED, "WARNONCE-TEST inferred-vendor"),
     (plugin_runner._WARNED_CLI_REDACTION, "WARNONCE-TEST cli-redaction"),
+    (plugin_runner._WARNED_DEEPAGENTS_EGRESS, "WARNONCE-TEST deepagents-fix-egress"),
+    (plugin_runner_run._WARNED_SYMLINK_ESCAPE, "WARNONCE-TEST symlink-escape"),
+    (plugin_runner_run._WARNED_TREE_BUDGET, "WARNONCE-TEST tree-budget"),
     (s4_deepdive._WARNED_REDACTED_SOURCE, "WARNONCE-TEST s4-redacted-source"),
-    (s6_verify._WARNED_REPLAYED_DISCOVERIES, "WARNONCE-TEST s6-replayed-discoveries"),
+    (s5_anchor._WARNED_CALL_SITES, "WARNONCE-TEST s5-anchor-call-sites"),
+    (content_id._WARNED, "WARNONCE-TEST s5-content-id-no-function"),
     (validate_role._WARNED_VIA_REWRITE, "WARNONCE-TEST validate-via-rewrite"),
     (tool_budget._WARNED_EXHAUSTED, "WARNONCE-TEST tool-budget-exhausted"),
     (evidence_gate._WARNED_RELENTED, "WARNONCE-TEST evidence-gate-relented"),
     (response_format._WARNED_DROPS, "WARNONCE-TEST response-format-drops"),
     (llm_tools._WARNED_POST_SCAN_READ, "WARNONCE-TEST post-scan read"),
+    (config_mod._WARNED_RETIRED, "WARNONCE-TEST retired-config-keys"),
+    (config_mod._WARNED_STATE_CHANGING, "WARNONCE-TEST state-changing-methods"),
+    (config_mod._WARNED_S8_TURNS, "WARNONCE-TEST short-s8-review"),
+    (graph_tools._WARNED_TOOL_FAILED, "WARNONCE-TEST graph-tool-failed"),
+    (scan_progress._WARNED_LLM_REDACTION_FAILURE, "WARNONCE-TEST progress-redaction"),
 )
 
 
@@ -143,8 +163,10 @@ def _mk_repos(tmp_path, n=2):
 
 
 def _args(tmp_path, **over):
-    base = dict(workspace=str(tmp_path / "ws"), group_by_app=False,
-                stop_after=None, keep_clones=True, resume=False)
+    base = {
+        "workspace": str(tmp_path / "ws"), "group_by_app": False,
+        "stop_after": None, "keep_clones": True, "resume": False,
+    }
     base.update(over)
     return SimpleNamespace(**base)
 

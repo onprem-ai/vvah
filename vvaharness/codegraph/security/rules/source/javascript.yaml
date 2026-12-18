@@ -1,0 +1,49 @@
+# Copyright 2026 Visa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+rules:
+- id: js.source.request-params
+  kind: source
+  query: |
+    (member_expression object: (identifier) @o (#match? @o "^(req|request)$")
+                       property: (property_identifier) @p
+                       (#match? @p "^(query|params|body|cookies|headers|files|file|ip|ips)$")) @source
+  cite: https://expressjs.com/en/api.html#req.query
+- id: js.source.process-env
+  kind: source
+  query: |
+    (member_expression object: (identifier) @o (#eq? @o "process")
+                       property: (property_identifier) @p (#eq? @p "env")) @source
+  cite: https://nodejs.org/api/process.html#processenv
+- id: js.source.process-argv
+  kind: source
+  query: |
+    (member_expression object: (identifier) @o (#eq? @o "process")
+                       property: (property_identifier) @p (#eq? @p "argv")) @source
+  cite: https://nodejs.org/api/process.html#processargv
+- id: js.source.koa-request
+  kind: source
+  query: |
+    [(member_expression object: (member_expression object: (identifier) @o1 (#eq? @o1 "ctx")
+                                                   property: (property_identifier) @r (#eq? @r "request"))
+                        property: (property_identifier) @p1 (#match? @p1 "^(body|query|files|headers|header)$"))
+     (member_expression object: (identifier) @o2 (#eq? @o2 "ctx")
+                        property: (property_identifier) @p2 (#match? @p2 "^(params|query|querystring|cookies|headers|header)$"))] @source
+  cite: https://koajs.com/#request
+- id: js.source.express-request-accessors
+  kind: source
+  query: |
+    (call_expression function: (member_expression object: (identifier) @o (#match? @o "^(req|request)$")
+                                                  property: (property_identifier) @p (#match? @p "^(param|get|header)$"))) @source
+  cite: https://expressjs.com/en/api.html#req.get

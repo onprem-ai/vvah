@@ -12,53 +12,49 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Pre-dispatch detection of symlinks escaping the scanned repo (CWE-59).
-
-S10's write confinement is a permission-engine scope, not a path jail. An edit
-THROUGH an escaping link never modifies the link object, so ``git status`` and
-``changed_files_whole_tree`` see nothing and ``revert_files`` has no baseline —
-the one S10 hazard no post-gate can observe, hence caught before the model is
-handed a writer. Read-only and total: this reports, the caller refuses.
-"""
+"""Pre-dispatch, read-only detection of symlinks escaping the scanned repo; this reports and the caller refuses."""
 from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import NamedTuple
 
 #: Bounded like the post-gate's own worktree scan, so a huge tree cannot pin the pre-dispatch check
 _SCAN_FILE_MAX = 20000
 _SCAN_DIR_MAX = 20000
 
-#: Skipped: vendored trees hold thousands of legitimate links and S10 never patches them
+#: Skipped: vendored trees hold thousands of legitimate links (a venv's python links out of the
+#: tree) and S10 never patches them. A write through one is refused at write time instead.
 _SKIP_DIRS = frozenset({
     ".git", "node_modules", ".venv", "venv", "__pycache__",
     ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox",
 })
 
 
-def escaping_symlinks(repo: Path) -> dict[str, str]:
-    """Map repo-relative symlink path -> its out-of-tree resolved target.
+class SymlinkScan(NamedTuple):
+    """The links found, and why the walk stopped short (``""`` when it covered the tree)."""
 
-    Reported: any link resolving OUTSIDE *repo*, plus any link that cannot be
-    shown to point at a real path inside it (dangling target, resolution loop).
-    A link to an existing in-tree path is normal and is not reported.
+    escapes: dict[str, str]
+    incomplete: str = ""
 
-    Never raises — an unreadable subtree yields whatever was found so far.
-    """
+
+def scan_symlinks(repo: Path) -> SymlinkScan:
+    """Every repo-relative link not proven to resolve inside *repo*, mapped to its target; never raises."""
+    # A walk cut short proves nothing about what it did not reach: a caller must treat a
+    # non-empty `incomplete` like an escape.
     repo = Path(repo)
-    try:
-        root = repo.resolve()
-    except OSError:
-        return {}
     found: dict[str, str] = {}
+    unreadable: list[OSError] = []
     files_seen = 0
     dirs_seen = 0
     try:
+        root = repo.resolve()
         # followlinks=False: never descend THROUGH a link while looking for links.
-        for dirpath, dirnames, filenames in os.walk(repo, followlinks=False):
+        for dirpath, dirnames, filenames in os.walk(repo, onerror=unreadable.append,
+                                                    followlinks=False):
             dirs_seen += 1
             if dirs_seen > _SCAN_DIR_MAX:
-                break
+                return SymlinkScan(found, f"more than {_SCAN_DIR_MAX:,} directories")
             # A symlinked dir is itself a candidate; followlinks=False lists it without descending
             for name in list(dirnames):
                 if name in _SKIP_DIRS:
@@ -68,25 +64,23 @@ def escaping_symlinks(repo: Path) -> dict[str, str]:
             for name in filenames:
                 files_seen += 1
                 if files_seen > _SCAN_FILE_MAX:
-                    return found
+                    return SymlinkScan(found, f"more than {_SCAN_FILE_MAX:,} files")
                 _record(root, repo, Path(dirpath) / name, found)
-    except Exception:  # noqa: BLE001 — a best-effort scan must never break a run
-        return found
-    return found
+    except Exception as exc:  # noqa: BLE001 — a scan must never break a run; it fails closed
+        return SymlinkScan(found, f"the scan failed ({type(exc).__name__})")
+    if unreadable:
+        return SymlinkScan(found, f"{len(unreadable)} unreadable path(s), first "
+                                  f"{unreadable[0].filename!s} ({unreadable[0].strerror})")
+    return SymlinkScan(found)
 
 
 def _record(root: Path, repo: Path, path: Path, out: dict[str, str]) -> None:
-    """Add *path* to *out* when it is a symlink not proven to resolve inside *root*.
-
-    ``resolve()`` is non-strict, so a dangling link yields a path that does not
-    exist and looks confined. An in-tree one is still recorded: the link is
-    attacker-controlled, a write would create its target, and the link can be
-    swapped between this check and that write (TOCTOU).
-    """
+    """Add *path* to *out* when it is a symlink not proven to resolve inside *root*, in-tree links included because of TOCTOU."""
     try:
-        if not path.is_symlink():
-            return
+        is_link = path.is_symlink()
     except OSError:
+        is_link = True       # unknown is not proven in-tree
+    if not is_link:
         return
     try:
         rel = path.relative_to(repo).as_posix()
@@ -124,4 +118,4 @@ def describe_escapes(escapes: dict[str, str], limit: int = 5) -> str:
     return shown
 
 
-__all__ = ["describe_escapes", "escaping_symlinks"]
+__all__ = ["SymlinkScan", "describe_escapes", "scan_symlinks"]

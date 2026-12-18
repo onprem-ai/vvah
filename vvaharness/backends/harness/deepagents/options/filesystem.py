@@ -29,6 +29,7 @@ from deepagents.backends.protocol import (
     BackendProtocol,
     DeleteResult,
     EditResult,
+    FileData,
     FileInfo,
     FileUploadResponse,
     GlobResult,
@@ -48,9 +49,27 @@ from vvaharness.backends.harness.models import OneShotOptions, StreamingOptions
 from vvaharness.backends.llm import tools as _scan_scope
 from vvaharness.util.counters import COUNTERS
 from vvaharness.util.git_paths import first_folded_part, is_git_metadata
+from vvaharness.util.paths import within_repo
 
 #: Refusal for a path that escapes the backend's root; only the model's own path is echoed.
 _JAIL_ERROR = "ERROR: path '{path}' is outside the scan root; use a repo-relative path"
+
+#: Breaks str.splitlines() honours but git/editors do not, so they shift deepagents' line windows
+_NON_NEWLINE_BREAKS = ("\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029")
+
+
+def _newline_window(text: str, offset: int, limit: int) -> ReadResult:
+    r"""The *offset*/*limit* window of *text*, split on "\n" alone, as deepagents' ReadResult."""
+    parts = text.split("\n")
+    lines = [p + "\n" for p in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
+    start, total = max(0, offset), len(lines)
+    if start >= total:
+        return ReadResult(error=f"Line offset {offset} exceeds file length ({total} lines)")
+    end = min(start + max(0, limit), total)
+    content = "".join(lines[start:end]).replace("\r\n", "\n")
+    return ReadResult(file_data=FileData(content=content, encoding="utf-8"), total_lines=total,
+                      start_line=start + 1, end_line=end,
+                      next_offset=end if end < total else None)
 
 
 def _filesystem_permissions(
@@ -122,9 +141,10 @@ class _PathJail:
         vpath = key if key.startswith("/") else f"/{key}"
         # Tilde checked on the ORIGINAL key: vpath is always "/"-prefixed by now, so
         # vpath.startswith("~") can never fire.
-        refused = ".." in PurePosixPath(vpath).parts or key.startswith("~")
-        full = None if refused else (self.cwd / vpath.lstrip("/")).resolve()
-        if full is None or not full.is_relative_to(self.cwd):
+        if ".." in PurePosixPath(vpath).parts or key.startswith("~"):
+            return None
+        full = within_repo(self.cwd, vpath.lstrip("/"))
+        if full is None:
             return None
         _raise_if_symlink_loop(full)
         return full
@@ -138,11 +158,7 @@ class _PathJail:
 
 
 class _ReadSurfaceFilter(_PathJail, FilesystemBackend):
-    """Read-surface narrowing for ``read``/``grep``/``glob``/``ls``.
-
-    Subclasses set the deny set (``_excluded_dirs``) and the inventory (``_scope``), and may
-    count a refusal (``_note_refused``) or a filtered result (``_note_filtered``).
-    """
+    """Read/grep/glob/ls minus a deny set (``_excluded_dirs``), within an inventory (``_scope``)."""
 
     _excluded_dirs: frozenset[str] = _scan_scope._ALWAYS_EXCLUDED_DIRS
 
@@ -175,7 +191,20 @@ class _ReadSurfaceFilter(_PathJail, FilesystemBackend):
                 and _scan_scope._excluded_rel(rel, self._scope(), dirs=self._excluded_dirs)):
             self._note_refused(1)
             return ReadResult(error=self._excluded_error(file_path, rel))
-        return super().read(file_path, offset, limit)
+        result = super().read(file_path, offset, limit)
+        if result.start_line is None or (result.file_data or {}).get("encoding") != "utf-8":
+            return result
+        text = self._text_of(file_path)
+        if text is None or not any(b in text for b in _NON_NEWLINE_BREAKS):
+            return result
+        return _newline_window(text, offset, limit)
+
+    def _text_of(self, file_path: str) -> str | None:
+        """*file_path*'s text through the jail, or None when it cannot be read."""
+        try:
+            return self._resolve_path(file_path).read_text(encoding="utf-8", errors="replace")
+        except (OSError, RuntimeError, ValueError):
+            return None
 
     def grep(
         self,
@@ -293,12 +322,7 @@ _POST_SCAN_READ_REFUSED = ("path {path!r} falls under the internal {hit!r} direc
 
 
 class _StockReadBackend(_ReadSurfaceFilter, FilesystemBackend):
-    """The S10/S11 backend: full source reach and write access, minus post-scan deny-set reads.
-
-    Refuses version-control metadata and harness output, because neither stage's intent reads
-    those paths. A traversal or symlink loop returns ``error=...`` instead of killing the session:
-    a deliberate, scoped exception to staying frozen on S10/S11.
-    """
+    """S10/S11 backend: full reach minus post-scan deny reads; a symlink loop returns an error."""
 
     _excluded_dirs = _scan_scope._POST_SCAN_EXCLUDED_DIRS
 
@@ -335,15 +359,13 @@ class _StockReadBackend(_ReadSurfaceFilter, FilesystemBackend):
         return b"\r\n" in raw and b"\n" not in raw.replace(b"\r\n", b"")
 
     def _restore_crlf(self, file_path: str) -> None:
-        """Turn every bare LF *file_path* was just written with back into CRLF.
-
-        `FilesystemBackend.write`/`.edit` read with universal newlines (CRLF -> LF
-        in memory) and write back with ``newline=""`` (no translation), so a CRLF
-        file comes back all-LF even when the fixer changed one line — the whole
-        file then reads as changed. Called only when the pre-write file was
-        uniformly CRLF; a no-op once the content already has CRLF pairs (the
-        fixer wrote its own, or there was nothing to restore).
-        """
+        """Turn every bare LF *file_path* was just written with back into CRLF."""
+        # `FilesystemBackend.write`/`.edit` read with universal newlines (CRLF -> LF
+        # in memory) and write back with ``newline=""`` (no translation), so a CRLF
+        # file comes back all-LF even when the fixer changed one line — the whole
+        # file then reads as changed. Called only when the pre-write file was
+        # uniformly CRLF; a no-op once the content already has CRLF pairs (the
+        # fixer wrote its own, or there was nothing to restore).
         full = self._locate(file_path)
         if full is None:
             return
@@ -400,21 +422,28 @@ class _StockReadBackend(_ReadSurfaceFilter, FilesystemBackend):
         ]
 
 
+class _PostScanNoWriteBackend(_NoWriteBackend, _StockReadBackend):
+    """S11 backend: S10/S11 read reach minus the post-scan deny set, with no write surface."""
+
+
 def _session_backend(
     options: OneShotOptions | StreamingOptions,
 ) -> BackendProtocol | None:
     """Use a real, repo-confined filesystem; read-only sessions still need native reads."""
     # Always disk-backed: native read_file/grep/glob are the only read path; StateBackend is empty.
     _filesystem_permissions(options)
+    # A read-only post-scan session (S11's personas) keeps the post-scan deny set, gate or not
+    post_scan_read_only = getattr(options, "post_scan_reads", False) and not options.allow_writes
     # Opt-in per site, keyed off the SAME permitted_tool_calls as the gate, so the two cannot drift
-    if getattr(options, "permitted_tool_calls", None) is not None:
+    if getattr(options, "permitted_tool_calls", None) is not None and not post_scan_read_only:
         return _scoped_backend(options)
     # One-shot = detection parser: fail closed, since a tool-less turn cannot recover an eviction
     if isinstance(options, OneShotOptions):
         return _NoWriteBackend(root_dir=options.cwd, virtual_mode=True)
-    # S10/S11 streaming: full source reach and writes; the post-scan deny set is refused
-    # (see _StockReadBackend).
-    return _StockReadBackend(root_dir=options.cwd, virtual_mode=True)
+    # S10/S11 streaming: full source reach; the post-scan deny set is refused (see
+    # _StockReadBackend), and a read-only post-scan session has no write surface either.
+    backend = _PostScanNoWriteBackend if post_scan_read_only else _StockReadBackend
+    return backend(root_dir=options.cwd, virtual_mode=True)
 
 
 @contextlib.contextmanager

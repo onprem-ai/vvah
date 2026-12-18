@@ -1,0 +1,63 @@
+# Copyright 2026 Visa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+rules:
+- id: js.cors.permissive-middleware
+  kind: sink
+  family: cors
+  query: |
+    (call_expression function: (identifier) @f (#match? @f "^(cors|enableCors)$")
+                     arguments: (arguments) @args) @call
+  call_requires: (?is)\A(?=.*credentials\s*:\s*true)(?=.*origin\s*:\s*(?:true|['"`]\*|\(|function|req)|(?!.*origin\s*:))
+  unless: (?i)\.includes\(|\.indexOf\(|\.test\(|\.has\(|allow_?list|white_?list|allowed_?origins
+  show: CORS with credentials for any origin
+  says: credentialed cross-origin requests are allowed without an explicit origin allowlist
+  cite: https://github.com/expressjs/cors#configuration-options
+  cwe: CWE-942
+- id: js.cors.enable-cors-credentials
+  kind: sink
+  family: cors
+  query: |
+    (call_expression function: (member_expression property: (property_identifier) @m (#eq? @m "enableCors"))
+                     arguments: (arguments) @args) @call
+  call_requires: (?is)\A(?=.*credentials\s*:\s*true)(?=.*origin\s*:\s*(?:true|['"`]\*|\(|function|req)|(?!.*origin\s*:))
+  unless: (?i)\.includes\(|\.indexOf\(|\.test\(|\.has\(|allow_?list|white_?list|allowed_?origins
+  show: CORS with credentials for any origin
+  says: credentialed cross-origin requests are allowed without an explicit origin allowlist
+  cite: https://docs.nestjs.com/security/cors
+  cwe: CWE-942
+- id: js.cors.reflected-origin-header
+  kind: sink
+  family: cors
+  file_requires: (?i)access-control-allow-credentials['"`]\s*,\s*['"`]?true
+  query: |
+    (call_expression function: (member_expression property: (property_identifier) @m (#match? @m "^(setHeader|header|set|append)$"))
+                     arguments: (arguments . (string) @h (#match? @h "(?i)access-control-allow-origin") . (_) @arg
+                                           (#match? @arg "(?i)origin"))) @call
+  show: Access-Control-Allow-Origin from the request
+  says: the allowed origin is the request's own Origin
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/HTML5_Security_Cheat_Sheet.html#cross-origin-resource-sharing
+  cwe: CWE-942
+- id: js.cors.wildcard-with-credentials
+  kind: sink
+  family: cors
+  file_requires: (?i)access-control-allow-credentials['"`]\s*,\s*['"`]?true
+  query: |
+    (call_expression function: (member_expression property: (property_identifier) @m (#match? @m "^(setHeader|header|set|append)$"))
+                     arguments: (arguments . (string) @h (#match? @h "(?i)access-control-allow-origin") . (string) @arg
+                                           (#match? @arg "^['\"`]\\*['\"`]$"))) @call
+  show: Access-Control-Allow-Origin wildcard with credentials
+  says: every origin is allowed while credentialed requests are enabled
+  cite: https://developer.mozilla.org/en-US/docs/Web/HTTP/CORS#credentialed_requests_and_wildcards
+  cwe: CWE-942

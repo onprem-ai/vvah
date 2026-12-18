@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 from collections.abc import AsyncIterator
 from typing import cast
 
@@ -45,79 +44,13 @@ from vvaharness.backends.harness.models import (
     HarnessCLINotFoundError,
     HarnessMessage,
     HarnessProcessError,
-    HarnessResult,
     OneShotOptions,
     OneShotResult,
     StreamingOptions,
 )
+from vvaharness.backends.llm.agent_sdk import bank_result
 from vvaharness.backends.llm.models import TIMEOUT_STOP_GRACE_SECONDS, call_timeout_error
-from vvaharness.util.tokens import TOKENS, TokenUsage
-
-
-def _persona_report_model() -> type | None:
-    """``PersonaReport``, for the validated submission tool; None when unavailable."""
-    # Lazy and defensive: the harness backend must not hard-depend on the validation package.
-    try:
-        from vvaharness.validation.models.persona_report import (  # noqa: PLC0415 — lazy
-            PersonaReport,
-        )
-    except Exception:
-        return None
-    return PersonaReport
-
-
-def _extract_sdk_persona_reports(session_id: str, cwd: object) -> list[dict]:
-    """Read PersonaReport dicts from the last assistant message's JSON block in each transcript."""
-    try:
-        from claude_agent_sdk import (  # noqa: PLC0415 — optional SDK; absent build returns []
-            get_subagent_messages,
-            list_subagents,
-        )
-    except ImportError:
-        return []
-    try:
-        agent_ids = list_subagents(session_id, directory=str(cwd))
-        reports: list[dict] = []
-        seen: set[tuple] = set()
-        for agent_id in agent_ids:
-            messages = get_subagent_messages(session_id, agent_id, directory=str(cwd))
-            if not messages:
-                continue
-            for msg in reversed(messages):
-                raw = getattr(msg, "message", {}) or {}
-                content = raw.get("content", []) if isinstance(raw, dict) else []
-                text = next(
-                    (b.get("text", "") for b in content
-                     if isinstance(b, dict) and b.get("type") == "text"),
-                    "",
-                )
-                start = text.find("```json")
-                end = text.find("```", start + 7) if start >= 0 else -1
-                if start < 0 or end <= start:
-                    continue
-                try:
-                    data = json.loads(text[start + 7:end].strip())
-                    if isinstance(data, dict) and "persona" in data and "gates" in data:
-                        key = (data.get("persona"), data.get("tracking_id"))
-                        if key not in seen:
-                            seen.add(key)
-                            reports.append(data)
-                except (ValueError, json.JSONDecodeError):
-                    pass
-                break
-    except Exception:
-        return []
-    else:
-        return reports
-
-
-def _merge_persona_reports(submitted: list[dict], scraped: list[dict]) -> list[dict]:
-    """Submitted reports plus scraped ones for personas that did not submit."""
-    def key(report: dict) -> tuple:
-        return (report.get("persona"), report.get("tracking_id"))
-
-    have = {key(r) for r in submitted}
-    return [*submitted, *(r for r in scraped if key(r) not in have)]
+from vvaharness.util.tokens import TokenUsage
 
 
 def _wrap_sdk_error(e: Exception) -> Exception:
@@ -164,8 +97,7 @@ class ClaudeHarness(Harness):
                         )
                         usage = cast("TokenUsage | None", message.usage)
                         total_cost_usd = message.total_cost_usd
-                        # Usage is cumulative per session, so add it exactly once.
-                        TOKENS.add(usage, usd=total_cost_usd)
+                        bank_result(message)
                         break
         except CLINotFoundError:
             raise HarnessCLINotFoundError(
@@ -187,13 +119,10 @@ class ClaudeHarness(Harness):
         self, prompt: str, options: StreamingOptions
     ) -> AsyncIterator[HarnessMessage]:
         """Return an async iterator of typed harness messages for a streaming session."""
-        # Built here, not in the options translator: the collector must be readable at the result
         fact_server = None
         fact_tool_names: list[str] = []
-        collector = None
         if options.fact_tool_specs:
-            fact_server, fact_tool_names, collector = build_fact_mcp(
-                options.fact_tool_specs, report_model=_persona_report_model())
+            fact_server, fact_tool_names = build_fact_mcp(options.fact_tool_specs)
         sdk_opts = build_streaming_sdk_options(
             options, fact_server=fact_server, fact_tool_names=fact_tool_names)
         if options.cache_prefix:
@@ -201,23 +130,8 @@ class ClaudeHarness(Harness):
             prompt = options.cache_prefix + prompt
 
         def _translate_message(message: object) -> list[HarnessMessage]:
-            """Translate one SDK message, attaching persona reports to a terminal result."""
-            translated_list: list[HarnessMessage] = []
-            for translated in translate(message, options.response_model):
-                if isinstance(translated, HarnessResult):
-                    # Collector FIRST (validated at submit); scraper is only a fallback
-                    persona_dicts = collector.reports if collector else []
-                    expected = len(options.agents) if options.agents else 1
-                    if len(persona_dicts) < expected and translated.session_id:
-                        persona_dicts = _merge_persona_reports(
-                            persona_dicts,
-                            _extract_sdk_persona_reports(
-                                translated.session_id, options.cwd),
-                        )
-                    if persona_dicts:
-                        translated.state = {"sdk_persona_reports": persona_dicts}
-                translated_list.append(translated)
-            return translated_list
+            """Translate one SDK message into harness messages."""
+            return list(translate(message, options.response_model))
 
         async def _gen() -> AsyncIterator[HarnessMessage]:
             # expired: set when OUR deadline (not an inner TimeoutError) fires; checked

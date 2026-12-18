@@ -42,15 +42,6 @@ _BUDGET_MESSAGE = (
 
 _DEFAULT_COUNTER = "tool_call_budget_exhausted"
 
-#: counter name -> the scan-config key an operator would raise; unlisted counters get a
-#: generic phrase so a future stage's budget still warns without a new table row.
-_KNOB_NAMES: dict[str, str] = {
-    "s2_graph_tool_budget_exhausted": "step2.graph_tool_budget",
-    "s4_graph_tool_budget_exhausted": "step4.graph_tool_budget",
-    "s4_cwe_tool_budget_exhausted": "step4.cwe_tool_budget",
-    "s6_graph_tool_budget_exhausted": "step6_verify.graph_tool_budget",
-}
-
 _WARNED_EXHAUSTED: set[str] = set()
 
 
@@ -63,14 +54,12 @@ def _calls_counter_name(counter: str, tool: str) -> str:
 
 def _exhaustion_warning(counter: str, limit: int, tool_names: frozenset[str]) -> str:
     """The once-per-(stage, family)-per-run WARN line for the first refusal on *counter*."""
-    knob = _KNOB_NAMES.get(counter, "its scan-config budget knob")
     names = ", ".join(sorted(tool_names))
     return (
-        f"WARN {stage_label(counter)}: tool-call budget ({knob}={limit} per session) "
+        f"WARN {stage_label(counter)}: tool-call budget ({limit} per session) "
         f"exhausted in at least one session for {names} -- further calls there are refused "
         "now, and the tool family is withdrawn once the model calls again; it finishes from "
-        f"the evidence it already has. Count in the run manifest under {counter}. Raise the "
-        "knob in the scan config if this recurs."
+        f"the evidence it already has. Count in the run manifest under {counter}."
     )
 
 

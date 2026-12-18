@@ -23,13 +23,14 @@ import pytest
 from test_sandbox_config import _cfg
 from test_scan_resume import _stub_scan_stages
 
+from vvaharness import cli
 from vvaharness import config as config_mod
 from vvaharness.backends.sandbox.config import spec_from
 from vvaharness.backends.sandbox.remap import path_flags, remap_argv
 from vvaharness.models import FinalReport
 from vvaharness.orchestrator import checkpoints as ck
-from vvaharness.orchestrator import entry, scan
-from vvaharness.orchestrator.checkpoints import load_ckpt, run_id_for
+from vvaharness.orchestrator import entry, scan, store
+from vvaharness.orchestrator.checkpoints import load_ckpt, repo_id_for
 from vvaharness.sdk.runner import ScanOptions, _reject_unknown_flags
 
 
@@ -76,6 +77,10 @@ def test_no_flag_leaves_the_scan_untouched(tmp_path: Path) -> None:
 @pytest.mark.parametrize(("overrides", "detail"), [
     ({"resume": True}, "cannot be combined with --resume"),
     ({"repo_file": "repos.txt"}, "single-repo only"),
+    ({"diff_base": "HEAD~1"}, "cannot be combined with a diff-scan flag"),
+    ({"diff_file": "change.patch"}, "cannot be combined with a diff-scan flag"),
+    ({"diff_reference": "findings.json"}, "cannot be combined with a diff-scan flag"),
+    ({"force_full": True}, "cannot be combined with a diff-scan flag"),
 ])
 def test_a_conflicting_flag_is_refused(tmp_path: Path, overrides: dict, detail: str,
                                        caplog: pytest.LogCaptureFixture) -> None:
@@ -84,6 +89,22 @@ def test_a_conflicting_flag_is_refused(tmp_path: Path, overrides: dict, detail: 
     assert entry._semgrep_report_gate(args, tmp_path) == 2
     assert args.external_findings is None
     assert detail in caplog.text
+
+
+def test_a_diff_scan_refuses_the_report_before_any_stage_runs(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A diff scan reconciles its own S4 units; injected findings would fail that after S9."""
+    monkeypatch.setenv("VVAHARNESS_NO_LOCAL_CONFIG", "1")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    report = _report(tmp_path / "semgrep.json", _result("app.py"))
+
+    def no_scan(*args, **kwargs):
+        raise AssertionError("the scan must not start")
+
+    monkeypatch.setattr(entry, "scan_repo", no_scan)
+    argv = ["scan", "--repo", str(repo), "--semgrep-report", str(report), "--diff-base", "HEAD~1"]
+    assert cli.main(argv) == 2
 
 
 def test_a_report_that_cannot_be_used_is_refused(
@@ -156,7 +177,7 @@ def test_the_report_findings_stand_in_for_s2_to_s4_on_a_fresh_scan(
     assert "s2" not in calls and "s3" not in calls and "s4" not in calls
     assert "s5" in calls
     assert captured[0].deepdive_skipped
-    s4 = load_ckpt(None, run_id_for(repo), "s4")
+    s4 = load_ckpt(None, store.latest_scan(repo_id_for(repo)), "s4")
     assert s4["input_kind"] == "external"
     assert [f.origin for f in s4["findings"]] == ["semgrep:py.sqli"]
 

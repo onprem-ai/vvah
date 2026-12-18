@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import math
 import posixpath
 from dataclasses import dataclass
 
@@ -319,7 +318,3 @@ def split_disconnected_communities(
                 result[node] = next_id
             next_id += 1
     return result
-
-
-def community_quality_is_finite(value: float) -> bool:
-    return not math.isnan(value) and not math.isinf(value)

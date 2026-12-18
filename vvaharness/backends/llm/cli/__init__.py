@@ -40,13 +40,11 @@ from vvaharness.backends.harness.models import (
 from vvaharness.backends.llm import cache as _cache
 from vvaharness.backends.llm.cli.cancel import (
     _ABORT,
-    _ABORT_HOOKS,
     _NEW_GROUP_KW,
     _kill_tree,
     _stop_tree,
     abort,
     aborted,
-    register_abort_hook,
     reset_abort,
 )
 from vvaharness.backends.llm.cli.discovery import (
@@ -73,12 +71,10 @@ from vvaharness.backends.llm.cli.env import (
     configure,
 )
 from vvaharness.backends.llm.cli.envelope import (
-    _PARSED_USAGE_CACHE_KEYS,
     _note_unparsed_cache_keys,
     _parse_envelope,
     _raise_if_refused,
     _structured_text,
-    parse_json_response,
 )
 from vvaharness.backends.llm.cli.oneshot import (
     prompt,
@@ -91,12 +87,10 @@ from vvaharness.backends.llm.cli.process import (
     stream_trace,
 )
 from vvaharness.backends.llm.cli.retry import (
-    _AUTH_FAILURE,
     _PENDING_MAX_RETRIES,
     _PROXY_FAILURE,
     _is_auth_failure,
     _is_pending_result,
-    _is_proxy_failure,
     _is_transient_failure,
     _log_truncation_retry,
     _log_usage,
@@ -176,13 +170,10 @@ __all__ = [
     "TRUNCATED_RETRY_ATTEMPTED_COUNTER",
     "TRUNCATED_RETRY_RECOVERED_COUNTER",
     "_ABORT",
-    "_ABORT_HOOKS",
     "_AGENTIC_TIMEOUT",
-    "_AUTH_FAILURE",
     "_GIT_WRITE_DENY_RULES",
     "_NEW_GROUP_KW",
     "_NO_REFUSAL_RESEND_ENV",
-    "_PARSED_USAGE_CACHE_KEYS",
     "_PENDING_MAX_RETRIES",
     "_POST_SCAN_EXTRA_READ_DENY_RULES",
     "_PROXY_FAILURE",
@@ -219,7 +210,6 @@ __all__ = [
     "_format_cli_error",
     "_is_auth_failure",
     "_is_pending_result",
-    "_is_proxy_failure",
     "_is_transient_failure",
     "_kill_tree",
     "_log_truncation_retry",
@@ -262,12 +252,10 @@ __all__ = [
     "note_budget_use",
     "os",
     "output_tokens_for_gate",
-    "parse_json_response",
     "post_scan_read_deny_rules",
     "prompt",
     "re",
     "redact",
-    "register_abort_hook",
     "release_pinned_session",
     "reset_abort",
     "resume_agentic",

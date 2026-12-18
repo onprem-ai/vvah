@@ -18,6 +18,7 @@ the handle exactly once (one ``try/finally``, not a close per return site).
 It also hands S6 output to S7 in one stable order, fresh or resumed."""
 from __future__ import annotations
 
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -44,6 +45,12 @@ def handle(tmp_path, monkeypatch):
     (repo / "app.py").write_text("sink(value)\n", encoding="utf-8")
     _stub_through_s9(monkeypatch, repo)
     h = MagicMock()
+    # Real GraphHandle.node_count/edge_count are int | None; graph_is_degenerate() (now
+    # called unconditionally by the diff-scan finalize() step) does `nodes < min_nodes`,
+    # which crashes on a bare MagicMock. These tests don't care about graph shape, so
+    # give it a non-degenerate int here rather than letting the mock auto-create one.
+    h.node_count = 100
+    h.edge_count = 10
     monkeypatch.setattr(scan, "build_graph", lambda *a, **k: h)
     return repo, h
 
@@ -81,6 +88,26 @@ def test_graph_indexes_the_scan_scope(tmp_path, monkeypatch):
                    _load_cfg(_DEFAULT_PROFILE))
 
     assert built["files"] == ["app.py"]
+
+
+def test_a_relative_repo_reaches_every_stage_as_an_absolute_root(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "app.py").write_text("sink(value)\n", encoding="utf-8")
+    _stub_through_s9(monkeypatch, repo)
+    seen: list[str] = []
+
+    def _seed(root, *a, **k):
+        seen.append(root)
+        return scan.s0_seed.SeedPackage(all_files=["app.py"])
+
+    monkeypatch.setattr(scan.s0_seed, "run", _seed)
+    monkeypatch.setattr(scan, "build_graph", lambda *a, **k: MagicMock())
+    monkeypatch.chdir(tmp_path)
+    scan.scan_repo(Path("repo"), "repo", None, _args(_DEFAULT_PROFILE, stop_after="s0"),
+                   _load_cfg(_DEFAULT_PROFILE))
+
+    assert seen == [str(repo.resolve())]
 
 
 @pytest.mark.parametrize("stop_after", ["s0", "s4", "s9", None])

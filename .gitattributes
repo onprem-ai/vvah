@@ -38,6 +38,7 @@
 *.pptx binary
 *.docx binary
 *.xlsx binary
+*.db   binary
 
 # Second layer: keep internal artifacts out of `git archive` tarballs even
 # if a file slips past .gitignore into the tree.
@@ -47,3 +48,10 @@
 # step: `cp .env.example .env`). Last matching line wins, so un-set it.
 .env.example     -export-ignore
 .env.exploit.example     -export-ignore
+
+# CI files stay out of the release archive.
+# `/**` rather than the directory, so one workflow can be un-set to ship.
+.github/workflows/**                         export-ignore
+.github/workflows/issue-acknowledgement.yml  -export-ignore
+.github/actions                              export-ignore
+.github/actionlint.yaml                      export-ignore

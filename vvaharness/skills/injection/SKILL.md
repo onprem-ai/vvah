@@ -1,6 +1,9 @@
 ---
 name: injection
-description: "Hunt injection classes (SQL, NoSQL, OS command, LDAP, XPath, XXE, CRLF, SSTI, open redirect, path traversal, SSRF, server-emitted XSS, ReDoS) under a source/sink/no-defence hard gate. Ships probe.sh: a per-class sink sweep plus a census of the defences present."
+description: "Hunt injection classes (SQL, NoSQL, OS command, LDAP, XPath, XXE, CRLF, SSTI, open redirect, path traversal, SSRF, server-emitted XSS, ReDoS) under a source/sink/no-defence hard gate."
+metadata:
+  kind: detection
+  cwes: "CWE-89 CWE-78 CWE-77 CWE-94 CWE-90 CWE-643 CWE-611 CWE-93 CWE-113 CWE-601 CWE-22 CWE-943 CWE-1333 CWE-917 CWE-434"
 ---
 
 <!--
@@ -37,12 +40,13 @@ HARD GATE — a finding requires ALL THREE:
 If (a)'s argument is a hardcoded literal, or nothing reaches the sink on any
 path, DROP it. "We should validate this" with no sink is not a finding here.
 
-## Probe first
+## Sinks to sweep
 
-`sh .vvaharness/skills/injection/probe.sh [root]` — a labelled `file:line`
-section of sink hits per class, then a DEFENCE CENSUS counting the files that
-carry each defence. Every line is a CANDIDATE; `(none)` is a real answer, so
-stop working that class. The sections are a starting set, not the lens.
+Search each class across the repo, not only the unit's files: `execute`/`executescript`/`raw`
+with a built string (SQL); `subprocess` with `shell=True`, `os.system`, `popen`, Perl backticks
+and `qx` quotes (command); `DirContext.search` / `ldap.search_s` with a built filter (LDAP);
+`DocumentBuilderFactory`, `SAXParserFactory`, `XMLInputFactory`, `lxml.etree` (XXE). Every hit is
+a candidate; no hit for a class is a real answer.
 
 ## What refutes a candidate
 
@@ -58,8 +62,8 @@ stop working that class. The sections are a starting set, not the lens.
   config — later concatenated into a query. The call site looks clean; only
   tracing the write reveals it.
 - **XXE flags.** A parser factory is vulnerable only if `disallow-doctype-decl`
-  / `FEATURE_SECURE_PROCESSING` / `resolve_entities=False` is absent. The probe
-  finds the factory; you check the flag.
+  / `FEATURE_SECURE_PROCESSING` / `resolve_entities=False` is absent. Find the
+  factory, then check the flag.
 - **SSRF allow-list that still permits metadata** — `169.254.169.254`,
   `metadata.google.internal`, `metadata.azure.com`.
 - **ReDoS input size.** Catastrophic patterns matter against unbounded input;

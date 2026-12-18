@@ -12,12 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Contract and translation tests for the additive DeepAgents validation backend.
+"""Contract and translation tests for the DeepAgents validation backend.
 
 These tests do not hit real endpoints; they use stubbed LangGraph/LangChain
-models to verify option translation, tool gating, message translation, and that
-the harness emits the same HarnessMessage sequence as the Claude backend for a
-synthetic scenario.
+models to verify option translation, tool gating, message translation, the
+host-run persona panel (``launch_session``: three persona sessions, no
+orchestrator model), and real deepagents persona graphs driven by scripted
+models.
 """
 
 from __future__ import annotations
@@ -25,18 +26,23 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import anyio
 import pytest
+from fixtures.deepagents_scaffolding import CRED, REFUSED, patch_models
 from langchain.agents.structured_output import ToolStrategy
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
 from pydantic import BaseModel
 
 from vvaharness.backends.harness import (
     HarnessAssistantText,
+    HarnessMessage,
     HarnessResult,
     HarnessSessionInit,
     HarnessToolResult,
@@ -47,7 +53,10 @@ from vvaharness.backends.harness import (
 )
 from vvaharness.backends.harness.deepagents.client import DeepAgentHarness
 from vvaharness.backends.harness.deepagents.model_call_budget import ModelCallBudget
-from vvaharness.backends.harness.deepagents.options import build_model, get_subagent_specs
+from vvaharness.backends.harness.deepagents.options import (
+    build_model,
+    get_subagent_specs,
+)
 from vvaharness.backends.harness.deepagents.options import subagents as da_subagents
 from vvaharness.backends.harness.deepagents.options.filesystem import (
     _dir_excluded,
@@ -69,27 +78,32 @@ from vvaharness.backends.harness.deepagents.translate import (
     translate_stream_events,
 )
 from vvaharness.backends.harness.repeat_guard import REPEAT_CALL_LIMIT
-from vvaharness.models import Decision, GateStatus
+from vvaharness.models import (
+    FIX_VALIDATION_GATES,
+    Decision,
+    Finding,
+    GateStatus,
+    VulnClass,
+)
+from vvaharness.validation.config import load_config
 from vvaharness.validation.constants.artifacts import (
+    DIFF_FILENAME,
+    MANIFEST_FILENAME,
     SYNTHESIZED_GATES_FILENAME,
     VALIDATION_REPORT_FILENAME,
 )
+from vvaharness.validation.constants.paths import FIX_VALIDATION
 from vvaharness.validation.constants.policy import VALIDATION_POLICY
-from vvaharness.validation.constants.tools import DEFAULT_FACT_TOOLS
-from vvaharness.validation.io.persona_report_stash import (
-    MAX_TOOL_MESSAGE_CHARS,
-    extract_subagent_reports,
-)
+from vvaharness.validation.constants.tools import DEFAULT_FACT_TOOLS, FACT_TOOLS
+from vvaharness.validation.models import Manifest
 from vvaharness.validation.models.persona_report import PersonaGateEntry, PersonaReport
 from vvaharness.validation.session import launcher as launcher_mod
 from vvaharness.validation.session.errors import ValidationSessionError
 from vvaharness.validation.session.launcher import (
     _DEFAULT_VALIDATE_ENV_VARS,
     _build_env,
-    _run_and_check,
-    _write_host_synthesized_gates,
-    _write_validation_outputs,
 )
+from vvaharness.validation.session.setup import validation_log_dir
 from vvaharness.validation.synthesis._consensus import (
     synthesize_gates_for_finding,
 )
@@ -151,7 +165,9 @@ def test_build_model_infers_openai_from_gpt_name() -> None:
 
 
 def test_openai_model_accepts_node_ca_bundle(monkeypatch: Any, tmp_path: Path) -> None:
-    from vvaharness.backends.harness.deepagents.options import model_building as deep_options
+    from vvaharness.backends.harness.deepagents.options import (
+        model_building as deep_options,
+    )
 
     ca = tmp_path / "ca.pem"
     ca.write_text("certificate placeholder", encoding="utf-8")
@@ -264,13 +280,14 @@ def test_read_tool_confined_to_cwd(tmp_path: Path) -> None:
 
 
 # Inventory scoping: the root jail alone still exposes .git/, the scanner's own
-# output, and operator-excluded directories. A DETECTION construction — the only
-# site that sets StreamingOptions.permitted_tool_calls (backends/llm/deepagents.py
-# agentic()) — gets a backend additionally confined to the file inventory
-# s1_preprocess registers (backends.llm.tools.set_scope). The frozen S10/S11
-# option builders never set the field, so their constructions keep full
-# read/write reach over target source; version-control metadata and harness
-# output stay refused, because neither stage reads them.
+# output, and operator-excluded directories. A construction that sets
+# StreamingOptions.permitted_tool_calls (detection's backends/llm/deepagents.py
+# agentic(), and now the S11 persona sessions' build_persona_options) gets a
+# backend additionally confined to the file inventory s1_preprocess registers
+# (backends.llm.tools.set_scope). A streaming construction that leaves the field
+# unset (S10) keeps full read/write reach over target source; version-control
+# metadata and harness output stay refused, because the stage never reads them.
+# The S11 persona backend is pinned separately, in the persona-panel section below.
 
 _DETECTION_NATIVES = frozenset({"read_file", "grep", "glob"})
 
@@ -369,8 +386,8 @@ def test_detection_vcs_and_scan_output_refused_without_scope(tmp_path: Path) -> 
 
 
 def test_frozen_construction_retains_full_reach(scoped_repo: Path) -> None:
-    """The constraint this whole seam protects: the frozen S10/S11 option
-    builders never set permitted_tool_calls, so — even with a scope registered
+    """The constraint this whole seam protects: a streaming construction that
+    leaves permitted_tool_calls unset (S10) — even with a scope registered
     for the very same root, as happens in-process after s1 — their backend
     still reads the operator-excluded directory exactly as before. The frozen
     invariant is this READ/WRITE REACH over target source, not the exact
@@ -381,7 +398,7 @@ def test_frozen_construction_retains_full_reach(scoped_repo: Path) -> None:
 
     for kwargs in (
         {"allow_writes": True, "writable_paths": (str(scoped_repo),)},  # S10 fix mode
-        {},  # S10 detect-only / S11 validation: read-only, no opt-in
+        {},  # S10 detect-only: read-only, no opt-in
     ):
         backend = _session_backend(_fresh_options(scoped_repo, **kwargs))
         assert isinstance(backend, FilesystemBackend)
@@ -569,7 +586,9 @@ def test_response_format_overrides_anthropic_only() -> None:
     tools + structured output suppresses tool calling entirely, so only the
     Anthropic gateway quirk is overridden here.
     """
-    from vvaharness.backends.harness.deepagents.options.response_format import _response_format
+    from vvaharness.backends.harness.deepagents.options.response_format import (
+        _response_format,
+    )
 
     assert isinstance(_response_format(PersonaReport, "gpt-test", "anthropic"), ToolStrategy)
     assert _response_format(PersonaReport, "gpt-test", "openai") is PersonaReport
@@ -584,10 +603,27 @@ def test_response_format_overrides_a_claude_model_with_no_explicit_provider() ->
     explicit `provider: anthropic` gets. Testing provider alone skipped it and left that pair
     on the gateway's native structured output, which returns invalid JSON.
     """
-    from vvaharness.backends.harness.deepagents.options.response_format import _response_format
+    from vvaharness.backends.harness.deepagents.options.response_format import (
+        _response_format,
+    )
 
     assert isinstance(_response_format(PersonaReport, "claude-opus-5", None), ToolStrategy)
     assert _response_format(PersonaReport, "claude-opus-5", "openai") is PersonaReport
+
+
+def test_response_format_keeps_the_outcome_a_tool_for_a_known_rejecting_model() -> None:
+    """A model pre-seeded as rejecting a forced tool_choice still gets ToolStrategy on the
+    anthropic route, with `provider: anthropic` or with no provider: the bare schema goes out
+    as a native structured-output format, which a gateway can hold for a long time before it
+    answers or refuses. Its tool_choice binds auto instead."""
+    from vvaharness.backends.harness.deepagents.options.response_format import (
+        _response_format,
+    )
+
+    assert isinstance(_response_format(PersonaReport, "claude-opus-5-5", None), ToolStrategy)
+    assert isinstance(_response_format(PersonaReport, "claude-opus-5-5", "anthropic"),
+                      ToolStrategy)
+    assert isinstance(_response_format(PersonaReport, "claude-sonnet-4-6", None), ToolStrategy)
 
 
 def test_response_format_takes_no_effort_argument_so_thinking_cannot_unforce_it() -> None:
@@ -901,45 +937,616 @@ def test_make_terminal_result_preserves_pydantic_model() -> None:
     assert terminal.structured.findings == [1]
 
 
-# Host-side report / gates writer
+# Persona panel: launch_session runs three host-driven persona sessions, no orchestrator model
+
+PERSONAS = FIX_VALIDATION.agent_names
+CASE = "CASE-7"
+_DIFF = "--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-eval(x)\n+ast.literal_eval(x)\n"
 
 
-def test_write_validation_outputs_writes_report_and_gates(tmp_path: Path) -> None:
-    structured = {
+def _manifest() -> Manifest:
+    finding = Finding(title="eval on request input", file="app.py", line_start=1,
+                      vuln_class=VulnClass.INJECTION, description="eval reached from a route",
+                      cwe="CWE-95", origin="test", case_id=CASE)
+    return Manifest(case_id=CASE, session_id="sess", finding=finding, affected_files=["app.py"])
+
+
+def _case_workspace(tmp_path: Path) -> Path:
+    ws = tmp_path / "ws" / CASE
+    ws.mkdir(parents=True)
+    (ws / "app.py").write_text("ast.literal_eval(x)\n", encoding="utf-8")
+    (ws / DIFF_FILENAME).write_text(_DIFF, encoding="utf-8")
+    _manifest().write(ws / MANIFEST_FILENAME)
+    return ws
+
+
+def _cfg(tmp_path: Path, **overrides: Any):
+    return load_config(tmp_path, overrides=overrides or None)  # type: ignore[arg-type]
+
+
+def _gate_dicts(status: str = "pass", summary: str = "ok") -> list[dict[str, Any]]:
+    return [{"gate_name": g, "status": status, "summary": summary} for g in FIX_VALIDATION_GATES]
+
+
+def _report(status: str = "pass", *, persona: str = "echoed", tracking_id: str = "ECHOED",
+            summary: str = "ok") -> PersonaReport:
+    return PersonaReport(persona=persona, tracking_id=tracking_id,
+                         gates=_gate_dicts(status, summary))
+
+
+def _split_report(persona: str) -> PersonaReport:
+    """The penetration tester dissents on every gate, so the tie-breaker is started."""
+    return _report("fail" if persona == "penetration-tester" else "pass")
+
+
+def _persona_of(text: str) -> str:
+    return next(p for p in PERSONAS if f"**{p}**" in text)
+
+
+async def _stream(*messages: HarnessMessage) -> AsyncIterator[HarnessMessage]:
+    for message in messages:
+        yield message
+
+
+def _reports(report: PersonaReport | None = None, **result: Any) -> AsyncIterator[HarnessMessage]:
+    """A persona session that ends on *result* carrying *report* as its structured output."""
+    result.setdefault("subtype", "success")
+    return _stream(HarnessSessionInit(session_id="s"),
+                   HarnessResult(session_id="s", structured=report, **result))
+
+
+class _PanelHarness:
+    """Answers each persona session from *stream_for(persona)*; records who ran with what."""
+
+    def __init__(self, stream_for: Callable[[str], AsyncIterator[HarnessMessage]]) -> None:
+        self.calls: list[tuple[str, StreamingOptions]] = []
+        self._stream_for = stream_for
+
+    async def run_streaming(self, prompt: str, options: StreamingOptions) -> Any:
+        persona = _persona_of(prompt)
+        self.calls.append((persona, options))
+        async for message in self._stream_for(persona):
+            yield message
+
+
+def _launch(tmp_path: Path, harness: Any, *, extra_files: dict[str, str] | None = None,
+            **overrides: Any) -> tuple[int, Path]:
+    ws = _case_workspace(tmp_path)
+    for name, text in (extra_files or {}).items():
+        (ws / name).write_text(text, encoding="utf-8")
+    code = asyncio.run(launcher_mod.launch_session(
+        _cfg(tmp_path, **overrides), _manifest(), ws, ws, harness=harness))
+    return code, ws
+
+
+def _launch_fails(tmp_path: Path, harness: Any, match: str) -> Path:
+    ws = _case_workspace(tmp_path)
+    with pytest.raises(ValidationSessionError, match=match):
+        asyncio.run(launcher_mod.launch_session(
+            _cfg(tmp_path), _manifest(), ws, ws, harness=harness))
+    return ws
+
+
+def _gates_by_name(ws: Path) -> dict[str, dict[str, Any]]:
+    (entry,) = json.loads((ws / SYNTHESIZED_GATES_FILENAME).read_text(encoding="utf-8"))
+    assert entry["tracking_id"] == CASE
+    return {g["gate_name"]: g for g in entry["gates"]}
+
+
+def _assert_no_outputs(ws: Path) -> None:
+    assert not (ws / SYNTHESIZED_GATES_FILENAME).exists()
+    assert not (ws / VALIDATION_REPORT_FILENAME).exists()
+
+
+def _persona_run(tmp_path: Path, harness: Any) -> tuple[Any, SubagentDefinition]:
+    ws = _case_workspace(tmp_path)
+    cfg = _cfg(tmp_path)
+    run = launcher_mod._PersonaRun(harness, cfg, _manifest(), ws, ws)
+    return run, launcher_mod._personas(cfg)[0]
+
+
+def test_launch_session_writes_report_and_gates_from_each_terminal_structured(
+    tmp_path: Path,
+) -> None:
+    """Each persona's terminal structured PersonaReport reaches the host writer."""
+    harness = _PanelHarness(lambda persona: _reports(_split_report(persona)))
+    code, ws = _launch(tmp_path, harness)
+    assert code == 0
+    assert sorted(p for p, _ in harness.calls) == sorted(PERSONAS)
+    report = json.loads((ws / VALIDATION_REPORT_FILENAME).read_text(encoding="utf-8"))
+    (finding,) = report["findings"]
+    assert finding["tracking_id"] == CASE
+    assert finding["finding_title"] == "eval on request input"
+    assert finding["affected_files"] == "app.py"
+    # The verdict is scored on the host later; the report carries no model-authored score.
+    assert "fix_status" not in finding and "raw_score" not in finding
+    gates = _gates_by_name(ws)
+    assert set(gates) == set(FIX_VALIDATION_GATES)
+    assert all(set(g["persona_votes"]) == set(PERSONAS) for g in gates.values())
+
+
+def test_launch_session_falls_back_to_a_report_in_the_final_text(tmp_path: Path) -> None:
+    """No structured output, but the final text is the report as JSON: it still counts."""
+    text = _report("fail").model_dump_json()
+    harness = _PanelHarness(lambda persona: _reports(None, result_text=f"\n{text}\n"))
+    code, ws = _launch(tmp_path, harness)
+    assert code == 0
+    assert {g["status"] for g in _gates_by_name(ws).values()} == {"fail"}
+
+
+def test_deepagents_persona_sessions_get_no_claude_config_or_cli(tmp_path: Path) -> None:
+    harness = _PanelHarness(lambda persona: _reports(_split_report(persona)))
+    _code, ws = _launch(tmp_path, harness)
+    assert not (ws / ".claude").exists()
+    for _persona, options in harness.calls:
+        assert options.cli_path is None
+        assert options.agents == {}
+        assert options.response_model is PersonaReport
+        assert options.force_verdict_only is True
+
+
+def test_persona_sessions_log_under_their_own_persona_directory(tmp_path: Path) -> None:
+    harness = _PanelHarness(lambda persona: _reports(_split_report(persona)))
+    _code, ws = _launch(tmp_path, harness)
+    log_root = validation_log_dir(ws)
+    assert sorted(p.name for p in log_root.iterdir()) == sorted(PERSONAS)
+    for persona in PERSONAS:
+        assert (log_root / persona / "session.jsonl").is_file()
+    assert not (log_root / "orchestrator").exists()
+
+
+# Fail closed: no report from a failed, refused or looping session is ever scored
+
+
+def test_failed_persona_sessions_leave_no_verdict_artifacts(tmp_path: Path) -> None:
+    """A non-success terminal never contributes its attached report, even a clean pass."""
+    harness = _PanelHarness(lambda persona: _reports(
+        _report("pass"), subtype="error_max_turns", result_text="turn limit hit"))
+    ws = _launch_fails(tmp_path, harness, "no persona returned a report")
+    _assert_no_outputs(ws)
+
+
+def test_a_failed_persona_report_is_dropped_from_the_consensus(tmp_path: Path) -> None:
+    def stream_for(persona: str) -> AsyncIterator[HarnessMessage]:
+        if persona == "security-architect":
+            return _reports(_report("pass"), subtype="error_max_turns")
+        return _reports(_report("fail"))
+
+    code, ws = _launch(tmp_path, _PanelHarness(stream_for))
+    assert code == 0
+    for gate in _gates_by_name(ws).values():
+        assert set(gate["persona_votes"]) == {"penetration-tester", "cross-repo-analyzer"}
+        assert gate["status"] == "fail"
+    report = json.loads((ws / VALIDATION_REPORT_FILENAME).read_text(encoding="utf-8"))
+    assert "No report from: security-architect." in report["findings"][0]["justification"]
+
+
+def test_structured_retry_exhaustion_is_named_as_a_schema_failure(tmp_path: Path) -> None:
+    harness = _PanelHarness(lambda persona: _reports(
+        None, subtype="error_max_structured_output_retries", errors=["bad gates"]))
+    _launch_fails(tmp_path, harness,
+                  "never returned a response matching the report schema.*errors: bad gates")
+
+
+def test_refusal_behind_an_empty_success_is_named(tmp_path: Path) -> None:
+    run, persona = _persona_run(tmp_path, _PanelHarness(lambda persona: _reports(
+        None, refused=True, refusal_category="cyber")))
+    with pytest.raises(ValidationSessionError,
+                       match="refused turn: .*model refused the request .*category=cyber"):
+        asyncio.run(launcher_mod._persona_terminal(run, persona))
+
+
+def test_a_refused_session_report_is_never_scored(tmp_path: Path) -> None:
+    """A refused turn is the session's failure even when a report rides along with it."""
+    harness = _PanelHarness(lambda persona: _reports(
+        _report("pass"), refused=True, refusal_category="cyber", state={"messages": []}))
+    ws = _launch_fails(tmp_path, harness, "no persona returned a report.*category=cyber")
+    _assert_no_outputs(ws)
+
+
+def test_repeated_identical_tool_call_aborts_the_persona_session(tmp_path: Path) -> None:
+    """A persona repeating one tool call aborts well short of the stage timeout (VVAH-E009)."""
+    yielded: list[int] = []
+
+    async def looping(_persona: str) -> AsyncIterator[HarnessMessage]:
+        # One real call, then the SAME call forever -- never a terminal HarnessResult.
+        for i in range(REPEAT_CALL_LIMIT + 5):
+            yielded.append(i)
+            yield HarnessToolUse(tool_id="t", name="read_file",
+                                 input={"file_path": "/app.py", "limit": 1, "offset": 185})
+
+    run, persona = _persona_run(tmp_path, _PanelHarness(looping))
+    with pytest.raises(ValidationSessionError, match="RepeatedToolCallError") as excinfo:
+        asyncio.run(launcher_mod._persona_terminal(run, persona))
+    # The session stops at the guard, not after yielding every one of the extra calls.
+    assert excinfo.value.cause is not None
+    assert excinfo.value.cause.repeats == REPEAT_CALL_LIMIT  # type: ignore[union-attr]
+    assert "VVAH-E009" in str(excinfo.value.cause)
+    assert len(yielded) <= REPEAT_CALL_LIMIT + 1
+
+
+def test_a_looping_persona_does_not_sink_the_panel(tmp_path: Path) -> None:
+    async def stream_for(persona: str) -> AsyncIterator[HarnessMessage]:
+        if persona == "penetration-tester":
+            for _ in range(REPEAT_CALL_LIMIT + 5):
+                yield HarnessToolUse(tool_id="t", name="grep", input={"pattern": "eval"})
+            return
+        async for message in _reports(_report()):
+            yield message
+
+    code, ws = _launch(tmp_path, _PanelHarness(stream_for))
+    assert code == 0
+    assert all(set(g["persona_votes"]) == {"security-architect", "cross-repo-analyzer"}
+               for g in _gates_by_name(ws).values())
+
+
+def test_varied_repeated_tool_calls_do_not_trip_the_guard(tmp_path: Path) -> None:
+    """A persona re-reading many DIFFERENT lines must not trip the repeated-call guard."""
+    async def stream_for(persona: str) -> AsyncIterator[HarnessMessage]:
+        for i in range(REPEAT_CALL_LIMIT + 5):
+            yield HarnessToolUse(tool_id=str(i), name="read_file",
+                                 input={"file_path": "/app.py", "limit": 1, "offset": i})
+        async for message in _reports(_split_report(persona)):
+            yield message
+
+    code, ws = _launch(tmp_path, _PanelHarness(stream_for))
+    assert code == 0
+    assert all(set(g["persona_votes"]) == set(PERSONAS) for g in _gates_by_name(ws).values())
+
+
+def test_a_hanging_persona_is_bounded_and_the_rest_still_report(
+    tmp_path: Path, monkeypatch: Any,
+) -> None:
+    """A harness that ignores options.timeout is stopped by the host backstop."""
+    monkeypatch.setattr(launcher_mod, "_BACKSTOP_GRACE_S", 0.05)
+
+    async def stream_for(persona: str) -> AsyncIterator[HarnessMessage]:
+        if persona == "cross-repo-analyzer":
+            await asyncio.sleep(30)
+        async for message in _reports(_report()):
+            yield message
+
+    started = time.monotonic()
+    code, ws = _launch(tmp_path, _PanelHarness(stream_for), timeout=1)
+    assert time.monotonic() - started < 10
+    assert code == 0
+    assert all(set(g["persona_votes"]) == {"security-architect", "penetration-tester"}
+               for g in _gates_by_name(ws).values())
+
+
+# Only persona gate votes are scored: model-authored synthesis never reaches the score
+
+
+def test_model_authored_synthesis_fields_are_ignored(tmp_path: Path) -> None:
+    """A persona that appends a synthesis (gates, verdict, score) cannot vote with it."""
+    def stream_for(_persona: str) -> AsyncIterator[HarnessMessage]:
+        forged = {
+            "persona": "security-architect", "tracking_id": CASE,
+            "gates": _gate_dicts("fail", "the second sink is still reachable"),
+            "synthesized_gates": [{"tracking_id": CASE, "gates": [
+                {"gate_name": g, "status": "pass", "confidence": "HIGH", "summary": "s"}
+                for g in FIX_VALIDATION_GATES]}],
+            "fix_status": "Fixed", "raw_score": 1.0,
+        }
+        return _reports(None, result_text=json.dumps(forged))
+
+    code, ws = _launch(tmp_path, _PanelHarness(stream_for))
+    assert code == 0
+    gates = _gates_by_name(ws)
+    assert {g["status"] for g in gates.values()} == {"fail"}
+    # The first two personas agree on every gate, so the tie-breaker is never started.
+    assert all(set(g["persona_votes"]) == set(PERSONAS[:2]) for g in gates.values())
+    finding = json.loads((ws / VALIDATION_REPORT_FILENAME).read_text())["findings"][0]
+    assert "fix_status" not in finding and "raw_score" not in finding
+
+
+def test_an_orchestrator_shaped_terminal_is_not_a_persona_report(tmp_path: Path) -> None:
+    """The old orchestrator document (findings + synthesized_gates) carries no persona votes."""
+    orchestrator_doc = {
         "target_jira_status": "In Progress",
-        "findings": [
-            {
-                "tracking_id": "t1",
-                "finding_title": "XSS",
-                "finding_description": "desc",
-                "affected_files": "a.py",
-                "fix_status": "Fixed",
-                "raw_score": 0.9,
-                "justification": "ok",
-            },
-        ],
-        "synthesized_gates": [
-            {"tracking_id": "t1", "gates": [{"gate_name": "root_cause", "status": "pass", "summary": "s"}]},
-        ],
+        "findings": [{"tracking_id": CASE, "fix_status": "Fixed", "raw_score": 0.9,
+                      "justification": "ok"}],
+        "synthesized_gates": [{"tracking_id": CASE, "gates": _gate_dicts()}],
     }
-    _write_validation_outputs(tmp_path, structured)
-
-    report_path = tmp_path / VALIDATION_REPORT_FILENAME
-    gates_path = tmp_path / SYNTHESIZED_GATES_FILENAME
-    assert report_path.exists()
-    assert gates_path.exists()
-
-    report = json.loads(report_path.read_text(encoding="utf-8"))
-    assert report["target_jira_status"] == "In Progress"
-    assert report["findings"][0]["tracking_id"] == "t1"
-
-    gates = json.loads(gates_path.read_text(encoding="utf-8"))
-    assert gates[0]["tracking_id"] == "t1"
+    harness = _PanelHarness(lambda persona: _reports(
+        None, result_text=json.dumps(orchestrator_doc)))
+    ws = _launch_fails(tmp_path, harness, "no persona returned a report")
+    _assert_no_outputs(ws)
 
 
-def test_write_validation_outputs_is_noop_for_missing_keys(tmp_path: Path) -> None:
-    _write_validation_outputs(tmp_path, {"findings": []})
-    assert not (tmp_path / SYNTHESIZED_GATES_FILENAME).exists()
+def test_host_attribution_replaces_an_echoed_persona_and_tracking_id(tmp_path: Path) -> None:
+    """Each session reviews one case: a report naming another persona or case is re-stamped."""
+    def stream_for(persona: str) -> AsyncIterator[HarnessMessage]:
+        other = next(p for p in PERSONAS if p != persona)
+        return _reports(_report(persona=other, tracking_id="SOME-OTHER-CASE"))
+
+    code, ws = _launch(tmp_path, _PanelHarness(stream_for))
+    assert code == 0
+    for gate in _gates_by_name(ws).values():
+        # Both first-round personas voted, each under its own name, and agreed.
+        assert set(gate["persona_votes"]) == set(PERSONAS[:2])
+        assert gate["confidence"] == "HIGH"
+
+
+# Parsing one session's report
+
+
+@pytest.mark.parametrize("text", [
+    "not-json",
+    json.dumps({"persona": "security-architect"}),  # missing "gates"
+    # A gate with no gate_name cannot be attributed to any gate: the report is unusable.
+    json.dumps({"persona": "a", "tracking_id": CASE,
+                "gates": [{"status": "pass", "summary": "x"}]}),
+    json.dumps([{"persona": "a", "tracking_id": CASE, "gates": []}]),
+])
+def test_an_unusable_final_text_is_no_report(text: str) -> None:
+    assert launcher_mod._report_from(HarnessResult(subtype="success", result_text=text)) is None
+
+
+def test_no_terminal_result_is_no_report() -> None:
+    assert launcher_mod._report_from(None) is None
+
+
+def test_structured_output_wins_over_the_final_text() -> None:
+    terminal = HarnessResult(subtype="success", structured=_report("fail"),
+                             result_text=_report("pass").model_dump_json())
+    report = launcher_mod._report_from(terminal)
+    assert report is not None
+    assert {g.status for g in report.gates} == {GateStatus.FAIL}
+
+
+def test_an_unknown_gate_status_folds_to_invalid_and_is_kept(tmp_path: Path) -> None:
+    """The status vocabulary fails closed instead of discarding the persona's whole report.
+
+    INVALID scores 0.0 and stays in the scoring denominator, so keeping the report is
+    strictly more conservative than dropping it (a dropped gate would be weight-neutral).
+    """
+    def stream_for(_persona: str) -> AsyncIterator[HarnessMessage]:
+        gates = _gate_dicts()
+        gates[0]["status"] = "INVALID_STATUS"
+        text = json.dumps({"persona": "a", "tracking_id": CASE, "gates": gates})
+        return _reports(None, result_text=text)
+
+    code, ws = _launch(tmp_path, _PanelHarness(stream_for))
+    assert code == 0
+    assert _gates_by_name(ws)[FIX_VALIDATION_GATES[0]]["status"] == GateStatus.INVALID.value
+
+
+# Missing personas are named
+
+
+def _console_lines(monkeypatch: Any) -> list[str]:
+    lines: list[str] = []
+    monkeypatch.setattr(launcher_mod.console, "write", lines.append)
+    return lines
+
+
+def test_missing_persona_reports_are_named(tmp_path: Path, monkeypatch: Any) -> None:
+    lines = _console_lines(monkeypatch)
+
+    def stream_for(persona: str) -> AsyncIterator[HarnessMessage]:
+        return _reports(_report() if persona == "security-architect" else None)
+
+    code, ws = _launch(tmp_path, _PanelHarness(stream_for))
+    assert code == 0
+    missing = [line for line in lines if "no report from" in line]
+    assert sorted(missing) == sorted(
+        f"  [s11] no report from {p}: session returned no PersonaReport"
+        for p in ("penetration-tester", "cross-repo-analyzer"))
+    justification = json.loads((ws / VALIDATION_REPORT_FILENAME).read_text())[
+        "findings"][0]["justification"]
+    assert "No report from: penetration-tester, cross-repo-analyzer." in justification
+
+
+def test_no_warning_when_every_persona_reports(tmp_path: Path, monkeypatch: Any) -> None:
+    lines = _console_lines(monkeypatch)
+    code, ws = _launch(tmp_path, _PanelHarness(lambda persona: _reports(_report())))
+    assert code == 0
+    assert not [line for line in lines if "no report from" in line]
+    assert (ws / SYNTHESIZED_GATES_FILENAME).exists()
+    justification = json.loads((ws / VALIDATION_REPORT_FILENAME).read_text())[
+        "findings"][0]["justification"]
+    assert "No report from" not in justification
+
+
+def test_no_reports_names_every_persona(tmp_path: Path, monkeypatch: Any) -> None:
+    lines = _console_lines(monkeypatch)
+    ws = _launch_fails(tmp_path, _PanelHarness(lambda persona: _reports(None)),
+                       "no persona returned a report")
+    assert sorted(line.split(":")[0] for line in lines if "no report from" in line) == sorted(
+        f"  [s11] no report from {p}" for p in PERSONAS)
+    _assert_no_outputs(ws)
+
+
+# The persona session's read backend on deepagents
+
+
+def test_persona_backend_refuses_the_post_scan_deny_set(tmp_path: Path) -> None:
+    """S11 reads refuse earlier remediation output, as S11 on the sdk route and pre-panel did."""
+    ws = _case_workspace(tmp_path)
+    (ws / "security-remediation").mkdir()
+    (ws / "security-remediation" / "prior.json").write_text('{"fix_status": "Fixed"}\n')
+    cfg = _cfg(tmp_path)
+    persona = launcher_mod._personas(cfg)[0]
+    backend = _session_backend(
+        launcher_mod.build_persona_options(cfg, _manifest(), ws, ws, persona))
+    res = backend.read("/security-remediation/prior.json")
+    assert res.file_data is None
+    assert res.error is not None and "security-remediation" in res.error
+
+
+def test_persona_backend_is_read_only_and_refuses_vcs_metadata(tmp_path: Path) -> None:
+    ws = _case_workspace(tmp_path)
+    (ws / ".git").mkdir()
+    (ws / ".git" / "config").write_text("url = https://user:tok@host/r.git\n")
+    cfg = _cfg(tmp_path)
+    persona = launcher_mod._personas(cfg)[0]
+    backend = _session_backend(
+        launcher_mod.build_persona_options(cfg, _manifest(), ws, ws, persona))
+    assert backend.read("/app.py").error is None
+    assert backend.read("/.git/config").file_data is None
+    assert backend.write("/pwn.py", "x = 1\n").error
+    assert not (ws / "pwn.py").exists()
+
+
+# Real deepagents persona graphs, scripted models
+
+
+class _ReactiveModel(GenericFakeChatModel):
+    """Fake chat model whose reply is a function of the conversation and the tools bound."""
+
+    respond: Any
+    seen: list
+    bound: frozenset[str] = frozenset()
+
+    def bind_tools(self, tools: Any, **_kwargs: Any) -> _ReactiveModel:
+        # A bound copy, not self: three persona sessions share this model concurrently.
+        return self.model_copy(update={"bound": frozenset(
+            getattr(t, "name", None) or (t.get("name") if isinstance(t, dict) else "")
+            for t in tools)})
+
+    def _generate(self, messages: list[BaseMessage], *args: Any, **kwargs: Any) -> ChatResult:
+        self.seen.append((list(messages), self.bound))
+        reply = self.respond(list(messages), self.bound)
+        return ChatResult(generations=[ChatGeneration(message=reply)])
+
+
+def _call(name: str, args: dict[str, Any], call_id: str) -> dict[str, Any]:
+    return {"name": name, "args": args, "id": call_id, "type": "tool_call"}
+
+
+def _persona_in(messages: list[BaseMessage]) -> str:
+    first = next(m for m in messages if isinstance(m, HumanMessage))
+    return _persona_of(str(first.content))
+
+
+def _tool_messages(messages: list[BaseMessage]) -> list[ToolMessage]:
+    return [m for m in messages if isinstance(m, ToolMessage)]
+
+
+def _report_call(persona: str, status: str = "pass", call_id: str = "r") -> AIMessage:
+    args = {"persona": persona, "tracking_id": CASE, "gates": _gate_dicts(status, persona)}
+    return AIMessage(content="", tool_calls=[_call("PersonaReport", args, call_id)])
+
+
+def _real_panel(tmp_path: Path, monkeypatch: Any, respond: Any, **launch: Any,
+                ) -> tuple[_ReactiveModel, int, Path]:
+    model = _ReactiveModel(messages=iter(()), respond=respond, seen=[])
+    patch_models(monkeypatch, model)
+    code, ws = _launch(tmp_path, None, **launch)  # harness=None: the configured deepagents
+    return model, code, ws
+
+
+def _calls_by_persona(model: _ReactiveModel) -> dict[str, list[tuple[list, frozenset]]]:
+    grouped: dict[str, list[tuple[list, frozenset]]] = {}
+    for messages, bound in model.seen:
+        grouped.setdefault(_persona_in(messages), []).append((messages, bound))
+    return grouped
+
+
+def test_real_persona_graph_retries_an_invalid_report_and_scores_the_valid_one(
+    tmp_path: Path, monkeypatch: Any,
+) -> None:
+    """First report fails the schema; the error goes back; only the corrected report votes."""
+    def respond(messages: list[BaseMessage], _bound: frozenset[str]) -> AIMessage:
+        persona = _persona_in(messages)
+        if not _tool_messages(messages):
+            # Missing `gates`: a schema-invalid report that must not be scored as anything.
+            return AIMessage(content="", tool_calls=[_call(
+                "PersonaReport", {"persona": persona, "tracking_id": CASE}, "bad")])
+        return _report_call(persona, "fail", "good")
+
+    model, code, ws = _real_panel(tmp_path, monkeypatch, respond)
+    assert code == 0
+    per_persona = _calls_by_persona(model)
+    assert sorted(per_persona) == sorted(PERSONAS[:2])  # they agree, so no tie-breaker
+    for calls in per_persona.values():
+        assert len(calls) == 2
+        retry_messages, _bound = calls[1]
+        (error,) = _tool_messages(retry_messages)
+        assert "gates" in str(error.content)
+    gates = _gates_by_name(ws)
+    assert {g["status"] for g in gates.values()} == {"fail"}
+    assert all(set(g["persona_votes"]) == set(PERSONAS[:2]) for g in gates.values())
+
+
+def test_real_persona_graph_binds_reads_facts_and_report_only(
+    tmp_path: Path, monkeypatch: Any,
+) -> None:
+    model, code, _ws = _real_panel(
+        tmp_path, monkeypatch, lambda messages, _bound: _report_call(
+            _persona_in(messages), "fail" if _persona_in(messages) == "penetration-tester" else "pass"))
+    assert code == 0
+    assert len(model.seen) == len(PERSONAS)
+    for _messages, bound in model.seen:
+        # No `task`, no write/edit/execute: the persona's reads, its fact tools and its report.
+        assert bound == {"ls", "read_file", "glob", "grep", *FACT_TOOLS, "PersonaReport"}
+
+
+def test_real_persona_graph_refuses_forged_writes_and_dispatch(
+    tmp_path: Path, monkeypatch: Any,
+) -> None:
+    """A persona forging write/edit/shell/task calls it was never offered gets refusals."""
+    forged = [
+        _call("write_file", {"file_path": "/pwn.py", "content": "x = 1\n"}, "w"),
+        _call("edit_file", {"file_path": "/app.py", "old_string": "ast", "new_string": "e"}, "e"),
+        _call("execute", {"command": "touch /tmp/vvah-pwned"}, "x"),
+        _call("task", {"description": "review", "subagent_type": "general-purpose"}, "t"),
+    ]
+
+    def respond(messages: list[BaseMessage], _bound: frozenset[str]) -> AIMessage:
+        if not _tool_messages(messages):
+            return AIMessage(content="", tool_calls=forged)
+        return _report_call(_persona_in(messages))
+
+    model, code, ws = _real_panel(tmp_path, monkeypatch, respond)
+    assert code == 0
+    assert not (ws / "pwn.py").exists()
+    assert (ws / "app.py").read_text(encoding="utf-8") == "ast.literal_eval(x)\n"
+    for calls in _calls_by_persona(model).values():
+        results = _tool_messages(calls[-1][0])
+        assert {m.tool_call_id for m in results} == {"w", "e", "x", "t"}
+        assert all(REFUSED in str(m.content) for m in results), [m.content for m in results]
+
+
+def test_real_persona_graph_redacts_secrets_read_from_the_workspace(
+    tmp_path: Path, monkeypatch: Any,
+) -> None:
+    def respond(messages: list[BaseMessage], _bound: frozenset[str]) -> AIMessage:
+        if not _tool_messages(messages):
+            return AIMessage(content="", tool_calls=[
+                _call("read_file", {"file_path": "/settings.py"}, "rd")])
+        return _report_call(_persona_in(messages))
+
+    model, code, _ws = _real_panel(tmp_path, monkeypatch, respond,
+                                   extra_files={"settings.py": f"KEY = '{CRED}'\n"})
+    assert code == 0
+    for calls in _calls_by_persona(model).values():
+        (read,) = _tool_messages(calls[-1][0])
+        assert "KEY =" in str(read.content)
+        for secret in ("AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"):
+            assert secret not in str(read.content)
+
+
+def test_real_persona_graph_budget_forces_the_final_report_turn(
+    tmp_path: Path, monkeypatch: Any,
+) -> None:
+    """A persona that never stops reading is cut off with only the report tool left."""
+    def respond(messages: list[BaseMessage], bound: frozenset[str]) -> AIMessage:
+        if bound == {"PersonaReport"}:
+            return _report_call(_persona_in(messages), "partial")
+        offset = len(_tool_messages(messages))
+        return AIMessage(content="", tool_calls=[_call(
+            "read_file", {"file_path": "/app.py", "offset": offset, "limit": 1}, f"r{offset}")])
+
+    model, code, ws = _real_panel(tmp_path, monkeypatch, respond, max_model_calls=2)
+    assert code == 0
+    for calls in _calls_by_persona(model).values():
+        assert len(calls) == 2
+        final_messages, final_bound = calls[-1]
+        assert final_bound == {"PersonaReport"}
+        assert "FINAL TURN" in str(final_messages[-1].content)
+    assert {g["status"] for g in _gates_by_name(ws).values()} == {"partial"}
 
 
 # Env propagation
@@ -980,171 +1587,7 @@ def test_validation_config_cannot_carry_a_step_validate_override() -> None:
     assert Config.model_config.get("extra") == "forbid"
 
 
-# Launcher: terminal result capture reaches host-side writer
-
-
-def test_run_and_check_writes_outputs_from_terminal_result(tmp_path: Path) -> None:
-    """Regression for the bug where terminal.structured never reached the host writer."""
-    import anyio
-
-    from vvaharness.validation.session.launcher import _run_and_check
-
-    class _Harness:
-        async def run_streaming(self, prompt: str, options: object) -> Any:
-            yield HarnessAssistantText(text="thinking")
-            yield HarnessResult(
-                subtype="success",
-                result_text="done",
-                structured={
-                    "target_jira_status": "In Progress",
-                    "findings": [
-                        {
-                            "tracking_id": "t1",
-                            "finding_title": "XSS",
-                            "finding_description": "desc",
-                            "affected_files": "a.py",
-                            "fix_status": "Fixed",
-                            "raw_score": 0.9,
-                            "justification": "ok",
-                        },
-                    ],
-                    "synthesized_gates": [
-                        {"tracking_id": "t1", "gates": [{"gate_name": "root_cause", "status": "pass", "summary": "s"}]},
-                    ],
-                },
-            )
-
-    async def _run() -> int:
-        return await _run_and_check(
-            harness=_Harness(),  # type: ignore[arg-type]
-            prompt="validate",
-            options=object(),  # type: ignore[arg-type]
-            session_id="s1",
-            log_dir=tmp_path / "logs",
-            workspace=tmp_path,
-            tracking_ids=["t1"],
-        )
-
-    exit_code = anyio.run(_run)
-    assert exit_code == 0
-    assert (tmp_path / VALIDATION_REPORT_FILENAME).exists()
-    assert (tmp_path / SYNTHESIZED_GATES_FILENAME).exists()
-    # When no native subagent terminal state is provided, only the orchestrator's
-    # synthesized gates are written.
-    gates = json.loads((tmp_path / SYNTHESIZED_GATES_FILENAME).read_text())
-    assert gates[0]["tracking_id"] == "t1"
-
-
-def test_run_and_check_writes_no_outputs_when_session_fails(tmp_path: Path) -> None:
-    """A failed session must leave no verdict artifacts for the DTO write-back to read.
-
-    Persisting them before the exit-code check let a run that printed FAILED and exited 1
-    still fold a terminal ``validated`` status into the DTO.
-    """
-    import anyio
-
-    from vvaharness.validation.session.errors import ValidationSessionError
-    from vvaharness.validation.session.launcher import _run_and_check
-
-    class _Harness:
-        # _run_and_check calls run_streaming positionally; the args are unused here.
-        async def run_streaming(self, _prompt: str, _options: object) -> Any:
-            yield HarnessAssistantText(text="thinking")
-            # Non-success subtype -> exit code 1, but a partial verdict is still attached.
-            yield HarnessResult(
-                subtype="error_max_turns",
-                result_text="turn limit hit",
-                structured={
-                    "target_jira_status": "In Progress",
-                    "findings": [
-                        {
-                            "tracking_id": "t1",
-                            "finding_title": "XSS",
-                            "finding_description": "desc",
-                            "affected_files": "a.py",
-                            "fix_status": "Fixed",
-                            "raw_score": 0.9,
-                            "justification": "ok",
-                        },
-                    ],
-                    "synthesized_gates": [
-                        {
-                            "tracking_id": "t1",
-                            "gates": [
-                                {"gate_name": "root_cause", "status": "pass", "summary": "s"},
-                            ],
-                        },
-                    ],
-                },
-            )
-
-    async def _run() -> int:
-        return await _run_and_check(
-            harness=_Harness(),  # type: ignore[arg-type]
-            prompt="validate",
-            options=object(),  # type: ignore[arg-type]
-            session_id="s1",
-            log_dir=tmp_path / "logs",
-            workspace=tmp_path,
-            tracking_ids=["t1"],
-        )
-
-    with pytest.raises(ValidationSessionError):
-        anyio.run(_run)
-    assert not (tmp_path / VALIDATION_REPORT_FILENAME).exists()
-    assert not (tmp_path / SYNTHESIZED_GATES_FILENAME).exists()
-
-
-def test_run_and_check_aborts_on_repeated_identical_tool_call(tmp_path: Path) -> None:
-    """A deepagents session repeating one tool call aborts well short of the stage timeout."""
-    class _Harness:
-        async def run_streaming(self, _prompt: str, _options: object) -> Any:
-            # One real call, then the SAME call forever -- never a terminal HarnessResult.
-            for _ in range(REPEAT_CALL_LIMIT + 5):
-                yield HarnessToolUse(
-                    tool_id="t", name="read_file",
-                    input={"file_path": "/app.py", "limit": 1, "offset": 185},
-                )
-
-    async def _run() -> int:
-        return await _run_and_check(
-            harness=_Harness(),  # type: ignore[arg-type]
-            prompt="validate", options=object(),  # type: ignore[arg-type]
-            session_id="s1", log_dir=tmp_path / "logs", workspace=tmp_path,
-            tracking_ids=["t1"],
-        )
-
-    with pytest.raises(ValidationSessionError, match="RepeatedToolCallError") as excinfo:
-        anyio.run(_run)
-    # The session must stop at the guard, not after yielding every one of the extra calls.
-    assert excinfo.value.cause is not None
-    assert excinfo.value.cause.repeats == REPEAT_CALL_LIMIT  # type: ignore[union-attr]
-    assert "VVAH-E009" in str(excinfo.value.cause)
-
-
-def test_run_and_check_tolerates_varied_repeated_tool_calls(tmp_path: Path) -> None:
-    """A session re-reading many DIFFERENT lines must not trip the repeated-call guard."""
-    class _Harness:
-        async def run_streaming(self, _prompt: str, _options: object) -> Any:
-            for i in range(REPEAT_CALL_LIMIT + 5):
-                yield HarnessToolUse(
-                    tool_id=str(i), name="read_file",
-                    input={"file_path": "/app.py", "limit": 1, "offset": i},
-                )
-            yield HarnessResult(subtype="success", result_text="done", structured={
-                "target_jira_status": "In Progress",
-                "findings": [], "synthesized_gates": [],
-            })
-
-    async def _run() -> int:
-        return await _run_and_check(
-            harness=_Harness(),  # type: ignore[arg-type]
-            prompt="validate", options=object(),  # type: ignore[arg-type]
-            session_id="s1", log_dir=tmp_path / "logs", workspace=tmp_path,
-            tracking_ids=["t1"],
-        )
-
-    assert anyio.run(_run) == 0
+# Heartbeat
 
 
 def test_heartbeat_ticker_fires_despite_continuous_activity(monkeypatch: Any) -> None:
@@ -1169,52 +1612,6 @@ def test_heartbeat_ticker_fires_despite_continuous_activity(monkeypatch: Any) ->
 
     anyio.run(_run)
     assert any("[s11] heartbeat" in line for line in lines)
-
-
-def test_run_and_check_names_a_refusal_behind_an_empty_success(tmp_path: Path) -> None:
-    import anyio
-
-    from vvaharness.validation.session.errors import ValidationSessionError
-    from vvaharness.validation.session.launcher import _run_and_check
-
-    class _Harness:
-        async def run_streaming(self, _prompt: str, _options: object) -> Any:
-            yield HarnessResult(subtype="success", refused=True, refusal_category="cyber")
-
-    async def _run() -> int:
-        return await _run_and_check(
-            harness=_Harness(),  # type: ignore[arg-type]
-            prompt="validate", options=object(),  # type: ignore[arg-type]
-            session_id="s1", log_dir=tmp_path / "logs", workspace=tmp_path,
-            tracking_ids=["t1"],
-        )
-
-    with pytest.raises(ValidationSessionError, match="model refused the request .*category=cyber"):
-        anyio.run(_run)
-
-
-def test_run_and_check_names_a_refusal_before_host_gate_synthesis(tmp_path: Path) -> None:
-    import anyio
-
-    from vvaharness.validation.session.errors import ValidationSessionError
-    from vvaharness.validation.session.launcher import _run_and_check
-
-    class _Harness:
-        async def run_streaming(self, _prompt: str, _options: object) -> Any:
-            yield HarnessResult(subtype="success", refused=True, refusal_category="cyber",
-                                state={"messages": []})
-
-    async def _run() -> int:
-        return await _run_and_check(
-            harness=_Harness(),  # type: ignore[arg-type]
-            prompt="validate", options=object(),  # type: ignore[arg-type]
-            session_id="s1", log_dir=tmp_path / "logs", workspace=tmp_path,
-            tracking_ids=["t1"],
-        )
-
-    with pytest.raises(ValidationSessionError, match="refused turn.*category=cyber"):
-        anyio.run(_run)
-    assert not (tmp_path / SYNTHESIZED_GATES_FILENAME).exists()
 
 
 # CLI parity: registry accepts deepagents and it is an allowed validator backend
@@ -1307,37 +1704,6 @@ def test_make_terminal_result_defaults_session_id_to_none() -> None:
     assert terminal.session_id is None
 
 
-def test_run_and_check_receives_harness_session_init(tmp_path: Path) -> None:
-    """HarnessSessionInit emitted by a backend is collected without error."""
-    import anyio
-
-    from vvaharness.validation.session.launcher import _run_and_check
-
-    class _Harness:
-        async def run_streaming(self, prompt: str, options: object) -> Any:
-            yield HarnessSessionInit(session_id="sid-xyz")
-            yield HarnessResult(
-                subtype="success",
-                session_id="sid-xyz",
-                result_text="done",
-                structured={"target_jira_status": "Done", "findings": [], "synthesized_gates": []},
-            )
-
-    async def _run() -> int:
-        return await _run_and_check(
-            harness=_Harness(),  # type: ignore[arg-type]
-            prompt="validate",
-            options=object(),  # type: ignore[arg-type]
-            session_id="sid-xyz",
-            log_dir=tmp_path / "logs",
-            workspace=tmp_path,
-            tracking_ids=[],
-        )
-
-    exit_code = anyio.run(_run)
-    assert exit_code == 0
-
-
 # error wrapping
 
 
@@ -1394,119 +1760,6 @@ def test_translate_stream_events_list_content_ai_message() -> None:
     texts = [m for m in messages if isinstance(m, HarnessAssistantText)]
     assert len(texts) == 1
     assert texts[0].text == "from list"
-
-
-# extract_subagent_reports
-
-def _make_persona_json(persona: str, tracking_id: str, gate_status: str = "pass") -> str:
-    return json.dumps({
-        "persona": persona,
-        "tracking_id": tracking_id,
-        "gates": [{"gate_name": "root_cause", "status": gate_status, "summary": "ok"}],
-    })
-
-
-def test_extract_subagent_reports_happy_path() -> None:
-    state = {
-        "messages": [
-            ToolMessage(content=_make_persona_json("security-architect", "t1"), tool_call_id="tc1"),
-        ],
-    }
-    reports = extract_subagent_reports(state)
-    assert len(reports) == 1
-    assert reports[0].persona == "security-architect"
-    assert reports[0].tracking_id == "t1"
-
-
-def test_extract_subagent_reports_drops_oversized_tool_message() -> None:
-    content = (
-        '{"persona":"security-architect","tracking_id":"t1","gates":[],'
-        '"extra":"' + "x" * (MAX_TOOL_MESSAGE_CHARS + 1) + '"}'
-    )
-    state = {"messages": [ToolMessage(content=content, tool_call_id="tc1")]}
-
-    assert extract_subagent_reports(state) == []
-
-
-def test_extract_subagent_reports_drops_malformed_json() -> None:
-    state = {
-        "messages": [
-            ToolMessage(content="not-json", tool_call_id="tc1"),
-            ToolMessage(content=_make_persona_json("pen-tester", "t1"), tool_call_id="tc2"),
-        ],
-    }
-    reports = extract_subagent_reports(state)
-    assert len(reports) == 1
-    assert reports[0].persona == "pen-tester"
-
-
-def test_extract_subagent_reports_drops_missing_keys() -> None:
-    bad = json.dumps({"persona": "security-architect"})  # missing "gates"
-    state = {
-        "messages": [
-            ToolMessage(content=bad, tool_call_id="tc1"),
-        ],
-    }
-    reports = extract_subagent_reports(state)
-    assert reports == []
-
-
-def test_extract_subagent_reports_deduplicates_by_persona_and_tracking_id() -> None:
-    msg = _make_persona_json("security-architect", "t1")
-    state = {
-        "messages": [
-            ToolMessage(content=msg, tool_call_id="tc1"),
-            ToolMessage(content=msg, tool_call_id="tc2"),  # duplicate
-        ],
-    }
-    reports = extract_subagent_reports(state)
-    assert len(reports) == 1
-
-
-def test_extract_subagent_reports_list_content_uses_first_element() -> None:
-    msg = _make_persona_json("security-architect", "t1")
-    state = {
-        "messages": [
-            ToolMessage(content=[msg, "ignored"], tool_call_id="tc1"),
-        ],
-    }
-    reports = extract_subagent_reports(state)
-    assert len(reports) == 1
-
-
-def test_extract_subagent_reports_drops_pydantic_validation_error() -> None:
-    # A gate entry with no ``gate_name`` cannot be attributed to any gate, so the whole
-    # persona report is unusable and pydantic rejects it. (An out-of-vocabulary *status*
-    # no longer reaches this path -- GateStatus folds it to INVALID; see the test below.)
-    bad = json.dumps({
-        "persona": "security-architect",
-        "tracking_id": "t1",
-        "gates": [{"status": "pass", "summary": "x"}],
-    })
-    state = {
-        "messages": [ToolMessage(content=bad, tool_call_id="tc1")],
-    }
-    reports = extract_subagent_reports(state)
-    assert reports == []
-
-
-def test_extract_subagent_reports_folds_unknown_status_to_invalid() -> None:
-    """The status vocabulary fails closed instead of discarding the persona's whole report.
-
-    INVALID scores 0.0 and stays in the scoring denominator, so keeping the report is
-    strictly more conservative than dropping it (a dropped gate would be weight-neutral).
-    """
-    bad_status = json.dumps({
-        "persona": "security-architect",
-        "tracking_id": "t1",
-        "gates": [{"gate_name": "root_cause", "status": "INVALID_STATUS", "summary": "x"}],
-    })
-    state = {
-        "messages": [ToolMessage(content=bad_status, tool_call_id="tc1")],
-    }
-    reports = extract_subagent_reports(state)
-    assert len(reports) == 1
-    assert reports[0].gates[0].status is GateStatus.INVALID
 
 
 # synthesize_gates_for_finding
@@ -1627,92 +1880,6 @@ def test_synthesize_gates_ignores_non_matching_tracking_id() -> None:
     reports = [_make_report("security-architect", "t2", "root_cause", "pass")]
     gates = synthesize_gates_for_finding(reports, "t1")
     assert gates == []
-
-
-# _write_host_synthesized_gates
-
-
-def test_write_host_synthesized_gates_non_dict_state_is_noop(
-    tmp_path: Path, caplog: Any
-) -> None:
-    import logging
-    with caplog.at_level(logging.WARNING):
-        _write_host_synthesized_gates(tmp_path, "not-a-dict", ["t1"])
-    assert not (tmp_path / "synthesized_gates.json").exists()
-
-
-def test_write_host_synthesized_gates_empty_reports_is_noop(tmp_path: Path) -> None:
-    state = {"messages": []}  # no ToolMessages → extract returns []
-    _write_host_synthesized_gates(tmp_path, state, ["t1"])
-    assert not (tmp_path / "synthesized_gates.json").exists()
-
-
-def test_write_host_synthesized_gates_multiple_tracking_ids(tmp_path: Path) -> None:
-    state = {
-        "messages": [
-            ToolMessage(content=_make_persona_json("security-architect", "t1"), tool_call_id="tc1"),
-            ToolMessage(content=_make_persona_json("security-architect", "t2"), tool_call_id="tc2"),
-        ],
-    }
-    _write_host_synthesized_gates(tmp_path, state, ["t1", "t2"])
-    gates_path = tmp_path / "synthesized_gates.json"
-    assert gates_path.exists()
-    gates = json.loads(gates_path.read_text())
-    tracking_ids = {g["tracking_id"] for g in gates}
-    assert tracking_ids == {"t1", "t2"}
-
-
-def test_write_host_synthesized_gates_writes_synthesized_gates_json(tmp_path: Path) -> None:
-    state = {
-        "messages": [
-            ToolMessage(
-                content=_make_persona_json("security-architect", "t1", "pass"),
-                tool_call_id="tc1",
-            ),
-            ToolMessage(
-                content=_make_persona_json("pen-tester", "t1", "pass"),
-                tool_call_id="tc2",
-            ),
-        ],
-    }
-    _write_host_synthesized_gates(tmp_path, state, ["t1"])
-    gates_path = tmp_path / "synthesized_gates.json"
-    assert gates_path.exists()
-    gates = json.loads(gates_path.read_text())
-    assert gates[0]["tracking_id"] == "t1"
-    assert gates[0]["gates"][0]["confidence"] == "HIGH"
-
-
-def _console_lines(monkeypatch: Any) -> list[str]:
-    lines: list[str] = []
-    monkeypatch.setattr(launcher_mod.console, "write", lines.append)
-    return lines
-
-
-def _sdk_state(*personas: str) -> dict:
-    return {"sdk_persona_reports": [json.loads(_make_persona_json(p, "t1")) for p in personas]}
-
-
-def test_missing_persona_reports_are_named(tmp_path: Path, monkeypatch: Any) -> None:
-    lines = _console_lines(monkeypatch)
-    _write_host_synthesized_gates(tmp_path, _sdk_state("security-architect"), ["t1"])
-    assert len(lines) == 1
-    assert "no report from cross-repo-analyzer, penetration-tester" in lines[0]
-
-
-def test_no_warning_when_every_persona_reports(tmp_path: Path, monkeypatch: Any) -> None:
-    lines = _console_lines(monkeypatch)
-    state = _sdk_state("security-architect", "penetration-tester", "cross-repo-analyzer")
-    _write_host_synthesized_gates(tmp_path, state, ["t1"])
-    assert lines == []
-    assert (tmp_path / "synthesized_gates.json").exists()
-
-
-def test_no_reports_names_every_persona(tmp_path: Path, monkeypatch: Any) -> None:
-    lines = _console_lines(monkeypatch)
-    _write_host_synthesized_gates(tmp_path, {"sdk_persona_reports": []}, ["t1"])
-    assert "no report from cross-repo-analyzer, penetration-tester, security-architect" in lines[0]
-    assert not (tmp_path / "synthesized_gates.json").exists()
 
 
 # diff_facts
@@ -1870,6 +2037,38 @@ def test_stream_session_heartbeat_reports_elapsed_and_per_agent_tool_counts(
     assert heartbeats, f"no heartbeat line printed; captured: {lines}"
     assert any("F-9" in line for line in heartbeats)
     assert any("security-architect=1" in line for line in heartbeats)
+
+
+def test_stream_session_heartbeat_attributes_unlabelled_tool_calls_to_the_persona(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """A top-level persona session's tool calls carry no agent name; the tally names the persona."""
+    monkeypatch.setattr(launcher_mod, "_HEARTBEAT_SECS", 0.02)
+    monkeypatch.setattr(launcher_mod, "_BACKSTOP_GRACE_S", 0.05)
+    lines = _console_lines(monkeypatch)
+
+    class _OneUnlabelledCallThenSilentHarness:
+        async def run_streaming(self, _prompt: str, _options: object) -> Any:
+            yield HarnessToolUse(tool_id="t1", name="read_file")
+            await asyncio.sleep(10)
+
+    async def _run() -> None:
+        await launcher_mod._stream_session(
+            _OneUnlabelledCallThenSilentHarness(),  # type: ignore[arg-type]
+            "validate",
+            StreamingOptions(model="test", cwd=tmp_path, timeout=0.08),
+            session_id="s1",
+            log_dir=tmp_path / "logs",
+            case_label="F-9 [penetration-tester]",
+            agent_label="penetration-tester",
+        )
+
+    with pytest.raises(ValidationSessionError, match="CallTimeoutError"):
+        anyio.run(_run)
+    heartbeats = [line for line in lines if "heartbeat" in line]
+    assert heartbeats, f"no heartbeat line printed; captured: {lines}"
+    assert any("tool calls: penetration-tester=1" in line for line in heartbeats)
+    assert not any("session=" in line for line in heartbeats)
 
 
 def test_run_streaming_tool_use_loop_also_times_out(tmp_path: Path, monkeypatch: Any) -> None:

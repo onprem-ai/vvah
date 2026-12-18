@@ -76,12 +76,10 @@ def _app_dir_name(app_id: str) -> str:
 
 
 def _require_plain_dir(path: Path, what: str) -> None:
-    """Refuse a *path* that exists as a link or as anything but a directory.
-
-    A batch workspace can be shared, so the entry named after an application or a repository can
-    be planted by someone else. A link there would send staging, the scan and the purge to
-    wherever it points, outside the workspace.
-    """
+    """Refuse a *path* that exists as a link or as anything but a directory."""
+    # A batch workspace can be shared, so the entry named after an application or a repository can
+    # be planted by someone else. A link there would send staging, the scan and the purge to
+    # wherever it points, outside the workspace.
     if os.path.lexists(path) and (_is_link(path) or not path.is_dir()):
         raise RuntimeError(
             f"refusing {what} {path}: it is a link or not a directory, so staging, the scan "
@@ -466,7 +464,8 @@ def _outcome_status(outcome: ScanOutcome) -> dict[str, object]:
         error = "the scan completed but nothing it remediated validated as fixed"
     else:
         status = "DEGRADED"
-        error = f"a scan stage exited {outcome.exit_code}; see the per-repo log"
+        cause = outcome.reason or f"a scan stage exited {outcome.exit_code}"
+        error = f"{cause}; see the per-repo log"
     return {
         "status": status,
         "findings": outcome.finding_count,

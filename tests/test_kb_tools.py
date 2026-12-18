@@ -29,13 +29,30 @@ def _options(fact_tools: tuple[str, ...] = ()) -> StreamingOptions:
 
 def test_cwe_guidance_returns_known_content():
     out = CweGuidance.invoke({"cwe_id": "CWE-89"})
-    assert any("PreparedStatement" in s for s in out["sanitizers"])
-    assert any("execute" in s.lower() for s in out["sinks"])
+    assert "SQL Injection" in out["title"]
+    assert out["description"]
+    assert out["mitigations"]
+    assert any(p["id"].startswith("CAPEC-") for p in out["attack_patterns"])
 
 
 def test_cwe_guidance_unknown_cwe_is_empty_not_raising():
     out = CweGuidance.invoke({"cwe_id": "CWE-99999"})
-    assert out["sanitizers"] == [] and out["sinks"] == []
+    assert out["mitigations"] == [] and out["attack_patterns"] == []
+
+
+def test_cwe_guidance_offers_only_software_domain_non_reconnaissance_patterns():
+    ids = {p["id"] for p in CweGuidance.invoke({"cwe_id": "CWE-200"})["attack_patterns"]}
+    assert ids and not {"CAPEC-292", "CAPEC-300"} & ids
+    assert CweGuidance.invoke({"cwe_id": "CWE-1240"})["attack_patterns"] == []
+
+
+def test_cwe_guidance_includes_mitre_related_cwes():
+    out = CweGuidance.invoke({"cwe_id": "CWE-89"})
+    assert "CWE-943" in out["related_cwes"]
+
+
+def test_cwe_guidance_related_cwes_empty_for_unknown_id():
+    assert CweGuidance.invoke({"cwe_id": "CWE-99999"})["related_cwes"] == []
 
 
 def test_cwe_guidance_normalizes_input():

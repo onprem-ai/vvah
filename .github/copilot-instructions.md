@@ -15,36 +15,17 @@ limitations under the License.
 -->
 # GitHub Copilot instructions
 
-This repo is **vvaharness**, a released CLI security-scanning product. The full
-agent operating manual is in `AGENTS.md` at the repo root — follow it.
+**vvaharness** is a released product: operate it, never develop or repair it (`AGENTS.md`).
 
-Do NOT modify the `vvaharness/` package or hand-write config files to make a
-scan run. If a command fails, run `vvaharness setup` / `vvaharness doctor` with
-the same `--config`, fix the environment (usually a missing credential or the
-`ANTHROPIC_BASE_URL` gateway), then re-run. Report genuine bugs instead of
-patching the source.
+1. Never edit the `vvaharness/` package to make a scan run.
+2. Never hand-write config. Use a shipped profile with `--config`. Exception: a git-ignored `config.local.yaml` overlay.
+3. On failure, run `vvaharness setup` or `doctor` with the same `--config`, fix what it names, and re-run. Report bugs; do not patch around them.
+4. Scan only code the user is authorized to scan. Never arm exploit verification or fix mode unless the user asks.
 
-Scan only code the user is authorized to scan. Never arm exploit verification
-or fix mode unless the user asks: exploit verification sends live attack
-traffic, and fix mode edits source. Prompts send target source to the model
-provider. Scans spend real tokens, so run `vvaharness estimate --repo <path>`
-first (no spend).
+A scan sends source to the model provider and spends tokens. Run `vvaharness estimate --repo <path>` first. Detection-only: `uv sync`, `uv run vvaharness setup`, `uv run vvaharness scan --repo <path> --stop-after s9`.
 
-Detection-only: `uv sync` → `uv run vvaharness setup` →
-`uv run vvaharness scan --repo <path> --stop-after s9`. This is a uv project;
-`pipx install .` / `pip install .` also work.
+> [!WARNING]
+> **S10 remediation can edit the target's source.** Shipped profiles disable S10 and S11; a `config.local.yaml` overlay can enable them. `--remediate` runs S10 in fix mode, and `vvaharness remediate` defaults to fix mode: `--mode report-only` proposes fixes. On `via: cli`, report-only keeps the edit tools in `step_remediate.allowed_tools`: list only `Read` and `Grep`. `--stop-after s9` skips S10 and S11 with any profile.
 
-The packaged default sets `step_remediate.enabled: false` and
-`step_validate.enabled: false`, so a plain scan using it skips S10/S11.
-`sdk`, `full` or a local overlay can enable them. `--remediate` enables S10
-only and can edit target source; in-scan S11 needs `step_validate.enabled: true`.
-Standalone `remediate` defaults to fix mode and edits source
-(`--mode report-only` only proposes fixes). Keep `--stop-after s9` to skip both
-stages with any profile.
-
-- **Beta — API only.** Exploit verification needs a Postman/OpenAPI/Swagger
-  collection and can only verify findings that map to an HTTP endpoint;
-  everything else stays SAST-only. It is localhost-only and sends live attack
-  traffic. It turns on when `EV_API_COLLECTION` is set (a stale `.env` value
-  counts), and `--resume` turns it back on for a run that had it. To send no
-  traffic, unset `EV_API_COLLECTION` and start a fresh run without `--resume`.
+> [!WARNING]
+> **Exploit verification (Beta, API only) sends live attack traffic**, including `POST` requests that can create records, to a localhost target. It checks only findings that map to an HTTP endpoint. `PUT`/`PATCH` need `step6_exploit_verification.allow_state_changing_methods: true`, `DELETE` also `safe_mode: false`. `EV_API_COLLECTION` arms it, even from a stale `.env`. `--resume` re-arms a run that had it. `--stop-after ev` and `ev-replay` send traffic. To disarm: unset `EV_API_COLLECTION` in the shell, remove it from `./.env` and `~/.env`, and start a fresh run without `--resume`.

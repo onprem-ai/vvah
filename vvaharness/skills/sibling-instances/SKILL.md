@@ -1,6 +1,8 @@
 ---
 name: sibling-instances
 description: After confirming a weakness, sweep the repository for every other site of the same pattern and report each one — a class confirmed at one location is almost never present at only one location.
+metadata:
+  kind: procedure
 ---
 
 <!--
@@ -39,9 +41,11 @@ speculatively for classes you have no evidence of — that is how precision dies
 1. **Name the pattern you just confirmed**, concretely enough to search for: the sink call,
    the algorithm name, the decorator that was missing, the flag that was unset.
 2. **Grep the whole repository for it.** Not the file you were given, not the directory —
-   the repository. Use two or three phrasings, because the same defect rarely looks
-   identical twice: `hashlib.md5` and `md5(`; `f"SELECT` and `"SELECT " +` and
-   `.format(` near `execute`; `set_cookie(` with and without keyword arguments.
+   the repository. Use two or three phrasings, one Grep each, because the same defect rarely
+   looks identical twice: `hashlib.md5` and `md5`; `f"SELECT` and `"SELECT "` and `.format`
+   near `execute`; `set_cookie` with and without keyword arguments. Keep each phrasing plain
+   text, with no `(`, `|`, `*` or `+`, so it finds the same lines whether the search matches
+   literal text or a regular expression (a `.` only widens a regular-expression match).
 3. **Open every hit and judge it on its own evidence.** A hit is a candidate, not a finding.
    The same call in a test fixture, behind a different guard, or on a value that is a fixed
    literal is a different situation and may be fine.

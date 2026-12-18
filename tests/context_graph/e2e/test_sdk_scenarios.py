@@ -23,6 +23,8 @@ real analysis, and deterministic repeated analyses.
 
 from __future__ import annotations
 
+import dataclasses
+import logging
 import textwrap
 from pathlib import Path
 
@@ -220,3 +222,50 @@ def test_repeated_analyses_produce_identical_fingerprints_and_ranks(tmp_path: Pa
     fingerprints = {fingerprint for fingerprint, _ in observed}
     assert len(fingerprints) == 1
     assert observed[0][1] == observed[1][1] == observed[2][1]
+
+
+def test_files_that_fail_extraction_are_reported_not_silently_dropped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A per-file extraction failure becomes a diagnostic. The graph still builds, but the
+    file has no symbols, so the build has to say so: coverage must not shrink in silence."""
+    from vvaharness.context_graph_sdk import api
+    from vvaharness.context_graph_sdk.extractors.records import FileDiagnostic
+
+    repo = write_repo(
+        tmp_path / "repo",
+        {"ok.py": "def fine():\n    return 1\n", "broken.py": "def lost():\n    return 2\n"},
+    )
+    real_ingestion = api.run_builtin_ingestion
+
+    def ingestion_with_one_failure(walk, **kwargs):
+        result = real_ingestion(walk, **kwargs)
+        failed = dataclasses.replace(
+            result.extraction, diagnostics=(FileDiagnostic("broken.py", "parser unavailable"),)
+        )
+        return dataclasses.replace(result, extraction=failed)
+
+    monkeypatch.setattr(api, "run_builtin_ingestion", ingestion_with_one_failure)
+    with (
+        caplog.at_level(logging.WARNING, logger="vvaharness.context_graph_sdk"),
+        Workspace(tmp_path / "ws", ArcadeDBBackendFactory()) as workspace,
+    ):
+        workspace.analyze(repo, "repo")
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert any("1 file" in m and "python=1" in m and "broken.py" in m for m in warnings), warnings
+
+
+def test_a_failed_file_name_cannot_forge_a_log_line(caplog: pytest.LogCaptureFixture) -> None:
+    """File names and parser messages come from the scanned repository; the warning shows their
+    control characters escaped, so a crafted name stays inside its one line."""
+    from vvaharness.context_graph_sdk import api
+    from vvaharness.context_graph_sdk.extractors.records import FileDiagnostic
+
+    crafted = FileDiagnostic("a.py\nWARN forged line \x1b[31m.py", "bad token \x1b[0m\nmore")
+    with caplog.at_level(logging.DEBUG, logger="vvaharness.context_graph_sdk"):
+        api._report_extraction_failures((crafted,), {crafted.file_path: "python"})
+
+    messages = [r.getMessage() for r in caplog.records]
+    assert messages and all("\n" not in m and "\x1b" not in m for m in messages), messages
+    assert any("WARN forged line" in m and "\\n" in m for m in messages), messages

@@ -130,20 +130,19 @@ def test_repair_prompt_carries_error_and_original_response(stub_agentic, stub_pr
     assert "never a bare string" in repair_prompt
 
 
-def test_repair_call_reuses_operator_token_cap_not_a_clamp(stub_agentic, stub_prompt):
+def test_repair_call_reuses_the_full_token_cap_not_a_clamp(stub_agentic, stub_prompt):
     """s4's repair clamps to 12k because it re-emits per-chunk findings; s2's
     repair re-emits the FULL threat model, so clamping would convert a
     recoverable shape error into a genuine truncation. The retry must reuse
-    the operator's configured step2.max_tokens exactly — neither raised nor
+    s2's own max_tokens/timeout constants exactly — neither raised nor
     lowered."""
     stub_agentic.set_response("s2", _BROKEN_SYNTAX_RESPONSE)
     stub_prompt.set_response("s2", _valid_response())
-    s2.run("/nonexistent-repo", "repo",
-                       _cfg(max_tokens=64000, timeout=42), [], [])
+    s2.run("/nonexistent-repo", "repo", _cfg(), [], [])
 
     repair_kw = stub_prompt.calls[0]["kw"]
     assert repair_kw["max_tokens"] == 64000
-    assert repair_kw["timeout"] == 42
+    assert repair_kw["timeout"] == 2400
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -270,3 +269,5 @@ def test_raw_head_in_errlog_is_redacted(stub_agentic, stub_prompt):
 
 def test_system_prompt_forbids_bare_string_array_elements():
     assert "never a bare string" in s2.SYSTEM
+
+

@@ -1,6 +1,9 @@
 ---
 name: templates
 description: "View-layer lens: stored and reflected XSS in server-rendered templates of every dialect (Jinja2 |safe / autoescape false / safe_columns, Django mark_safe, Handlebars {{{ }}}, ERB raw / html_safe, Thymeleaf th:utext, JSP <%= %>, Vue v-html, React dangerouslySetInnerHTML, Razor @Html.Raw, Go text/template), context-confusion bugs in href / src / onclick / <script> interpolations, SSTI from runtime-built template source, template-layer information disclosure, and state-changing forms rendered with no CSRF token. Activate whenever the repo holds templates/, views/, *.html, *.j2, *.erb, *.hbs, *.jsp, *.cshtml, *.vue, or a render_template / render / res.render call."
+metadata:
+  kind: detection
+  cwes: "CWE-79 CWE-1336 CWE-80 CWE-116"
 ---
 
 <!--
@@ -21,21 +24,22 @@ limitations under the License.
 
 # Template and View-Layer Lens
 
-Templates are not call-graph nodes: `GraphSinksInCommunity` and `GraphNeighbors` never return one,
-so `routes/` and `models/` show you the route that *renders* a template, never the template that
-*emits* the value. **A template file is a finding LOCATION** — anchor the finding on the template
+Templates are not call-graph nodes: `InspectCode` and `TraceReach` cannot resolve a template line.
+`FindSinks` does list a template's sinks, with no function and `reach: import-time`, which is not a
+reachability verdict. So `routes/` and `models/` show you the route that *renders* a template,
+never the template that *emits* the value. **A template file is a finding LOCATION** — anchor the finding on the template
 line that emits the value, not on the handler line that renders the template. The fix edits the
 template.
 
 ## First move
 
-Run `sh .vvaharness/skills/templates/probe.sh` — one read-only pass over every dialect: view-tree
-inventory, labelled `path:line` hits for the whole sink battery, and a per-`<form>` verdict on
-whether a CSRF token field sits inside it.
+List the template tree for every dialect the repo uses, then search it for the unescaped-output
+markers (`|safe`, `autoescape false`, `{{{ }}}`, `<%-`, `v-html`, `th:utext`, `Markup(`) and for
+every `<form method="post">`, checking whether a CSRF token field sits inside each one.
 
 Read the layouts and partials it lists **before any leaf page**: one bad interpolation in
 `base.html` or `fragments/*.html` renders on every page that extends or includes it — highest
-multiplier in the repo, and the file nobody opens. The probe gives candidates; the judgement below
+multiplier in the repo, and the file nobody opens. A search gives candidates; the judgement below
 is not greppable.
 
 ## Hard gate — all four
@@ -76,9 +80,9 @@ name the column the stub stands in for.
 The template reads a column an earlier request wrote; neither file mentions the other.
 
 1. Take the interpolated expression (`note.text`, the `safe_columns` entry).
-2. Grep the view kwarg: `render_template('home.html'` → the route; the kwarg → the query.
-3. Grep the model attribute and every write to it. `GraphImporters` on the model module and on the
-   query helper enumerates its readers and writers; the writers are your sources.
+2. Grep for the template's file name (`home.html`) to find the route that renders it; the kwarg → the query.
+3. Grep the model attribute and every write to it. `TraceImpact` with `direction="upstream"` on the
+   query helper enumerates its callers; the writers are your sources.
 4. Check who reads it back. `or_(Note.user_id == user_id, Note.private == False)` renders attacker
    rows in *other* users' pages — cross-account stored XSS, not self-XSS. Say which.
 5. Report at the template line, citing the writer's file:line.
@@ -90,8 +94,8 @@ The template reads a column an earlier request wrote; neither file mentions the 
   password columns, absolute paths, SQL text, version banners: CWE-200 / CWE-540. Hidden is not
   secret — `hidden` and `password` input values and `data-` attributes all ship, and
   `<!-- HTML comments -->` reach the client where `{# … #}` does not.
-- **Missing CSRF token**, CWE-352 **at the `<form>` tag**: template finding, template fix. Take the
-  probe's per-form verdict, then cover `fetch` / `axios` / `$.ajax` POSTs in `<script>` blocks
+- **Missing CSRF token**, CWE-352 **at the `<form>` tag**: template finding, template fix. Check each
+  form, then cover `fetch` / `axios` / `$.ajax` POSTs in `<script>` blocks
   yourself. Zero CSRF machinery repo-wide plus forms subclassing `wtforms.Form` rather than
   `flask_wtf.FlaskForm` makes **every** state-changing form a finding; unused `Flask-WTF` in
   `requirements.txt` is not a defence. Handler-side judgement is the `csrf` lens;
@@ -109,13 +113,13 @@ The template reads a column an earlier request wrote; neither file mentions the 
   / TinyMCE / Quill sanitize in the browser and constrain nothing the POST handler accepts.
 - **CSP** without `unsafe-inline`, plus a nonce, lowers severity; it does not refute URL- or
   attribute-context injection. State what it blocks.
-- **Not rendered** — under `static/`, a fixture, or absent from the probe's render call sites.
+- **Not rendered** — under `static/`, a fixture, or never passed to a render call.
 
 ## Enumeration rule
 
 Every interpolation is its own finding; never one "templates do not escape output" finding.
 
-- Open every template the probe's inventory lists, partials included. Do not sample.
+- Open every template in the tree, partials included. Do not sample.
 - One finding per template file **and** line span. The same column rendered unsafe in three
   templates is three findings: each is edited separately, and a blanket finding can only be
   credited, tracked or fixed once.

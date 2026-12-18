@@ -642,3 +642,46 @@ def test_merge_readiness_is_derivable_for_a_passing_score() -> None:
 def test_merge_readiness_is_not_ready_for_a_refused_panel() -> None:
     """An unscored, refused verdict must not fall through to READY."""
     assert merge_readiness_for(_published("SKIP"), FIX_POLICY) is MergeReadiness.NOT_READY
+
+
+def test_conformance_downgrades_a_verdict_missing_a_required_gate() -> None:
+    """A replacement validator cannot score itself over a partial gate set.
+
+    The engine owns HOW gates become a decision; the harness owns WHICH must be answered."""
+    from vvaharness.models import Decision, GateAssessment, GateStatus, ScoringPolicy, Verdict
+    from vvaharness.validation.io._host_score import conformant
+
+    policy = ScoringPolicy(required_gates=("root_cause", "no_new_vulnerabilities"),
+                           weights={"root_cause": 0.5, "no_new_vulnerabilities": 0.5})
+    claimed = Verdict(
+        decision=Decision.FIXED, score=1.0, rationale="all good",
+        gates=(GateAssessment(name="root_cause", status=GateStatus.PASS),),
+    )
+    checked = conformant(claimed, policy)
+    assert checked.decision is Decision.INCONCLUSIVE
+    assert checked.score is None
+    assert "no_new_vulnerabilities" in checked.rationale
+
+
+def test_conformance_allows_extra_gates() -> None:
+    """The gate vocabulary is open; only silence on a required gate is a failure."""
+    from vvaharness.models import Decision, GateAssessment, GateStatus, ScoringPolicy, Verdict
+    from vvaharness.validation.io._host_score import conformant
+
+    policy = ScoringPolicy(required_gates=("root_cause",), weights={"root_cause": 1.0})
+    v = Verdict(
+        decision=Decision.FIXED, score=0.9, rationale="ok",
+        gates=(GateAssessment(name="root_cause", status=GateStatus.PASS),
+               GateAssessment(name="acme_custom_check", status=GateStatus.PASS)),
+    )
+    assert conformant(v, policy) is v
+
+
+def test_scoring_policy_refuses_disagreeing_gate_sets() -> None:
+    """The contract and the scorer cannot name different gates; it used to prefer weights."""
+    import pytest
+
+    from vvaharness.models import ScoringPolicy
+
+    with pytest.raises(ValueError, match="gate sets disagree"):
+        ScoringPolicy(required_gates=("a", "b"), weights={"a": 0.5, "c": 0.5})

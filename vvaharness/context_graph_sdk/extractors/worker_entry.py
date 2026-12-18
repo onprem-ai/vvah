@@ -18,14 +18,15 @@ from __future__ import annotations
 
 import os
 import sys
+from collections.abc import Callable
 
 from vvaharness.context_graph_sdk._process import FrameReader, FrameWriter
 
 
-def main() -> int:
+def main(work: Callable[[str, str, str], object] | None = None) -> int:
     if len(sys.argv) != 4:
         return 2
-    from .worker import extraction_worker
+    from .worker import extract_work_item, extraction_worker
 
     requests = FrameReader(sys.stdin.buffer)
     responses = FrameWriter(sys.stdout.buffer)
@@ -35,13 +36,14 @@ def main() -> int:
         responses,
         int(sys.argv[2]),
         int(sys.argv[3]),
+        work or extract_work_item,
     )
     return 0
 
 
-def _run() -> None:
+def _run(work: Callable[[str, str, str], object] | None = None) -> None:
     try:
-        code = main()
+        code = main(work)
     except BaseException as error:
         print(f"extraction worker failed: {type(error).__name__}: {error}", file=sys.stderr)
         code = 1

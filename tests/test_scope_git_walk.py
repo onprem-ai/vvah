@@ -203,3 +203,18 @@ def test_a_windows_junction_out_of_the_root_is_dropped(tmp_path: Path,
 
     assert walk_module._is_link(junction)
     assert _scope(repo) == ["app.py"]
+
+
+def test_excluded_total_counts_files_not_buckets():
+    excluded = {
+        "dirs": {"node_modules": 10, "build": 4},
+        "exts": {".png": 3},
+        "globs": {},
+        "oversize": 2,
+        "oversize_files": [("big.bin", 900), ("huge.bin", 800)],
+        "symlinks": {"link": 1},
+        "symlink_targets": {"outside": 2},
+        "config_dedup": {"dropped": 5},
+    }
+    assert walk_module.excluded_total(excluded) == 10 + 4 + 3 + 2 + 1 + 2 + 5
+    assert walk_module.excluded_total({}) == 0

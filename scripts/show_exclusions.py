@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import sys
 
 from vvaharness import config as cm
 from vvaharness.orchestrator import _default_config

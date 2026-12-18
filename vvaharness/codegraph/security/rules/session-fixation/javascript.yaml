@@ -1,0 +1,28 @@
+# Copyright 2026 Visa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+rules:
+- id: js.session.identity-without-rotation
+  kind: sink
+  family: session-fixation
+  repo_lacks: (?i)\.regenerate\(|session\.destroy\(|rotate|req\.logIn\(|req\.login\(
+  query: |
+    (assignment_expression
+      left: (member_expression object: (member_expression object: (identifier) @o (#match? @o "^(req|request|ctx)$")
+                                                          property: (property_identifier) @s (#eq? @s "session"))
+                               property: (property_identifier) @p (#match? @p "(?i)user|uid|account|auth|logged|login|member"))) @call
+  show: session identity set without rotating the session
+  says: the session is bound to a user without regenerating the session identifier
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html#renew-the-session-id-after-any-privilege-level-change
+  cwe: CWE-384

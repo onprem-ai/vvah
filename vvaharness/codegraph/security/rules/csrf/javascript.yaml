@@ -1,0 +1,29 @@
+# Copyright 2026 Visa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+rules:
+- id: js.csrf.unprotected-route
+  kind: sink
+  family: csrf
+  repo_requires: (?i)express-session|cookie-session|req\.session\b
+  repo_lacks: (?i)\b(csurf|csrf-csrf|lusca|csrfProtection|csrfSynchronisedProtection|doubleCsrf|xsrf|_csrf|csrfToken|csrf\()
+  query: |
+    (call_expression
+      function: (member_expression object: (identifier) @o (#match? @o "^(app|router|api|routes|server)$")
+                                   property: (property_identifier) @m (#match? @m "^(post|put|patch|delete)$"))
+      arguments: (arguments . (string) @arg)) @call
+  show: state-changing route, no CSRF protection in the app
+  says: a cookie-session state-changing route in an app with no CSRF middleware anywhere
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html
+  cwe: CWE-352

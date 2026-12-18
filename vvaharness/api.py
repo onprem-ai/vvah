@@ -71,17 +71,15 @@ def remediate(finding: Finding, *, repo: Path, mode: str = "fix",
     step = step_key_for(REMEDIATE_PREFIX, engine_id=ENGINE_ID, engine_version=__version__,
                         case_id=target.case_id, model=model, backend=backend)
     record = {**checkpoint_record(target, out_dir, remediation), "finding_id": target.case_id}
-    save_ckpt(layout.ckpt_dir, layout.run_id, step, record)
+    save_ckpt(layout.ckpt_dir, layout.scan_id, step, record)
     return remediation
 
 
 def validate(finding: Finding, remediation: Remediation, *, repo: Path,
              config: Path | None = None) -> Verdict:
-    """Judge whether *remediation* fixes *finding* in *repo*; stages a copy, writes nothing back.
-
-    Always runs in this process: its validation config has no ``sandbox:`` block, so it is never
-    contained. Use ``vvaharness validate`` with a sandbox profile for a contained run.
-    """
+    """Judge whether *remediation* fixes *finding* in *repo*; stages a copy, writes nothing back."""
+    # Always runs in this process: its validation config has no ``sandbox:`` block, so it is never
+    # contained. Use ``vvaharness validate`` with a sandbox profile for a contained run.
     from vvaharness.validation.case_api import validate_case
 
     return validate_case(finding, remediation, repo=Path(repo),
@@ -98,11 +96,9 @@ def _validation_config(config: Path | None) -> object:
 
 
 def _refuse_containment(cfg: object) -> None:
-    """Refuse a profile that asks for a sandbox, which an in-process call cannot provide.
-
-    Raises:
-        SandboxUnavailableError: If *cfg* has a ``sandbox:`` block requesting containment.
-    """
+    """Refuse a profile that asks for a sandbox, which an in-process call cannot provide."""
+    # Raises:
+    #     SandboxUnavailableError: If *cfg* has a ``sandbox:`` block requesting containment.
     from vvaharness.backends.sandbox.config import load_sandbox_config, requested
     from vvaharness.backends.sandbox.models import SandboxUnavailableError
 

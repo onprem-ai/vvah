@@ -13,45 +13,4 @@
 # limitations under the License.
 
 
-"""Step 8 — rank verified findings by chaining opportunity and name the chains."""
-from __future__ import annotations
-
-from vvaharness.pipeline.stages.s8.outcomes import (
-    CVSS_BAND_TO_SEV,
-    ChainEntry,
-    ChainReport,
-    RankedEntry,
-    coerce_sev,
-    deterministic_report,
-    final_severity,
-    finding_ids,
-    hydrate_report,
-    offensive_rank,
-    parse_chain_reply,
-    ranked_finding,
-    sev_from_band,
-    severity_prose_mismatch,
-    severity_sort_order,
-    templated_summary,
-)
-from vvaharness.pipeline.stages.s8.prompts import (
-    SYSTEM,
-    build_prompt,
-    reachability_for_finding,
-)
-from vvaharness.pipeline.stages.s8.session import (
-    MIN_RESPONSE_CHARS,
-    MIN_RESPONSE_TOKENS,
-    TAG,
-    chain_call,
-)
-
-__all__ = [
-    "CVSS_BAND_TO_SEV", "MIN_RESPONSE_CHARS", "MIN_RESPONSE_TOKENS", "SYSTEM", "TAG",
-    "ChainEntry", "ChainReport", "RankedEntry", "build_prompt", "chain_call",
-    "coerce_sev", "deterministic_report", "final_severity", "finding_ids",
-    "hydrate_report", "offensive_rank",
-    "parse_chain_reply", "ranked_finding", "reachability_for_finding",
-    "sev_from_band", "severity_prose_mismatch", "severity_sort_order",
-    "templated_summary",
-]
+"""Step 8 — rank verified findings and assemble deterministic attack chains."""

@@ -46,7 +46,7 @@ from vvaharness.util.events import Event
 log = logs.get_logger(__name__)
 
 
-def _remediate_one(target, *, report_path, rem_dir, ckpt_dir, run_id,
+def _remediate_one(target, *, report_path, rem_dir, ckpt_dir, scan_id,
                    cfg, mode, verbose=False, policy_ctx=None) -> bool:
     """Run the agent for one finding, checkpoint it, and mark it done; never raises, returns False on failure so the menu keeps running."""
     step = step_key_of(target, cfg)
@@ -66,7 +66,7 @@ def _remediate_one(target, *, report_path, rem_dir, ckpt_dir, run_id,
             # trust this case the same way the standalone/in-scan remediate paths do.
             record = {**checkpoint_record(target, out_dir, remediation),
                       "finding_id": target.case_id}
-            save_ckpt(ckpt_dir, run_id, step, record)
+            save_ckpt(ckpt_dir, scan_id, step, record)
 
         # Mirror discovery.completed_case_ids so a declined attempt shows no done mark next session
         state = state_of([Attempt(ordinal=1, remediation=remediation)])
@@ -78,7 +78,7 @@ def _remediate_one(target, *, report_path, rem_dir, ckpt_dir, run_id,
         return False
 
 
-def run_interactive(findings, *, report_path, rem_dir, ckpt_dir, run_id,
+def run_interactive(findings, *, report_path, rem_dir, ckpt_dir, scan_id,
                     cfg, mode, out=None, verbose=False) -> int:
     """Interactive loop: arrow-key TUI on a real terminal, else the numbered-prompt fallback; always returns exit code 0."""
     out = out or sys.stderr
@@ -94,11 +94,11 @@ def run_interactive(findings, *, report_path, rem_dir, ckpt_dir, run_id,
 
     if interactive_tty:
         session = _loop_tty(findings, report_path=report_path, rem_dir=rem_dir,
-                            ckpt_dir=ckpt_dir, run_id=run_id, cfg=cfg, mode=mode,
+                            ckpt_dir=ckpt_dir, scan_id=scan_id, cfg=cfg, mode=mode,
                             out=out, verbose=verbose, policy_ctx=policy_ctx)
     else:
         session = _loop_prompt(findings, report_path=report_path, rem_dir=rem_dir,
-                               ckpt_dir=ckpt_dir, run_id=run_id, cfg=cfg, mode=mode,
+                               ckpt_dir=ckpt_dir, scan_id=scan_id, cfg=cfg, mode=mode,
                                verbose=verbose, policy_ctx=policy_ctx)
 
     total_done = sum(1 for f in findings if f.done)
@@ -107,7 +107,7 @@ def run_interactive(findings, *, report_path, rem_dir, ckpt_dir, run_id,
     return 0
 
 
-def _loop_tty(findings, *, report_path, rem_dir, ckpt_dir, run_id, cfg, mode,
+def _loop_tty(findings, *, report_path, rem_dir, ckpt_dir, scan_id, cfg, mode,
               out, verbose=False, policy_ctx=None) -> int:
     cursor = 0
     session = 0
@@ -119,7 +119,7 @@ def _loop_tty(findings, *, report_path, rem_dir, ckpt_dir, run_id, cfg, mode,
             # Lost the raw TTY mid-loop — degrade to the prompt path.
             return session + _loop_prompt(
                 findings, report_path=report_path, rem_dir=rem_dir,
-                ckpt_dir=ckpt_dir, run_id=run_id, cfg=cfg, mode=mode,
+                ckpt_dir=ckpt_dir, scan_id=scan_id, cfg=cfg, mode=mode,
                 verbose=verbose, policy_ctx=policy_ctx)
         if key == QUIT:
             return session
@@ -131,13 +131,13 @@ def _loop_tty(findings, *, report_path, rem_dir, ckpt_dir, run_id, cfg, mode,
             out.write("\033[2J\033[H")
             out.flush()
             if _remediate_one(findings[cursor], report_path=report_path,
-                              rem_dir=rem_dir, ckpt_dir=ckpt_dir, run_id=run_id,
+                              rem_dir=rem_dir, ckpt_dir=ckpt_dir, scan_id=scan_id,
                               cfg=cfg, mode=mode, verbose=verbose,
                               policy_ctx=policy_ctx):
                 session += 1
 
 
-def _loop_prompt(findings, *, report_path, rem_dir, ckpt_dir, run_id, cfg,
+def _loop_prompt(findings, *, report_path, rem_dir, ckpt_dir, scan_id, cfg,
                  mode, verbose=False, policy_ctx=None) -> int:
     session = 0
     while True:
@@ -152,7 +152,7 @@ def _loop_prompt(findings, *, report_path, rem_dir, ckpt_dir, run_id, cfg,
             return session
         for i in picks:
             if _remediate_one(findings[i], report_path=report_path,
-                              rem_dir=rem_dir, ckpt_dir=ckpt_dir, run_id=run_id,
+                              rem_dir=rem_dir, ckpt_dir=ckpt_dir, scan_id=scan_id,
                               cfg=cfg, mode=mode, verbose=verbose,
                               policy_ctx=policy_ctx):
                 session += 1

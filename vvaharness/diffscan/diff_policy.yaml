@@ -1,0 +1,79 @@
+# Copyright 2026 Visa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# ============================================================================
+# Diff Scan Change-Class Policy — HARD GATE
+# ----------------------------------------------------------------------------
+# A changed file matching `dependency_manifest` or `security_posture` forces
+# a full scan AHEAD of the change-ratio gate, not instead of it — a one-line
+# lockfile bump or a `verify_ssl: false` toggle changes behavior repo-wide
+# without touching a single line the diff+closure scope would ever see.
+#
+# Semantics:
+#   - Globs are matched against the repo-relative POSIX path of each changed
+#     file, case-sensitive, fnmatch-style (`*`, `**`, `?`, `[seq]`).
+#   - `docs_test_format` is informational only — it is never a force-full
+#     trigger, and exists so the policy file documents the whole change-class taxonomy
+#     in one place rather than splitting it across code and config.
+#   - Fail-closed: a missing, unreadable, or malformed policy file forces a
+#     full scan with force_full_reason: "policy_unavailable" — never silently
+#     treated as "no match" (that would be fail-OPEN on a change-class gate).
+#   - A dependency or security-config file in a format that no glob here
+#     names gets a normal diff scan, not a forced full scan.
+# ============================================================================
+
+schema_version: "1.0"
+
+dependency_manifest:
+  - "**/package-lock.json"
+  - "**/package.json"
+  - "**/yarn.lock"
+  - "**/pnpm-lock.yaml"
+  - "**/requirements*.txt"
+  - "**/poetry.lock"
+  - "**/Pipfile.lock"
+  - "**/pyproject.toml"
+  - "**/go.sum"
+  - "**/go.mod"
+  - "**/Gemfile.lock"
+  - "**/pom.xml"
+  - "**/build.gradle"
+  - "**/build.gradle.kts"
+  - "**/*.csproj"
+  - "**/Cargo.lock"
+  - "**/Dockerfile"
+  - "**/docker-compose*.yml"
+  - "**/docker-compose*.yaml"
+
+security_posture:
+  - "**/*.pem"
+  - "**/*.crt"
+  - "**/*.key"
+  - "**/nginx.conf"
+  - "**/*.nginx.conf"
+  - "**/httpd.conf"
+  - "**/web.config"
+  - "**/security.yaml"
+  - "**/security.yml"
+  - "**/cors.yaml"
+  - "**/cors.yml"
+  - "**/*.env"
+  - "**/.env*"
+
+docs_test_format:
+  - "**/*.md"
+  - "**/*.rst"
+  - "**/docs/**"
+  - "**/*.cfg"
+  - "**/.editorconfig"

@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import shutil
 import uuid
 from dataclasses import dataclass
@@ -37,7 +38,12 @@ from vvaharness.models import (
     is_no_change_claim,
 )
 from vvaharness.orchestrator.artifacts import UnsafeArtifactDir
-from vvaharness.orchestrator.checkpoints import VALIDATE_PREFIX, step_key_for
+from vvaharness.orchestrator.checkpoints import (
+    VALIDATE_PREFIX,
+    prune_stale_steps,
+    step_key_for,
+    warn_other_engine_results,
+)
 from vvaharness.report.redact import redact
 from vvaharness.util import console
 from vvaharness.util.tokens import TOKENS, Spend, reported_between
@@ -45,12 +51,12 @@ from vvaharness.validation.cli._patterns import _UNSAFE
 from vvaharness.validation.config import Config
 from vvaharness.validation.constants.artifacts import (
     CMD_PREVIEW_LEN,
-    ORCHESTRATOR_LOG_DIRNAME,
     SESSION_LOG_FILENAME,
     VALIDATABLE_STATES,
     VALIDATE_ALIAS_S11,
     VALIDATION_SESSION_LOG_PREFIX,
 )
+from vvaharness.validation.constants.paths import FIX_VALIDATION
 from vvaharness.validation.constants.scoring import FIX_POLICY
 from vvaharness.validation.execution.pipeline import execute_plan
 from vvaharness.validation.ingest.case_loader import (
@@ -78,9 +84,9 @@ VALIDATION_ENGINE_ID = "vvaharness.validation"
 
 
 class SessionLogPaths(NamedTuple):
-    """Where to read a session log from, and where its redacted copy will be written."""
+    """The persona session logs to read, in panel order, and where their redacted copy goes."""
 
-    source: Path
+    sources: tuple[tuple[str, Path], ...]
     destination: Path
 
 
@@ -120,12 +126,20 @@ def _step_key(case_id: str, *, model: str, backend: str) -> str:
 
 
 def _session_log_dest(workspace: Path, loaded: LoadedCase) -> SessionLogPaths | None:
-    """Resolve the source and destination paths for the session log, or None if unavailable."""
-    src = validation_log_dir(workspace) / ORCHESTRATOR_LOG_DIRNAME / SESSION_LOG_FILENAME
-    if not src.exists():
+    """Resolve each persona's session log and the destination, or None when none was written."""
+    log_dir = validation_log_dir(workspace)
+    sources = tuple(
+        (name, path) for name in FIX_VALIDATION.agent_names
+        if (path := log_dir / name / SESSION_LOG_FILENAME).exists())
+    if not sources:
         return None
     fname = f"{VALIDATION_SESSION_LOG_PREFIX}{_safe(loaded.case_id)}.jsonl"
-    return SessionLogPaths(src, loaded.path.parent / fname)
+    return SessionLogPaths(sources, loaded.path.parent / fname)
+
+
+def _with_newline(text: str) -> str:
+    """*text* ending in a newline, so the next appended JSON line starts on its own line."""
+    return text if not text or text.endswith("\n") else text + "\n"
 
 
 def _persist_session_log(workspace: Path, loaded: LoadedCase) -> Path | None:
@@ -133,11 +147,15 @@ def _persist_session_log(workspace: Path, loaded: LoadedCase) -> Path | None:
     resolved = _session_log_dest(workspace, loaded)
     if resolved is None:
         return None
-    src, dest = resolved
+    sources, dest = resolved
     try:
-        dest.write_text(
-            redact(src.read_text(encoding="utf-8", errors="replace")), encoding="utf-8"
-        )
+        # One JSONL transcript per case: a marker line, then that persona's session log.
+        parts = [
+            json.dumps({"kind": "persona_session", "persona": name}) + "\n"
+            + _with_newline(src.read_text(encoding="utf-8", errors="replace"))
+            for name, src in sources
+        ]
+        dest.write_text(redact("".join(parts)), encoding="utf-8")
     except (OSError, ValueError):
         dest.unlink(missing_ok=True)
         return None
@@ -146,9 +164,11 @@ def _persist_session_log(workspace: Path, loaded: LoadedCase) -> Path | None:
 
 def _print_result(row: ValidationResult) -> None:
     """Print a one-line verdict summary for a completed validation."""
-    print(f"[{row.tracking_id}] verdict={row.reason_for_decision} score={row.fix_confidence}")
+    # console.write redacts and strips controls: the justification is model text from scanned code
+    console.write(f"[{row.tracking_id}] verdict={row.reason_for_decision} "
+                  f"score={row.fix_confidence}", err=False)
     if row.justification:
-        print(f"    justification: {row.justification}")
+        console.write(f"    justification: {row.justification}", err=False)
 
 
 def _run_plan(loaded: LoadedCase, run: ValidationRun, workspace: Path) -> ValidatedCase:
@@ -220,13 +240,11 @@ _NO_CHANGE_REASON = (
 
 
 def _unsupported_no_change(loaded: LoadedCase, run: ValidationRun) -> ValidatedCase:
-    """Persist an explicit INCONCLUSIVE verdict for a declined claim S11 cannot review.
-
-    Selection (``_is_validatable``) promises a review route for NOT_APPLICABLE; this is
-    that route. It never earns fix credit (INCONCLUSIVE, no disposition set — not a
-    FIXED/DECLINED close) and never calls the model, but it DOES write a verdict back, so
-    the case is never silently dropped from the attempted-work count.
-    """
+    """Persist an explicit INCONCLUSIVE verdict for a declined claim S11 cannot review."""
+    # Selection (``_is_validatable``) promises a review route for NOT_APPLICABLE; this is
+    # that route. It never earns fix credit (INCONCLUSIVE, no disposition set — not a
+    # FIXED/DECLINED close) and never calls the model, but it DOES write a verdict back, so
+    # the case is never silently dropped from the attempted-work count.
     console.write(f"  [{VALIDATE_ALIAS_S11}] {loaded.case_id}: no-change disposition — "
                   "not independently reviewable by S11; recording INCONCLUSIVE")
     now = datetime.now(UTC)
@@ -290,7 +308,7 @@ def _validate_applied_patch(
 def _resume_hit(run: ValidationRun, step: str) -> ValidationResult | None:
     """Return the cached render row for a prior run of *step*, or None to re-run."""
     from vvaharness.orchestrator.checkpoints import load_ckpt
-    return load_ckpt(run.workspace_root, run.run_id, step)
+    return load_ckpt(run.workspace_root, run.scan_id, step)
 
 
 def _process_case(loaded: LoadedCase, run: ValidationRun) -> ValidatedCase | None:
@@ -308,7 +326,7 @@ def _process_case(loaded: LoadedCase, run: ValidationRun) -> ValidatedCase | Non
     validated = _validate_one(loaded, run)
     if validated is not None:
         from vvaharness.orchestrator.checkpoints import save_ckpt
-        save_ckpt(run.workspace_root, run.run_id, step, validated.row)
+        save_ckpt(run.workspace_root, run.scan_id, step, validated.row)
     return validated
 
 
@@ -368,7 +386,7 @@ class ValidationRun:
     repo: Path
     workspace_root: Path
     config: Config
-    run_id: str
+    scan_id: str
     provenance: Provenance
     policy: ScoringPolicy
     resume: bool = False
@@ -399,11 +417,7 @@ def _any_owned(paths: list[Path], owned: set[tuple[str, Path]]) -> bool:
 
 
 def _empty_selection_rc(repo: Path, *, owned: set[tuple[str, Path]] | None = None) -> int:
-    """Exit code when nothing was selected.
-
-    0 if all cases are closed already, 1 if none exist (or, with ``owned`` given, none
-    have an S10 record for this run in the state store).
-    """
+    """Exit code for an empty selection: 0 if all closed, 1 if none exist or none is this run's."""
     discovered = discover_cases(repo)
     if not discovered:
         valid = " / ".join(sorted(state.value for state in VALIDATABLE_STATES))
@@ -424,15 +438,12 @@ def _empty_selection_rc(repo: Path, *, owned: set[tuple[str, Path]] | None = Non
     return 0
 
 
-def _prune_orphans(repo: Path, run_id: str, *, model: str, backend: str) -> None:
+def _prune_orphans(repo: Path, scan_id: str) -> None:
     """Drop this repo's rows no case on disk claims (live set is every case, not ``--finding``)."""
-    from vvaharness.orchestrator.checkpoints import prune_stale_steps
     case_ids = all_case_ids(repo)
     if case_ids is None:
         return
-    prune_stale_steps(run_id, VALIDATE_PREFIX,
-                      [_step_key(cid, model=model, backend=backend)
-                       for cid in case_ids])
+    prune_stale_steps(scan_id, VALIDATE_PREFIX, case_ids)
 
 
 def _provenance_for(config: Config) -> Provenance:
@@ -459,14 +470,15 @@ def run_validation(
     meta = RunMetadata()
     # SQLite resume layer (lazy import keeps the validation package standalone-runnable).
     # Computed BEFORE select_cases so the owned-case provenance filter below can run: a
-    # case the repo carries is only trusted when THIS run_id's S10 wrote it (state store,
+    # case the repo carries is only trusted when THIS scan_id's S10 wrote it (state store,
     # outside the repo) — see vvaharness.remediation_agent.provenance.owned_cases.
-    from vvaharness.orchestrator.checkpoints import run_id_for
-    from vvaharness.orchestrator.store import register_run
+    from vvaharness.orchestrator.checkpoints import contained_repo_path, repo_id_for, scan_for
+    from vvaharness.orchestrator.store import register_repo
     from vvaharness.remediation_agent.provenance import owned_cases
-    run_id = run_id_for(repo)
-    register_run(run_id, repo_root=str(repo.resolve()))
-    owned = owned_cases(run_id, repo)
+    # The host target, as scan records it, never the /workspace mount path
+    register_repo(repo_id_for(repo), repo_root=contained_repo_path(str(repo.resolve())))
+    scan_id = scan_for(repo)
+    owned = owned_cases(scan_id, repo)
     try:
         cases = select_cases(repo, selection.case_ids, selection.max_findings, owned=owned)
     except (IngestError, UnsafeArtifactDir) as exc:
@@ -475,13 +487,18 @@ def run_validation(
         return ValidationRunResult(1, (), meta)
     if not cases:
         return ValidationRunResult(_empty_selection_rc(repo, owned=owned), (), meta)
-    model, backend = _engine_identity(config)
-    _prune_orphans(repo, run_id, model=model, backend=backend)
+    _prune_orphans(repo, scan_id)
+    if selection.resume:
+        model, backend = _engine_identity(config)
+        warn_other_engine_results(
+            scan_id, VALIDATE_PREFIX,
+            {c.case_id: _step_key(c.case_id, model=model, backend=backend) for c in cases},
+            what="case(s) have a validation verdict")
     run = ValidationRun(
         repo=repo,
         workspace_root=workspace_root,
         config=config,
-        run_id=run_id,
+        scan_id=scan_id,
         provenance=_provenance_for(config),
         policy=FIX_POLICY,
         resume=selection.resume,

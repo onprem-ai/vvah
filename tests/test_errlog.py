@@ -114,7 +114,8 @@ def test_log_is_private_at_creation_before_first_write(tmp_path, monkeypatch):
         observations.append((mode, stat.S_IMODE(info.st_mode), info.st_size))
         return descriptor
 
-    monkeypatch.setattr(errlog.os, "open", observe_creation)
+    # The shared private-file opener delegates to the same stdlib os module.
+    monkeypatch.setattr(os, "open", observe_creation)
     previous_umask = os.umask(0)
     try:
         errlog.log("s4", "unit", "first")
@@ -235,6 +236,19 @@ def test_log_stamps_a_refusal_category_as_its_own_field(tmp_path):
     errlog.log("s4", "guardrail:u1", ModelRefusal("refused", route="sdk", category="cyber"))
     rec = json.loads(_read_lines(target)[0])
     assert rec["category"] == "cyber"
+
+
+def test_log_writes_no_traceback_for_a_model_refusal(tmp_path):
+    from vvaharness.backends.llm.models import ModelRefusal
+    target = tmp_path / "errors.jsonl"
+    errlog.configure(target)
+    try:
+        raise ModelRefusal("refused", route="cli", category=None)
+    except ModelRefusal as e:
+        errlog.log("s4", "guardrail:u1", e)
+    rec = json.loads(_read_lines(target)[0])
+    assert rec["error"] == "ModelRefusal: refused"
+    assert "traceback" not in rec
 
 
 # count_for_stage()

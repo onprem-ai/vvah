@@ -19,7 +19,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
-import re
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -42,6 +41,7 @@ from vvaharness.backends.llm.models import (
 from vvaharness.report.redact import redact_counts
 from vvaharness.util import console
 from vvaharness.util.git_paths import first_folded_part, fold_name, is_git_metadata
+from vvaharness.util.paths import resolve_within_root
 from vvaharness.util.tokens import TOKENS, TokenUsage
 
 if TYPE_CHECKING:
@@ -70,40 +70,8 @@ def gate_error_reason(exc: Exception) -> str:
             f"({type(exc).__name__}) and denies it as a precaution.")
 
 
-_CLI_TRIMMED_EDGES = re.compile(r"^[\s\ufeff]+|[\s\ufeff]+$")
-_CLI_HOME_PREFIXES = ("~/", "~\\")
-
-
-def _resolve_within_root(
-    root: Path, raw: object, *, follow_final_link: bool = False,
-) -> Path | None:
-    """Resolve *raw* to a real path confined to *root*, or None if unresolvable/escaping.
-
-    A symlinked final component is refused unless *follow_final_link* is set (reads): writes
-    must not be redirected through a link, but a read follows it and judges the target.
-    The path is judged as the CLI opens it: edge whitespace is trimmed, and ``~`` and ``~/...``
-    (home-relative) are refused because the CLI expands them to the home directory, which this
-    check would resolve inside *root*.
-    """
-    if not isinstance(raw, str):
-        return None
-    text = _CLI_TRIMMED_EDGES.sub("", raw)
-    if not text or text == "~" or text.startswith(_CLI_HOME_PREFIXES):
-        return None
-    try:
-        candidate = Path(text) if os.path.isabs(text) else (root / text)
-        if not follow_final_link and candidate.is_symlink():
-            return None
-        target = candidate.resolve()
-        target.relative_to(root)
-    except (OSError, RuntimeError, ValueError):
-        return None
-    return target
-
-
-def _within_root(root: Path, raw: object) -> bool:
-    """Return True iff *raw* resolves to a non-symlinked path inside (or equal to) *root*."""
-    return _resolve_within_root(root, raw) is not None
+#: Shared with the `via: cli` write jail (util/write_jail.py), so both routes refuse the same paths
+_resolve_within_root = resolve_within_root
 
 
 def _read_arg_keys(tool_name: str) -> tuple[str, ...]:
@@ -257,10 +225,7 @@ def _redact_tool_output(payload: object, *, carry: bool = True) -> object:
 
 
 def _rel_under_root(entry: str, root: Path) -> str | None:
-    """*entry* made root-relative, or None when absolute and outside *root*.
-
-    An outside-root absolute entry is kept, not an exclusion candidate.
-    """
+    """*entry* made root-relative, or None when absolute and outside *root*."""
     path = Path(entry)
     if not path.is_absolute():
         return entry
@@ -285,11 +250,7 @@ def _filtered_filenames(filenames: list, root: Path) -> tuple[list, int]:
 
 
 def _filtered_content(content: str, root: Path) -> tuple[str, int]:
-    """Drop a Grep `content` line whose path segment is a denied, existing directory.
-
-    The check runs on segments before the trailing match, not the whole line: a match TEXT that
-    merely contains ``/.git/`` is not a path.
-    """
+    """Drop a Grep `content` line whose path segment is a denied, existing directory."""
     prefix = f"{root}/".replace("\\", "/")
     kept: list[str] = []
     dropped = 0
@@ -337,11 +298,7 @@ def _apply_filename_filter(out: dict, tool_name: str, root: Path) -> int:
 
 
 def _apply_count_mode_totals(out: dict, kept_lines: list[str]) -> None:
-    """Set a Grep `count`-mode response's `numFiles`/`numMatches` from the lines that remain.
-
-    `numMatches` is the sum of the kept ``...:N`` lines, so it is 0 when every line was dropped;
-    it is left alone only when a kept line has no count to sum.
-    """
+    """Set a Grep `count`-mode response's `numFiles`/`numMatches` from the kept lines."""
     tails = [ln.rsplit(":", 1)[-1] for ln in kept_lines]
     if "numFiles" in out:
         out["numFiles"] = len(kept_lines)
@@ -373,11 +330,7 @@ def _drop_post_scan_entries(tool_name: str, response: object, root: Path) -> tup
 
 
 def _all_denied(tool_name: str, response: object) -> object:
-    """A fail-closed stand-in for *response* when the result filter itself could not run.
-
-    The keys the filters keep for a Grep/Glob dict, every entry and count emptied; the gate's
-    own "denies it as a precaution" wording for any other response shape.
-    """
+    """A fail-closed stand-in for *response* when the result filter itself could not run."""
     if tool_name not in ("Grep", "Glob") or not isinstance(response, dict):
         return (f"{tool_name} output could not be checked for version-control metadata or "
                 f"harness output, and is withheld as a precaution.")
@@ -393,10 +346,7 @@ def _filtered_masked(
     result_filter: Callable[[str, object], tuple[object, int]] | None,
     tool_name: str, response: object,
 ) -> tuple[object, int]:
-    """*response* filtered by *result_filter*, then redacted; the count is what was dropped.
-
-    A *result_filter* that fails fails closed: `_all_denied`'s stand-in, never the original.
-    """
+    """*response* filtered by *result_filter* then redacted; a failing filter denies everything."""
     if result_filter is None:
         return _redact_tool_output(response), 0
     try:
@@ -409,12 +359,7 @@ def _filtered_masked(
 def _build_redaction_hooks(
     result_filter: Callable[[str, object], tuple[object, int]] | None = None,
 ):
-    """Build a PostToolUse hook masking Read/Grep/Bash; best-effort, None if HookMatcher missing.
-
-    *result_filter*, when given, is ``(tool_name, response) -> (filtered_response, dropped)``,
-    applied before masking; a non-zero *dropped* is counted under its own post-scan counter,
-    apart from refused reads: a result filter drops hundreds of entries per run.
-    """
+    """Build a PostToolUse hook masking Read/Grep/Bash, None if HookMatcher is missing."""
     try:
         from claude_agent_sdk import HookMatcher  # type: ignore  # noqa: PLC0415 — optional SDK
     except Exception:
@@ -557,6 +502,13 @@ class DrainResult(NamedTuple):
     timed_out: bool
 
 
+def bank_result(result: ResultMessage | None) -> None:
+    """Bank one Agent-SDK session's terminal usage, cost, and turns; None still counts."""
+    TOKENS.add(cast("TokenUsage | None", getattr(result, "usage", None)),
+               usd=getattr(result, "total_cost_usd", None),
+               turns=getattr(result, "num_turns", None))
+
+
 async def _drain(client, on_message) -> ResultMessage | None:  # noqa: ANN001
     """One fresh pass over `client.receive_response()`, returning the terminal ResultMessage."""
     from claude_agent_sdk import ResultMessage  # noqa: PLC0415 — lazy: SDK stays optional
@@ -571,7 +523,7 @@ async def _drain(client, on_message) -> ResultMessage | None:  # noqa: ANN001
 async def drain_until_result(client, *, on_message, timeout: float | None,
                              grace: float = TIMEOUT_STOP_GRACE_SECONDS) -> DrainResult:
     """Drain *client* to its terminal result, bounded by `timeout`; interrupt-then-regrace on expiry."""
-    if timeout is None or timeout <= 0:
+    if timeout is None:
         return DrainResult(await _drain(client, on_message), False)
     # .expired() tells OUR deadline apart from a TimeoutError raised inside the drain itself
     deadline = asyncio.timeout(timeout)
@@ -623,8 +575,7 @@ async def _run(*, user_prompt: str, opts, timeout: float | None = None,
                                            grace=TIMEOUT_STOP_GRACE_SECONDS)
 
     result = drained.result
-    if result is not None and result.usage:
-        TOKENS.add(cast("TokenUsage", result.usage))
+    bank_result(result)
     if drained.timed_out:
         raise call_timeout_error(
             stage=tag or "", route="agent-sdk", budget_s=budget, effort=effort,

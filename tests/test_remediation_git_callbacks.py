@@ -220,6 +220,29 @@ def test_rollback_restores_the_staged_content_not_head(target: Target) -> None:
     assert (target.repo / "helper.py").read_text(encoding="utf-8") == staged
 
 
+@pytest.mark.parametrize("eol", ["gitattributes", "autocrlf"])
+def test_rollback_restores_the_bytes_a_checkout_writes(tmp_path: Path, eol: str) -> None:
+    """The index holds LF, the checkout CRLF: rollback writes the checkout's bytes back."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    if eol == "autocrlf":
+        _git(repo, "config", "core.autocrlf", "true")
+    else:
+        (repo / ".gitattributes").write_text("*.py text eol=crlf\n", encoding="utf-8")
+    (repo / "helper.py").write_bytes(b"def run():\n    return 1\n")
+    _git(repo, "add", ".")
+    _git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init")
+    (repo / "helper.py").unlink()
+    _git(repo, "checkout", "--", "helper.py")
+    checkout = (repo / "helper.py").read_bytes()
+    assert checkout == b"def run():\r\n    return 1\r\n"
+    (repo / "helper.py").write_bytes(checkout + b"x = eval('2')\r\n")
+
+    assert revert_files(repo, ["helper.py"], before_snapshot={}) == ["helper.py"]
+    assert (repo / "helper.py").read_bytes() == checkout
+
+
 def test_rollback_restores_a_deleted_file_and_its_executable_bit(target: Target) -> None:
     (target.repo / "run.sh").unlink()
     (target.repo / "app.py").chmod(0o755)  # an edit that made a regular file executable

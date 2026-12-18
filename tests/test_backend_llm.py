@@ -443,8 +443,8 @@ def test_agentic_unknown_via_raises(patched_backends):
 # documented capability (see AGENTS.md).
 
 _STAGE_KEYS = [
-    "step1.allowed_tools",
     "step2.allowed_tools",
+    "step4.allowed_tools",
     "step6_verify.allowed_tools",
 ]
 _STRICT_VIAS = [None, "sdk", "openai", "deepagents"]
@@ -534,8 +534,8 @@ def test_detection_guard_rejects_non_string_elements_on_every_via(via):
     # config error, not a tool grant.
     with pytest.raises(ValueError) as exc:
         validate_detection_tools(["Read", 3],
-                                 config_key="step1.allowed_tools", via=via)
-    assert "step1.allowed_tools" in str(exc.value)
+                                 config_key="step4.allowed_tools", via=via)
+    assert "step4.allowed_tools" in str(exc.value)
 
 
 # ── the silently-dropped cli knobs (honest fallback) ─────────────────────────
@@ -757,6 +757,15 @@ def test_rejection_text_strips_the_request_echoed_by_a_validation_error():
     assert rejection_text(plain) == plain.message
 
 
+@pytest.mark.parametrize(("body", "marker"), [
+    ("Upstream request failed. Error: {'error': {'code': 'cyber_policy'}}", "cyber_policy"),
+    ({"message": "m", "code": "cyber_policy"}, "cyber_policy"),
+    ({"error": {"message": "x", "param": "reasoning_effort"}}, "reasoning_effort"),
+])
+def test_rejection_text_reads_the_error_envelope_when_the_message_is_bare(body, marker):
+    assert marker in rejection_text(_Status("Error code: 400", 400, body=body))
+
+
 def test_is_param_rejection_renders_each_link_once(monkeypatch):
     """The body is rendered once per 400/422 link, not once per candidate name."""
     from vvaharness.backends.llm import models
@@ -772,7 +781,10 @@ def test_is_param_rejection_renders_each_link_once(monkeypatch):
 
 def test_is_model_refusal_rejection_reads_the_legacy_ai_message_shape():
     """The pre-1.7.5 shape (refused message on `.ai_message`) is detected."""
-    from vvaharness.backends.llm.models import is_model_refusal_rejection, model_refusal_from
+    from vvaharness.backends.llm.models import (
+        is_model_refusal_rejection,
+        model_refusal_from,
+    )
 
     refused = types.SimpleNamespace(
         response_metadata={"stop_reason": "refusal", "stop_details": {"category": "cyber"}})
@@ -793,7 +805,10 @@ def test_is_model_refusal_rejection_reads_langchain_cores_raw_message_shape():
     """langchain-core's ModelRefusalError (>=1.7.5) carries the refused message on `.raw_message`."""
     langchain_exceptions = pytest.importorskip("langchain_core.exceptions")
     ModelRefusalError = langchain_exceptions.ModelRefusalError
-    from vvaharness.backends.llm.models import is_model_refusal_rejection, model_refusal_from
+    from vvaharness.backends.llm.models import (
+        is_model_refusal_rejection,
+        model_refusal_from,
+    )
 
     refused = types.SimpleNamespace(
         response_metadata={"stop_reason": "refusal",

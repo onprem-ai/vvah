@@ -18,7 +18,6 @@ from __future__ import annotations
 from vvaharness.util import logs
 
 import json
-import os
 import threading
 import traceback
 from datetime import UTC, datetime
@@ -27,6 +26,7 @@ from pathlib import Path
 from vvaharness.report.redact import redact
 from vvaharness.util.exceptions import exception_chain
 from vvaharness.util.events import Event
+from vvaharness.util.private_files import private_opener
 
 _log = logs.get_logger(__name__)
 
@@ -159,8 +159,10 @@ def log(stage: str, unit: str, error: BaseException | str, *,
             excerpt = _provider_excerpt(error)
             if excerpt is not None:
                 extra["stderr"] = excerpt
+        # A refusal is one known raise path: its stack adds nothing, and `category` marks it
+        refused = any(hasattr(link, "category") for link in exception_chain(error))
         # Redact BEFORE the -4000 slice, NEVER reorder: slicing first cuts a credential's anchor off
-        tb = redact("".join(traceback.format_exception(
+        tb = None if refused else redact("".join(traceback.format_exception(
             type(error), error, error.__traceback__)))[-4000:]
     else:
         msg, tb = str(error), None
@@ -184,7 +186,7 @@ def log(stage: str, unit: str, error: BaseException | str, *,
     try:
         with _lock:
             with open(_path, "a", encoding="utf-8",
-                      opener=lambda path, flags: os.open(path, flags, 0o600)) as f:
+                      opener=private_opener) as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except Exception as e:  # noqa: BLE001
         _log.warning(Event.ERRLOG_WRITE_FAILED, stage=rec.get("stage"), unit=rec.get("unit"),

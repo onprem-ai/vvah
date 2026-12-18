@@ -250,7 +250,7 @@ def test_real_task_dispatch_delivers_complete_context_to_fixer(tmp_path, monkeyp
 
     plugin_runner._invoke_deepagents(
         context, model_id="claude-test", repo=tmp_path, mode="fix",
-        sr=cfg.step_remediate, cfg=cfg, verbose=False,
+        cfg=cfg, verbose=False,
         primary_file="src/AppTools.java")
 
     fixer_inputs = [

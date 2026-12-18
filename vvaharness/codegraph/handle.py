@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 from vvaharness.context_graph_sdk.api import Workspace
 from vvaharness.context_graph_sdk.code_graph import CodeGraph
@@ -34,6 +35,7 @@ class GraphHandle:
     node_count: int | None = None
     edge_count: int | None = None
     enrichers: tuple[str, ...] = ()
+    security_view: Any = None
 
     def close(self) -> None:
         """Release the workspace's file lock and any open query workers."""

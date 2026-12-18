@@ -29,11 +29,9 @@ class Sandbox(Protocol):
 
     @property
     def capabilities(self) -> Capability:
-        """What this backend actually enforces, not what it is asked for.
-
-        Checked against the requested level before anything runs, so a backend that cannot
-        deliver refuses instead of silently under-containing the run.
-        """
+        """What this backend actually enforces, not what it is asked for."""
+        # Checked against the requested level before anything runs, so a backend that cannot
+        # deliver refuses instead of silently under-containing the run.
         ...
 
     def preflight(self, spec: SandboxSpec) -> None:

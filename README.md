@@ -18,216 +18,167 @@ limitations under the License.
 
 > An application security pipeline that discovers, verifies and fixes vulnerabilities in source code, and validates the fixes.
 
+<div align="center">
+
 ![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)
-![Python](https://img.shields.io/badge/python-%E2%89%A5%203.11-blue.svg)
-![Version](https://img.shields.io/badge/version-1.6.0-informational.svg)
+![Python](https://img.shields.io/badge/python-3.11%E2%80%933.14-blue.svg)
+![Version](https://img.shields.io/badge/version-1.7.0-informational.svg)
 ![Output](https://img.shields.io/badge/output-Markdown%20%2B%20SARIF%202.1.0-green.svg)
 
-VVAH is Visa's open-source agentic pipeline for vulnerability discovery,
-remediation and validation, built on
-[learnings from Project Glasswing](https://corporate.visa.com/content/dam/VCOM/corporate/visa-perspectives/security-and-trust/documents/project-glasswing.pdf). It runs in three
-phases: **Discover** (S0–S9), **Remediate** (S10) and **Validate** (S11).
-Deterministic stages handle repeatable work, and agentic stages handle
-judgment. A pluggable code graph is built once per scan and queried by the
-analysis stages. Each model-driven role can run on Anthropic models or on any
-OpenAI-compatible endpoint, including open-weight models, so no single provider
-is required.
+</div>
 
+VVAH (`vvaharness`) is Visa's open-source command-line scanner for source code, built on [learnings from Project Glasswing](https://corporate.visa.com/content/dam/VCOM/corporate/visa-perspectives/security-and-trust/documents/project-glasswing.pdf). It builds a code graph of your repository, runs deterministic and model-driven stages over it, and writes a Markdown report, a SARIF 2.1.0 file and a typed `findings.json`. Optional stages propose fixes, review them, and confirm findings with live requests to a local API.
+
+It is for security engineers and developers who scan on a workstation or in CI.
+
+<p align="center">
 <img src="docs/images/pipeline.png" alt="VVAH pipeline" width="900">
+</p>
 
-## Overview
+> [!IMPORTANT]
+> **Findings and fixes are model-generated triage candidates**, not confirmed vulnerabilities or production-ready patches. Two scans of one repository can differ. A person must review every result. See [Limitations](docs/limitations.md).
 
-Traditional SAST tools generate findings. VVAH closes the loop: it discovers
-vulnerabilities, verifies each one adversarially against the code, proposes or
-applies fixes, and has an independent review panel grade those fixes. The result
-is a shorter Mean Time to Adapt (MTTA): the time from a new vulnerability class
-disclosure to a validated fix moves from weeks to hours. The gain does not come
-from faster scanning. It comes from automating the triage, reproduction and
-verification steps that consume most of that time.
+## Why VVAH
 
-Each finding ships with its evidence: the code location, the exploit scenario
-and preconditions, the adversarial verifier's rationale and, for HTTP APIs,
-optional live exploit confirmation. Findings stay triage candidates, so a person
-reviews each one before acting; the evidence makes that review fast.
+| You need | What VVAH does |
+|---|---|
+| Findings you can act on | Each finding carries its location, description, CVSS 3.1 severity, and the verdict of the verification stage (S6) with its reason. A finding that S6 drops stays in the report with the reason. |
+| One result per problem | Repeats of one defect merge into one finding, best effort. [How a finding is kept or dropped](docs/architecture.md#how-a-finding-is-kept-or-dropped) |
+| Your own model setup | Each role picks a route: `cli`, `sdk`, `openai` (any OpenAI-compatible endpoint) or `deepagents`. |
 
-## Quick Start
+## Quick start
 
-Needs Python 3.11+ on macOS arm64, Linux x86_64/aarch64 (glibc 2.34+) or
-Windows amd64, and an LLM provider credential ([Models](docs/models.md)).
+> [!WARNING]
+> **A scan sends target source to your model provider and spends tokens.** Scan only code you are authorized to scan. See [how the tool handles your data](SECURITY.md#how-the-tool-handles-your-data).
 
-> **Authorized use only.** A scan sends source code to your configured model
-> provider and spends model tokens. Scan only code you are authorized to test,
-> through approved endpoints. See [Limitations](docs/limitations.md).
+You need Python 3.11 to 3.14 on macOS arm64, Linux (x86_64 or aarch64, glibc 2.34 or newer) or Windows amd64, and a model credential. The default profile reads `ANTHROPIC_SDK_API_KEY`, else `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`. Other routes need other credentials: see [Credentials and `.env`](docs/USER_GUIDE.md#credentials-and-env).
 
-```bash
-git clone https://github.com/visa/visa-vulnerability-agentic-harness
-cd visa-vulnerability-agentic-harness
-pip install .                                    # inside a virtual environment
-cp .env.example .env                             # set your LLM provider credential
-vvaharness setup                                 # readiness check; no model spend
-vvaharness estimate --repo /path/to/your/repo    # scope and token preview; no model spend
-vvaharness scan --repo /path/to/your/repo --stop-after s9   # detection only, no code edits
-```
+1. Install from a clone with uv, and prefix each `vvaharness` command below with `uv run`. For pipx, pip or a virtual environment, see [Install](docs/USER_GUIDE.md#install).
 
-Using uv? Replace `pip install .` with `uv sync`, then prefix each `vvaharness`
-command with `uv run`. uv creates the virtual environment for you.
+   ```bash
+   git clone https://github.com/visa/visa-vulnerability-agentic-harness
+   cd visa-vulnerability-agentic-harness
+   uv sync
+   ```
 
-Want a contained scan (Beta, needs Docker)? Install the `sandbox` extra,
-build the two local sandbox images, then run with
-`--config vvaharness/config/profiles/sandbox.yaml` (Linux, macOS, or Windows
-inside WSL2). See
-[Sandbox quick start](docs/SBX.md#quick-start).
+2. Create `.env` and set your credential in it. The CLI loads `./.env`, else `~/.env`, so you need no `source` step. Make the file readable by you only: the loader refuses a `.env`, or a folder holding it, that another user owns or that its group or other users can write, but accepts a readable one. It also refuses a `.env` inside the scanned repository or tracked by git.
 
-Or run a scan from Python. `scan()` does not read `.env`, so export the
-credential first:
+   ```bash
+   cp .env.example .env
+   chmod 600 .env
+   ```
+
+3. Check readiness. `setup` spends no tokens. Fix what it reports, and re-run it until it passes. It also downloads the MITRE CWE and CAPEC reference data once ([how a scan uses it](docs/architecture.md#mitre-cwe-and-capec-reference-data)).
+
+   ```bash
+   vvaharness setup
+   ```
+
+4. Preview the scope. This spends no tokens.
+
+   ```bash
+   vvaharness estimate --repo <path>
+   ```
+
+5. Scan with detection only. `--stop-after s9` skips S10 and S11, so the scan never edits source.
+
+   ```bash
+   vvaharness scan --repo <path> --stop-after s9
+   ```
+
+The report, SARIF and `findings.json` land in `<path>/security-scan/`. Open the Markdown report and [read Scan Health first](docs/USER_GUIDE.md#read-scan-health-first).
+
+> [!NOTE]
+> `--stop-after s9` does not switch off exploit verification or the report upload. To be sure that exploit verification is off, follow [Arm and disarm exploit verification](docs/features.md#arm-and-disarm-exploit-verification): unset `EV_API_COLLECTION` in the shell, remove it from `./.env` and `~/.env`, and start a fresh run without `--resume`. `--stop-after ev` and `ev-replay` also send traffic. To send no report, leave `VVAHARNESS_INGEST_URL` unset.
+
+To run a scan from Python (`scan()` does not read `.env`, so export the credential first):
 
 ```python
 from vvaharness.sdk import ScanOptions, scan
 
-result = scan(ScanOptions(repo="/path/to/your/repo", stop_after="s9"))
+result = scan(ScanOptions(repo="/path/to/app", stop_after="s9"))
 print(result.exit_code)
 ```
 
-Need more detail? See [Install and readiness](docs/USER_GUIDE.md#install-and-readiness)
-in the User Guide. Check [supported models](docs/models.md) before you begin.
+To contain a scan in Docker (Beta), follow the [sandbox quick start](docs/SBX.md#quick-start).
 
-## What's new in 1.6.0
+## How it works
 
-- **Docker sandbox for scans (Beta).** VVAH can now run an entire scan inside
-  a Docker container. This is optional. With the shipped `sandbox` profile,
-  the container sees only the directories the scan needs and can reach only
-  the configured model endpoints. The operating system enforces these
-  limits, not just VVAH's own checks. Supported on Linux, macOS, and Windows
-  inside WSL2. Rebuild its two images after every upgrade. See
-  [docs/SBX.md](docs/SBX.md).
-- **Verify findings you already have.** An existing Semgrep report can go
-  straight to verification, dedup and reporting without running discovery
-  again, so there is no discovery spend. Use `scan --semgrep-report <file>`.
-  It also works in the Docker sandbox.
-  [Details](docs/integrations.md#verify-findings-you-already-have-mode-b)
-- **Only scan what matters.** Scan scope now follows `.gitignore` and git's
-  other ignore rules. Ignored files, such as local configs and generated
-  output, are no longer scanned.
-- **Works on large repositories.** Monorepos with a large number of
-  code-graph edges now scan without failing while the graph is built. This
-  removes a barrier for teams scanning enterprise-scale codebases.
-- **Fixes run only against verified scan results.** Standalone `remediate` in
-  fix mode now requires a scan that this host produced for the current
-  commit. A findings file copied from elsewhere or committed to the repo no
-  longer drives code edits on its own. Report-only mode is not affected.
-- **Safer scans.** Starting a scan from inside a hostile repo no longer runs
-  its code, S10 no longer runs programs named in its git config, and batch
-  cleanup no longer follows symlinks out of its workspace.
-  [Details](CHANGELOG.md#160--2026-11-20)
-- **AI coding agent ready.** When AI coding agents run into errors, they sometimes try to fix the scanner instead of the code being scanned. That breaks results. vvaharness setup --install-agents sets guardrails so the agent uses vvaharness as intended. IBM Bob, Claude Code and Gemini CLI are detected automatically. Any other agent that reads AGENTS.md follows the same rules. [Details](AGENTS.md)
+A scan runs in three phases. Only the first is on in the shipped profiles.
 
-> **Check these before you upgrade:**
-> - Standalone `remediate` fix mode needs a scan run on this machine.
->   *(breaking)*
-> - Batch clones accept only `http`, `https` and `ssh`. *(breaking)*
-> - Code that imports `context_graph_sdk` must import
->   `vvaharness.context_graph_sdk`; plugins import `GraphEnricher` from
->   `vvaharness.sdk`. *(breaking)*
-> - A git-tracked `.env` or `config.yaml` is no longer loaded.
-> - Rebuild the sandbox images on every upgrade.
+| Phase | Stages | What the code does | Edits your source |
+|---|---|---|---|
+| Discover | S0 to S9 | Builds a code graph, seeds entry points and sinks from it, models threats, splits them into units, deep-dives each unit, verifies each finding, merges and ranks findings, links attack chains, and writes the three outputs. | No |
+| Remediate | S10 | Proposes a fix per finding. In fix mode it applies the fix. | Fix mode: yes |
+| Validate | S11 | Two personas judge each fix from the code, and a third joins when they disagree. It runs no tests. | No |
 
-Full details: [CHANGELOG.md](CHANGELOG.md#160--2026-11-20).
+Exploit verification (Beta, API only) is optional and runs beside S6. It adds live HTTP evidence for findings that map to an endpoint of your API, and **it sends attack traffic**, including `POST` requests, to a local target.
 
-## Pipeline
+Findings from another tool can replace detection: pass a `semgrep --json` report with `--semgrep-report`, or send findings with the Python SDK's `inject_findings`. They skip S2 to S4, and S5 onward verifies, merges and reports them.
 
-**Discover (S0–S9)**
+For each stage, read [Pipeline stages](docs/USER_GUIDE.md#3-pipeline-stages). For the contracts and the keep-or-drop rules, read [Architecture](docs/architecture.md).
 
-| Group | Stages | What happens |
-|---|---|---|
-| Seed | S0 | Matches built-in source and sink patterns. No model call. |
-| Preprocess, threat model, decompose | S1, S2, S3 | S1 builds the shared scan context and S3 turns each threat into an investigation unit, both with no model call. S2 models the threats an attacker would pursue. |
-| Deep dive, enrich, verify | S4, S5, S6 | S4 investigates each unit with playbooks and graph tools. S5 checks every finding against the code on disk and adds deterministic detector findings. S6 verifies each finding adversarially and scores it with CVSS 3.1. |
-| Dedup, chain, report | S7, S8, S9 | S7 merges duplicates, S8 ranks findings and links multi-step attack chains, and S9 writes Markdown, SARIF and `findings.json`. |
+## What's new in 1.7.0
 
-> **VVAH Context Graph.** A deterministic map of the code's symbols, calls,
-> imports and communities, built once per scan. S2, S4 and S6 query it to see
-> who calls a function, what it reaches and where sinks cluster, with no extra
-> model calls; the built-in Semgrep plugin can add its own evidence to it.
+1.7.0 lets you scan only what a change touched, track findings from scan to scan, and, with coverage gates on, record what a scan read. Automated remediation and exploit verification are also safer.
 
-> **Bring your findings.** Findings from another scanner enter the pipeline
-> through the SDK's `inject_findings`. They start at S5 and get the same
-> adversarial verification (S6), deduplication (S7), severity ranking and attack
-> chains (S8) and SARIF output (S9) as VVAH's own findings. So VVAH also works as
-> the verification and reporting layer for the scanners you already run. Semgrep
-> JSON converts directly with the Semgrep plugin's `findings_from_semgrep`; see
-> the [plugin SDK guide](vvaharness/sdk/README.md).
+### Finding accuracy and tracking
 
-**Remediate (S10).** Applies a minimal fix for each top finding, or proposes one
-without edits through `vvaharness remediate --mode report-only`. In a scan, S10
-runs in fix mode and **edits the target's source**. The `sdk` and `full`
-profiles turn it on, `--remediate` turns it on with any profile, and
-`--stop-after s9` skips it.
+- **Fewer duplicate findings to triage.** Findings that one fix covers merge into one, which keeps the highest severity and lists the other CWEs as tags. Each `dropped[]` row names the merge rule and the surviving finding. Best effort: duplicates can remain. [How a finding is kept or dropped](docs/architecture.md#how-a-finding-is-kept-or-dropped)
+- **Track findings from scan to scan.** Key your tracker on SARIF `vvaContentId/v1`: it identifies the statement, not the line, so it usually survives edits elsewhere in the file. `vvaharness dedup` separates real fixes from scan-to-scan variation, with one model session. [Track a finding across scans](docs/USER_GUIDE.md#track-a-finding-across-scans), [Compare scans](docs/features.md#compare-scans-with-dedup)
+- **Detection grounded in the code graph and MITRE data.** Syntax-tree rules mark sinks, sources and entry points on the code graph before any model call. Local MITRE CWE and CAPEC data, built by `setup`, guides the deep dive and the verifier. [Code graph](docs/architecture.md#code-graph), [MITRE data](docs/architecture.md#mitre-cwe-and-capec-reference-data)
+- **With coverage gates on, see what a scan read and what it missed.** Optional coverage gates keep the threat model (S2) open until every file or sink in scope has reached the model, write a coverage trace, and report a remaining gap as `VVAH-E010`. They are off by default and add model calls. [Turn on extra coverage](docs/USER_GUIDE.md#turn-on-extra-coverage)
 
-**Validate (S11).** A read-only panel of three adversarial reviewer personas
-grades each fix as Fixed, Partially Fixed, Not Fixed or Inconclusive. It reviews
-the code and runs no tests. The `sdk` and `full` profiles turn it on.
+### Developer feedback and velocity
 
-## Features
+- **Check a change at a lower cost than a full scan.** A diff scan (`--diff-base` or `--diff-file`) deep-dives only the changed code and the code connected to it. Against an earlier 1.7.0 scan, each finding reads `new`, `existing`, `resolved` or `regressed`. A change that cannot be scoped safely runs as a full scan. [Scan only what changed](docs/features.md#scan-only-what-changed)
 
-| Feature | What you get |
-|---|---|
-| 📚 **17 security playbooks** | Specialist skills per weakness family. Most lenses set a hard gate that the model applies before it reports a finding. For injection: a reachable source, an exploitable sink and no effective defense. |
-| 🔌 **SDK and extensions** | Run scans from Python, send other scanners' findings through verification with `inject_findings`, and add Semgrep evidence with the built-in plugin. |
-| 🎯 **Exploit verification** *(beta)* | Optional live HTTP evidence that a finding is exploitable on a local API; `ev-replay` re-runs the confirming requests after you ship a fix. [Details](docs/features.md#exploit-verification-add-live-api-evidence) |
-| 📦 **Docker sandbox** *(beta)* | Opt-in containment: a scan runs inside a Docker container that sees only the directories it needs and, with the shipped profile, reaches only your model endpoints. Linux, macOS, and Windows inside WSL2. [Details](docs/SBX.md) |
-| 🔀 **Multi-model** | Each role picks its own model and route: Anthropic, or any OpenAI-compatible endpoint, including open-weight models. No single provider dependency. [Models](docs/models.md) |
-| 🛡️ **Operational resilience** | Handles model refusals, unsupported reasoning settings, malformed tool calls, timeouts, resumes and retries, and redacts sensitive values. |
+### Safer automation and verdicts
 
-Covered classes: Injection · Access control · Cryptography · CSRF ·
-Deserialization · Secrets · SSRF · Template handling · Sensitive-data exposure ·
-[and more](docs/SKILLS.md). Full details: [Features](docs/features.md).
+- **A fix rejected for its content is rolled back whole (S10).** When the policy check after the edit rejects a patch for its content, S10 reverts the whole patch, keeps it as `evidence/rejected.patch`, and leaves your uncommitted work alone. Each generated fix still needs human review. [Remediation policy](docs/features.md#remediation-policy)
+- **Fix validation uses fewer model sessions, and code scores the result (S11).** Two reviewer personas run in parallel, a third joins only when they disagree, and code scores the result, with no orchestrator model. The verdicts are still model judgments. [Validate](docs/features.md#validate-review-fixes-independently)
+- **A live verdict needs stronger proof (exploit verification, Beta, API only).** Among blind callbacks, only one that the claimed defect alone produces counts as proof, and a timing signal must repeat on every send. A finding whose every request got 401, 403 or 404 reads `REQUIRES REVIEW`, except for missing authentication. The shipped profiles no longer send `PUT` or `PATCH`. [How a live verdict is formed](docs/architecture.md#exploit-verification-beta), [Read the result](docs/features.md#read-the-result)
 
-## Built to Keep Pace with New Threats
+### Scale and operations
 
-New vulnerability classes keep emerging. What matters is how long it takes to
-start detecting them and move toward validated fixes: the Mean Time to Adapt.
-VVAH keeps that time short, because a new class needs only a new playbook.
+- **Long sessions on large repositories can finish.** In the default profile, the S2, S4, S6 and S8 clocks are 30 minutes or more and session budgets are larger, at a higher token cost. [Session limits](docs/USER_GUIDE.md#session-limits)
+- **Contained scans can use your corporate proxy (sandbox, Beta).** Under `mediated` or `scoped` egress, `sandbox.upstream_proxy` routes a contained scan's model traffic through your HTTP proxy. The proxy must not require a password. [Sandbox](docs/SBX.md)
 
-> **Example:** A new deserialization vulnerability class is disclosed. You add a
-> playbook that describes how to investigate it and list its name in the S4
-> skill list. The existing context graph, verification and reporting handle the
-> rest. See [Adding or changing a skill](docs/SKILLS.md#adding-or-changing-a-skill).
+## Upgrade from 1.6.0
+
+> [!IMPORTANT]
+> - **Pipelines:** before a pipeline reads 1.7.0 output, apply the breaking changes in [CHANGELOG.md](CHANGELOG.md). `findings.json` has `schema_version` `"2.0"`, some SARIF `ruleId` and `vvaFindingId/v1` values change once, and the `full`, `sdk` and `taint` profiles are gone.
+> - **Setup:** run `vvaharness setup` once to build the MITRE data. Without it, a scan runs without MITRE guidance.
+> - **Cost:** run `vvaharness estimate` before the first scan. A 1.7.0 scan reads more files and allows longer sessions, so it can cost more, and `estimate` now prints the per-session caps.
+> - **State store:** the first command that opens it upgrades it and keeps the old database beside it as `vvaharness.db.pre-v7.bak`. The copy holds source snippets, so keep it private.
+> - **Scans:** start a fresh scan instead of resuming a 1.6.0 run, because a resumed run keeps the 1.6.0 results of its finished stages. Use a 1.7.0 scan as the diff-scan reference.
 
 ## Documentation
 
-| Topic | Link |
-|---|---|
-| Architecture and outputs | [docs/architecture.md](docs/architecture.md) · [outputs](docs/architecture.md#out) |
-| Integrations | [docs/integrations.md](docs/integrations.md) |
-| User Guide | [docs/USER_GUIDE.md](docs/USER_GUIDE.md) · [Install and readiness](docs/USER_GUIDE.md#install-and-readiness) · [AI agents: AGENTS.md](AGENTS.md) |
-| Features | [docs/features.md](docs/features.md) · [errors and exit codes](docs/errors.md) |
-| Models and backends | [docs/models.md](docs/models.md) |
-| Limitations | [docs/limitations.md](docs/limitations.md) |
-| Skills | [docs/SKILLS.md](docs/SKILLS.md) |
-| Security | [docs/security.md](docs/security.md) · [Docker sandbox (Beta)](docs/SBX.md) · [SECURITY.md](SECURITY.md) |
-| License, changelog and contributing | [LICENSE](LICENSE) · [CHANGELOG.md](CHANGELOG.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) · [GOVERNANCE.md](GOVERNANCE.md) · [SUPPORT.md](SUPPORT.md) |
+Find your question, then open the doc. Full index: [docs/](docs/README.md) · [Visa Perspectives announcement](https://corporate.visa.com/en/sites/visa-perspectives/newsroom/visa-vulnerability-agentic-harness-expanded.html) · [Project Glasswing white paper](https://corporate.visa.com/content/dam/VCOM/corporate/visa-perspectives/security-and-trust/documents/project-glasswing.pdf)
 
-Full index: [docs/](docs/README.md) ·
-[Visa Perspectives announcement](https://corporate.visa.com/en/sites/visa-perspectives/newsroom/visa-vulnerability-agentic-harness-expanded.html) ·
-[Project Glasswing white paper](https://corporate.visa.com/content/dam/VCOM/corporate/visa-perspectives/security-and-trust/documents/project-glasswing.pdf)
+| You want to | Read |
+|---|---|
+| Understand how a scan turns a repository into findings | [Architecture](docs/architecture.md) |
+| Install, set up and run a scan | [Install and check readiness](docs/USER_GUIDE.md#1-install-and-check-readiness), [Run a scan](docs/USER_GUIDE.md#2-run-a-scan) |
+| Configure profiles, models and limits | [Models and profiles](docs/USER_GUIDE.md#4-models-and-profiles), [Configuration](docs/USER_GUIDE.md#5-configuration) |
+| Read the Markdown report, SARIF and `findings.json` | [Output](docs/USER_GUIDE.md#6-output), [Outputs in the architecture](docs/architecture.md#outputs) |
+| Scan only a change, or turn on coverage gates | [Diff scans](docs/features.md#scan-only-what-changed), [Coverage gates](docs/USER_GUIDE.md#turn-on-extra-coverage) |
+| See all features, and go from a finding to a fix | [Features](docs/features.md), [Skills](docs/SKILLS.md), [Remediate](docs/features.md#remediate-propose-or-apply-fixes), [Validate](docs/features.md#validate-review-fixes-independently) |
+| Use exploit verification: scope, enable, disable, risks | [Exploit verification](docs/features.md#exploit-verification-add-live-api-evidence), [its limits](docs/limitations.md#exploit-verification-beta--api-only), [its trust model](docs/security.md#exploit-verification-trust-model) |
+| Know what the tool does not do | [Limitations](docs/limitations.md) |
+| Judge the security properties and risks, or report a vulnerability | [SECURITY.md](SECURITY.md), [Operational security](docs/security.md) |
+| Choose models, routes and gateways | [Models](docs/models.md) |
+| Contain a scan in Docker | [Sandbox](docs/SBX.md) |
+| Fix an error or exit code | [Errors and exit codes](docs/errors.md) |
+| Connect to CI, SARIF consumers, Semgrep or an ingest endpoint | [Integrations](docs/integrations.md) |
+| Drive scans from Python, or write a plugin | [Python SDK](docs/sdk.md), [Write a plugin](docs/sdk.md#write-a-plugin) |
+| Run vvaharness from an AI coding agent | [AGENTS.md](AGENTS.md) |
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). This repository is not currently
-accepting external code contributions; file bug, documentation, setup, and
-feature-request reports through the GitHub issue forms. Report security
-vulnerabilities privately via [SECURITY.md](SECURITY.md) — never through a
-public issue.
+See [CONTRIBUTING.md](CONTRIBUTING.md). This repository is not currently accepting external code contributions. File bug, documentation, setup and feature-request reports through the GitHub issue forms. Report security vulnerabilities privately through [SECURITY.md](SECURITY.md), never through a public issue.
 
 ## License
 
-Licensed under the **Apache License, Version 2.0** — see [LICENSE](LICENSE) and
-[NOTICE](NOTICE). Copyright 2026 Visa, Inc. Third-party licenses:
-[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). Release history:
-[CHANGELOG.md](CHANGELOG.md).
-
-> **Authorized use only.** Scans send source code to configured model providers,
-> and exploit verification sends live traffic to a local target. Use only
-> approved endpoints and scan only code you are authorized to test. See
-> [Limitations](docs/limitations.md) and
-> [how the tool handles your data](SECURITY.md#how-the-tool-handles-your-data).
+Licensed under the **Apache License, Version 2.0**. See [LICENSE](LICENSE) and [NOTICE](NOTICE). Copyright 2026 Visa, Inc. Third-party licenses: [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). Release history: [CHANGELOG.md](CHANGELOG.md).

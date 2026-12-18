@@ -34,6 +34,8 @@ NETWORK_PATHS = [
     r"\\attacker\share\x.yaml",      # classic backslash UNC
     "//attacker/share/x.yaml",       # forward-slash UNC (Windows accepts it)
     r"\\?\UNC\attacker\share\x",     # extended-length UNC device path
+    r"\??\UNC\attacker\share\x",     # NT-namespace UNC, passed through by Win32 unconverted
+    r"\??\unc\attacker\share\x",     # the same, lower case
     r"\\127.0.0.1\c$\x.yaml",        # admin share by IP
 ]
 

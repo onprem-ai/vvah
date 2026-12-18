@@ -51,7 +51,6 @@ from vvaharness.backends.llm.models import (
     note_budget_use,
     truncation_retry_max,
 )
-from vvaharness.models import ContextPackage, InvestigationUnit
 from vvaharness.util import errlog as _errlog
 from vvaharness.util.counters import COUNTERS
 from vvaharness.util.response_quality import (
@@ -315,8 +314,9 @@ class TestEffortScaledSeconds:
         assert effort_scaled_seconds(1800, "high", kind=kind) == 1800
 
     @pytest.mark.parametrize("kind", [ClockKind.REQUEST, ClockKind.SESSION])
-    def test_non_positive_seconds_pass_through_unchanged(self, kind):
-        assert effort_scaled_seconds(0, "max", kind=kind) == 0
+    def test_non_positive_seconds_are_no_clock(self, kind):
+        assert effort_scaled_seconds(0, "max", kind=kind) is None
+        assert effort_scaled_seconds(-5, None, kind=kind) is None
 
     @pytest.mark.parametrize("kind", [ClockKind.REQUEST, ClockKind.SESSION])
     def test_none_seconds_pass_through_unchanged(self, kind):
@@ -1039,45 +1039,18 @@ class TestEntryExceptionHandlers:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Hierarchy identity — the defect this file's own import first exposed
+# Halt predicates
 # ─────────────────────────────────────────────────────────────────────────────
 
-def test_the_harness_error_hierarchy_is_not_duplicated():
-    """``contract.errors`` must re-export ``models``, never redefine it.
-
-    A merge briefly landed a second copy of the hierarchy in
-    ``backends/harness/contract/errors.py``. Python compares exception classes
-    by identity, so the copies did not interoperate: ``is_halt_error`` was
-    checking ``isinstance`` against classes no backend ever raises, and returned
-    False for every real VVAH-E001/E002, so a caller's halt guard always fell
-    through while still reading as protection — the failure mode is silent,
-    which is why it needs a test rather than a review.
-    """
-    from vvaharness.backends.harness import models as m
-    from vvaharness.backends.harness.contract import errors as e
-
-    for name in (
-        "AuthenticationError", "DegenerateResponseError", "HarnessCLINotFoundError",
-        "HarnessConnectionError", "HarnessError", "HarnessJSONDecodeError",
-        "HarnessMessageParseError", "HarnessProcessError", "ProxyError",
-    ):
-        assert getattr(e, name) is getattr(m, name), (
-            f"contract.errors.{name} is a different class object from "
-            f"models.{name} — isinstance() across the two silently fails"
-        )
-
-
 def test_halt_predicates_recognise_the_errors_the_backends_raise():
-    """The predicates must fire on instances built from ``models``, not a copy."""
-    from vvaharness.backends.harness.contract import errors as e
+    """The predicates must fire on instances built from ``models``."""
+    from vvaharness.backends.harness import models as e
     from vvaharness.backends.harness.models import AuthenticationError, ProxyError
 
     assert e.is_halt_error(AuthenticationError("token rejected")) is True
     assert e.is_halt_error(ProxyError("tls handshake failed")) is True
-    assert e.is_token_error(AuthenticationError("token rejected")) is True
     # ...and must NOT swallow the scan on an ordinary stage failure.
     assert e.is_halt_error(ValueError("bad chunk")) is False
-    assert e.is_token_error(ProxyError("tls")) is False
 
 
 # ─────────────────────────────────────────────────────────────────────────────

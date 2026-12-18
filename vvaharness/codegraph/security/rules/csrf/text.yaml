@@ -1,0 +1,36 @@
+# Copyright 2026 Visa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+rules:
+- id: text.csrf.commented-out-middleware
+  kind: sink
+  family: csrf
+  path_requires: (?i)\.(py|js|ts|mjs|cjs)$
+  pattern: (?im)^[ \t]*(?:#|//)[ \t]*(?:app\.use\()?[\w.]*csrf[\w.]*(?:\([^)\n]*\))?\)?[ \t]*[,;]?[ \t]*$
+  show: CSRF middleware commented out
+  says: the CSRF middleware is present but commented out
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html
+  cwe: CWE-352
+- id: text.csrf.template-post-form-without-token
+  kind: sink
+  family: csrf
+  path_requires: (?i)(^|/)templates/.+\.(html?|txt|django|jinja)$
+  repo_requires: (?sm)\A(?=.*^[ \t]*(?:from|import)\s+django\b)(?=.*(?:request\.method\s*==\s*['"]POST['"]|request\.POST\b|\bdef\s+post\s*\(\s*self\s*,\s*request\b))
+  repo_lacks: (?i)\bX-CSRF-?Token\b|\bhx-headers\b[^>\n]*csrf|ajaxSetup\([^)]*csrf
+  pattern: (?is)(?P<site><form\b[^>]{0,500}\bmethod\s*=\s*["']?post\b[^>]{0,500}>)(?:(?!</form>).){0,6000}?</form>
+  unless: (?i)csrf|<form\b[^>]*\baction\s*=\s*["']?(?:https?:)?//
+  show: POST form with no CSRF token
+  says: a Django template form that submits by POST carries no {% csrf_token %}
+  cite: https://docs.djangoproject.com/en/stable/howto/csrf/#using-csrf-protection-with-forms
+  cwe: CWE-352

@@ -17,52 +17,49 @@
 # In-process is the only transport (live ArcadeDB GraphHandle); todos/subagents stay deepagents-only
 from __future__ import annotations
 
-import json
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from pydantic import ValidationError
 
+from vvaharness.backends.harness import middleware_hooks
 from vvaharness.backends.llm import tools as _localtools
+from vvaharness.backends.llm._tool_wire import materialize, serialize, tool_schema
+from vvaharness.backends.llm.models import DEFAULT_READ_TOOLS
 from vvaharness.report.redact import redact, redact_counts
 from vvaharness.util import console
 from vvaharness.util.counters import COUNTERS
 from vvaharness.util.scan_progress import is_stage_only
-from vvaharness.util.warn_once import warn_once
-
-if TYPE_CHECKING:
-    from collections.abc import Sequence
 
 #: Bumped when a session shipped a verdict without ever calling a required tool.
 EVIDENCE_UNENFORCED_COUNTER = "llm_adapter_evidence_gate_unenforced"
 
-#: One entry per distinct degradation already reported, so stderr is not flooded.
-_WARNED: set[str] = set()
+def validation_error(lc_tool: Any, args: dict[str, Any]) -> ValidationError | None:
+    """*args* checked against *lc_tool*'s schema, or ``None`` when it has none or passes."""
+    schema = getattr(lc_tool, "args_schema", None)
+    if not hasattr(schema, "model_validate"):
+        return None
+    try:
+        schema.model_validate(args or {})
+    except ValidationError as exc:
+        return exc
+    return None
 
 
-def _materialize(tool_builder: Any, *, model: str, cwd: str,
-                 fact_tools: Sequence[str]) -> list[Any]:
-    """Run the caller's ``ToolBuilder`` and keep only its fact tools."""
-    from vvaharness.backends.harness import StreamingOptions  # noqa: PLC0415 — lazy
-
-    wanted = set(fact_tools)
-    if not wanted:
-        return []
-    options = StreamingOptions(model=model, cwd=Path(cwd),
-                               fact_tools=tuple(fact_tools))
-    built = tool_builder(options, allowed_tools=()) or []
-    return [t for t in built if getattr(t, "name", None) in wanted]
+def precheck(lc_tool: Any, name: str, args: dict[str, Any],
+             parent_middleware: Sequence[Any]) -> tuple[Exception | None, str | None]:
+    """``(invalid, refusal)`` for one call: a schema error, or a caller budget's refusal text."""
+    invalid = validation_error(lc_tool, args)
+    if invalid is not None:
+        return invalid, None
+    return None, middleware_hooks.refusal_for(parent_middleware, name)
 
 
-def _tool_schema(langchain_tool: Any) -> dict[str, Any]:
-    """The JSON-schema object for a langchain tool's arguments."""
-    args = dict(getattr(langchain_tool, "args", None) or {})
-    required = [
-        name for name, spec in args.items()
-        if isinstance(spec, dict) and "default" not in spec
-    ]
-    return {"type": "object", "properties": args, "required": required}
+def record_call(called: set[str], parent_middleware: Sequence[Any], name: str) -> None:
+    """Mark *name* as called for this session and tell every middleware."""
+    called.add(name)
+    middleware_hooks.note_call(parent_middleware, name)
 
 
 def _anthropic_schema(langchain_tool: Any) -> dict[str, Any]:
@@ -70,39 +67,7 @@ def _anthropic_schema(langchain_tool: Any) -> dict[str, Any]:
     name = str(getattr(langchain_tool, "name", "") or "")
     desc = (getattr(langchain_tool, "description", "") or "").strip()
     return {"name": name, "description": desc or name,
-            "input_schema": _tool_schema(langchain_tool)}
-
-
-def _budget_refusal(parent_middleware: Sequence[Any], name: str) -> str | None:
-    """Refusal text when one of the caller's own budgets has no allowance left."""
-    for mw in parent_middleware or ():
-        refusal = getattr(mw, "refusal_for", None)
-        if refusal is None:
-            continue
-        text = refusal(name)
-        if text:
-            return text
-    return None
-
-
-def _required_fact_tools(parent_middleware: Sequence[Any]) -> frozenset[str]:
-    """Tool names the caller's EvidenceGate would have demanded before a verdict."""
-    required: set[str] = set()
-    for mw in parent_middleware or ():
-        names = getattr(mw, "required_tools", None)
-        if names:
-            required |= set(names)
-    return frozenset(required)
-
-
-def _serialize(result: object) -> str:
-    """Render a tool result as text, JSON when it is structured."""
-    if isinstance(result, str):
-        return result
-    try:
-        return json.dumps(result, default=str)
-    except (TypeError, ValueError):
-        return str(result)
+            "input_schema": tool_schema(langchain_tool)}
 
 
 @dataclass
@@ -115,21 +80,11 @@ class ToolStack:
     names: tuple[str, ...]
     #: Tools a verdict must be backed by, per the caller's EvidenceGate.
     required: frozenset[str] = frozenset()
+    #: The route's own tools the session also offers, such as sdk/openai's Read.
+    local: frozenset[str] = frozenset()
     _tools: dict[str, Any] = field(default_factory=dict)
     _middleware: tuple[Any, ...] = ()
     _called: set[str] = field(default_factory=set)
-
-    @staticmethod
-    def _validation_error(lc_tool: Any, args: dict[str, Any]) -> ValidationError | None:
-        """*args* checked against *lc_tool*'s schema, or ``None`` when it has none or passes."""
-        schema = getattr(lc_tool, "args_schema", None)
-        if not hasattr(schema, "model_validate"):
-            return None
-        try:
-            schema.model_validate(args or {})
-        except ValidationError as exc:
-            return exc
-        return None
 
     def _tool_fault(self, name: str, args: dict[str, Any], exc: Exception, *,
                     tag: str | None) -> str:
@@ -142,10 +97,9 @@ class ToolStack:
     def _rejected(self, lc_tool: Any, name: str, args: dict[str, Any], *,
                  tag: str | None) -> str | None:
         """Validation or budget rejection text for this call, or ``None`` to proceed."""
-        invalid = self._validation_error(lc_tool, args)
+        invalid, refusal = precheck(lc_tool, name, args, self._middleware)
         if invalid is not None:
             return self._tool_fault(name, args, invalid, tag=tag)
-        refusal = _budget_refusal(self._middleware, name)
         if refusal is not None:
             self._log_dispatch(name, args, f"refused: {refusal}", tag=tag)
             return refusal
@@ -160,16 +114,12 @@ class ToolStack:
         rejection = self._rejected(lc_tool, name, args, tag=tag)
         if rejection is not None:
             return rejection
-        self._called.add(name)
-        for mw in self._middleware or ():
-            note = getattr(mw, "note_call", None)
-            if note is not None:
-                note(name)
+        record_call(self._called, self._middleware, name)
         try:
             result = lc_tool.invoke(dict(args or {}))
         except Exception as exc:
             return self._tool_fault(name, args, exc, tag=tag)
-        masked, _ = redact_counts(_serialize(result))
+        masked, _ = redact_counts(serialize(result))
         out = _localtools.cap_tool_result(masked)
         self._log_dispatch(name, args, f"{len(out)} chars", tag=tag)
         return out
@@ -183,39 +133,29 @@ class ToolStack:
 
     def exhausted_tools(self) -> frozenset[str]:
         """Union of every metered tool name whose caller-owned budget is now spent."""
-        out: set[str] = set()
-        for mw in self._middleware or ():
-            names = getattr(mw, "exhausted_tools", None)
-            if names is None:
-                continue
-            out |= set(names())
-        return frozenset(out)
+        return middleware_hooks.exhausted_tools(self._middleware)
 
-    def submit_guard(self) -> str | None:
+    def submit_guard(self, response: Any = None) -> str | None:
         """Text to hand back as a tool result instead of the verdict, or ``None`` to allow it."""
-        for mw in self._middleware or ():
-            hold = getattr(mw, "hold_for_verdict", None)
-            if hold is None:
-                continue
-            text = hold()
-            if text:
-                return text
-        return None
+        return middleware_hooks.hold_for_verdict(self._middleware, response,
+                                                 offered=frozenset(self._tools) | self.local)
+
+    def offer_local(self, allowed_tools: Sequence[str] | None) -> None:
+        """Record the route's own tools (sdk/openai's Read) that *allowed_tools* also offers."""
+        granted = DEFAULT_READ_TOOLS if allowed_tools is None else allowed_tools
+        self.local = frozenset(_localtools.supported(list(granted))[0])
+
+    def unshipped_guard(self, *, why: str, can_continue: bool) -> str | None:
+        """Hold text for a reply that would end the session uncovered; raises if it cannot go on."""
+        return middleware_hooks.hold_unshipped(self._middleware,
+                                               offered=frozenset(self._tools) | self.local,
+                                               why=why, can_continue=can_continue)
 
     def report_evidence_degradation(self, *, tag: str, label: str) -> None:
         """Count and announce a verdict that shipped without ever consulting a required tool."""
-        # submit_guard already relented after max_rejections; residual telemetry, not a skipped gate
-        if not self.required or (self.required & self._called):
-            return
-        COUNTERS.bump(EVIDENCE_UNENFORCED_COUNTER)
-        warn_once(
-            _WARNED, f"evidence-gate:{label}:{tag}",
-            f"WARN [{label}]: {tag or 'this stage'} requires graph evidence, but the "
-            f"session called none of {sorted(self.required)}. submit_guard already "
-            f"rejected this verdict's submit up to max_rejections times (the same "
-            f"relent every EvidenceGate performs, in-loop or out-of-loop) before "
-            f"letting it through. The reply was accepted as-is and counted under "
-            f"`{EVIDENCE_UNENFORCED_COUNTER}` in Pipeline Diagnostics.")
+        middleware_hooks.report_evidence_degradation(
+            self._middleware, self._called, tag=tag, label=label,
+            counter=EVIDENCE_UNENFORCED_COUNTER)
 
 
 def build(tool_builder: Any, *, model: str, cwd: str,
@@ -225,14 +165,14 @@ def build(tool_builder: Any, *, model: str, cwd: str,
     # None means "nothing to carry" so the caller withholds the tool paragraph from the prompt
     if tool_builder is None or not fact_tools:
         return None
-    lc_tools = _materialize(tool_builder, model=model, cwd=cwd,
+    lc_tools = materialize(tool_builder, model=model, cwd=cwd,
                             fact_tools=fact_tools)
     if not lc_tools:
         return None
     return ToolStack(
         schemas=[_anthropic_schema(t) for t in lc_tools],
         names=tuple(str(t.name) for t in lc_tools),
-        required=_required_fact_tools(parent_middleware),
+        required=middleware_hooks.required_tools(parent_middleware),
         _tools={str(t.name): t for t in lc_tools},
         _middleware=tuple(parent_middleware or ()),
     )
@@ -242,4 +182,7 @@ __all__ = [
     "EVIDENCE_UNENFORCED_COUNTER",
     "ToolStack",
     "build",
+    "precheck",
+    "record_call",
+    "validation_error",
 ]

@@ -19,27 +19,26 @@ path — proving the PQ selection logic lives in exactly one place."""
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from vvaharness.models import Finding
 from vvaharness.remediation_agent.discovery import cvss_score_of
+from vvaharness.remediation_agent.policy_gate import RemediationGate
 from vvaharness.remediation_agent.report_parser import parse_findings
 from vvaharness.remediation_agent.select import (
     ALL_FINDINGS,
     band_score,
     cfg_top_n_findings,
+    drop_policy_denied,
     parse_top_arg,
     resolve_top,
     select_top_by_cvss,
     select_top_logged,
 )
-
-
-class _Cfg:
-    """Minimal stand-in for the harness Config attribute wrapper: a
-    ``step_remediate`` object exposing ``top_n_findings``."""
-    def __init__(self, top_n_findings):
-        self.step_remediate = type("SR", (), {"top_n_findings": top_n_findings})()
+from vvaharness.util.events import Event
 
 
 @dataclass
@@ -225,54 +224,86 @@ def test_parse_top_arg_wildcard_returns_all_findings(args):
     assert parse_top_arg(args) == ALL_FINDINGS
 
 
-def test_cfg_top_n_findings_reads_positive_int():
-    assert cfg_top_n_findings(_Cfg(20)) == 20
-    assert cfg_top_n_findings(_Cfg("5")) == 5  # coerces a stringified int
-
-
-def test_cfg_top_n_findings_wildcard_spellings():
-    # Explicit wildcards in a profile resolve to the ALL_FINDINGS sentinel.
-    assert cfg_top_n_findings(_Cfg("all")) == ALL_FINDINGS
-    assert cfg_top_n_findings(_Cfg("*")) == ALL_FINDINGS
-
-
-@pytest.mark.parametrize("val", [0, -1, None, "", "abc"])
-def test_cfg_top_n_findings_non_positive_or_garbage_is_wildcard(val):
-    # In a profile, 0 / negative / null / unparseable → "no cap" wildcard
-    # (remediate every finding), never an exception. This is distinct from the
-    # CLI parser, which rejects bad values so a typo isn't silently "all".
-    assert cfg_top_n_findings(_Cfg(val)) == ALL_FINDINGS
-
-
-def test_cfg_top_n_findings_missing_block_is_none():
-    # A config with no step_remediate block at all → None (caller falls back).
-    cfg = type("C", (), {})()
-    assert cfg_top_n_findings(cfg) is None
+def test_cfg_top_n_findings_is_the_hardcoded_default():
+    assert cfg_top_n_findings() == 5
 
 
 def test_resolve_top_prefers_cli_override():
-    # --top N (cli_top) wins over the profile's top_n_findings.
-    assert resolve_top(3, _Cfg(20)) == 3
+    assert resolve_top(3) == 3
 
 
-def test_resolve_top_falls_back_to_profile():
-    # No --top → the profile's top_n_findings is the source of truth.
-    assert resolve_top(None, _Cfg(20)) == 20
+def test_resolve_top_falls_back_to_the_hardcoded_default():
+    assert resolve_top(None) == 5
 
 
-def test_resolve_top_cli_wildcard_overrides_numeric_profile():
-    # --top all/* must OVERRIDE a numeric profile cap → no cap (None).
-    assert resolve_top(ALL_FINDINGS, _Cfg(20)) is None
+def test_resolve_top_cli_wildcard_means_no_cap():
+    assert resolve_top(ALL_FINDINGS) is None
 
 
-def test_resolve_top_profile_wildcard_means_no_cap():
-    # top_n_findings: all/* in the profile → no cap (None).
-    assert resolve_top(None, _Cfg("all")) is None
-    assert resolve_top(None, _Cfg("*")) is None
 
 
-def test_resolve_top_none_both_means_no_cap():
-    # Profile block present but key null → wildcard → None ("every finding").
-    assert resolve_top(None, _Cfg(None)) is None
+def _ranked_at(path: str, cwe: str | None = "CWE-89", score: float = 9.0):
+    finding = Finding(title=path, file=path, line_start=1, vuln_class="injection",
+                      severity="high", cwe=cwe, cvss_score=score)
+    return SimpleNamespace(finding=finding)
 
 
+def _ctx(enabled: bool = True):
+    return SimpleNamespace(gate=RemediationGate(), enabled=enabled)
+
+
+def test_drop_policy_denied_skips_forbidden_paths_and_unmapped_cwes(capsys, monkeypatch):
+    from vvaharness.remediation_agent.select import pq
+
+    logged: list[tuple[tuple, dict]] = []
+    monkeypatch.setattr(pq.log, "info", lambda *a, **k: logged.append((a, k)))
+    items = [_ranked_at(".github/workflows/ci.yml"), _ranked_at("app/db.py"),
+             _ranked_at("app/x.py", cwe=None), _ranked_at("Jenkinsfile")]
+
+    kept = drop_policy_denied(items, _ctx(), log_prefix="[s10]")
+
+    assert [it.finding.file for it in kept] == ["app/db.py"]
+    err = capsys.readouterr().err
+    assert ("[s10] skipping 3 finding(s) the patch policy never allows S10 to fix "
+            "(forbidden_path:**/.github/** ×1, forbidden_path:**/Jenkinsfile* ×1, "
+            "unmapped_cwe ×1)") in err
+    assert [a[0] for a, _k in logged] == [Event.REMEDIATION_FINDING_SKIPPED_BY_POLICY] * 3
+    assert [(k["file"], k["reason"]) for _a, k in logged] == [
+        (".github/workflows/ci.yml", "forbidden_path:**/.github/**"),
+        ("app/x.py", "unmapped_cwe"),
+        ("Jenkinsfile", "forbidden_path:**/Jenkinsfile*"),
+    ]
+    assert all(k["finding_id"] for _a, k in logged)
+
+
+def test_drop_policy_denied_skips_a_finding_whose_tag_cwe_is_denied(capsys):
+    """Selection judges the tag CWEs as the pre-gate does, so the two cannot disagree."""
+    example = Path(__file__).resolve().parent.parent / "inputs" / "remediation_policy.yaml.example"
+    ctx = SimpleNamespace(gate=RemediationGate(example), enabled=True)
+    tagged, plain = _ranked_at("app/db.py"), _ranked_at("app/api.py")
+    tagged.finding.tags = ["CWE-862"]  # CWE-89 is allowed, CWE-862 (under CWE-284) is denied
+
+    kept = drop_policy_denied([tagged, plain], ctx, log_prefix="[s10]")
+
+    assert [it.finding.file for it in kept] == ["app/api.py"]
+    assert "also_cwe:CWE-862:" in capsys.readouterr().err
+
+
+def test_drop_policy_denied_is_a_no_op_without_an_enabled_policy(capsys):
+    items = [_ranked_at(".github/workflows/ci.yml")]
+    assert drop_policy_denied(items, None, log_prefix="[s10]") == items
+    assert drop_policy_denied(items, _ctx(enabled=False), log_prefix="[s10]") == items
+    assert capsys.readouterr().err == ""
+
+
+def test_drop_policy_denied_keeps_run_state_denials_for_the_pre_gate(monkeypatch):
+    monkeypatch.setenv("VVAHARNESS_REMEDIATE_DISABLE", "1")
+    items = [_ranked_at(".github/workflows/ci.yml"), _ranked_at("app/db.py")]
+    assert drop_policy_denied(items, _ctx(), log_prefix="[s10]") == items
+
+
+def test_drop_policy_denied_judges_the_path_the_caller_gives(capsys):
+    items = [_ranked_at("mod/.github/workflows/ci.yml"), _ranked_at("mod/app.py")]
+    kept = drop_policy_denied(items, _ctx(), log_prefix="[s10]",
+                              path_of=lambda it: it.finding.file.removeprefix("mod/"))
+    assert [it.finding.file for it in kept] == ["mod/app.py"]

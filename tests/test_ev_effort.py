@@ -84,15 +84,21 @@ def test_ev_effort_reads_each_roles_own_knob():
 
 @pytest.mark.parametrize("cfg", [
     None,
-    SimpleNamespace(),                                               # no EV block
-    SimpleNamespace(step6_exploit_verification=SimpleNamespace()),   # no sub-block
+    SimpleNamespace(),
+    SimpleNamespace(step6_exploit_verification=SimpleNamespace()),
+], ids=["no cfg", "no ev", "no role"])
+def test_ev_effort_unset_reads_the_registered_tier(cfg):
+    assert ev_effort(cfg, "judge") == "high"
+
+
+@pytest.mark.parametrize("cfg", [
     _cfg(),                                                          # effort: null
     _cfg(judge=""),                                                  # effort: ""
     _cfg(judge="   "),
     _cfg(judge=3),                                                   # not a tier
     _cfg(judge={"x": 1}),
-], ids=["no cfg", "no ev", "no role", "null", "empty", "blank", "int", "mapping"])
-def test_ev_effort_unset_or_unusable_reads_as_no_tier(cfg):
+], ids=["null", "empty", "blank", "int", "mapping"])
+def test_ev_effort_null_or_unusable_reads_as_no_tier(cfg):
     assert ev_effort(cfg, "judge") is None
 
 

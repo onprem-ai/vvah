@@ -19,6 +19,7 @@ __all__ = [
     "DIFF_PATCH",
     "EVIDENCE_DIR",
     "FINDING_CASE_JSON",
+    "REJECTED_PATCH",
     "SUMMARY_MD",
     "TRIAGE_JSON",
 ]
@@ -28,4 +29,6 @@ TRIAGE_JSON = "triage.json"
 SUMMARY_MD = "summary.md"
 # Shares the literal "diff.patch" with validation's DIFF_FILENAME by design — do not extract a shared constant, the subsystems are deliberately decoupled.
 DIFF_PATCH = "diff.patch"
+#: The patch the post-gate reverted, kept for the reviewer it routes the case to
+REJECTED_PATCH = "rejected.patch"
 FINDING_CASE_JSON = "finding_case.json"

@@ -26,6 +26,7 @@ import pytest
 
 from vvaharness.models import (
     ContextPackage,
+    DroppedFinding,
     FinalReport,
     InvestigationUnit,
     ScanMetrics,
@@ -107,6 +108,25 @@ def _unit(unit_id, files, **kw):
         id=unit_id, threat="t", surface="s", actor="external", asset="a",
         impact="low", likelihood="low", files=files, **kw,
     )
+
+
+def test_drop_counts_split_the_merges_before_verification_from_the_s4_removals(tmp_path):
+    def row(reason, **over):
+        return DroppedFinding(file="a.py", line=1, vuln_class="other", title="t", chunk_id="c",
+                              reason=reason, **over)
+
+    rows = [row("DUPLICATE", merge_rule="same_line"), row("DUPLICATE", merge_rule="span_overlap"),
+            row("DUPLICATE", merge_rule="investigation_same_site"),
+            row("EXCLUDED", detail="investigation cap: unit c keeps its first 50 findings"),
+            row("FALSE_POSITIVE"), row("DUPLICATE", canonical_idx=0)]
+    assert metrics.drop_counts(rows) == (2, 2)
+    m = metrics.build(
+        _ctx(tmp_path, []), TaskManifest(units=[]),
+        repo_name="repo", start_ts="2026-01-01T00:00:00Z", end_ts="2026-01-01T00:00:00Z",
+        raw_findings=0, true_pos=0, false_pos=0, duplicates=1,
+        merged_before_verification=2, investigation_dropped=2)
+    assert (m.duplicate_count, m.merged_before_verification_count,
+            m.investigation_dropped_count) == (1, 2, 2)
 
 
 # build — unit classification (risk / catchall / specialist / taint /
@@ -278,6 +298,30 @@ def test_build_loc_by_language_scope_vs_scanned(tmp_path):
     assert m.loc_in_scope_by_language["other"] == 1
     # "other" not analyzed -> absent or zero in scanned map
     assert m.loc_scanned_by_language.get("other", 0) == 0
+
+
+def test_loc_pass_announces_itself_and_runs_on_a_worker_pool(tmp_path, monkeypatch, capsys):
+    repo = tmp_path / "repo"
+    files = [_write(repo, f"m{i}.py", "a\nb\n") for i in range(5)]
+    workers = []
+
+    class _Spy(metrics.ThreadPoolExecutor):
+        def __init__(self, max_workers=None, **kw):
+            workers.append(max_workers)
+            super().__init__(max_workers, **kw)
+
+    monkeypatch.setattr(metrics, "ThreadPoolExecutor", _Spy)
+    m = metrics.build(
+        _ctx(repo, files), TaskManifest(units=[_unit("c1", files)]), repo_name="r",
+        start_ts="2026-01-01T00:00:00Z", end_ts="2026-01-01T00:00:00Z",
+        raw_findings=0, true_pos=0, false_pos=0, duplicates=0,
+    )
+
+    assert workers and workers[0] > 1
+    assert m.loc_in_scope_by_language["python"] == 10
+    err = capsys.readouterr().err
+    assert err.count("[metrics] counting lines in 5 files") == 1
+    assert "[metrics] loc" in err
 
 
 # build — duration parsing (happy + malformed timestamps)
@@ -490,6 +534,19 @@ def test_refresh_tokens_keeps_end_ts_when_not_supplied(tmp_path):
     assert m.duration_sec == 10.0
 
 
+def test_refresh_tokens_carries_the_s8_counters_into_metrics_and_diagnostics(tmp_path):
+    """s8 bumps its counters after build(); the post-s8 refresh must carry them to the report."""
+    m = _min_build(tmp_path)
+    COUNTERS.bump("s8_windows_built", 3)
+    COUNTERS.bump("s8_agent_refused")
+    COUNTERS.bump("s8_agent_chains_proven", 2)
+    metrics.refresh_tokens(m)
+    assert m.model_dump()["s8_agent_chains_proven"] == 2
+    md = FinalReport(repo_root=str(tmp_path), findings=[], chains=[],
+                     metrics=m, summary="s").to_markdown()
+    assert "**Chain review not applied (3 window(s) built):** refused 1" in md
+
+
 def test_refresh_tokens_leaves_unavailable_tokens_as_none(tmp_path):
     """No call reported usage: "unavailable" must not become 0."""
     repo = tmp_path / "repo"
@@ -583,10 +640,10 @@ def test_build_scan_id_and_counts_and_excluded(tmp_path):
     ctx = _ctx(repo, [f], excluded=excluded)
     m = metrics.build(
         ctx, manifest, repo_name="acme-svc",
-        start_ts="2026-03-04T05:06:07Z", end_ts="2026-03-04T05:06:08Z",
+        start_ts="2026-03-04T05:06:07Z", end_ts="2026-03-04T05:06:08Z", scan_id="0f" * 16,
         raw_findings=10, true_pos=6, false_pos=3, duplicates=1,
     )
-    assert m.scan_id == "2026-03-04T05:06:07Z__acme-svc"
+    assert m.scan_id == "0f" * 16
     assert m.module_name == "acme-svc"
     assert m.raw_findings_count == 10
     assert m.true_positive_count == 6
@@ -863,18 +920,18 @@ def _min_build(tmp_path, **kw):
 
 def test_build_populates_plain_int_counters_when_stages_reported_them(tmp_path):
     COUNTERS.bump("s2_threats_raw", 12)
-    COUNTERS.bump("s3_dropped_paths", 3)
-    COUNTERS.bump("s3_dropped_paths", 2)  # additive
+    COUNTERS.bump("s4_findings_truncated", 3)
+    COUNTERS.bump("s4_findings_truncated", 2)  # additive
     m = _min_build(tmp_path)
     assert m.s2_threats_raw == 12
-    assert m.s3_dropped_paths == 5
+    assert m.s4_findings_truncated == 5
 
 
 def test_build_leaves_int_counters_at_their_default_when_stage_never_ran(tmp_path):
-    # Nothing bumped "s3_unknown_file_ids" -> the field keeps its declared
+    # Nothing bumped "s2_threats_truncated" -> the field keeps its declared
     # default (0), which must not be confused with "ran and found none".
     m = _min_build(tmp_path)
-    assert m.s3_unknown_file_ids == 0
+    assert m.s2_threats_truncated == 0
 
 
 def test_build_populates_s4_findings_truncated_from_counter(tmp_path):
@@ -980,6 +1037,23 @@ def test_build_populates_s3_unreachable_files_from_the_checkpointed_manifest_fie
     assert m2.s3_unreachable_files == 2
 
 
+def test_build_counts_the_site_ledger_by_state(tmp_path):
+    from vvaharness.models.scan.work import SiteDisposition
+
+    ledger = [SiteDisposition(site_key="a:1:f", state="claimed", owner_unit_id="threat-t1"),
+              SiteDisposition(site_key="a:2:g", state="swept", owner_unit_id="sweep-x-1"),
+              SiteDisposition(site_key="a:3:h", state="unclaimed")]
+    repo = tmp_path / "repo"
+    f = _write(repo, "a.py", "x=1\n")
+    manifest = TaskManifest(units=[_unit("chunk-01", [f])], site_ledger=ledger)
+    m = metrics.build(
+        _ctx(repo, [f]), manifest, repo_name="r",
+        start_ts="2026-01-01T00:00:00Z", end_ts="2026-01-01T00:00:00Z",
+        raw_findings=0, true_pos=0, false_pos=0, duplicates=0)
+
+    assert (m.s3_sites_enriched, m.s3_sites_swept, m.s3_sites_unclaimed) == (3, 1, 1)
+
+
 def test_build_s3_unreachable_files_defaults_zero_when_manifest_field_empty(tmp_path):
     m = _min_build(tmp_path)   # _min_build's manifest carries no unreachable_files
     assert m.s3_unreachable_files == 0
@@ -1073,7 +1147,7 @@ def test_build_chunks_by_kind_is_computed_from_chunks_not_from_counters(tmp_path
     # chunks_by_kind is a property of the manifest's own units, not an event
     # a stage reports through COUNTERS -- bumping an unrelated counter must
     # not affect it.
-    COUNTERS.bump("s3_dropped_paths", 7)
+    COUNTERS.bump("s4_findings_truncated", 7)
     m = _min_build(tmp_path)  # single "chunk-01" unit
     assert m.chunks_by_kind == {"risk": 1}
 
@@ -1086,6 +1160,13 @@ def test_int_counter_names_are_all_registered_scanmetrics_fields():
     assert set(metrics._INT_COUNTER_NAMES) <= set(ScanMetrics.model_fields)
 
 
+def test_build_carries_the_graph_coverage_counters_into_findings_json_metrics(tmp_path):
+    COUNTERS.bump("security_enrich_dropped", 4)
+    COUNTERS.bump("graph_tool_crashed")
+    m = _min_build(tmp_path)
+    assert (m.security_enrich_dropped, m.graph_tool_crashed) == (4, 1)
+
+
 def test_build_populates_llm_adapter_evidence_gate_unenforced_from_counter(tmp_path):
     COUNTERS.bump("llm_adapter_evidence_gate_unenforced", 2)
     COUNTERS.bump("llm_adapter_evidence_gate_unenforced")  # additive
@@ -1096,9 +1177,11 @@ def test_build_populates_llm_adapter_evidence_gate_unenforced_from_counter(tmp_p
 def test_build_populates_s6_confidence_counters(tmp_path):
     COUNTERS.bump("s6_confidence_clamped", 7)
     COUNTERS.bump("s6_confidence_uniform", 12)
+    COUNTERS.bump("s6_verdict_unknown", 2)
     m = _min_build(tmp_path)
     assert m.s6_confidence_clamped == 7
     assert m.s6_confidence_uniform == 12
+    assert m.s6_verdict_unknown == 2
 
 
 def test_build_llm_adapter_evidence_gate_unenforced_defaults_zero_when_never_bumped(
@@ -1162,7 +1245,7 @@ def test_build_populates_stage_structured_retry_and_repair_counters(tmp_path):
     """Every counter dispatch_or_retry_unforced and the stages' repair seams bump reaches
     ScanMetrics, not only run_manifest.counters."""
     COUNTERS.bump("s4_structured_retry_attempted", 3)
-    COUNTERS.bump("s7_structured_retry_recovered")
+    COUNTERS.bump("s2_structured_retry_recovered")
     COUNTERS.bump("s4_truncated_retry_attempted", 2)
     COUNTERS.bump("ev_classify_truncated_retry_recovered")
     COUNTERS.bump("s4_outcome_repaired_attempt", 2)
@@ -1170,7 +1253,7 @@ def test_build_populates_stage_structured_retry_and_repair_counters(tmp_path):
     COUNTERS.bump("s2_empty_retry_attempted")
     COUNTERS.bump("llm_structured_retry_truncated", 2)
     m = _min_build(tmp_path)
-    assert (m.s4_structured_retry_attempted, m.s7_structured_retry_recovered,
+    assert (m.s4_structured_retry_attempted, m.s2_structured_retry_recovered,
             m.s4_truncated_retry_attempted, m.ev_classify_truncated_retry_recovered,
             m.s4_outcome_repaired_attempt, m.s2_parse_repair_recovered,
             m.s2_empty_retry_attempted, m.llm_structured_retry_truncated) == (3, 1, 2, 1, 2, 1, 1, 2)
@@ -1179,17 +1262,32 @@ def test_build_populates_stage_structured_retry_and_repair_counters(tmp_path):
 def test_build_reads_s2_surface_files_dropped_counter(tmp_path):
     COUNTERS.bump("s2_surface_files_dropped", 2)
     assert _min_build(tmp_path).s2_surface_files_dropped == 2
-def test_build_copies_verifier_minted_and_rescued_counts(tmp_path):
-    # The ## Verification block's reconciling terms travel with the other
-    # funnel numbers, computed in scan.py from typed fields (never COUNTERS).
-    m = _min_build(tmp_path, discovered_tp=3, clone_tp=2, ev_rescued=1)
-    assert m.discovered_true_positive_count == 3
-    assert m.repeat_clone_true_positive_count == 2
+def test_build_copies_rescued_count(tmp_path):
+    m = _min_build(tmp_path, ev_rescued=1)
     assert m.ev_rescued_count == 1
 
 
-def test_build_verifier_minted_and_rescued_counts_default_to_zero(tmp_path):
-    m = _min_build(tmp_path)
-    assert m.discovered_true_positive_count == 0
-    assert m.repeat_clone_true_positive_count == 0
-    assert m.ev_rescued_count == 0
+def test_build_rescued_count_defaults_to_zero(tmp_path):
+    assert _min_build(tmp_path).ev_rescued_count == 0
+
+
+def test_add_stage_tokens_totals_and_costs_need_every_part():
+    s10 = {"prompt": 4, "completion": 1, "usd": 0.5}
+    s11 = {"prompt": 2, "completion": 1, "usd": None}
+    base = {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12, "reported_cost_usd": 1.0}
+    billed, partial = ScanMetrics(**base), ScanMetrics(**base)
+    unbilled = ScanMetrics(**{**base, "reported_cost_usd": None})
+    unavailable = ScanMetrics()
+
+    assert metrics.add_stage_tokens(billed, {"by_phase": {"s10-remediate": s10}}, ("s10", "s11"))
+    assert metrics.add_stage_tokens(
+        partial, {"by_phase": {"s10-remediate": s10, "s11-validate": s11}}, ("s10", "s11"))
+    assert metrics.add_stage_tokens(unbilled, {"by_phase": {"s10-remediate": s10}}, ("s10", "s11"))
+    assert not metrics.add_stage_tokens(unavailable, {"by_phase": {"s10-remediate": s10}}, ("s10", "s11"))
+    assert billed.reported_cost_usd == 1.5
+    assert (billed.prompt_tokens, billed.completion_tokens, billed.total_tokens) == (14, 3, 17)
+    assert partial.reported_cost_usd is None  # S11 spent tokens and reported no cost
+    assert partial.total_tokens == 12 + 5 + 3
+    assert unbilled.reported_cost_usd is None
+    assert unavailable.total_tokens is None and unavailable.tokens_by_phase is None
+    assert not metrics.add_stage_tokens(billed, {"by_phase": {"s10-remediate": s10}}, ("s11",))

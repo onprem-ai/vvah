@@ -12,15 +12,29 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""s5's deterministic sink-line re-anchor. All fixtures are synthetic tmp_path files."""
+"""s5's deterministic sink-line re-anchor. All fixtures are synthetic tmp_path files.
+
+Candidate sink lines are passed in explicitly (what the security graph would report for that
+exact fixture), not re-derived here -- the graph's own AST matching is tested elsewhere
+(test_security_enricher.py / test_security_rules.py); these tests are about Reanchorer's own
+scope/gating/caching logic.
+"""
 from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
+from vvaharness.codegraph.security.reach import CodeIndex, Symbol
+from vvaharness.codegraph.security.view import SecurityView
+from vvaharness.codegraph.security.view import Sink as ViewSink
 from vvaharness.models import ContextPackage, Finding
 from vvaharness.pipeline.stages import s5
+from vvaharness.pipeline.stages.s4 import session as s4_session
+from vvaharness.pipeline.stages.s4.outcomes import InvestigatedFinding, fan_out
+from vvaharness.pipeline.stages.s5 import reanchor
 from vvaharness.pipeline.stages.s5.enrich import FileCache
-from vvaharness.pipeline.stages.s5.reanchor import Reanchorer, sink_patterns_by_cwe
+from vvaharness.pipeline.stages.s5.reanchor import Reanchorer
 from vvaharness.util.counters import COUNTERS
 
 # ── fixtures ─────────────────────────────────────────────────────────────────
@@ -62,16 +76,14 @@ def _cfg(**prefilter):
     base.update(prefilter)
     return SimpleNamespace(
         step5_prefilter=SimpleNamespace(**base),
-        step7_dedup=SimpleNamespace(line_tolerance=10),
-        step5_detectors=SimpleNamespace(enabled=False),
     )
 
 
-def _reanchorer(tmp_path, cfg=None):
+def _reanchorer(tmp_path, cfg=None, sinks=None, by_line_site_key=None):
     cfg = cfg or _cfg()
     cache = FileCache(tmp_path)
     max_move = int(cfg.step5_prefilter.sink_reanchor_max_move_lines)
-    return Reanchorer(cache, sink_patterns_by_cwe(), max_move)
+    return Reanchorer(cache, sinks or {}, max_move, by_line_site_key=by_line_site_key)
 
 
 def _finding(rel, line, cwe="CWE-89", **kw):
@@ -83,7 +95,7 @@ def _finding(rel, line, cwe="CWE-89", **kw):
 
 def test_header_anchor_moves_to_sql_execute(tmp_path):
     rel = _write(tmp_path, "mod.py", _HANDLER_PY)
-    out = _reanchorer(tmp_path).apply(_finding(rel, 5, line_end=15))
+    out = _reanchorer(tmp_path, sinks={(rel, "sql"): [14]}).apply(_finding(rel, 5, line_end=15))
     assert out.line_start == 14
     assert out.line_end == 15
     assert out.sink_ref == f"{rel}:14"
@@ -91,21 +103,46 @@ def test_header_anchor_moves_to_sql_execute(tmp_path):
     assert COUNTERS.get("s5_sink_reanchored") == 1
 
 
+def test_moved_finding_gets_its_site_key_recomputed_at_the_corrected_line(tmp_path):
+    """site_key computed at s4-raw-output time was wrong (no sink at the pre-anchor line) --
+    after the move, it must match the real sink's own site_key, not stay empty/stale."""
+    rel = _write(tmp_path, "mod.py", _HANDLER_PY)
+    by_line_site_key = {(rel, 14): f"{rel}:14:execute"}
+    out = _reanchorer(tmp_path, sinks={(rel, "sql"): [14]},
+                      by_line_site_key=by_line_site_key).apply(_finding(rel, 5, line_end=15))
+    assert out.line_start == 14
+    assert out.site_key == f"{rel}:14:execute"
+
+
+def test_moved_finding_falls_back_to_file_line_category_when_the_graph_has_no_sink_there(tmp_path):
+    """The moved-to line isn't one the graph itself flagged -- site_key still gets the same
+    canonical `file:line:category` three-part shape every other producer in the system uses
+    (s4's own file+category fallback, Sink.site_key(), EntryPoint.site_key()), never a bare
+    `file:line` with no qualifier: two distinct real sinks, same file, same CWE, re-anchored to
+    two different lines must never collide onto one key just because the graph's own identity
+    for that exact line was unavailable (see test_two_distinct_sinks_survive_the_prefilter_
+    after_reanchoring in this file for the regression this guards)."""
+    rel = _write(tmp_path, "mod.py", _HANDLER_PY)
+    out = _reanchorer(tmp_path, sinks={(rel, "sql"): [14]}).apply(_finding(rel, 5, line_end=15))
+    assert out.line_start == 14
+    assert out.site_key == f"{rel}:14:CWE-89"
+
+
 def test_def_line_anchor_also_moves(tmp_path):
     rel = _write(tmp_path, "mod.py", _HANDLER_PY)
-    out = _reanchorer(tmp_path).apply(_finding(rel, 6, line_end=15))
+    out = _reanchorer(tmp_path, sinks={(rel, "sql"): [14]}).apply(_finding(rel, 6, line_end=15))
     assert out.line_start == 14
 
 
 def test_line_end_never_shrinks_below_sink(tmp_path):
     rel = _write(tmp_path, "mod.py", _HANDLER_PY)
-    out = _reanchorer(tmp_path).apply(_finding(rel, 5, line_end=0))
+    out = _reanchorer(tmp_path, sinks={(rel, "sql"): [14]}).apply(_finding(rel, 5, line_end=0))
     assert out.line_end == 14
 
 
 def test_moved_snippet_recenters_on_the_sink(tmp_path):
     rel = _write(tmp_path, "mod.py", _HANDLER_PY)
-    out = _reanchorer(tmp_path).apply(_finding(rel, 5, line_end=15))
+    out = _reanchorer(tmp_path, sinks={(rel, "sql"): [14]}).apply(_finding(rel, 5, line_end=15))
     assert "cursor.execute(sql)" in out.code_snippet
     assert "@app.route" not in out.code_snippet
 
@@ -119,7 +156,8 @@ def test_class_scope_anchor_moves_to_method_sink(tmp_path):
         "        os.system(cmd)\n"
     )
     rel = _write(tmp_path, "runner.py", body)
-    out = _reanchorer(tmp_path).apply(_finding(rel, 4, cwe="CWE-78", line_end=8))
+    out = _reanchorer(tmp_path, sinks={(rel, "command"): [8]}).apply(
+        _finding(rel, 4, cwe="CWE-78", line_end=8))
     assert out.line_start == 8  # the qualified os.system data entry matches
 
 
@@ -132,7 +170,7 @@ def test_nearest_sink_wins_and_tie_prefers_smaller_lineno(tmp_path):
     )
     rel = _write(tmp_path, "two.py", body)
     # Anchor at the def line: |2-1|=1 beats |4-1|=3 → line 2.
-    out = _reanchorer(tmp_path).apply(_finding(rel, 1, line_end=4))
+    out = _reanchorer(tmp_path, sinks={(rel, "sql"): [2, 4]}).apply(_finding(rel, 1, line_end=4))
     assert out.line_start == 2
     # Equidistant from line 3 — but 3 is body-anchored, so craft a real tie:
     # header at 1, sinks at 2 and... a tie needs |a-1| == |b-1|, impossible for
@@ -146,7 +184,7 @@ def test_nearest_sink_wins_and_tie_prefers_smaller_lineno(tmp_path):
 def test_body_anchor_is_left_alone(tmp_path):
     rel = _write(tmp_path, "mod.py", _HANDLER_PY)
     before = _finding(rel, 10, line_end=15)  # mid-body string-building line
-    out = _reanchorer(tmp_path).apply(before)
+    out = _reanchorer(tmp_path, sinks={(rel, "sql"): [14]}).apply(before)
     assert out == before
     assert COUNTERS.get("s5_reanchor_body_anchored") == 1
 
@@ -154,7 +192,7 @@ def test_body_anchor_is_left_alone(tmp_path):
 def test_cwe_with_no_rulepack_sink_is_a_counted_noop(tmp_path):
     rel = _write(tmp_path, "mod.py", _HANDLER_PY)
     before = _finding(rel, 5, cwe="CWE-306")
-    out = _reanchorer(tmp_path).apply(before)
+    out = _reanchorer(tmp_path, sinks={(rel, "sql"): [14]}).apply(before)
     assert out == before
     assert COUNTERS.get("s5_reanchor_no_pattern") == 1
 
@@ -162,7 +200,8 @@ def test_cwe_with_no_rulepack_sink_is_a_counted_noop(tmp_path):
 def test_sibling_cwe_uses_its_weakness_sink_patterns(tmp_path):
     """CWE-943 is the SQLi weakness under another id: it re-anchors on the SQL sink, unrenamed."""
     rel = _write(tmp_path, "mod.py", _HANDLER_PY)
-    out = _reanchorer(tmp_path).apply(_finding(rel, 5, cwe="CWE-943", line_end=15))
+    out = _reanchorer(tmp_path, sinks={(rel, "sql"): [14]}).apply(
+        _finding(rel, 5, cwe="CWE-943", line_end=15))
     assert out.line_start == 14
     assert out.sink_ref == f"{rel}:14"
     assert out.cwe == "CWE-943"
@@ -173,7 +212,7 @@ def test_sibling_cwe_uses_its_weakness_sink_patterns(tmp_path):
 def test_finding_without_cwe_is_a_counted_noop(tmp_path):
     rel = _write(tmp_path, "mod.py", _HANDLER_PY)
     before = _finding(rel, 5, cwe=None)
-    assert _reanchorer(tmp_path).apply(before) == before
+    assert _reanchorer(tmp_path, sinks={(rel, "sql"): [14]}).apply(before) == before
     assert COUNTERS.get("s5_reanchor_no_pattern") == 1
 
 
@@ -182,7 +221,7 @@ def test_move_beyond_cap_is_refused(tmp_path):
     body = f"def far(q, cur):\n{pad}    cur.execute(q)\n"
     rel = _write(tmp_path, "far.py", body)
     before = _finding(rel, 1, line_end=62)
-    out = _reanchorer(tmp_path).apply(before)
+    out = _reanchorer(tmp_path, sinks={(rel, "sql"): [62]}).apply(before)
     assert out == before
     assert COUNTERS.get("s5_reanchor_capped") == 1
 
@@ -193,7 +232,8 @@ def test_own_sink_ref_wins_over_pattern_candidates(tmp_path):
     # a veto here disabled the backstop for every s4 finding (which now
     # always populates sink_ref).
     rel = _write(tmp_path, "mod.py", _HANDLER_PY)
-    out = _reanchorer(tmp_path).apply(_finding(rel, 5, line_end=15, sink_ref=f"{rel}:10"))
+    out = _reanchorer(tmp_path, sinks={(rel, "sql"): [14]}).apply(
+        _finding(rel, 5, line_end=15, sink_ref=f"{rel}:10"))
     assert out.line_start == 10
     assert out.sink_ref == f"{rel}:10"  # s4 evidence kept verbatim
     assert "sink_ref" not in out.backfilled_refs  # s4 provided it; not synthesized
@@ -209,7 +249,8 @@ def test_own_sink_ref_naming_the_header_falls_through_to_pattern_search(tmp_path
     # pass must instead fall through to it, same as an out-of-file or
     # out-of-bounds sink_ref already does, and land on the real sink at 14.
     rel = _write(tmp_path, "mod.py", _HANDLER_PY)
-    out = _reanchorer(tmp_path).apply(_finding(rel, 5, line_end=15, sink_ref=f"{rel}:5"))
+    out = _reanchorer(tmp_path, sinks={(rel, "sql"): [14]}).apply(
+        _finding(rel, 5, line_end=15, sink_ref=f"{rel}:5"))
     assert out.line_start == 14
     assert COUNTERS.get("s5_reanchor_own_sink_is_header") == 1
     assert COUNTERS.get("s5_reanchor_already_at_sink") == 0
@@ -249,7 +290,8 @@ def test_body_anchored_finding_with_sink_ref_stays_put(tmp_path):
 
 def test_out_of_bounds_sink_ref_falls_through_to_the_pattern_reanchor(tmp_path):
     rel = _write(tmp_path, "mod.py", _HANDLER_PY)
-    out = _reanchorer(tmp_path).apply(_finding(rel, 5, line_end=15, sink_ref=f"{rel}:999"))
+    out = _reanchorer(tmp_path, sinks={(rel, "sql"): [14]}).apply(
+        _finding(rel, 5, line_end=15, sink_ref=f"{rel}:999"))
     assert out.line_start == 14  # the AST candidate, not the phantom line
     assert out.sink_ref == f"{rel}:999"  # never rewritten by this pass
     assert COUNTERS.get("s5_reanchor_own_sink_ref") == 0
@@ -257,7 +299,8 @@ def test_out_of_bounds_sink_ref_falls_through_to_the_pattern_reanchor(tmp_path):
 
 def test_out_of_file_sink_ref_falls_through_to_the_pattern_reanchor(tmp_path):
     rel = _write(tmp_path, "mod.py", _HANDLER_PY)
-    out = _reanchorer(tmp_path).apply(_finding(rel, 5, line_end=15, sink_ref="other.py:3"))
+    out = _reanchorer(tmp_path, sinks={(rel, "sql"): [14]}).apply(
+        _finding(rel, 5, line_end=15, sink_ref="other.py:3"))
     assert out.line_start == 14
     assert out.sink_ref == "other.py:3"
     assert "sink_ref" not in out.backfilled_refs
@@ -266,7 +309,7 @@ def test_out_of_file_sink_ref_falls_through_to_the_pattern_reanchor(tmp_path):
 def test_anchor_already_on_the_sink_line(tmp_path):
     rel = _write(tmp_path, "one.py", "def f(q, cur): cur.execute(q)\n")
     before = _finding(rel, 1, line_end=1)
-    out = _reanchorer(tmp_path).apply(before)
+    out = _reanchorer(tmp_path, sinks={(rel, "sql"): [1]}).apply(before)
     assert out == before
     assert COUNTERS.get("s5_reanchor_already_at_sink") == 1
 
@@ -274,7 +317,7 @@ def test_anchor_already_on_the_sink_line(tmp_path):
 def test_module_level_anchor_has_no_scope(tmp_path):
     rel = _write(tmp_path, "flat.py", "import os\nos.system('ls')\n")
     before = _finding(rel, 1, cwe="CWE-78", line_end=2)
-    out = _reanchorer(tmp_path).apply(before)
+    out = _reanchorer(tmp_path, sinks={(rel, "command"): [2]}).apply(before)
     assert out == before
     assert COUNTERS.get("s5_reanchor_no_scope") == 1
 
@@ -283,7 +326,8 @@ def test_no_matching_call_in_scope(tmp_path):
     body = "def quiet(x):\n    return x + 1\n"
     rel = _write(tmp_path, "quiet.py", body)
     before = _finding(rel, 1, line_end=2)
-    out = _reanchorer(tmp_path).apply(before)
+    # A sink elsewhere in the (hypothetical) codebase, but not inside quiet's own body.
+    out = _reanchorer(tmp_path, sinks={(rel, "sql"): [50]}).apply(before)
     assert out == before
     assert COUNTERS.get("s5_reanchor_no_sink") == 1
 
@@ -293,7 +337,7 @@ def test_no_matching_call_in_scope(tmp_path):
 def test_python2_only_syntax_is_a_counted_noop(tmp_path):
     rel = _write(tmp_path, "legacy.py", _PY2_ONLY)
     before = _finding(rel, 1)
-    out = _reanchorer(tmp_path).apply(before)
+    out = _reanchorer(tmp_path, sinks={(rel, "sql"): [1]}).apply(before)
     assert out == before
     assert COUNTERS.get("s5_reanchor_unparsed") == 1
 
@@ -301,20 +345,20 @@ def test_python2_only_syntax_is_a_counted_noop(tmp_path):
 def test_malformed_file_is_a_counted_noop(tmp_path):
     rel = _write(tmp_path, "junk.py", "def broken(:\n  \x00 pass\n")
     before = _finding(rel, 1)
-    assert _reanchorer(tmp_path).apply(before) == before
+    assert _reanchorer(tmp_path, sinks={(rel, "sql"): [1]}).apply(before) == before
     assert COUNTERS.get("s5_reanchor_unparsed") == 1
 
 
 def test_non_python_file_is_a_counted_noop(tmp_path):
     rel = _write(tmp_path, "page.html", "<h1>{{ q }}</h1>\n")
     before = _finding(rel, 1, cwe="CWE-89")
-    assert _reanchorer(tmp_path).apply(before) == before
+    assert _reanchorer(tmp_path, sinks={(rel, "sql"): [1]}).apply(before) == before
     assert COUNTERS.get("s5_reanchor_unparsed") == 1
 
 
 def test_parse_failure_is_cached_per_file(tmp_path):
     rel = _write(tmp_path, "legacy.py", _PY2_ONLY)
-    r = _reanchorer(tmp_path)
+    r = _reanchorer(tmp_path, sinks={(rel, "sql"): [1]})
     r.apply(_finding(rel, 1))
     r.apply(_finding(rel, 1))
     assert COUNTERS.get("s5_reanchor_unparsed") == 2  # counted twice, parsed once
@@ -326,8 +370,14 @@ def _ctx(tmp_path, rels):
     return ContextPackage(repo_root=str(tmp_path), language="python", all_files=rels)
 
 
-def test_knob_off_is_byte_identical(tmp_path):
+def _stub_sinks(monkeypatch, sinks):
+    """Bypasses the real graph build for an s5.run() integration test; feeds *sinks* directly."""
+    monkeypatch.setattr(reanchor, "sink_lines_by_family", lambda graph_handle: sinks)
+
+
+def test_knob_off_is_byte_identical(tmp_path, monkeypatch):
     rel = _write(tmp_path, "mod.py", _HANDLER_PY)
+    _stub_sinks(monkeypatch, {(rel, "sql"): [14]})
     ctx = _ctx(tmp_path, [rel])
     baseline, _ = s5.run([_finding(rel, 5, line_end=15)], ctx, _cfg(sink_reanchor=False))
     again, _ = s5.run([_finding(rel, 5, line_end=15)], ctx, _cfg(sink_reanchor=False))
@@ -336,8 +386,9 @@ def test_knob_off_is_byte_identical(tmp_path):
     assert COUNTERS.get("s5_sink_reanchored") == 0
 
 
-def test_knob_on_moves_through_the_full_stage(tmp_path):
+def test_knob_on_moves_through_the_full_stage(tmp_path, monkeypatch):
     rel = _write(tmp_path, "mod.py", _HANDLER_PY)
+    _stub_sinks(monkeypatch, {(rel, "sql"): [14]})
     ctx = _ctx(tmp_path, [rel])
     kept, _ = s5.run([_finding(rel, 5, line_end=15)], ctx, _cfg())
     assert kept[0].line_start == 14
@@ -368,8 +419,9 @@ def _two_sink_findings(rel):
             _finding(rel, 12, cwe="CWE-78", line_end=14)]
 
 
-def test_two_distinct_sinks_survive_the_prefilter_after_reanchoring(tmp_path):
+def test_two_distinct_sinks_survive_the_prefilter_after_reanchoring(tmp_path, monkeypatch):
     rel = _write(tmp_path, "routes.py", _TWO_SINKS_PY)
+    _stub_sinks(monkeypatch, {(rel, "command"): [11, 14]})
     ctx = _ctx(tmp_path, [rel])
 
     off, _ = s5.run(_two_sink_findings(rel), ctx, _cfg(sink_reanchor=False))
@@ -382,8 +434,9 @@ def test_two_distinct_sinks_survive_the_prefilter_after_reanchoring(tmp_path):
     assert [d.reason for d in dropped] == []
 
 
-def test_an_ordinary_same_sink_duplicate_still_collapses(tmp_path):
+def test_an_ordinary_same_sink_duplicate_still_collapses(tmp_path, monkeypatch):
     rel = _write(tmp_path, "routes.py", _TWO_SINKS_PY)
+    _stub_sinks(monkeypatch, {(rel, "command"): [11, 14]})
     # Two findings filed on the SAME handler header: one defect, twice.
     pair = [_finding(rel, 1, cwe="CWE-78", line_end=11),
             _finding(rel, 1, cwe="CWE-78", line_end=11)]
@@ -401,10 +454,11 @@ def test_an_ordinary_same_sink_duplicate_still_collapses(tmp_path):
 # anchors) must still collapse to one, with an audit trail s4's pass never
 # had.
 
-def test_cross_unit_near_duplicate_still_collapses_via_s5_prefilter(tmp_path):
+def test_cross_unit_near_duplicate_still_collapses_via_s5_prefilter(tmp_path, monkeypatch):
     rel = _write(tmp_path, "routes.py", _TWO_SINKS_PY)
+    _stub_sinks(monkeypatch, {(rel, "command"): [11, 14]})
     # Two separate InvestigationUnits each filed a finding on handler a's
-    # sink, one line apart (well within the default line_tolerance=10) and
+    # sink, one line apart (within s5's `_LINE_TOLERANCE`) and
     # never merged by s4 (that pass no longer exists) — s5's prefilter, fed
     # the same flat cross-unit list s4 used to collapse, is now the only
     # place this can still be caught before s6/s7 see two "different" findings.
@@ -417,6 +471,8 @@ def test_cross_unit_near_duplicate_still_collapses_via_s5_prefilter(tmp_path):
 
 
 # ── the sink must be the CALL's callee, not text on the call's line ───────────
+# The security graph only ever confirms a REAL call node (never text inside a string or
+# comment), so these fixtures' sink dicts simply never name the lookalike line.
 
 def test_sink_looking_text_in_a_string_does_not_beat_the_real_sink(tmp_path):
     body = (
@@ -426,7 +482,8 @@ def test_sink_looking_text_in_a_string_does_not_beat_the_real_sink(tmp_path):
         "    subprocess.run(cmd, shell=True)\n"
     )
     rel = _write(tmp_path, "runner.py", body)
-    out = _reanchorer(tmp_path).apply(_finding(rel, 1, cwe="CWE-78", line_end=4))
+    out = _reanchorer(tmp_path, sinks={(rel, "command"): [4]}).apply(
+        _finding(rel, 1, cwe="CWE-78", line_end=4))
     # Line 3 is nearer, but its only "sink" is a sentence inside a literal.
     assert out.line_start == 4
     assert out.sink_ref == f"{rel}:4"
@@ -440,7 +497,7 @@ def test_sink_looking_text_in_a_comment_does_not_beat_the_real_sink(tmp_path):
         "    cur.execute(rows)\n"
     )
     rel = _write(tmp_path, "q.py", body)
-    out = _reanchorer(tmp_path).apply(_finding(rel, 1, line_end=3))
+    out = _reanchorer(tmp_path, sinks={(rel, "sql"): [3]}).apply(_finding(rel, 1, line_end=3))
     assert out.line_start == 3
 
 
@@ -455,7 +512,7 @@ def test_anchor_never_moves_into_a_nested_closure(tmp_path):
     )
     rel = _write(tmp_path, "closure.py", body)
     before = _finding(rel, 1, cwe="CWE-78", line_end=4)
-    out = _reanchorer(tmp_path).apply(before)
+    out = _reanchorer(tmp_path, sinks={(rel, "command"): [3]}).apply(before)
     # outer's own body holds no sink call; inner's is a different scope.
     assert out == before
     assert COUNTERS.get("s5_reanchor_no_sink") == 1
@@ -474,8 +531,9 @@ def test_anchor_on_a_nested_class_stays_inside_that_class(tmp_path):
     )
     rel = _write(tmp_path, "nested.py", body)
     # Anchored on the nested class header: the deeper ClassDef owns line 2, so
-    # the sink must come from inside it — never from `build`'s own body.
-    out = _reanchorer(tmp_path).apply(_finding(rel, 2, line_end=8))
+    # the sink must come from inside it (including its own method's body) —
+    # never from `build`'s own body (line 7).
+    out = _reanchorer(tmp_path, sinks={(rel, "sql"): [6, 7]}).apply(_finding(rel, 2, line_end=8))
     assert out.line_start == 6
 
 
@@ -490,7 +548,7 @@ def test_a_decorator_call_is_not_the_scopes_own_sink(tmp_path):
         "    os.system(cmd)\n"
     )
     rel = _write(tmp_path, "deco.py", body)
-    r = _reanchorer(tmp_path)
+    r = _reanchorer(tmp_path, sinks={(rel, "command"): [1, 4]})
     assert r.apply(_finding(rel, 1, cwe="CWE-78", line_end=4)).line_start == 4
     assert r.apply(_finding(rel, 2, cwe="CWE-78", line_end=4)).line_start == 4
 
@@ -503,7 +561,8 @@ def test_lambda_body_is_not_its_enclosing_scopes_sink(tmp_path):
     )
     rel = _write(tmp_path, "lam.py", body)
     before = _finding(rel, 1, cwe="CWE-78", line_end=3)
-    assert _reanchorer(tmp_path).apply(before) == before
+    out = _reanchorer(tmp_path, sinks={(rel, "command"): [2]}).apply(before)
+    assert out == before
     assert COUNTERS.get("s5_reanchor_no_sink") == 1
 
 
@@ -519,7 +578,7 @@ def test_anchor_on_the_first_body_statement_is_left_alone(tmp_path):
     # Line 2 IS the first body statement: the defect the finding names is the
     # string-building line, and the docstring's own claim is that it stays.
     before = _finding(rel, 2, line_end=3)
-    out = _reanchorer(tmp_path).apply(before)
+    out = _reanchorer(tmp_path, sinks={(rel, "sql"): [3]}).apply(before)
     assert out == before
     assert COUNTERS.get("s5_reanchor_body_anchored") == 1
 
@@ -540,27 +599,29 @@ def test_a_one_line_suite_stays_eligible(tmp_path):
     # bound must not lock it out — there is no other line to anchor on.
     rel = _write(tmp_path, "tight.py", "def f(q, cur): cur.execute(q)\n")
     before = _finding(rel, 1, line_end=1)
-    assert _reanchorer(tmp_path).apply(before) == before
+    assert _reanchorer(tmp_path, sinks={(rel, "sql"): [1]}).apply(before) == before
     assert COUNTERS.get("s5_reanchor_already_at_sink") == 1
     assert COUNTERS.get("s5_reanchor_body_anchored") == 0
 
 
 # ── the line view must agree with ast ─────────────────────────────────────────
 
-def test_many_findings_on_one_file_agree_with_per_finding_results(tmp_path):
+def test_many_findings_on_one_file_agree_with_per_finding_results(tmp_path, monkeypatch):
     # Differential guard for the per-file scope index and per-scope call memo:
     # one shared Reanchorer must decide every finding exactly as a fresh
     # instance deciding it alone would.
     rel = _write(tmp_path, "mod.py", _HANDLER_PY)
+    sinks = {(rel, "sql"): [14]}
+    _stub_sinks(monkeypatch, sinks)
     findings = [
         _finding(rel, 5, line_end=15),   # decorator anchor → sink
         _finding(rel, 6, line_end=15),   # def anchor → sink
         _finding(rel, 10, line_end=15),  # mid-body → stays
         _finding(rel, 14, line_end=15),  # already at sink → stays
     ]
-    shared = _reanchorer(tmp_path)
+    shared = _reanchorer(tmp_path, sinks=sinks)
     batched = [shared.apply(f).model_dump_json() for f in findings]
-    solo = [_reanchorer(tmp_path).apply(f).model_dump_json() for f in findings]
+    solo = [_reanchorer(tmp_path, sinks=sinks).apply(f).model_dump_json() for f in findings]
     assert batched == solo
     assert [s5.run([f], _ctx(tmp_path, [rel]), _cfg())[0][0].line_start
             for f in findings] == [14, 14, 10, 14]
@@ -569,9 +630,9 @@ def test_many_findings_on_one_file_agree_with_per_finding_results(tmp_path):
 def test_the_parsed_file_cache_is_bounded(tmp_path):
     from vvaharness.pipeline.stages.s5.reanchor import _MAX_PARSED_FILES
 
-    r = _reanchorer(tmp_path)
     rels = [_write(tmp_path, f"m{i}.py", "def f(q, cur):\n    cur.execute(q)\n")
             for i in range(_MAX_PARSED_FILES + 3)]
+    r = _reanchorer(tmp_path, sinks={(rel, "sql"): [2] for rel in rels})
     for rel in rels:
         assert r.apply(_finding(rel, 1, line_end=2)).line_start == 2
     assert len(r._parsed) <= _MAX_PARSED_FILES
@@ -589,7 +650,50 @@ def test_a_form_feed_does_not_shift_the_reported_sink_line(tmp_path):
         "    os.system(cmd)\n"
     )
     rel = _write(tmp_path, "ff.py", body)
-    out = _reanchorer(tmp_path).apply(_finding(rel, 1, cwe="CWE-78", line_end=4))
+    out = _reanchorer(tmp_path, sinks={(rel, "command"): [4]}).apply(
+        _finding(rel, 1, cwe="CWE-78", line_end=4))
     assert out.line_start == 4
     assert out.sink_ref == f"{rel}:4"
     assert "os.system(cmd)" in out.code_snippet
+
+
+_NEIGHBOUR_SINKS_PY = (
+    "def search(db, name, order):\n"
+    "    db.execute(\"SELECT * FROM u WHERE n = '%s'\" % name)\n"
+    "    db.execute(\"SELECT * FROM o WHERE id = \" + order)\n"
+    "def by_tag(db, tag):\n"
+    "    return db.execute(\"SELECT * FROM t WHERE t = '\" + tag + \"'\")\n"
+)
+
+
+@pytest.mark.parametrize(("lines", "expected"), [
+    ((2, 3), [(2, []), (3, [])]),
+    ((3, 2), [(2, []), (3, [])]),
+    ((3, 5), [(3, []), (5, [])]),
+])
+def test_two_nearby_sinks_keep_their_own_sites_through_s4_and_s5(tmp_path, lines, expected):
+    """Each sink is its own statement, so each keeps its own finding whatever the emission order, in one function or two."""
+    rel = "views.py"
+    (tmp_path / rel).write_text(_NEIGHBOUR_SINKS_PY, encoding="utf-8")
+    owner = {2: "search", 3: "search", 5: "by_tag"}
+    view = SecurityView(
+        index=CodeIndex(symbols={"search": Symbol("search", "search", rel, 1, 3, ""),
+                                 "by_tag": Symbol("by_tag", "by_tag", rel, 4, 5, "")}),
+        sinks=[ViewSink(rel, n, "db.execute", "sql", "", owner[n], "reached", "", "CWE-89")
+               for n in (2, 3, 5)])
+    sinks = [s.as_model() for s in view.sinks]
+    reported = [InvestigatedFinding(cwe="CWE-89", file=rel, line_start=n, sink_line=n,
+                                    vuln_class="injection", title=f"SQL injection in query {n}",
+                                    severity="high", description="d", exploit_scenario="e",
+                                    recommendation="r") for n in lines]
+    fanned = [x for f in reported
+              for x in fan_out(f, "u1", repo_root=str(tmp_path), inventory={rel}, sinks=sinks)]
+    s4_out, _ = s4_session._dedup_by_key(fanned, 5)
+    ctx = ContextPackage(repo_root=str(tmp_path), language="python", all_files=[rel],
+                         graph_handle=SimpleNamespace(security_view=view), unsafe_sinks=sinks)
+    cfg = SimpleNamespace(step5_prefilter=SimpleNamespace(sink_reanchor=True,
+                                                          sink_reanchor_max_move_lines=40))
+
+    kept, _ = s5.run(s4_out, ctx, cfg)
+
+    assert sorted((f.line_start, [d.line_start for d in f.duplicates]) for f in kept) == expected

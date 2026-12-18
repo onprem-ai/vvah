@@ -39,7 +39,8 @@ from vvaharness.backends.llm.registry import (
     unrecognized_model_keys,
 )
 from vvaharness.config.constants import LOCAL_OVERLAY_NAME, NO_LOCAL_CONFIG_ENV
-from vvaharness.orchestrator.config_paths import _iter_model_roles
+from vvaharness.orchestrator.config_paths import EV_MODEL_ROLES, _iter_model_roles
+from vvaharness.util.config import knob
 from vvaharness.validation.config.validate_role import (
     normalize_validate_backend,
     validate_model_spec,
@@ -207,6 +208,25 @@ def _release(version: str) -> tuple[int, ...]:
     return tuple(int(n) for n in re.findall(r"\d+", core))
 
 
+def mitre_data_check() -> Check:
+    """The MITRE CWE/CAPEC catalog versions, warning when the reference DB is missing or stale."""
+    from vvaharness.orchestrator.store.reference import (
+        cwe_staleness,
+        reference_path,
+        reference_versions,
+    )
+    if not reference_path().is_file():
+        return Check("MITRE CWE/CAPEC data", WARN,
+                     f"{reference_path()} missing; run `vvaharness setup` (site categories, "
+                     "CWE guidance, skill choice, chain classes and "
+                     "CAPEC context run without MITRE data; finding identity is unaffected)")
+    stamp = reference_versions()
+    stale = cwe_staleness(stamp.get("cwe_version", ""))
+    detail = (f"CWE {stamp.get('cwe_version', '?')} ({stamp.get('cwe_date', '?')}), "
+              f"CAPEC {stamp.get('capec_version', '?')} ({stamp.get('capec_date', '?')})")
+    return Check("MITRE CWE/CAPEC data", WARN if stale else OK, f"{detail}; {stale}" if stale else detail)
+
+
 def anthropic_version_check() -> Check:
     """The installed ``anthropic`` against the ceiling vvaharness declares."""
     # Bound from Requires-Dist: catches an environment resolved past the range this
@@ -311,9 +331,10 @@ def _gateway_check() -> Check:
     base = os.environ.get("ANTHROPIC_BASE_URL")
     key = os.environ.get("ANTHROPIC_API_KEY")
     if base:
-        # Strip the query string: a token embedded as a query parameter must not be echoed.
+        # Strip any `user:password@` and the query string: neither credential may be echoed.
+        # Userinfo first: a password may itself hold "?", which would cut it in two.
         return Check("via:sdk endpoint", OK,
-                     f"ANTHROPIC_BASE_URL={base.split('?', 1)[0]}")
+                     f"ANTHROPIC_BASE_URL={_without_userinfo(base).split('?', 1)[0]}")
     if _looks_like_jwt(key):
         return Check("via:sdk endpoint", FAIL,
                      "ANTHROPIC_API_KEY looks like a gateway/Claude-Code token "
@@ -326,7 +347,6 @@ def _gateway_check() -> Check:
 
 
 _RC_FILES = (".zshrc", ".zprofile", ".bashrc", ".bash_profile", ".profile")
-_BASE_URL_RX = None  # compiled lazily
 
 
 def detect_gateway() -> tuple[str | None, str | None]:
@@ -379,11 +399,13 @@ def recommend_profile() -> tuple[str | None, str]:
                            "ANTHROPIC_AUTH_TOKEN, or ANTHROPIC_SDK_API_KEY "
                            "before scanning")
     if _is_set("ANTHROPIC_SDK_API_KEY"):
-        return "sdk", ("ANTHROPIC_SDK_API_KEY is set — sdk.yaml routes model "
-                       "roles via sdk; setup checks the S11 credential separately")
+        return "default", ("ANTHROPIC_SDK_API_KEY is set — default.yaml routes "
+                           "through deepagents/Anthropic; setup checks any "
+                           "remaining provider gaps separately")
     if _is_set("OPENAI_API_KEY"):
-        return "full", ("OPENAI_API_KEY is set — full.yaml includes OpenAI "
-                        "roles; setup checks its other backends separately")
+        return None, ("OPENAI_API_KEY is set, but no shipped profile routes through "
+                      "OpenAI; set a role's via: openai in config.local.yaml, or add an "
+                      "Anthropic credential")
     return None, "no usable credential detected yet"
 
 
@@ -439,11 +461,46 @@ def overlay_check(cfg_path: str | Path) -> Check:
     return check
 
 
+def idle_roles(cfg) -> dict[str, str]:
+    """Model roles this invocation never calls, each mapped to the setting that would call it."""
+    # Mirrors scan's preflight skip (orchestrator/entry.py): an idle role needs no credential
+    from vvaharness.exploit_verification import options as ev_options
+    idle: dict[str, str] = {}
+    if not ev_options.may_run(cfg):
+        idle.update(dict.fromkeys(EV_MODEL_ROLES, "exploit verification is armed"))
+    # S8 reads the same knob (pipeline/stages/s8/session.py) before it calls models.chain
+    if not knob(cfg, "step8.agent_chains"):
+        idle["chain"] = "step8.agent_chains is on"
+    return idle
+
+
+def _idle_note(roles: set[str], idle: dict[str, str]) -> str:
+    """The settings that would call *roles*, or "" unless every one of them is idle."""
+    if not roles or not roles <= set(idle):
+        return ""
+    return " or ".join(sorted({idle[r] for r in roles}))
+
+
+def _idle_gateway_check(roles: set[str], idle: dict[str, str]) -> Check:
+    """The via:sdk gateway check, as a WARN naming the setting when every sdk role is idle."""
+    # Scan's preflight drops idle roles before its own gateway check, so a FAIL here would block
+    # doctor on a model the run never calls
+    gw = _gateway_check()
+    note = _idle_note(roles, idle)
+    if gw.status != FAIL or not note:
+        return gw
+    return Check(gw.name, WARN, f"{gw.detail} (needed only when {note})")
+
+
 def _via_gap_check(name: str, gap: str, roles: set[str], *,
-                   hint: str = "") -> Check:
+                   hint: str = "", idle: dict[str, str] | None = None) -> Check:
     """Grade a backend credential/tool gap the way preflight does."""
     # Mirrors preflight._report_credential_gap: detection FAILs, post-scan S10/S11 is advisory
-    if not (roles <= POST_SCAN_ROLES):
+    idle = idle or {}
+    note = _idle_note(roles, idle)
+    if note:
+        return Check(name, WARN, f"{gap} (needed only when {note})")
+    if not (roles <= POST_SCAN_ROLES | set(idle)):
         return Check(name, FAIL, f"{gap} (required by this profile){hint}",
                      required=True)
     return Check(name, WARN,
@@ -476,6 +533,7 @@ def config_check(cfg_path: str | Path) -> list[Check]:
     for r, node in nodes.items():
         roles_by_via.setdefault((getattr(node, "via", None) or "cli"), set()).add(r)
     vias = set(roles_by_via)
+    idle = idle_roles(cfg)
     out.append(Check("active backends", OK, ", ".join(sorted(vias)) or "(none)"))
     invalid_deepagents = sorted(
         r for r, node in nodes.items()
@@ -505,7 +563,7 @@ def config_check(cfg_path: str | Path) -> list[Check]:
             f"unrecognized model key(s) ignored: {', '.join(unknown_keys)}",
         ))
     if "sdk" in vias:
-        out.append(_gateway_check())
+        out.append(_idle_gateway_check(roles_by_via["sdk"], idle))
         sdk_cfg = getattr(cfg, "sdk", None)
         has_sdk_key = (_is_set("ANTHROPIC_SDK_API_KEY")
                        or bool(getattr(sdk_cfg, "api_key", None)))
@@ -525,7 +583,7 @@ def config_check(cfg_path: str | Path) -> list[Check]:
                     if sdk_sole else "")
             out.append(_via_gap_check("via:sdk credential",
                                       "ANTHROPIC_SDK_API_KEY not set",
-                                      roles_by_via["sdk"], hint=hint))
+                                      roles_by_via["sdk"], hint=hint, idle=idle))
         # Three OPTIONAL knobs: unset is valid, never blocking; surfaced so levers are visible
         for env_name, attr, note in (
             ("ANTHROPIC_SDK_BASE_URL", "base_url",
@@ -541,16 +599,19 @@ def config_check(cfg_path: str | Path) -> list[Check]:
     if "openai" in vias and not _is_set("OPENAI_API_KEY"):
         out.append(_via_gap_check("via:openai credential",
                                   "OPENAI_API_KEY not set",
-                                  roles_by_via["openai"]))
+                                  roles_by_via["openai"], idle=idle))
     if "cli" in vias and not shutil.which("claude"):
         out.append(_via_gap_check("via:cli backend",
                                   "`claude` CLI not on PATH",
-                                  roles_by_via["cli"]))
-    out += _deepagents_checks(nodes, cfg=cfg, gateway_done="sdk" in vias)
+                                  roles_by_via["cli"], idle=idle))
+    # An sdk gateway row graded down for idle roles checked nothing a deepagents role relies on
+    sdk_gateway_checked = "sdk" in vias and not _idle_note(roles_by_via["sdk"], idle)
+    out += _deepagents_checks(nodes, cfg=cfg, gateway_done=sdk_gateway_checked, idle=idle)
     # s10/s11 never block the core scan (a bad step is just disabled), so their checks are WARN
     out += _remediate_checks(cfg)
     out += _validate_checks(cfg)
     out += sandbox_checks(cfg)
+    out += ev_target_checks(cfg)
     return out
 
 
@@ -630,23 +691,28 @@ def _deepagents_targets(
 
 
 def _deepagents_checks(nodes: dict[str, object], *, cfg: object | None,
-                       gateway_done: bool) -> list[Check]:
+                       gateway_done: bool,
+                       idle: dict[str, str] | None = None) -> list[Check]:
     """Doctor's static credential pass for ``via: deepagents`` roles."""
-    # A gap touching any detection role blocks; one confined to post-scan roles is advisory.
+    # A gap touching any detection role blocks; one confined to post-scan or *idle* roles is advisory.
+    idle = idle or {}
     out: list[Check] = []
     anthropic_route = False
     targets = _deepagents_targets(nodes)
     # Total order needed: provider is None for name-inferred targets, so bare tuple sort raises
     for (model_id, provider), roles in sorted(
             targets.items(), key=lambda kv: (kv[0][0], kv[0][1] or "")):
-        anthropic_route = anthropic_route or routes_to_anthropic(model_id, provider)
+        note = _idle_note(roles, idle)
+        anthropic_route = anthropic_route or (
+            routes_to_anthropic(model_id, provider) and not note)
         ready, detail = _backend_credential_ok("deepagents", model_id, provider,
                                                cfg=cfg)
-        blocking = not (roles <= POST_SCAN_ROLES)
+        blocking = not (roles <= POST_SCAN_ROLES | set(idle))
         status = OK if ready else (FAIL if blocking else WARN)
+        unarmed = f" — needed only when {note}" if note else ""
         out.append(Check(
             f"via:deepagents {model_id}", status,
-            detail + ("" if ready else f" (role(s): {', '.join(sorted(roles))})"),
+            detail + ("" if ready else f" (role(s): {', '.join(sorted(roles))}){unarmed}"),
             required=blocking and not ready,
         ))
     if anthropic_route and not gateway_done:
@@ -660,7 +726,7 @@ def _deepagents_checks(nodes: dict[str, object], *, cfg: object | None,
 def _remediate_checks(cfg) -> list[Check]:
     """Step-10 readiness; empty unless ``step_remediate.enabled``."""
     # Mirrors orchestrator.scan._remediate_preflight.
-    if not getattr(getattr(cfg, "step_remediate", None), "enabled", False):
+    if not knob(cfg, "step_remediate.enabled"):
         return []
     rem = getattr(getattr(cfg, "models", None), "remediate", None)
     if rem is None:
@@ -678,7 +744,7 @@ def _remediate_checks(cfg) -> list[Check]:
 def _validate_checks(cfg) -> list[Check]:
     """Step-11 readiness; empty unless ``step_validate.enabled``."""
     # Mirrors the s11 preflight: legacy via:openai routes to DeepAgents, so the credential matches
-    if not getattr(getattr(cfg, "step_validate", None), "enabled", False):
+    if not knob(cfg, "step_validate.enabled"):
         return []
     out: list[Check] = []
     val = validate_model_spec(cfg)
@@ -705,10 +771,9 @@ def _validate_checks(cfg) -> list[Check]:
 
 
 def _sandbox_daemon_detail(*, allow_remote: bool = False) -> tuple[str, object | None, str]:
-    """(status, client-or-None, detail) for a profile that wants Docker containment.
-
-    Both a missing extra and an unreachable daemon FAIL: each one stops the run outright,
-    so a readiness check must fail closed rather than warn. Never raises."""
+    """(status, client-or-None, detail) for a profile that wants Docker containment."""
+    # Both a missing extra and an unreachable daemon FAIL: each one stops the run outright,
+    # so a readiness check must fail closed rather than warn. Never raises.
     try:
         from vvaharness.backends.sandbox.docker import client as daemon
         from vvaharness.backends.sandbox.models import SandboxUnavailableError
@@ -730,14 +795,12 @@ _DAEMON_LOCAL_SENTINELS: Final[frozenset[str]] = frozenset({
 
 
 def _daemon_endpoint(client) -> tuple[str, bool]:
-    """(endpoint to display, is it this machine's daemon) for the daemon that answered.
-
-    Locality is `client.local_daemon`'s answer, never a second predicate here, so the two cannot
-    disagree about what "local" MEANS. They can still be asked about different endpoints: with
-    `DOCKER_HOST` unset docker-py resolves the current CLI context
-    (`DOCKER_CONTEXT`/`~/.docker/config.json`), which the env var cannot show, so this reads the
-    connected client's own base_url — post-resolution ground truth for the daemon that answered.
-    """
+    """(endpoint to display, is it this machine's daemon) for the daemon that answered."""
+    # Locality is `client.local_daemon`'s answer, never a second predicate here, so the two cannot
+    # disagree about what "local" MEANS. They can still be asked about different endpoints: with
+    # `DOCKER_HOST` unset docker-py resolves the current CLI context
+    # (`DOCKER_CONTEXT`/`~/.docker/config.json`), which the env var cannot show, so this reads the
+    # connected client's own base_url — post-resolution ground truth for the daemon that answered.
     from vvaharness.backends.sandbox.docker import client as daemon
     host = os.environ.get("DOCKER_HOST", "").strip()
     if host:
@@ -749,11 +812,10 @@ def _daemon_endpoint(client) -> tuple[str, bool]:
 
 
 def _daemon_endpoint_check(client, *, allow_remote: bool = False) -> Check:
-    """Which daemon answered, and whether it is this machine's.
-
-    `connect` already refused an un-opted-in remote (`client._require_local_daemon` resolves
-    DOCKER_HOST and the CLI context), so a remote endpoint here means the opt-in is set — the
-    caveat names that, not a refusal that has already happened."""
+    """Which daemon answered, and whether it is this machine's."""
+    # `connect` already refused an un-opted-in remote (`client._require_local_daemon` resolves
+    # DOCKER_HOST and the CLI context), so a remote endpoint here means the opt-in is set — the
+    # caveat names that, not a refusal that has already happened.
     endpoint, is_local = _daemon_endpoint(client)
     try:
         server_version = client.version().get("Version", "?")
@@ -777,10 +839,9 @@ def _daemon_endpoint_check(client, *, allow_remote: bool = False) -> Check:
 
 
 def _image_version_check(client, image: str, *, allow_pull: bool = False) -> Check:
-    """Image presence plus baked-identity drift.
-
-    Uses `images.get`, never `require_image`: doctor never pulls, so an absent image is
-    reported even when `sandbox.allow_pull` would let a scan fetch one."""
+    """Image presence plus baked-identity drift."""
+    # Uses `images.get`, never `require_image`: doctor never pulls, so an absent image is
+    # reported even when `sandbox.allow_pull` would let a scan fetch one.
     from docker.errors import ImageNotFound
     try:
         img = client.images.get(image)
@@ -830,10 +891,9 @@ _NETWORK_FS_TYPES: Final[frozenset[str]] = frozenset({
 
 
 def _mount_fstype(path: Path) -> str | None:
-    """Best-effort fstype of the mount point containing *path*.
-
-    POSIX only; None means "not determined" (Windows, or the probe failed) and skips the
-    check — this is advisory and must never be a reason to fail doctor."""
+    """Best-effort fstype of the mount point containing *path*."""
+    # POSIX only; None means "not determined" (Windows, or the probe failed) and skips the
+    # check — this is advisory and must never be a reason to fail doctor.
     if sys.platform.startswith("win"):
         return None
     resolved = str(path if path.is_absolute() else path.resolve())
@@ -862,12 +922,9 @@ def _mount_fstype(path: Path) -> str | None:
 
 
 def state_dir_fs_check() -> Check:
-    """WARN when the state root sits on a network filesystem: SQLite WAL is unsafe there,
-    and a contained run mounts a per-target subtree of it (`<state>/contained/<run_id>`), so
-    two writers can corrupt a DB.
-
-    The state root also holds each run's report and SARIF (artifacts/<run_id>/<instance_id>/),
-    so it is the output location now, not just the DB's home."""
+    """WARN when the state root sits on a network filesystem: SQLite WAL is unsafe there, and a contained run mounts a per-target subtree of it (`<state>/contained/<repo_id>`), so two writers can corrupt a DB."""
+    # A contained run also writes its report and SARIF there (artifacts/<repo_id>/<scan_id>/),
+    # so for such a run it is the output location, not just the DB's home.
     from vvaharness.orchestrator.store import state_root
     path = state_root()
     probe = path if path.exists() else next(
@@ -878,51 +935,107 @@ def state_dir_fs_check() -> Check:
     if fstype.lower() in _NETWORK_FS_TYPES:
         return Check("state dir filesystem", WARN,
                      f"{path} is on a {fstype} mount — SQLite WAL is unsafe over a "
-                     f"network filesystem, and this is also where each run writes its "
-                     f"report (artifacts/<run_id>/<instance_id>/); point "
+                     f"network filesystem, and this is also where a contained run writes "
+                     f"its report (artifacts/<repo_id>/<scan_id>/); point "
                      f"VVAHARNESS_STATE_DIR at local disk")
     return Check("state dir filesystem", OK, f"{path} ({fstype})")
 
 
-def _ev_reachability_check(cfg, scfg=None) -> Check | None:
-    """For an EV-armed profile, probe the target port from the host.
+def _userinfo_misread(url: str) -> bool:
+    """Whether urllib reads *url*'s host from inside its userinfo (it put the `@` past the host)."""
+    if "@" not in url:
+        return False
+    try:
+        return "@" not in urlparse(url).netloc
+    except ValueError:  # a bracket urllib rejects, e.g. `[` in a password
+        return True
 
-    A contained run reaches the target on this machine either way: through
-    `host.docker.internal` under `egress: open`, or under `scoped` through a loopback port the
-    sidecar forwards here. So probing host:port here is the faithful host-side equivalent, and
-    *scfg* (the `sandbox:` block) only picks the advice for a target that does not answer.
-    None when EV will not run."""
+
+def _without_userinfo(url: str) -> str:
+    """*url* without its ``user:password@``, for display: doctor must not print a credential."""
+    # Up to the LAST "@": a password may itself hold "/", "?" or "#", which would end the host
+    scheme, sep, rest = url.partition("://")
+    if not sep:
+        scheme, rest = "", url
+    return f"{scheme}{sep}{rest.rsplit('@', 1)[-1]}"
+
+
+def _ev_reachability_check(cfg, scfg=None, *, contained: bool = True) -> Check | None:
+    """For an EV-armed profile, probe the target port from the host."""
+    # A contained run reaches the target on this machine either way: through
+    # `host.docker.internal` under `egress: open`, or under `scoped` through a loopback port the
+    # sidecar forwards here. So probing host:port here is the faithful host-side equivalent, and
+    # *scfg* (the `sandbox:` block) only picks the advice for a target that does not answer.
+    # *contained* False: the same check for a profile without a sandbox. None when EV will not run.
     from vvaharness.exploit_verification import options as ev_options
     from vvaharness.exploit_verification import safety as ev_safety
     if not ev_options.may_run(cfg):
         return None
+    name = "sandbox EV reachability" if contained else "EV target"
     target = os.environ.get("EV_TARGET_URL", "").strip()
     if not target:
-        return Check("sandbox EV reachability", WARN,
-                     "EV_API_COLLECTION is set but EV_TARGET_URL is not — cannot probe "
-                     "host.docker.internal reachability until it is")
-    url = target if "://" in target else f"http://{target}"
+        # Blocks: the scan stops with exit 2 on an unset target, under every on_unreachable policy
+        return Check(name, FAIL,
+                     "exploit verification is armed but EV_TARGET_URL is not set — cannot probe "
+                     + ("host.docker.internal reachability" if contained else "the target")
+                     + " until it is", required=True)
+    shown = _without_userinfo(target)
+    # EV sends with an HTTP client that refuses any URL without an http/https scheme, and the
+    # envelope alone accepts a scheme-relative `//127.0.0.1:5701` — so the scheme is checked first,
+    # on the string (urlparse raises on some malformed values the envelope must still name).
+    # Each refusal below blocks (`required`): the scan refuses the same value at its start, so
+    # doctor must not report "0 blocking issues" for it.
+    scheme = target.partition("://")[0].lower() if "://" in target else ""
+    if scheme not in ("http", "https"):
+        return Check(name, FAIL,
+                     f"EV_TARGET_URL {shown!r} has no http:// or https:// scheme, and exploit "
+                     "verification sends only to an http(s) URL — write it with a scheme, for "
+                     "example http://127.0.0.1:5000; nothing was probed", required=True)
+    url = target
     # The same envelope every EV request passes: even a payload-free handshake is contact
     try:
         ev_safety.check_allowed(url)
     except (ev_safety.SafetyError, ValueError) as exc:
-        return Check("sandbox EV reachability", FAIL,
-                     f"EV_TARGET_URL {target!r} is not a target exploit verification may "
-                     f"contact ({exc}); nothing was probed")
+        # A "#", "/", "?" or "[" in a password ends urllib's host early, so the "host" the envelope
+        # names is the username: never quote it then, only say why
+        why = ("its host is not on this machine's loopback, or a `#`, `/`, `?`, `[` or `]` in its "
+               "username or password hides the host — percent-encode those"
+               if _userinfo_misread(target) else str(exc).replace(target, shown))
+        return Check(name, FAIL,
+                     f"EV_TARGET_URL {shown!r} is not a target exploit verification may "
+                     f"contact ({why}); nothing was probed", required=True)
     u = urlparse(url)
     host = u.hostname or "127.0.0.1"
     try:
         port = u.port or (443 if u.scheme == "https" else 80)
     except ValueError as exc:  # out of range or not a number: `check_allowed` reads the host only
-        return Check("sandbox EV reachability", FAIL,
-                     f"EV_TARGET_URL {target!r} names no valid port ({exc}); nothing was probed")
+        return Check(name, FAIL,
+                     f"EV_TARGET_URL {shown!r} names no valid port ({exc}); nothing was probed",
+                     required=True)
     try:
         with socket.create_connection((host, port), timeout=3):
             pass
     except Exception as exc:  # noqa: BLE001 — advisory: name it, never raise
-        return Check("sandbox EV reachability", WARN,
-                     f"{host}:{port} unreachable ({type(exc).__name__}) — {_ev_route_advice(scfg)}")
-    return Check("sandbox EV reachability", OK, f"{host}:{port} reachable")
+        advice = (_ev_route_advice(scfg) if contained
+                  else "start the target before the scan, or exploit verification tests nothing")
+        return Check(name, WARN, f"{host}:{port} unreachable ({type(exc).__name__}) — {advice}")
+    return Check(name, OK, f"{host}:{port} reachable")
+
+
+def ev_target_checks(cfg) -> list[Check]:
+    """The EV target check for a profile the sandbox checks don't cover (no `sandbox:` block)."""
+    # sandbox_checks judges the target for a Docker sandbox; every other EV-armed profile gets the
+    # same judgment here, so doctor and the scan agree whatever the profile.
+    from vvaharness.backends.sandbox.config import load_sandbox_config, requested
+    from vvaharness.backends.sandbox.models import SandboxError
+    try:
+        scfg = load_sandbox_config(cfg)
+    except SandboxError:
+        return []                               # sandbox_checks already reports this block
+    if requested(scfg) and scfg.via == "docker":
+        return []
+    check = _ev_reachability_check(cfg, contained=False)
+    return [check] if check is not None else []
 
 
 def _ev_route_advice(scfg) -> str:
@@ -936,11 +1049,11 @@ def _ev_route_advice(scfg) -> str:
 
 
 def _ev_egress_check(cfg, scfg) -> Check | None:
-    """An EV-armed profile needs egress `open`, or `scoped` with the `ev` grant.
-
-    The gate refuses anything else; surfaced here because the refusal would otherwise only land
-    after `scan` starts. A route that is there is reported too, as the row docs/SBX.md lists;
-    None only when EV will not run."""
+    """An EV-armed profile needs egress `open`, or `scoped` with the `ev` grant."""
+    # The gate refuses anything else; surfaced here because the refusal would otherwise only land
+    # after `scan` starts. A route that is there is reported too, as the row docs/SBX.md lists;
+    # None only when EV will not run.
+    from vvaharness.backends.sandbox.config import _ev_disarm_hint
     from vvaharness.backends.sandbox.models import EgressGrant, SandboxEgress
     from vvaharness.exploit_verification import options as ev_options
     scoped_ev = (scfg.egress is SandboxEgress.SCOPED
@@ -956,36 +1069,87 @@ def _ev_egress_check(cfg, scfg) -> Check | None:
                  f"exploit verification is armed but sandbox.egress is "
                  f"{scfg.egress.value!r}: S6-EV runs inline in the contained scan and needs a "
                  f"route to its target. Set sandbox.egress: open, or scoped with "
-                 f"egress_grants: [ev], or unset EV_API_COLLECTION", required=True)
+                 f"egress_grants: [ev], or {_ev_disarm_hint()}", required=True)
 
 
 def _egress_image_checks(client, scfg) -> list[Check]:
-    """Under `egress: mediated` or `scoped`, the proxy sidecar's image must be tagged locally.
-
-    It is never pulled — not even under allow_pull — so an absent tag blocks the run."""
+    """Under `egress: mediated` or `scoped`, the proxy sidecar's image must be tagged locally."""
+    # It is never pulled — not even under allow_pull — so an absent tag blocks the run.
     from vvaharness.backends.sandbox.models import is_mediated
     if not is_mediated(scfg.egress):
         return []
     from vvaharness.backends.sandbox.docker import client as daemon
     from vvaharness.backends.sandbox.docker import egress as egress_mod
-    from vvaharness.backends.sandbox.models import SandboxUnavailableError
+    from vvaharness.backends.sandbox.models import (
+        SandboxConfigError,
+        SandboxUnavailableError,
+        network_for,
+    )
     try:
         daemon.require_local_image(client, egress_mod.PROXY_IMAGE)
     except SandboxUnavailableError as exc:
         return [Check("sandbox egress proxy", FAIL, str(exc), required=True)]
-    grants = (f", grants: {', '.join(sorted(scfg.egress_grants))}"
+    # The allowlist the run will enforce: the profile's hosts plus the endpoint hosts the
+    # environment names, joined by the same `with_env_hosts` the backend applies at run time. A
+    # malformed endpoint variable is refused there too, so it blocks here.
+    profile = network_for(scfg)
+    try:
+        network = egress_mod.with_env_hosts(profile, os.environ)
+    except SandboxConfigError as exc:
+        return [Check("sandbox egress proxy", FAIL, str(exc), required=True)]
+    hosts = ", ".join(host if host in profile.allowlist else f"{host} (from the environment)"
+                      for host in network.allowlist)
+    grants = (f"; grants: {', '.join(sorted(scfg.egress_grants))}"
               if scfg.egress_grants else "")
     return [Check("sandbox egress proxy", OK,
                   f"{egress_mod.PROXY_IMAGE!r} present; {scfg.egress.value} egress allowlists "
-                  f"{len(scfg.egress_allowlist)} host(s){grants}")]
+                  f"{len(network.allowlist)} host(s){f': {hosts}' if hosts else ''}{grants}")]
+
+
+def _upstream_proxy_check(client, scfg) -> Check | None:
+    """The proxy `sandbox.upstream_proxy` sends the sidecar through, as the gate reads it."""
+    # Every refusal the gate would make blocks here too. None when the setting is off.
+    from vvaharness.backends.sandbox.config import upstream_for
+    from vvaharness.backends.sandbox.docker import client as daemon
+    from vvaharness.backends.sandbox.models import (
+        SandboxConfigError,
+        SandboxUnavailableError,
+    )
+    try:
+        upstream = upstream_for(scfg, os.environ)
+        if upstream is not None and upstream.docker_desktop:
+            daemon.require_docker_desktop(client)
+    except (SandboxConfigError, SandboxUnavailableError) as exc:
+        return Check("sandbox upstream proxy", FAIL, str(exc), required=True)
+    if upstream is None:
+        return None
+    bypass = f"; {len(upstream.bypass)} no_proxy domain(s) bypass it" if upstream.bypass else ""
+    return Check("sandbox upstream proxy", OK,
+                 f"the egress sidecar leaves through {upstream.describe()}{bypass}")
+
+
+def _image_routes_check(cfg) -> Check | None:
+    """Block on a model role a plain contained `scan` calls that the sandbox image cannot run."""
+    # The via:cli backend row and the live probe use the host's own `claude`, which the container
+    # never sees; the roles are the ones the containment gate refuses for `scan`.
+    from vvaharness.backends.sandbox.config import (
+        image_route_message,
+        image_unrunnable_roles,
+    )
+    from vvaharness.orchestrator.entry import preflight_skip_roles
+    skip = preflight_skip_roles(cfg, skip_preflight=False, stop_after=None, remediate=False,
+                                repo_file=False, env=os.environ) or set()
+    reached = {role: via for role, via in image_unrunnable_roles(cfg).items() if role not in skip}
+    if not reached:
+        return None
+    return Check("sandbox model routes", FAIL, image_route_message(reached), required=True)
 
 
 def sandbox_checks(cfg) -> list[Check]:
-    """Sandbox readiness — empty unless the profile asks for containment.
-
-    Blocking when it fails: a profile that requests a sandbox and cannot get one must not
-    quietly run the scan on the host instead. A `sandbox:` block doctor cannot even read is the
-    case doctor exists for, so it is reported as a FAIL naming the key, never as a traceback."""
+    """Sandbox readiness — empty unless the profile asks for containment."""
+    # Blocking when it fails: a profile that requests a sandbox and cannot get one must not
+    # quietly run the scan on the host instead. A `sandbox:` block doctor cannot even read is the
+    # case doctor exists for, so it is reported as a FAIL naming the key, never as a traceback.
     from vvaharness.backends.sandbox.config import load_sandbox_config, requested
     from vvaharness.backends.sandbox.models import SandboxError
     try:
@@ -1001,12 +1165,15 @@ def sandbox_checks(cfg) -> list[Check]:
     out = [Check("sandbox (docker)", status,
                  f"fs:{scfg.fs.value} egress:{scfg.egress.value} — {detail}",
                  required=status == FAIL)]
+    out += [c for c in (_image_routes_check(cfg),) if c is not None]
     if cli is None:
-        return out
+        # The target is probed from the host, so it is judged even when the daemon is down
+        return out + [c for c in (_ev_reachability_check(cfg, scfg),) if c is not None]
     try:
         out.append(_daemon_endpoint_check(cli, allow_remote=scfg.allow_remote_daemon))
         out.append(_image_version_check(cli, scfg.image, allow_pull=scfg.allow_pull))
         out.extend(_egress_image_checks(cli, scfg))
+        out += [c for c in (_upstream_proxy_check(cli, scfg),) if c is not None]
     finally:
         cli.close()
     out.append(state_dir_fs_check())
@@ -1019,7 +1186,9 @@ def tls_check() -> Check:
     """Handshake the active Anthropic endpoint to decide whether a private CA bundle is needed."""
     # No tokens, just a handshake; network/DNS/timeout stays WARN, the live probe decides
     base = os.environ.get("ANTHROPIC_BASE_URL") or "https://api.anthropic.com"
-    u = urlparse(base if "://" in base else f"https://{base}")
+    # Userinfo off first: urlparse reads a "#", "?", "/" or "[" in the password as the end of the
+    # host, then raises with the start of the password in its message
+    u = urlparse(_without_userinfo(base if "://" in base else f"https://{base}"))
     host, port = u.hostname or "api.anthropic.com", u.port or 443
     cafile = os.environ.get("NODE_EXTRA_CA_CERTS")
     use_bundle = bool(cafile and Path(cafile).is_file())
@@ -1102,7 +1271,8 @@ def client_tls_check(cfg_path: str | Path) -> Check | None:
     sdk_cfg = getattr(cfg, "sdk", None)
     base = (getattr(sdk_cfg, "base_url", None) or os.environ.get("ANTHROPIC_BASE_URL")
             or "https://api.anthropic.com")
-    u = urlparse(str(base) if "://" in str(base) else f"https://{base}")
+    # Userinfo off first, as in tls_check: a delimiter in the password would end the host
+    u = urlparse(_without_userinfo(str(base) if "://" in str(base) else f"https://{base}"))
     host, port = u.hostname or "api.anthropic.com", u.port or 443
     try:
         ctx, source = _client_trust(sdk_cfg, cfg_path)
@@ -1115,7 +1285,7 @@ def client_tls_check(cfg_path: str | Path) -> Check | None:
     except Exception:  # noqa: BLE001 -- DNS/timeout/proxy: tls_check already reports it
         return None
     # Blocks only when a detection role needs it, like the credential checks
-    blocking = not (roles <= POST_SCAN_ROLES)
+    blocking = not (roles <= POST_SCAN_ROLES | set(idle_roles(cfg)))
     node_ca = os.environ.get("NODE_EXTRA_CA_CERTS")
     try:
         if not (node_ca and Path(node_ca).is_file()):
@@ -1148,6 +1318,7 @@ def run_checks(cfg_path: str | Path) -> list[Check]:
     checks.append(langsmith_tracing_check())
     checks += dep_checks()
     checks.append(anthropic_version_check())
+    checks.append(mitre_data_check())
     checks.append(tls_check())
     client_tls = client_tls_check(cfg_path)
     if client_tls is not None:

@@ -137,11 +137,9 @@ def _augment_md(path: Path, records: list[CaseRecord], *,
 
 
 def refresh_md_summary(md_path: Path) -> None:
-    """Re-render ``## Remediation Summary`` in *md_path* from the cases beside it.
-
-    S11 writes its verdicts after S10 rendered the summary, so without this the
-    S11 token line would stay "not run" in the report.
-    """
+    """Re-render ``## Remediation Summary`` in *md_path* from the cases beside it."""
+    # S11 writes its verdicts after S10 rendered the summary, so without this the
+    # S11 token line would stay "not run" in the report.
     records = _load_cases(md_path.parent)
     text = md_path.read_text(encoding="utf-8")
     if not records or not _SUMMARY_RE.search(text):

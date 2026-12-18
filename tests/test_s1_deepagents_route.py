@@ -85,12 +85,10 @@ def test_norm_rel_out_of_repo_absolute_still_fails_membership():
 
 # ── autoexclude: via branching ───────────────────────────────────────────────
 
-def _autoexclude_cfg(autoexclude_node, preprocess_node="stub-model"):
+def _autoexclude_cfg(autoexclude_node):
     return types.SimpleNamespace(
-        step1=types.SimpleNamespace(),
-        models=types.SimpleNamespace(
-            autoexclude=autoexclude_node, preprocess=preprocess_node
-        ),
+        step1=types.SimpleNamespace(auto_exclude_effort=None),
+        models=types.SimpleNamespace(autoexclude=autoexclude_node),
         sdk=types.SimpleNamespace(api_key="sk-test"),
     )
 
@@ -153,18 +151,3 @@ def test_autoexclude_legacy_via_untouched(tmp_path, monkeypatch):
     assert set(captured) == {"model", "system_prompt", "max_tokens", "tag"}
 
 
-def test_autoexclude_fallback_node_follows_preprocess_via(tmp_path, monkeypatch):
-    _fail_registry(monkeypatch, "prompt")
-    preprocess = types.SimpleNamespace(id="claude-test", via="deepagents")
-    cfg = _autoexclude_cfg(None, preprocess_node=preprocess)
-    captured = {}
-
-    def fake_prompt(user_prompt, **kw):
-        captured.update(kw)
-        return "```yaml\n{}\n```"
-
-    monkeypatch.setattr(s1a._deepagents, "prompt", fake_prompt)
-
-    s1a.run(_repo(tmp_path / "repo"), cfg, out_path=tmp_path / "overlay.yaml")
-
-    assert captured["model"] is preprocess

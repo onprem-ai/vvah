@@ -22,9 +22,11 @@ import pytest
 
 from vvaharness import config
 from vvaharness.codegraph.tools import (
+    _WARNED_TOOL_FAILED,
     GRAPH_TOOL_NAMES,
     clear_plugin_graph_tools,
     graph_tool_names,
+    register_graph_tools,
 )
 from vvaharness.models import Finding
 from vvaharness.plugins.semgrep import SEMGREP_TOOL_NAMES, SemgrepPlugin
@@ -94,6 +96,16 @@ def test_two_plugins_registering_the_same_tool_name_raise() -> None:
     with pytest.raises(ValueError, match="same graph tool"):
         PluginSet([_ToolOnly("first", tool="GraphShared"),
                    _ToolOnly("second", tool="GraphShared")])
+
+
+def test_a_plugin_named_read_files_is_skipped_once_and_other_duplicates_still_raise(capsys) -> None:
+    _WARNED_TOOL_FAILED.clear()
+    register_graph_tools({"ReadFiles": lambda gtx: None})
+    register_graph_tools({"ReadFiles": lambda gtx: None})
+    assert capsys.readouterr().err.count("plugin graph tool ReadFiles ignored") == 1
+    assert graph_tool_names() == GRAPH_TOOL_NAMES
+    with pytest.raises(ValueError, match="already registered"):
+        register_graph_tools({"TraceReach": lambda gtx: None})
 
 
 def test_duplicate_plugin_names_raise() -> None:
@@ -171,6 +183,34 @@ def test_scan_options_omit_every_flag_they_were_not_given() -> None:
     assert ScanOptions(repo="/r").argv() == ["--repo", "/r"]
 
 
+def test_scan_options_diff_flags_build_argv_the_cli_accepts() -> None:
+    """The diff-scan fields are first-class ScanOptions fields, not routed through
+    extra_argv -- they must round-trip through the CLI's own parser too."""
+    from vvaharness.orchestrator.entry import build_parser
+    from vvaharness.sdk import ScanOptions
+    argv = ScanOptions(repo="/tmp/app", diff_base="main",
+                       diff_reference="/tmp/app/security-scan/findings.json").argv()
+    parsed = build_parser().parse_args(argv)
+    assert parsed.diff_base == "main"
+    assert parsed.diff_reference == "/tmp/app/security-scan/findings.json"
+    assert parsed.diff_file is None
+    assert parsed.force_full is False
+
+
+def test_scan_options_force_full_emits_the_flag() -> None:
+    from vvaharness.orchestrator.entry import build_parser
+    from vvaharness.sdk import ScanOptions
+    argv = ScanOptions(repo="/tmp/app", force_full=True).argv()
+    assert "--force-full" in argv
+    assert build_parser().parse_args(argv).force_full is True
+
+
+def test_scan_options_diff_file_path_object_stringifies() -> None:
+    from vvaharness.sdk import ScanOptions
+    argv = ScanOptions(repo="/tmp/app", diff_file=Path("/tmp/x.patch")).argv()
+    assert argv == ["--repo", "/tmp/app", "--diff-file", "/tmp/x.patch"]
+
+
 def test_a_bare_profile_name_resolves_to_a_shipped_profile() -> None:
     from vvaharness.sdk import ScanOptionsError, profile_path
     assert profile_path("default").name == "default.yaml"
@@ -190,10 +230,14 @@ def test_the_sdk_exposes_one_surface_including_remediate_and_validate() -> None:
 # ── the per-stage DTO map must describe the pipeline that actually exists ──────
 
 def _scan_source() -> str:
+    """Every save_ckpt/load_ckpt call site, across the whole `orchestrator.scan` package --
+    they all live in `core.py` today, but concatenate the full package rather than hardcode
+    that, so a future file-level reshuffle inside the package doesn't silently blind this."""
     from pathlib import Path
 
     import vvaharness.orchestrator.scan as scan_mod
-    return Path(scan_mod.__file__).read_text()
+    pkg_dir = Path(scan_mod.__file__).parent
+    return "\n".join(p.read_text() for p in sorted(pkg_dir.glob("*.py")))
 
 
 def test_every_checkpointed_stage_is_one_scan_py_actually_saves() -> None:
@@ -201,7 +245,8 @@ def test_every_checkpointed_stage_is_one_scan_py_actually_saves() -> None:
     import re
 
     from vvaharness.sdk.stages import CHECKPOINTED
-    saved = set(re.findall(r'save_ckpt\(ckpt_dir, run_id, "([a-z0-9]+)"', _scan_source()))
+    # ckpt_dir/repo_id may be bare locals or threaded via a ScanState -- match either call shape.
+    saved = set(re.findall(r'save_ckpt\([\w.]+, [\w.]+, "([a-z0-9]+)"', _scan_source()))
     assert set(CHECKPOINTED) <= saved, f"declared but never saved: {set(CHECKPOINTED) - saved}"
 
 
@@ -210,7 +255,8 @@ def test_every_injectable_stage_is_one_resume_reads_back() -> None:
     import re
 
     from vvaharness.sdk.stages import injectable_stages
-    loaded = set(re.findall(r'load_ckpt\(ckpt_dir, run_id, "([a-z0-9]+)"', _scan_source()))
+    # ckpt_dir/repo_id may be bare locals or threaded via a ScanState -- match either call shape.
+    loaded = set(re.findall(r'load_ckpt\([\w.]+, [\w.]+, "([a-z0-9]+)"', _scan_source()))
     declared = {s.id for s in injectable_stages()}
     assert declared <= loaded, f"injectable but never resumed: {declared - loaded}"
 

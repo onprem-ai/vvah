@@ -65,7 +65,7 @@ def test_no_shipped_profile_grants_bash(profile: str) -> None:
     and any non-empty value all enable the shell and must all trip this pin, not just `true`."""
     data = config_mod.load(_PROFILE_DIR / f"{profile}.yaml")._data
     tool_lists = dict(_keyed(data, "allowed_tools"))
-    assert "step1.allowed_tools" in tool_lists, f"{profile}.yaml: found no allowed_tools to check"
+    assert "step4.allowed_tools" in tool_lists, f"{profile}.yaml: found no allowed_tools to check"
     via_tools = sorted(path for path, tools in tool_lists.items()
                        if any(_grants_shell(t) for t in (tools or [])))
     via_flag = sorted(path for path, on in _keyed(data, "bash") if bool(on))
@@ -135,6 +135,7 @@ def test_shipped_sandbox_profile_routes_every_role_through_deepagents_and_adds_n
 def test_shipped_sandbox_profile_step_flags_and_inject() -> None:
     """Pins the inject paths and the S10/S11 defaults, which can drift silently. Like
     default.yaml, the shipped profile stops after S9: S10 and S11 are opt-in."""
+    # Off like every shipped profile: S10 edits the target's source, so a run opts in by overlay
     cfg, _ = _sandbox_cfg()
     assert cfg.step_remediate.enabled is False
     assert cfg.step_validate.enabled is False
@@ -281,6 +282,152 @@ def test_ev_reachability_check_fails_cleanly_on_an_invalid_port(monkeypatch) -> 
         assert "names no valid port" in check.detail and "nothing was probed" in check.detail
 
 
+def test_ev_reachability_check_agrees_with_the_scan_on_a_target_without_a_scheme(
+    monkeypatch,
+) -> None:
+    """The scan applies the loopback envelope to EV_TARGET_URL exactly as written and finds no
+    host in `127.0.0.1:5000`. doctor used to prepend `http://` first, so it reported a target the
+    scan then refused; the two must give the same answer for the same value."""
+    from vvaharness.exploit_verification import safety
+
+    def refuse(*_a, **_k):
+        raise AssertionError("doctor probed a target the scan would reject")
+
+    monkeypatch.setattr(environment.socket, "create_connection", refuse)
+    monkeypatch.setenv("EV_API_COLLECTION", "/tmp/does-not-need-to-exist.json")
+    monkeypatch.setenv("EV_TARGET_URL", "127.0.0.1:5000")
+    cfg = Config({"step6_exploit_verification": {"enabled": "auto"}})
+
+    with pytest.raises(safety.SafetyError):
+        safety.check_allowed("127.0.0.1:5000")  # what the scan does with the value as written
+    check = environment._ev_reachability_check(cfg)
+    assert check is not None and check.status == environment.FAIL
+    assert "scheme" in check.detail and "nothing was probed" in check.detail
+
+
+@pytest.mark.parametrize("target", ["//127.0.0.1:5000", "ftp://127.0.0.1:5000"])
+def test_ev_reachability_check_fails_a_loopback_target_the_scan_cannot_send_to(
+    monkeypatch, target: str
+) -> None:
+    """Both pass the loopback envelope, but EV sends only to an http(s) URL, so the scan refuses
+    them; doctor used to probe the port and pass them."""
+    def refuse(*_a, **_k):
+        raise AssertionError("doctor probed a target the scan cannot send to")
+
+    monkeypatch.setattr(environment.socket, "create_connection", refuse)
+    monkeypatch.setenv("EV_API_COLLECTION", "/tmp/does-not-need-to-exist.json")
+    monkeypatch.setenv("EV_TARGET_URL", target)
+    cfg = Config({"step6_exploit_verification": {"enabled": "auto"}})
+    check = environment._ev_reachability_check(cfg)
+    assert check is not None and check.status == environment.FAIL
+    assert "scheme" in check.detail and "nothing was probed" in check.detail
+
+
+@pytest.mark.parametrize("target", [
+    "//user:pw-s3cr3t@127.0.0.1:5000",          # no scheme
+    "http://user:pw/s3cr3t@127.0.0.1:5000",     # a "/" in the password ends the host for urllib
+    "http://user:pw?s3cr3t@127.0.0.1:5000",
+    "http://user:pw-s3cr3t@203.0.113.5:8080",   # not local
+    "http://user:pw-s3cr3t@[::1",               # not parseable: the envelope's message quotes it
+    "http://user:pw-s3cr3t@127.0.0.1:99999",    # no valid port
+])
+def test_ev_reachability_check_never_prints_the_password_in_the_target(
+    monkeypatch, target: str
+) -> None:
+    def refuse(*_a, **_k):
+        raise AssertionError("doctor probed a target it should have refused")
+
+    monkeypatch.setattr(environment.socket, "create_connection", refuse)
+    monkeypatch.setenv("EV_API_COLLECTION", "/tmp/does-not-need-to-exist.json")
+    monkeypatch.setenv("EV_TARGET_URL", target)
+    cfg = Config({"step6_exploit_verification": {"enabled": "auto"}})
+    check = environment._ev_reachability_check(cfg)
+    assert check is not None and check.status == environment.FAIL
+    assert "s3cr3t" not in check.detail
+
+
+@pytest.mark.parametrize("target", [
+    "127.0.0.1:5000",                # no scheme
+    "http://203.0.113.5:8080",       # not local
+    "http://127.0.0.1:99999",        # no valid port
+])
+@pytest.mark.parametrize("contained", [True, False])
+def test_a_target_the_scan_refuses_is_a_blocking_doctor_issue(
+    monkeypatch, target: str, contained: bool
+) -> None:
+    """The row was a FAIL that did not count, so doctor printed ✗, then "0 blocking issue(s)",
+    and exited 0 for a target the scan refuses at its start."""
+    def refuse(*_a, **_k):
+        raise AssertionError("doctor probed a target it should have refused")
+
+    monkeypatch.setattr(environment.socket, "create_connection", refuse)
+    monkeypatch.setenv("EV_API_COLLECTION", "/tmp/does-not-need-to-exist.json")
+    monkeypatch.setenv("EV_TARGET_URL", target)
+    cfg = Config({"step6_exploit_verification": {"enabled": "auto"}})
+    check = environment._ev_reachability_check(cfg, contained=contained)
+    assert check is not None and check.status == environment.FAIL and check.required
+    assert environment.summarize([check])[2] == 1
+
+
+def test_an_unset_target_blocks_and_does_not_claim_the_collection_is_set(monkeypatch) -> None:
+    """The scan stops with exit 2 on an unset EV_TARGET_URL, so doctor blocks on it too. And
+    `enabled: true` arms exploit verification with no EV_API_COLLECTION, so the row names what
+    armed it, not the variable."""
+    monkeypatch.delenv("EV_API_COLLECTION", raising=False)
+    monkeypatch.delenv("EV_TARGET_URL", raising=False)
+    cfg = Config({"step6_exploit_verification": {"enabled": True}})
+    check = environment._ev_reachability_check(cfg, contained=False)
+    assert check is not None and check.status == environment.FAIL and check.required
+    assert "EV_TARGET_URL is not set" in check.detail
+    assert "EV_API_COLLECTION" not in check.detail
+
+
+@pytest.mark.parametrize("target", [
+    "http://admin:pw#s3cr3t@127.0.0.1:5000",
+    "http://admin:pw/s3cr3t@127.0.0.1:5000",
+    "http://admin:pw?s3cr3t@127.0.0.1:5000",
+])
+def test_a_target_whose_password_hides_the_host_never_quotes_the_username(
+    monkeypatch, target: str
+) -> None:
+    """urllib reads such a host from inside the userinfo, so the envelope's refusal named the
+    username as the host."""
+    def refuse(*_a, **_k):
+        raise AssertionError("doctor probed a target it should have refused")
+
+    monkeypatch.setattr(environment.socket, "create_connection", refuse)
+    monkeypatch.setenv("EV_API_COLLECTION", "/tmp/does-not-need-to-exist.json")
+    monkeypatch.setenv("EV_TARGET_URL", target)
+    cfg = Config({"step6_exploit_verification": {"enabled": "auto"}})
+    check = environment._ev_reachability_check(cfg, contained=False)
+    assert check is not None and check.status == environment.FAIL and check.required
+    assert "admin" not in check.detail and "s3cr3t" not in check.detail
+    assert "percent-encode" in check.detail
+
+
+def test_an_at_sign_in_the_target_path_is_still_accepted(monkeypatch) -> None:
+    """Only a misread userinfo changes the message: an `@` in the path is a valid target."""
+    monkeypatch.setenv("EV_API_COLLECTION", "/tmp/does-not-need-to-exist.json")
+    monkeypatch.setenv("EV_TARGET_URL", "http://127.0.0.1:1/users/a@example.com")
+    cfg = Config({"step6_exploit_verification": {"enabled": "auto"}})
+    check = environment._ev_reachability_check(cfg, contained=False)
+    assert check is not None and check.status == environment.WARN   # port 1 does not answer
+
+
+def test_doctor_judges_the_ev_target_on_a_profile_without_a_sandbox(monkeypatch) -> None:
+    """A profile with no Docker sandbox got no EV target row at all; it gets one now, and a
+    Docker sandbox profile keeps its own `sandbox EV reachability` row instead of a second one."""
+    monkeypatch.setenv("EV_API_COLLECTION", "/tmp/does-not-need-to-exist.json")
+    monkeypatch.setenv("EV_TARGET_URL", "http://127.0.0.1:1")
+    checks = environment.ev_target_checks(
+        Config({"step6_exploit_verification": {"enabled": "auto"}}))
+    assert [(c.name, c.status) for c in checks] == [("EV target", environment.WARN)]
+    assert "host.docker.internal" not in checks[0].detail
+    contained = Config({"step6_exploit_verification": {"enabled": "auto"},
+                        "sandbox": {"via": "docker", "egress": "open"}})
+    assert environment.ev_target_checks(contained) == []
+
+
 def test_ev_egress_check_blocks_mediated_plus_armed_ev(monkeypatch) -> None:
     """The gate refuses mediated+EV at preflight; doctor must say so first."""
     monkeypatch.setenv("EV_API_COLLECTION", "/tmp/does-not-need-to-exist.json")
@@ -355,13 +502,154 @@ def test_egress_proxy_image_blocks_when_the_sidecar_tag_is_absent() -> None:
     assert "never pulled" in checks[0].detail
 
 
-def test_egress_proxy_image_reports_the_allowlist_size() -> None:
+def test_egress_proxy_image_reports_the_allowlist_size(monkeypatch: pytest.MonkeyPatch) -> None:
     """Provider hosts are derived even with an empty operator list, so a mediated run
     is usable as shipped rather than refusing every CONNECT."""
-    checks = environment._egress_image_checks(_client(labels={}),
-                                              _egress_cfg("mediated"))
+    _clear_endpoint_env(monkeypatch)
+    checks = environment._egress_image_checks(_client(labels={}), _sandbox_cfg()[1])
     assert [c.status for c in checks] == [environment.OK]
-    assert "host(s)" in checks[0].detail
+    assert "mediated egress allowlists 1 host(s): api.anthropic.com" in checks[0].detail
+    assert "from the environment" not in checks[0].detail
+
+
+def _clear_endpoint_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Unset every variable that adds a host, so the row counts only what a test sets."""
+    for name in ("ANTHROPIC_SDK_BASE_URL", "ANTHROPIC_BASE_URL", "OPENAI_BASE_URL",
+                 "VVAHARNESS_INGEST_URL"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_egress_proxy_row_counts_the_gateway_the_environment_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The documented gateway setup puts the endpoint in ANTHROPIC_BASE_URL, which the run
+    allowlists at start (`with_env_hosts`); doctor must count it, not say 0 hosts."""
+    _clear_endpoint_env(monkeypatch)
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://gw.corp.example/")
+    checks = environment._egress_image_checks(_client(labels={}), _sandbox_cfg()[1])
+    assert [c.status for c in checks] == [environment.OK]
+    assert ("mediated egress allowlists 1 host(s): gw.corp.example (from the environment)"
+            in checks[0].detail)
+
+
+def test_egress_proxy_row_counts_grant_and_environment_hosts_under_scoped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The scoped case undercounted the same way: the gateway joins the grant's host. A profile
+    naming no model keeps the OpenAI default too, since nothing names that provider's endpoint."""
+    _clear_endpoint_env(monkeypatch)
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://gw.corp.example/")
+    plugin = {"name": "semgrep", "configs": [], "rulesets": ["p/python"]}
+    scfg = load_sandbox_config(Config({
+        "sandbox": {"via": "docker", "egress": "scoped", "egress_grants": ["semgrep"]},
+        "sdk": {"plugins": [plugin]},
+    }))
+    detail = environment._egress_image_checks(_client(labels={}), scfg)[0].detail
+    assert ("scoped egress allowlists 3 host(s): api.openai.com, "
+            "gw.corp.example (from the environment), semgrep.dev; grants: semgrep") in detail
+
+
+def test_egress_proxy_row_does_not_count_a_loopback_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A loopback endpoint names the container itself, so the run never allowlists it."""
+    _clear_endpoint_env(monkeypatch)
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:8080/")
+    detail = environment._egress_image_checks(_client(labels={}), _sandbox_cfg()[1])[0].detail
+    assert "allowlists 0 host(s)" in detail
+    assert "127.0.0.1" not in detail
+
+
+def test_egress_proxy_row_blocks_on_an_endpoint_the_run_would_refuse(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A malformed endpoint variable fails the run at start; doctor must say so first."""
+    _clear_endpoint_env(monkeypatch)
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://gw.corp.example:8443/v1")
+    checks = environment._egress_image_checks(_client(labels={}), _sandbox_cfg()[1])
+    assert [c.status for c in checks] == [environment.FAIL]
+    assert checks[0].required is True
+    assert "ANTHROPIC_BASE_URL names port 8443" in checks[0].detail
+
+
+def test_egress_proxy_row_takes_a_userinfo_endpoint_with_a_port_by_its_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`user:pw@host:443` holds two colons; it is the host, not an IPv6 literal to refuse."""
+    _clear_endpoint_env(monkeypatch)
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://qa-user:qa-S3cret@gw.corp.example:443/")
+    checks = environment._egress_image_checks(_client(labels={}), _sandbox_cfg()[1])
+    assert [c.status for c in checks] == [environment.OK]
+    assert "1 host(s): gw.corp.example (from the environment)" in checks[0].detail
+    assert "qa-S3cret" not in checks[0].detail
+
+
+@pytest.mark.parametrize("url", [
+    "https://qa-user:qa-S3cret@gw.corp.example:abc/",
+    "qa-user:qa-S3cret@2001:db8::10",
+])
+def test_egress_proxy_row_refusal_never_quotes_the_userinfo(
+    monkeypatch: pytest.MonkeyPatch, url: str,
+) -> None:
+    """The run's refusal reaches doctor's output and the log: no password in it."""
+    _clear_endpoint_env(monkeypatch)
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", url)
+    checks = environment._egress_image_checks(_client(labels={}), _sandbox_cfg()[1])
+    assert [c.status for c in checks] == [environment.FAIL]
+    assert "qa-S3cret" not in checks[0].detail
+    assert "qa-user" not in checks[0].detail
+
+
+def test_egress_proxy_row_skips_a_loopback_endpoint_with_userinfo_and_a_port(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Loopback is skipped whatever the userinfo, as it is without one, not refused by port."""
+    _clear_endpoint_env(monkeypatch)
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://qa-user:qa-S3cret@localhost:8080/")
+    checks = environment._egress_image_checks(_client(labels={}), _sandbox_cfg()[1])
+    assert [c.status for c in checks] == [environment.OK]
+    assert "allowlists 0 host(s)" in checks[0].detail
+
+
+def test_loopback_message_quotes_scheme_and_host_only() -> None:
+    """The loopback WARN names the endpoint without its userinfo, path or query."""
+    from vvaharness.backends.sandbox.models import loopback_message
+    msg = loopback_message("ANTHROPIC_BASE_URL",
+                           "http://qa-user:qa-S3cret@127.0.0.1:8080/v1?token=qa-T0ken")
+    assert "'http://127.0.0.1:8080'" in msg
+    assert "qa-S3cret" not in msg
+    assert "qa-T0ken" not in msg
+
+
+@pytest.mark.parametrize("url", [
+    "https://qa-user:qa-S3#cret@gw.corp.example:443/",
+    "https://qa-user:qa-S3/cret@gw.corp.example",
+    "https://qa-user:qa-S3?cret@gw.corp.example",
+    "https://qa-user:qa-S3[cret@gw.corp.example",
+    "https://qa-user:qa-S3]cret@gw.corp.example",
+])
+def test_egress_proxy_row_refuses_a_password_urllib_splits_without_quoting_it(
+    monkeypatch: pytest.MonkeyPatch, url: str,
+) -> None:
+    """Regression guard: an unencoded `#`, `/` or `?` in a password ends the netloc early, so
+    the username read as the host and the refusal printed the password; a bracket raised a
+    ValueError past doctor."""
+    _clear_endpoint_env(monkeypatch)
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", url)
+    checks = environment._egress_image_checks(_client(labels={}), _sandbox_cfg()[1])
+    assert [c.status for c in checks] == [environment.FAIL]
+    assert "is not a URL vvaharness can read a host from" in checks[0].detail
+    assert "qa-S3" not in checks[0].detail
+    assert "qa-user" not in checks[0].detail
+
+
+def test_a_url_without_userinfo_reads_its_host_as_before() -> None:
+    """The readability guard changes nothing for an ordinary endpoint."""
+    from vvaharness.backends.sandbox.models import host_of, shown
+    assert host_of("https://gw.corp.example:443/v1?x=1") == "gw.corp.example"
+    assert host_of("gw.corp.example:443") == "gw.corp.example"
+    assert host_of("2001:db8::10") == "2001:db8::10"
+    assert shown("https://gw.corp.example:443/v1?token=qa-T0ken") == "https://gw.corp.example:443"
 
 
 def test_sandbox_checks_are_empty_without_a_sandbox_block() -> None:
@@ -384,3 +672,38 @@ def test_sandbox_checks_report_the_axes_the_operator_wrote(monkeypatch) -> None:
     checks = environment.sandbox_checks(cfg)
     assert checks[0].status == environment.FAIL and checks[0].required is True
     assert "fs:read-only egress:none" in checks[0].detail
+
+
+def _overlaid(models: dict, **steps) -> Config:
+    """The shipped sandbox.yaml with a `config.local.yaml`-style overlay of *models* and steps."""
+    data = dict(_sandbox_cfg()[0]._data)
+    return Config({**data, "models": {**data["models"], **models}, **steps})
+
+
+def test_the_shipped_sandbox_profile_has_no_route_the_image_cannot_run(monkeypatch) -> None:
+    monkeypatch.delenv("EV_API_COLLECTION", raising=False)
+    assert environment._image_routes_check(_sandbox_cfg()[0]) is None
+
+
+def test_doctor_blocks_on_a_cli_role_the_image_cannot_run(monkeypatch) -> None:
+    """Regression guard: doctor probed the HOST `claude`, reported 0 blocking issues, and the
+    contained scan then failed. The row blocks -- which also skips the live probe -- and is
+    shown even when the daemon is unreachable, since it depends only on the profile."""
+    _hide_docker_extra(monkeypatch)
+    monkeypatch.delenv("EV_API_COLLECTION", raising=False)
+    cfg = _overlaid({"deepdive": {"id": "claude-opus-4-7", "via": "cli", "provider": "anthropic"}})
+    rows = {c.name: c for c in environment.sandbox_checks(cfg)}
+    row = rows["sandbox model routes"]
+    assert row.status == environment.FAIL and row.required is True
+    assert "models.deepdive (via: cli)" in row.detail
+    assert "--no-sandbox" in row.detail
+
+
+def test_doctor_blocks_on_s10_only_when_it_is_turned_on(monkeypatch) -> None:
+    monkeypatch.delenv("EV_API_COLLECTION", raising=False)
+    off = _overlaid({"remediate": {"id": "claude-opus-4-7", "via": "cli"}})
+    assert environment._image_routes_check(off) is None
+    on = _overlaid({"remediate": {"id": "claude-opus-4-7", "via": "cli"}},
+                   step_remediate={"enabled": True})
+    row = environment._image_routes_check(on)
+    assert row is not None and "models.remediate" in row.detail

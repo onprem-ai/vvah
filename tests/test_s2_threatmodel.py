@@ -35,10 +35,10 @@ import pytest
 from fixtures import repo_builders
 from fixtures.ctx_builders import make_ctx
 
+from vvaharness.codegraph.security.view import SecurityView
 from vvaharness.evidence import (
     ThreatEvidence,
     _apply_manifest_total_cap,
-    _contained,
     _find_manifests,
     _read_capped,
     _select_config_reps,
@@ -48,6 +48,7 @@ from vvaharness.evidence import (
 from vvaharness.models import (
     AppProfile,
     Asset,
+    Sink,
     Threat,
     ThreatModel,
     TrustBoundary,
@@ -57,6 +58,7 @@ from vvaharness.pipeline.stages import s2
 from vvaharness.rules.repo_kinds import BASELINES, STRIDE_BY_KIND, repo_kind
 from vvaharness.util import errlog
 from vvaharness.util.counters import COUNTERS
+from vvaharness.util.paths import within_repo
 
 # COUNTERS isolation is provided by the autouse _reset_stage_counters fixture
 # in tests/conftest.py (reset before and after every test).
@@ -80,8 +82,8 @@ def _threat(tid: str, *, surface: str, threat: str = "threat",
 def _minimal_ev(**overrides) -> ThreatEvidence:
     fields = {
         "file_count": 0, "original_file_count": 0, "primary_language": "",
-        "languages": (), "top_dirs": (), "modules": (), "modules_truncated": False,
-        "entry_points": (), "entry_points_truncated": False,
+        "languages": (), "top_dirs": (), "modules": (),
+        "entry_points": (),
         "config_reps": (), "api_artefacts": (), "docs": (), "manifests": (),
         "s1_notes": "",
     }
@@ -89,9 +91,6 @@ def _minimal_ev(**overrides) -> ThreatEvidence:
     return ThreatEvidence(**fields)
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Deterministic threat ranking (replaces positional truncation)
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_ascending_severity_input_keeps_the_most_severe_threats():
     tm = ThreatModel(threats=[
@@ -188,33 +187,6 @@ def test_near_duplicate_threats_on_different_surfaces_both_survive():
     assert {t.id for t in capped.threats} == {"T1", "T2"}
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Cap assets / trust boundaries
-# ─────────────────────────────────────────────────────────────────────────────
-
-def test_asset_cap_keeps_highest_sensitivity_first():
-    assets = [Asset(name=f"low{i}", sensitivity="low") for i in range(90)] + \
-             [Asset(name=f"crit{i}", sensitivity="critical") for i in range(10)]
-    tm = ThreatModel(assets=assets)
-    capped = s2._cap_assets(tm, 40)
-    assert len(capped.assets) == 40
-    assert all(a.sensitivity == "critical" for a in capped.assets[:10])
-
-
-def test_trust_boundary_cap_keeps_highest_reachable_asset_count_first():
-    boundaries = [TrustBoundary(entry_point=f"ep{i}", crossing="x", reachable_assets=["a"])
-                 for i in range(70)]
-    boundaries[35] = TrustBoundary(entry_point="big", crossing="x",
-                                   reachable_assets=["a", "b", "c"])
-    tm = ThreatModel(trust_boundaries=boundaries)
-    capped = s2._cap_boundaries(tm, 60)
-    assert len(capped.trust_boundaries) == 60
-    assert capped.trust_boundaries[0].entry_point == "big"
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Baseline block: mandatory disposition with stable ids
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_omit_silently_language_is_absent_from_the_module():
     src = Path(s2.__file__).read_text(encoding="utf-8")
@@ -231,12 +203,43 @@ def test_baseline_audit_flags_items_with_neither_disposition():
     assert undisposed == {"BL-LIB-DESER", "BL-LIB-REDOS"}
 
 
+def test_baseline_audit_credits_every_id_a_threat_names():
+    tm = ThreatModel(threats=[_threat("T1", surface="ep",
+                                      evidence="baseline: BL-IAC-PRIV; baseline: BL-IAC-NET")])
+    assert s2._baseline_audit(tm, {"iac"}) == {
+        bid for bid, _ in BASELINES["iac"]} - {"BL-IAC-PRIV", "BL-IAC-NET"}
+
+
 def test_baseline_audit_reports_nothing_undisposed_once_every_item_has_a_trace():
     kinds = {"iac"}
     ids = [bid for bid, _ in BASELINES["iac"]]
     tm = ThreatModel(threats=[_threat(f"T{i}", surface="ep", evidence=f"baseline: {bid}")
                               for i, bid in enumerate(ids)])
     assert s2._baseline_audit(tm, kinds) == set()
+
+
+def test_record_threat_prompts_tell_the_model_to_use_the_name_its_tool_list_shows():
+    from vvaharness.pipeline.stages.s2.prompts import (
+        _RECORD_THREAT_SYSTEM_LINE,
+        _record_threat_reminder,
+    )
+    note = "call each by the name your tool list shows"
+    assert note in _RECORD_THREAT_SYSTEM_LINE
+    assert note in _record_threat_reminder(True)
+
+
+def test_record_threat_prompts_and_the_batch_tool_keep_one_threat_per_weakness_and_surface():
+    from vvaharness.pipeline.stages.s2.prompts import (
+        _RECORD_THREAT_SYSTEM_LINE,
+        _record_threat_reminder,
+    )
+    from vvaharness.pipeline.stages.s2.record_threat_tool import (
+        ONE_THREAT_PER_ITEM,
+        build_record_threat_tools,
+    )
+    batch = build_record_threat_tools("scan", None)[1]  # type: ignore[arg-type]
+    for text in (_RECORD_THREAT_SYSTEM_LINE, _record_threat_reminder(True), batch.description):
+        assert ONE_THREAT_PER_ITEM in text
 
 
 def test_baseline_block_compiles_and_renders_kind_set_and_evidence_prefix():
@@ -255,6 +258,16 @@ def test_baseline_block_mode_none_yields_no_text():
     assert text == ""
 
 
+def test_surface_files_rule_accepts_a_seen_path_outside_a_cut_inventory():
+    assert ("When that list was cut, a real in-scope path that you saw elsewhere in this prompt or in "
+            "a file you read is valid too.") in " ".join(s2.SYSTEM.split())
+
+
+def test_baseline_rule_asks_for_a_path_in_the_field_that_gets_a_review_unit():
+    _, text = s2._baseline_block(_minimal_ev(), None, "owasp")
+    assert 'give "surface_files" a real path' in text
+
+
 def test_baseline_ids_match_the_documented_set():
     expected = {
         "web-api": {"BL-WEB-A01", "BL-WEB-A02", "BL-WEB-A03", "BL-WEB-A04",
@@ -270,9 +283,6 @@ def test_baseline_ids_match_the_documented_set():
         assert {bid for bid, _ in BASELINES[kind]} == ids
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# SYSTEM prompt edits (model-behaviour defects: prompt-text assertions only)
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_system_prompt_no_longer_asks_the_model_to_sort():
     assert "Sort by (impact,likelihood)" not in s2.SYSTEM
@@ -293,9 +303,44 @@ def test_system_prompt_has_no_stride_output_field():
     assert '"stride"' not in s2.SYSTEM
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Robustness: timeout, emptiness detection, correct `_errlog` usage
-# ─────────────────────────────────────────────────────────────────────────────
+def test_system_prompt_has_an_enables_step():
+    assert "ENABLES" in s2.SYSTEM
+    assert '"enables"' in s2.SYSTEM
+    assert "not speculative" in s2.SYSTEM
+
+
+def test_system_prompt_makes_a_threat_one_cwe_at_one_surface():
+    assert "ONE weakness class at ONE surface" in s2.SYSTEM
+    assert '"cwe"' in s2.SYSTEM
+
+
+def test_system_prompt_never_claims_the_source_is_unavailable():
+    from vvaharness.pipeline.stages.s2.prompts import agentic_system
+    for text in (s2.SYSTEM, agentic_system(True)):
+        assert "NOT the source code" not in text
+        assert "not source code" not in text
+
+
+def test_tool_route_submits_by_tool_and_carries_the_procedure():
+    from vvaharness.pipeline.stages.s2.prompts import agentic_system
+    text = agentic_system(True)
+    assert "calling the ThreatModel tool" in text
+    assert "ONLY a JSON object" not in text
+    assert "# Threat-Modeling Procedure" in text
+
+
+def test_text_route_keeps_the_json_contract():
+    from vvaharness.pipeline.stages.s2.prompts import agentic_system
+    assert "ONLY a JSON object" in agentic_system(False)
+
+
+def test_system_prompt_asks_for_stride_type_and_site_citations():
+    assert '"stride_type"' in s2.SYSTEM
+    assert '"related_sinks"' in s2.SYSTEM
+    assert '"related_entry_points"' in s2.SYSTEM
+    assert "Copy, never" in s2.SYSTEM
+
+
 
 def _cfg(**step2_kwargs):
     return SimpleNamespace(
@@ -358,18 +403,6 @@ def test_empty_json_response_yields_empty_model_and_zero_threat_record(monkeypat
     assert errlog.counts_by_stage().get("s2", 0) >= 1
 
 
-def test_timeout_kwarg_is_forwarded_to_prompt(monkeypatch):
-    stub = _agentic(monkeypatch, _valid_tm_json())
-    s2.run("/nonexistent-repo", "repo", _cfg(timeout=42), [], [])
-    assert stub.calls[-1]["kw"]["timeout"] == 42
-
-
-def test_default_timeout_matches_the_registered_default(monkeypatch):
-    stub = _agentic(monkeypatch, _valid_tm_json())
-    s2.run("/nonexistent-repo", "repo", _cfg(), [], [])
-    assert stub.calls[-1]["kw"]["timeout"] == 1800
-
-
 def test_ctx_present_prints_no_stray_console_line(monkeypatch, capsys):
     """An unconditional `[s2] ctx: ...` print used to duplicate the
     log.debug call right after it on every run with a ctx — pure console
@@ -399,17 +432,48 @@ def test_errlog_module_is_imported_and_used_as_a_module_not_called_directly():
     assert "_errlog.log(" in src
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Repo-kind classifier
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_framework_kind_entry_points_alone_classify_as_web_api(ctx_framework_eps):
     """300 unauthenticated `framework`-kind entry points and no
     other web-api signal (no API artefacts, no framework-name manifest text)
     must still be classified web-api, not the 4-item library default."""
-    cfg = SimpleNamespace(step2=SimpleNamespace())
-    ev = gather("/nonexistent-repo", cfg, ctx_framework_eps)
+    ev = gather("/nonexistent-repo", ctx_framework_eps)
     assert "web-api" in repo_kind(ev, ctx_framework_eps)
+
+
+def test_render_known_chains_block_formats_one_chain_per_line():
+    from vvaharness.evidence import render_known_chains_block
+
+    ev = _minimal_ev(chains=(("request.args", "app.py", 2, "app.py", 5, "execute", "CWE-89"),))
+    block = render_known_chains_block(ev)
+    assert block == "  - request.args (app.py:2) -> app.py:5::execute [CWE-89]"
+
+
+def test_gather_reads_chains_straight_off_the_graph_handle():
+    """A confirmed source reaching a confirmed sink shows up in `ev.chains`, read straight off
+    `ctx.graph_handle` rather than through the AST frontier that bounds sinks/entry_points."""
+    from vvaharness.codegraph.security.reach import CodeIndex, Symbol
+    from vvaharness.codegraph.security.view import EntryPointNode, SecurityView
+    from vvaharness.codegraph.security.view import Sink as ViewSink
+    from vvaharness.codegraph.security.view import Source as ViewSource
+
+    index = CodeIndex(symbols={
+        "sym1": Symbol(id="sym1", name="handle", path="app.py", start=1, end=10, body=""),
+    })
+    view = SecurityView(
+        index=index,
+        entry_points={"sym1": EntryPointNode(label="handle", kind="network", path="app.py",
+                                             line1=1, end1=10)},
+        sinks=[ViewSink(path="app.py", line=5, callee="execute", family="sql",
+                        construction="", symbol_id="sym1", status="reached", entry="handle",
+                        cwe="CWE-89")],
+        sources=[ViewSource(path="app.py", line=2, name="request.args", symbol_id="sym1")],
+    )
+    ctx = make_ctx(all_files=["app.py"], graph_handle=SimpleNamespace(security_view=view))
+
+    ev = gather("/nonexistent-repo", ctx)
+
+    assert ev.chains == (("request.args", "app.py", 2, "app.py", 5, "execute", "CWE-89"),)
 
 
 def test_stride_by_kind_covers_framework_like_network():
@@ -502,61 +566,6 @@ def test_twelve_package_json_do_not_crowd_out_the_one_pom_xml(tmp_path):
     assert kinds.count("package.json") <= 2
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Cap sanitization
-# ─────────────────────────────────────────────────────────────────────────────
-
-def test_cap_int_zero_means_emit_none():
-    assert s2._cap_int(SimpleNamespace(max_assets=0), "max_assets", 40) == 0
-
-
-def test_cap_int_negative_falls_back_to_default():
-    assert s2._cap_int(SimpleNamespace(max_assets=-5), "max_assets", 40) == 40
-
-
-def test_cap_int_non_numeric_falls_back_to_default():
-    assert s2._cap_int(SimpleNamespace(max_assets="abc"), "max_assets", 40) == 40
-
-
-def test_negative_max_threats_falls_back_to_default_not_len_minus_one(monkeypatch):
-    threats = [{"id": f"T{i}", "threat": "x", "surface_files": [], "actor": "remote_unauth",
-               "surface": f"ep{i}", "asset": "a", "impact": "high",
-               "likelihood": "likely"} for i in range(3)]
-    _agentic(monkeypatch, json.dumps({
-        "system_context": "c", "assets": [{"name": "a", "sensitivity": "high"}],
-        "trust_boundaries": [{"entry_point": f"ep{i}", "crossing": "x"} for i in range(3)],
-        "threats": threats, "open_questions": [],
-    }))
-    tm = s2.run("/nonexistent-repo", "repo", _cfg(max_threats=-1), [], [])
-    assert len(tm.threats) == 3
-
-
-def test_non_numeric_max_threats_falls_back_to_default_without_raising(monkeypatch):
-    threats = [{"id": f"T{i}", "threat": "x", "surface_files": [], "actor": "remote_unauth",
-               "surface": f"ep{i}", "asset": "a", "impact": "high",
-               "likelihood": "likely"} for i in range(3)]
-    _agentic(monkeypatch, json.dumps({
-        "system_context": "c", "assets": [], "trust_boundaries": [],
-        "threats": threats, "open_questions": [],
-    }))
-    tm = s2.run("/nonexistent-repo", "repo", _cfg(max_threats="abc"), [], [])
-    assert len(tm.threats) == 3
-
-
-def test_max_threats_zero_yields_zero_threats(monkeypatch):
-    threats = [{"id": "T1", "threat": "x", "surface_files": [], "actor": "remote_unauth", "surface": "ep",
-               "asset": "a", "impact": "high", "likelihood": "likely"}]
-    _agentic(monkeypatch, json.dumps({
-        "system_context": "c", "assets": [], "trust_boundaries": [],
-        "threats": threats, "open_questions": [],
-    }))
-    tm = s2.run("/nonexistent-repo", "repo", _cfg(max_threats=0), [], [])
-    assert tm.threats == []
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Repo-shape evidence from the full file list, not the AST frontier sample
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_shape_blocks_see_every_top_level_directory_not_just_the_frontier(repo_deep):
     """repo_deep has repo_builders.N_SERVICES (12) top-level
@@ -566,8 +575,7 @@ def test_shape_blocks_see_every_top_level_directory_not_just_the_frontier(repo_d
     disappears from the evidence entirely despite being real."""
     all_files = repo_builders.all_files_of(repo_deep)
     ctx = make_ctx(repo_root=str(repo_deep), all_files=all_files)
-    cfg = SimpleNamespace(step2=SimpleNamespace())
-    ev = gather(str(repo_deep), cfg, ctx)
+    ev = gather(str(repo_deep), ctx)
     assert len(ev.top_dirs) == repo_builders.N_SERVICES
     assert len(ev.config_reps) == repo_builders.N_SERVICES
 
@@ -591,9 +599,6 @@ def test_config_reps_prefer_security_named_basenames_within_a_directory():
     assert reps == ["svc/application.yml"]
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Document and manifest budgeting
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_threat_model_doc_is_not_starved_by_readme_and_security(tmp_path):
     """Regression: with a README-first candidate order, README.md and
@@ -603,8 +608,7 @@ def test_threat_model_doc_is_not_starved_by_readme_and_security(tmp_path):
     the remaining budget into thirds instead of halves fixes it."""
     for name in ("README.md", "SECURITY.md", "THREAT_MODEL.md", "ARCHITECTURE.md"):
         (tmp_path / name).write_text("x" * 15000, encoding="utf-8")
-    cfg = SimpleNamespace(step2=SimpleNamespace())
-    ev = gather(str(tmp_path), cfg, None)
+    ev = gather(str(tmp_path), None)
     names = {n for n, _ in ev.docs}
     assert "THREAT_MODEL.md" in names
 
@@ -612,8 +616,7 @@ def test_threat_model_doc_is_not_starved_by_readme_and_security(tmp_path):
 def test_large_readme_is_truncated_while_small_threat_model_doc_survives_whole(tmp_path):
     (tmp_path / "README.md").write_text("R" * 60000, encoding="utf-8")
     (tmp_path / "THREAT_MODEL.md").write_text("T" * 2000, encoding="utf-8")
-    cfg = SimpleNamespace(step2=SimpleNamespace())
-    ev = gather(str(tmp_path), cfg, None)
+    ev = gather(str(tmp_path), None)
     docs = dict(ev.docs)
     assert docs["THREAT_MODEL.md"] == "T" * 2000
     assert docs["README.md"].startswith("R" * 100)
@@ -649,8 +652,7 @@ def test_malformed_manifest_of_each_format_falls_back_without_raising():
 def test_web_framework_signal_survives_manifest_truncation_package_json(tmp_path):
     payload = {"_comment": "m" * 5000, "dependencies": {"express": "^4.18.0"}}
     (tmp_path / "package.json").write_text(json.dumps(payload), encoding="utf-8")
-    cfg = SimpleNamespace(step2=SimpleNamespace(max_manifest_chars=4000))
-    ev = gather(str(tmp_path), cfg, None)
+    ev = gather(str(tmp_path), None)
     assert "web-api" in repo_kind(ev, None)
 
 
@@ -658,27 +660,21 @@ def test_web_framework_signal_survives_manifest_truncation_pyproject_toml(tmp_pa
     padding = "# padding line\n" * 800
     (tmp_path / "pyproject.toml").write_text(
         padding + '[project]\nname = "x"\ndependencies = ["fastapi"]\n', encoding="utf-8")
-    cfg = SimpleNamespace(step2=SimpleNamespace(max_manifest_chars=4000))
-    ev = gather(str(tmp_path), cfg, None)
+    ev = gather(str(tmp_path), None)
     assert "web-api" in repo_kind(ev, None)
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Containment: keep host files out of the prompt
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_symlink_escaping_the_repo_root_is_not_read(repo_symlink_escape):
     ns = repo_symlink_escape
-    cfg = SimpleNamespace(step2=SimpleNamespace())
-    ev = gather(str(ns.root), cfg, None)
+    ev = gather(str(ns.root), None)
     bodies = " ".join(body for _, body in ev.docs)
     assert ns.escape_marker not in bodies
 
 
 def test_in_repo_symlink_is_still_read(repo_symlink_escape):
     ns = repo_symlink_escape
-    cfg = SimpleNamespace(step2=SimpleNamespace())
-    ev = gather(str(ns.root), cfg, None)
+    ev = gather(str(ns.root), None)
     bodies = " ".join(body for _, body in ev.docs)
     assert ns.in_repo_marker in bodies
 
@@ -689,15 +685,13 @@ def test_repo_root_itself_as_a_symlink_still_works(tmp_path):
     (real_root / "README.md").write_text("hello from the real root", encoding="utf-8")
     link_root = tmp_path / "link_repo"
     link_root.symlink_to(real_root)
-    cfg = SimpleNamespace(step2=SimpleNamespace())
-    ev = gather(str(link_root), cfg, None)
+    ev = gather(str(link_root), None)
     assert dict(ev.docs).get("README.md") == "hello from the real root"
 
 
 def test_symlink_escape_is_logged_once_via_errlog(repo_symlink_escape):
     ns = repo_symlink_escape
-    cfg = SimpleNamespace(step2=SimpleNamespace())
-    gather(str(ns.root), cfg, None)
+    gather(str(ns.root), None)
     assert errlog.counts_by_stage().get("s2", 0) >= 1
 
 
@@ -707,18 +701,15 @@ def test_dangling_symlink_returns_empty_without_raising(tmp_path):
     assert _read_capped(tmp_path, link, 100) == ""
 
 
-def test_contained_rejects_a_path_that_merely_shares_a_string_prefix(tmp_path):
+def test_within_repo_rejects_a_path_that_merely_shares_a_string_prefix(tmp_path):
     root = tmp_path / "repo"
     root.mkdir()
     evil = tmp_path / "repo-evil"
     evil.mkdir()
     (evil / "secret.txt").write_text("nope", encoding="utf-8")
-    assert _contained(root, evil / "secret.txt") is None
+    assert within_repo(root, evil / "secret.txt") is None
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Prompt block reorder; `repo_root` removed
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_repo_root_is_not_a_parameter_of_the_user_prompt_builder():
     import inspect
@@ -728,15 +719,13 @@ def test_repo_root_is_not_a_parameter_of_the_user_prompt_builder():
 
 def test_repo_root_does_not_appear_anywhere_in_the_rendered_prompt(tmp_path):
     host_marker = str(tmp_path)
-    cfg = SimpleNamespace(step2=SimpleNamespace())
-    ev = gather(str(tmp_path), cfg, None)
+    ev = gather(str(tmp_path), None)
     text = s2._build_user_prompt("fixture-repo", ev, [], [])
     assert host_marker not in text
 
 
 def test_prompt_block_header_sequence_matches_the_layout_law(tmp_path):
-    cfg = SimpleNamespace(step2=SimpleNamespace())
-    ev = gather(str(tmp_path), cfg, None)
+    ev = gather(str(tmp_path), None)
     text = s2._build_user_prompt("fixture-repo", ev, [], [])
     headers = [
         "LANGUAGE BREAKDOWN:",
@@ -755,24 +744,39 @@ def test_prompt_block_header_sequence_matches_the_layout_law(tmp_path):
     assert positions == sorted(positions)
 
 
+def test_known_sinks_block_renders_none_when_the_graph_has_no_sinks(tmp_path):
+    ev = gather(str(tmp_path), None)
+    text = s2._build_user_prompt("fixture-repo", ev, [], [])
+    assert "KNOWN SITES" in text
+    assert text.index("KNOWN SITES") > text.index("ENTRY POINTS (")
+    assert "(none)" in text.split("KNOWN SITES")[1].split("KNOWN SOURCE")[0]
+
+
+def test_known_sinks_block_lists_a_graph_sourced_sink(tmp_path):
+    ctx = make_ctx(all_files=["handlers.py"],
+                   unsafe_sinks=[Sink(file="handlers.py", line=42, function="check_output",
+                                      cwe=["CWE-78"])])
+    ev = gather(str(tmp_path), ctx)
+    assert ev.sinks == (("injection-sink", "CWE-78", "handlers.py", 42, "check_output"),)
+    text = s2._build_user_prompt("fixture-repo", ev, [], [])
+    assert "handlers.py:42::check_output" in text
+
+
 def test_cmdb_block_omitted_when_app_profile_is_absent(tmp_path):
-    cfg = SimpleNamespace(step2=SimpleNamespace())
-    ev = gather(str(tmp_path), cfg, None)
+    ev = gather(str(tmp_path), None)
     text = s2._build_user_prompt("fixture-repo", ev, [], [], app_profile=None)
     assert "CMDB APPLICATION PROFILE" not in text
 
 
 def test_cmdb_block_present_and_ordered_before_language_breakdown(tmp_path):
-    cfg = SimpleNamespace(step2=SimpleNamespace())
-    ev = gather(str(tmp_path), cfg, None)
+    ev = gather(str(tmp_path), None)
     profile = AppProfile(application_id="APP1", externally_facing=True)
     text = s2._build_user_prompt("fixture-repo", ev, [], [], app_profile=profile)
     assert text.index("CMDB APPLICATION PROFILE") < text.index("LANGUAGE BREAKDOWN:")
 
 
 def test_minimum_baseline_block_is_ordered_first(tmp_path):
-    cfg = SimpleNamespace(step2=SimpleNamespace())
-    ev = gather(str(tmp_path), cfg, None)
+    ev = gather(str(tmp_path), None)
     _, baseline = s2._baseline_block(ev, None, "owasp")
     text = s2._build_user_prompt("fixture-repo", ev, [], [],
                                              baseline_block=baseline)
@@ -786,22 +790,19 @@ def test_reorder_preserves_every_block_header(tmp_path):
     an earlier name claimed a five-percent bound that the body never checked,
     so the test could not fail on any length change at all.
     """
-    cfg = SimpleNamespace(step2=SimpleNamespace())
-    ev = gather(str(tmp_path), cfg, None)
+    ev = gather(str(tmp_path), None)
     text = s2._build_user_prompt("fixture-repo", ev, [], [])
     for header in ("LANGUAGE BREAKDOWN:", "COMPONENTS (top-level directories):",
                   "DOCUMENTATION:", "BUILD / DEPENDENCY MANIFESTS:"):
         assert header in text
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# The one orchestrator-side checkpoint guard
-# ─────────────────────────────────────────────────────────────────────────────
 
 def _minimal_scan_cfg(tmp_path):
     return SimpleNamespace(
         models=SimpleNamespace(threatmodel="stub-threatmodel", preprocess="stub-preprocess"),
         step0=SimpleNamespace(), step1=SimpleNamespace(), step2=SimpleNamespace(),
+        diff_scan=SimpleNamespace(),
         inject=SimpleNamespace(cve_file=str(tmp_path / "no-cves.json"),
                                controls_file=str(tmp_path / "no-controls.yaml")),
         _data={},
@@ -823,11 +824,8 @@ def _run_scan_through_s2(tmp_path, monkeypatch, *, tm: ThreatModel):
 
     saved: list[tuple[str, object]] = []
     monkeypatch.setattr(scan_mod, "save_ckpt",
-                        lambda ckpt_dir, run_id, step, obj: saved.append((step, obj)))
-    monkeypatch.setattr(scan_mod._store, "register_run", lambda *a, **k: None)
-    monkeypatch.setattr(scan_mod._store, "reset_run", lambda *a, **k: 0)
-    monkeypatch.setattr(scan_mod._store, "save_callgraph", lambda *a, **k: None)
-    monkeypatch.setattr(scan_mod._store, "load_callgraph", lambda *a, **k: None)
+                        lambda ckpt_dir, repo_id, step, obj: saved.append((step, obj)))
+    monkeypatch.setattr(scan_mod._store, "register_repo", lambda *a, **k: None)
 
     args = SimpleNamespace(resume=False, stop_after="s2",
                            config=str(tmp_path / "config.yaml"), auto_step1=False)
@@ -860,10 +858,7 @@ def test_scan_repo_does_not_double_log_a_call_failure_s2_already_recorded(
                         lambda *a, **k: SimpleNamespace(all_files=[]))
     monkeypatch.setattr(scan_mod.s2, "run", _raise_already_logged)
     monkeypatch.setattr(scan_mod, "save_ckpt", lambda *a, **k: None)
-    monkeypatch.setattr(scan_mod._store, "register_run", lambda *a, **k: None)
-    monkeypatch.setattr(scan_mod._store, "reset_run", lambda *a, **k: 0)
-    monkeypatch.setattr(scan_mod._store, "save_callgraph", lambda *a, **k: None)
-    monkeypatch.setattr(scan_mod._store, "load_callgraph", lambda *a, **k: None)
+    monkeypatch.setattr(scan_mod._store, "register_repo", lambda *a, **k: None)
 
     args = SimpleNamespace(resume=False, stop_after="s2",
                            config=str(tmp_path / "config.yaml"), auto_step1=False)
@@ -944,13 +939,6 @@ def test_an_unparseable_id_does_not_take_down_the_stage():
     assert _id_ordinal("T²") == 1_000_000
     assert _id_ordinal("T7") == 7
     assert _id_ordinal("THREAT-A") == 1_000_000
-
-
-def test_an_infinite_cap_falls_back_to_the_default():
-    """`max_threats: .inf` is a valid YAML scalar; `int(float("inf"))` raises
-    OverflowError, which must fall back like any other unusable value."""
-    step2 = SimpleNamespace(max_threats=float("inf"))
-    assert s2._cap_int(step2, "max_threats", 50) == 50
 
 
 # ── The baseline audit must judge the model, not the harness's own cap ────────
@@ -1076,8 +1064,7 @@ def test_run_audits_the_baseline_before_applying_the_cap(monkeypatch, tmp_path):
     ]
     _agentic(monkeypatch, json.dumps({"threats": strong + disposed}))
 
-    # A cap that keeps only the strong threats, cutting every disposition.
-    cfg = _cfg(max_threats=5)
+    cfg = _cfg()
     cfg.step2.baseline = "auto"      # _cfg pins it to "none"; the audit needs a kind
     s2.run(str(tmp_path), "repo", cfg, [], [],
                        ctx=make_ctx(repo_root=str(tmp_path),
@@ -1089,11 +1076,6 @@ def test_run_audits_the_baseline_before_applying_the_cap(monkeypatch, tmp_path):
         f"breach because the audit ran after truncation: {undisposed!r}"
     )
 
-
-# ─────────────────────────────────────────────────────────────────────────────
-# The dispatch seam: `via: deepagents` reaches the harness, everything else
-# reaches the legacy registry (the exact-kwarg tests above pin the latter).
-# ─────────────────────────────────────────────────────────────────────────────
 
 def _valid_tm_json() -> str:
     return json.dumps({
@@ -1221,3 +1203,61 @@ def test_hollow_retry_stays_on_the_deepagents_route(stub_prompt, monkeypatch):
     assert captured["options"].tool_policy.allowed_tools == ()
     assert stub_prompt.calls == [], \
         "the snapshot ask must never reach registry.prompt on this route"
+
+
+_GRAPH_NAMES = ("FindSinks", "FindSources", "InspectCode", "TraceImpact", "TraceReach")
+
+
+def test_procedure_names_graph_tools_only_when_the_session_has_them():
+    from vvaharness.pipeline.stages.s2.prompts import threat_procedure
+    assert any(n in threat_procedure(graph=True) for n in _GRAPH_NAMES)
+    assert not any(n in threat_procedure(graph=False) for n in _GRAPH_NAMES)
+    assert "At every entry point, check every family" in threat_procedure(graph=False)
+
+
+def test_tool_free_retry_keeps_the_family_table_and_the_json_contract():
+    from vvaharness.pipeline.stages.s2.prompts import snapshot_system
+    text = snapshot_system()
+    assert "This call has no tools" in text
+    assert "At every entry point, check every family" in text
+    assert "ONLY a JSON object" in text
+    assert not any(n in text for n in _GRAPH_NAMES)
+
+
+def test_procedure_hardcodes_no_call_count():
+    from vvaharness.pipeline.stages.s2.prompts import threat_procedure
+    assert "12 graph calls" not in threat_procedure(graph=True)
+
+
+def test_a_defect_in_the_chain_walk_is_not_read_as_no_chains(monkeypatch):
+    from vvaharness.evidence.gather import _sorted_chains
+
+    def _broken(self):
+        raise AttributeError("defect")
+
+    monkeypatch.setattr(SecurityView, "chains", _broken)
+    ctx = make_ctx(graph_handle=SimpleNamespace(security_view=SecurityView()))
+    with pytest.raises(AttributeError):
+        _sorted_chains(ctx, 10)
+
+
+def test_threat_model_schema_uses_only_keywords_every_route_has_carried():
+    allowed = {"$defs", "$ref", "default", "description", "enum", "items", "maximum", "minimum",
+               "properties", "required", "title", "type"}
+
+    def keywords(node) -> set[str]:
+        if isinstance(node, list):
+            return set().union(*map(keywords, node), set())
+        if not isinstance(node, dict):
+            return set()
+        found = set(node)
+        for key, value in node.items():
+            subs = value.values() if key in ("properties", "$defs") and isinstance(value, dict) else [value]
+            found.update(*map(keywords, subs), set())
+        return found
+
+    assert keywords(ThreatModel.model_json_schema()) <= allowed
+    coerced = Threat(id="T1", threat="t", actor="remote_unauth", surface="s", surface_files=[],
+                     asset="a", impact="medium", likelihood="possible",
+                     related_sinks=[["a.py", "42"]])
+    assert coerced.related_sinks == (("a.py", 42),)

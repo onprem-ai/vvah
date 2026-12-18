@@ -20,7 +20,6 @@ deliberately carry no verification entry, for either verifier — see
 """
 from __future__ import annotations
 
-import json
 import re
 
 import pytest
@@ -109,6 +108,49 @@ def test_ev_evidence_markdown_headings_neutralized():
     assert not any(line.startswith("## Injected")
                    for line in md.splitlines())
     assert "ok ## Injected Heading" in md
+
+
+# ev_evidence quotes the live target's responses, so the target authors it
+_XSS_EVIDENCE = "payload reflected: <img src=x onerror=alert(1)><script>alert(2)</script>"
+_XSS_ESCAPED = ("payload reflected: &lt;img src=x onerror=alert(1)&gt;"
+                "&lt;script&gt;alert(2)&lt;/script&gt;")
+
+
+@pytest.mark.parametrize("status, label", [
+    ("CONFIRMED", "**Exploit Verification:** CONFIRMED (beta) — "),
+    ("NOT_CONFIRMED", "**Why:** [judge] "),
+    ("INCONCLUSIVE", "**Why:** [judge] "),
+    ("NOT_TESTED", "**Why:** [judge] "),
+])
+def test_ev_evidence_markup_is_escaped_on_every_ev_line(status, label):
+    """A confirmed XSS legitimately quotes its payload; a hub that renders report.md as HTML
+    must show it as text, on the verdict line and on the Why line alike."""
+    f = _finding(ev_status=status, ev_evidence=_XSS_EVIDENCE, ev_reason_source="judge",
+                 verdict="TRUE_POSITIVE", verdict_confidence=8)
+    md = _report(f).to_markdown()
+    assert label + _XSS_ESCAPED in md
+    assert "<img" not in md and "<script" not in md
+
+
+def test_ev_evidence_is_redacted_before_its_angles_are_escaped():
+    """Regression guard: escaped first, a secret in an XML element no longer matched the report's
+    masking pattern, so `<password>…</password>` quoted from a response printed in clear."""
+    f = _finding(ev_status="CONFIRMED",
+                 ev_evidence="response: <password>Qx7mWv2pLs9tRn4e</password>")
+    md = _report(f).to_markdown()
+    assert "Qx7mWv2pLs9tRn4e" not in md
+    assert "&lt;password&gt;" in md                     # still escaped
+
+
+def test_ev_evidence_stays_raw_in_findings_json(tmp_path):
+    """Escaping is a Markdown render step only: the typed artefact keeps the exact bytes."""
+    from vvaharness.orchestrator.findings_json import read_findings_json, write_findings_json
+    f = _finding(ev_status="CONFIRMED", ev_evidence=_XSS_EVIDENCE)
+    report = _report(f)
+    report.to_markdown()
+    write_findings_json(report, tmp_path)
+    assert read_findings_json(tmp_path).findings[0].finding.ev_evidence == _XSS_EVIDENCE
+    assert report.findings[0].finding.ev_evidence == _XSS_EVIDENCE
 
 
 # ── SARIF carries no verification entry, by design ───────────────────────────

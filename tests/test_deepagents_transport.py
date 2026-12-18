@@ -177,6 +177,13 @@ def test_build_model_anthropic_route_is_untouched() -> None:
     assert not hasattr(chat, "use_responses_api")
 
 
+def test_build_model_anthropic_streams() -> None:
+    """The anthropic provider branch streams: a gateway or proxy can cut off a long non-streamed reply."""
+    chat = build_model("claude-sonnet-4-6", _ANTHROPIC_ENV, "anthropic")
+    assert chat.streaming is True
+    assert chat._should_stream(async_api=True)
+
+
 def test_build_model_anthropic_carries_the_429_retry_ladder() -> None:
     """The deepagents Anthropic client's SDK-layer retries match sdk.py/openai.py's
     own literal ``max_retries=2`` (each keeps its own literal deliberately, so this

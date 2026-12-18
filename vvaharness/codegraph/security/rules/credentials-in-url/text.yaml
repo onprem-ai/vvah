@@ -1,0 +1,24 @@
+# Copyright 2026 Visa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+rules:
+- id: text.creds.password-form-get
+  kind: sink
+  family: credentials-in-url
+  path_requires: (?i)\.(html?|jinja2?|j2|njk|ejs|hbs|handlebars|mustache|pug|jade|vue|erb|jsp|twig|tpl|php|cshtml|svelte)$
+  pattern: (?is)(?P<site><form\b(?:(?!\bmethod\s*=\s*["']?post|\(ngSubmit\)|@submit|v-on:submit|\bonSubmit\b|\[formGroup\])[^>])*>)(?:(?!</form>).){0,4000}?type\s*=\s*["']?password
+  show: password sent in a GET form
+  says: a form with a password field submits by GET, putting the password in the URL
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html
+  cwe: CWE-598

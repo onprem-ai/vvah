@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from functools import partial
 from pathlib import Path
 
 from vvaharness.util import logs
@@ -26,29 +27,47 @@ log = logs.get_logger(__name__)
 from vvaharness.backends.harness.models import is_halt_error
 from vvaharness.backends.llm import cli
 from vvaharness.backends.llm.cli import GuardrailBlocked
-from vvaharness.backends.llm.models import guardrail_gate_hit
+from vvaharness.backends.llm.models import ModelRefusal, guardrail_gate_hit
 from vvaharness.backends.llm.tools import sanitize_packed_text
-from vvaharness.evidence import _cap_int
-from vvaharness.models import ContextPackage, Finding, InvestigationUnit
+from vvaharness.models import ContextPackage, DroppedFinding, Finding, InvestigationUnit
 from vvaharness.pipeline.stages.s4.batching import plan_batches
+from vvaharness.pipeline.stages.s4.prompts import lens_coverage
 from vvaharness.report.redact import _luhn, redact, redact_counts
 from vvaharness.util import console
 from vvaharness.util import errlog as _errlog
+from vvaharness.util.batching import halve
 from vvaharness.util.config import knob
 from vvaharness.util.counters import COUNTERS
 from vvaharness.util.response_quality import is_deterministic_failure
+from vvaharness.util.textlines import split_lines
 from vvaharness.util.warn_once import warn_once
 
 
-def run(units: list[InvestigationUnit], ctx: ContextPackage, cfg
-        ) -> tuple[list[Finding], dict[str, str]]:
-    """Process every unit, returning ``(findings, outcomes)`` so a failed or blocked unit stays distinguishable from a clean one."""
+def _record_lens_coverage(sessions: list[list[InvestigationUnit]]) -> None:
+    """Count the planned units with no lens, a lens the session cap cut, or a broad CWE."""
+    counts = lens_coverage(sessions)
+    for name, n in counts.items():
+        if n:
+            COUNTERS.bump(name, n)
+    console.counts("s4", "lenses", without=counts["s4_units_without_lens"],
+                   cut_by_session_cap=counts["s4_units_lens_cut_by_session_cap"],
+                   broad_cwe=counts["s4_units_broad_cwe"])
+
+
+def run(units: list[InvestigationUnit], ctx: ContextPackage, cfg, *,
+        dropped: list[DroppedFinding] | None = None) -> tuple[list[Finding], dict[str, str]]:
+    """Process every unit, returning ``(findings, outcomes)`` so a failed or blocked unit stays distinguishable from a clean one; *dropped* receives the audit rows of what each completed unit's session removed, in risk-rank order."""
     log.info("s4/deepdive: starting deep-dive analysis - units=%d", len(units))
     tracker = getattr(cfg, "_scan_progress", None)
+    dropped = [] if dropped is None else dropped
     repo_root = Path(ctx.repo_root)
     units = sorted(units, key=lambda c: c.risk_rank)
-    parallel = getattr(cfg.step4, "parallel", 12)
-    from vvaharness.pipeline.stages.s4.session import deepdive_tools, investigate_unit
+    parallel = knob(cfg, "step4.parallel")
+    from vvaharness.pipeline.stages.s4.session import (
+        deepdive_tools,
+        investigate_unit,
+        refusal_split_enabled,
+    )
     # Fail closed pre-pool: a bad step4.allowed_tools would otherwise fail every unit separately
     deepdive_tools(cfg)
     investigate = investigate_unit
@@ -91,6 +110,7 @@ def run(units: list[InvestigationUnit], ctx: ContextPackage, cfg
             "'deepagents'.") from e
 
     if parallel <= 1:
+        _record_lens_coverage([[u] for u in units])
         all_findings: list[Finding] = []
         for i, unit in enumerate(units):
             _label(unit)
@@ -137,6 +157,7 @@ def run(units: list[InvestigationUnit], ctx: ContextPackage, cfg
             successes += 1
             outcomes[unit.id] = "completed"
             all_findings.extend(findings)
+            dropped.extend(unit_stats.get("dropped", []))
             if tracker is not None:
                 tracker.scanned(unit, outcome="completed", n_findings=len(findings))
             merged = unit_stats.get("merged", 0)
@@ -153,23 +174,76 @@ def run(units: list[InvestigationUnit], ctx: ContextPackage, cfg
 
     console.write(f"  [s4] processing {len(units)} units ({parallel} parallel)...")
     results: dict[str, list[Finding]] = {}
-    batches = plan_batches(units, _batch_size(cfg))
-    split_retry = bool(knob(cfg, "step4.split_retry", True))
+    # Kept per unit and joined in risk-rank order below: a lost member's rows come from its retry
+    unit_dropped: dict[str, list[DroppedFinding]] = {}
+    batches = plan_batches(units, _BATCH_SIZE, knob(cfg, "step4.max_classes_per_session"))
+    _record_lens_coverage(batches)
+    split_retry = bool(knob(cfg, "step4.split_retry"))
+    refusal_split = refusal_split_enabled(cfg)
     if any(len(b) > 1 for b in batches):
         console.write(f"  [s4] batched {len(units)} units into {len(batches)} sessions")
     ex = ThreadPoolExecutor(max_workers=parallel)
     futs = {}
     retry_futs: dict = {}
+    # Units of a refused batch: their smaller sessions are the retry, so a refusal there is final
+    refused_units: set[str] = set()
 
-    def _resubmit(unit: InvestigationUnit) -> None:
-        fut = _submit_batch(ex, [unit], investigate, ctx, repo_root, cfg)
-        futs[fut] = [unit]
-        retry_futs[fut] = [unit]
-        COUNTERS.bump("s4_batch_member_resubmitted")
+    def _resubmit(group: list[InvestigationUnit]) -> None:
+        refused = any(u.id in refused_units for u in group)
+        work = partial(investigate, resend_refusal=False) if refused else investigate
+        fut = _submit_batch(ex, group, work, ctx, repo_root, cfg)
+        futs[fut] = group
+        retry_futs[fut] = group
+        COUNTERS.bump("s4_batch_member_resubmitted", len(group))
+
+    def _lose_member(unit: InvestigationUnit, verdict: str, batch: list[InvestigationUnit]) -> None:
+        """Retry a unit the shared reply omitted or garbled alone, or record it lost when *batch* is already a single."""
+        outcomes[unit.id] = verdict
+        msg = _MEMBER_LOSS_MSG[verdict]
+        if split_retry and len(batch) > 1 and not cli.aborted():
+            console.write(f"  [s4] unit {unit.id}: {verdict.upper()} — retrying alone")
+            # recovered=True: the unit runs again alone; a failed retry logs its own row
+            _errlog.log("s4", unit.id, msg, scope="unit", files=len(unit.files), recovered=True)
+            _resubmit([unit])
+            return
+        _errlog.log("s4", unit.id, msg, scope="unit", files=len(unit.files),
+                    reason=f"s4_batch_member_{verdict}")
+        console.write(f"  [s4] unit {unit.id}: {verdict.upper()} — no findings recorded")
+        results[unit.id] = []
+        if tracker is not None:
+            tracker.scanned(unit, outcome=verdict, n_findings=0)
+
+    def _fail_or_split(batch: list[InvestigationUnit], e: Exception) -> None:
+        """Retry each unit of a failed multi-unit *batch* alone, or record the error when it is a single or the failure repeats."""
+        retryable = (split_retry and len(batch) > 1
+                     and not is_deterministic_failure(e) and not cli.aborted())
+        for unit in batch:
+            outcomes[unit.id] = "error"
+            if retryable:
+                console.write(f"  [s4] unit {unit.id}: ERROR — retrying alone")
+                # recovered=True: the unit runs again alone; a failed retry logs its own row
+                _errlog.log("s4", unit.id, e, scope="unit",
+                            files=len(unit.files), recovered=True)
+                _resubmit([unit])
+                continue
+            console.write(f"  [s4] unit {unit.id} ERROR: {redact(str(e))}")
+            _errlog.log("s4", unit.id, e, scope="unit", files=len(unit.files))
+            results[unit.id] = []
+            if tracker is not None:
+                tracker.scanned(unit, outcome="error", n_findings=0)
+
+    def _drain_retries():
+        """Yield each retry future as it completes, including retries submitted while draining."""
+        seen: set = set()
+        while True:
+            todo = [f for f in retry_futs if f not in seen]
+            if not todo:
+                return
+            seen.update(todo)
+            yield from as_completed(todo)
 
     def _mark_halted(batches_to_mark: list[list[InvestigationUnit]]) -> int:
-        """Tag every not-yet-recorded unit in *batches_to_mark* "halted" (never
-        dispatched again, on a split retry or otherwise). Returns the count tagged."""
+        """Tag every not-yet-recorded unit in *batches_to_mark* halted so it is never dispatched again, returning the count."""
         n = 0
         for b in batches_to_mark:
             for unit in b:
@@ -193,9 +267,24 @@ def run(units: list[InvestigationUnit], ctx: ContextPackage, cfg
         for fut in as_completed(futs):
             batch = futs[fut]
             try:
-                found, merged_by_unit, verdict_by_unit = fut.result()
+                found, merged_by_unit, verdict_by_unit, dropped_by_unit = fut.result()
             except GuardrailBlocked as e:
                 guardrail_hits, gate_label = guardrail_gate_hit(e, guardrail_hits, guardrail_gate)
+                if (isinstance(e, ModelRefusal) and refusal_split and len(batch) > 1
+                        and not cli.aborted()):
+                    halves = halve(batch)
+                    console.write(f"  [s4] batch[{len(batch)}] {batch[0].id} REFUSED — retrying "
+                                  f"as {len(halves)} smaller session(s)")
+                    COUNTERS.bump("s4_batch_refusal_split")
+                    for unit in batch:
+                        # recovered=True: the unit runs again in a half; a refused half logs its own rows
+                        _errlog.log("s4", f"refusal-split:{unit.id}", e, scope="unit",
+                                    files=len(unit.files), recovered=True)
+                    # A refused half is final; a half that errors or omits a member falls to singles
+                    refused_units.update(u.id for u in batch)
+                    for half in halves:
+                        _resubmit(half)
+                    continue
                 for unit in batch:
                     console.write(f"  [s4] unit {unit.id} GUARDRAIL-BLOCKED ({gate_label})")
                     _errlog.log("s4", f"guardrail:{unit.id}", e, scope="unit",
@@ -225,52 +314,17 @@ def run(units: list[InvestigationUnit], ctx: ContextPackage, cfg
                     ex.shutdown(wait=False, cancel_futures=True)
                     halted = True
                     break
-                retryable = (split_retry and len(batch) > 1
-                            and not is_deterministic_failure(e) and not cli.aborted())
-                for unit in batch:
-                    outcomes[unit.id] = "error"
-                    if retryable:
-                        console.write(f"  [s4] unit {unit.id}: ERROR — retrying alone")
-                        # recovered=True: the unit runs again alone; a failed retry logs its own row
-                        _errlog.log("s4", unit.id, e, scope="unit",
-                                    files=len(unit.files), recovered=True)
-                        _resubmit(unit)
-                        continue
-                    console.write(f"  [s4] unit {unit.id} ERROR: {redact(str(e))}")
-                    _errlog.log("s4", unit.id, e, scope="unit",
-                                files=len(unit.files))
-                    results[unit.id] = []
-                    if tracker is not None:
-                        tracker.scanned(unit, outcome="error", n_findings=0)
+                _fail_or_split(batch, e)
                 continue
             successes += 1
             for unit in batch:
                 findings = found.get(unit.id, [])
                 verdict = verdict_by_unit.get(unit.id)
-                if verdict in ("uninvestigated", "failed"):
-                    outcomes[unit.id] = verdict
-                    retryable = split_retry and len(batch) > 1 and not cli.aborted()
-                    msg = ("model omitted this unit from the shared batch reply"
-                          if verdict == "uninvestigated" else
-                          "this unit's entry in the shared batch reply did not parse")
-                    if retryable:
-                        console.write(f"  [s4] unit {unit.id}: {verdict.upper()} — "
-                                      f"retrying alone")
-                        # recovered=True: the unit runs again alone; a failed retry logs its own row
-                        _errlog.log("s4", unit.id, msg, scope="unit",
-                                    files=len(unit.files), recovered=True)
-                        _resubmit(unit)
-                        continue
-                    _errlog.log("s4", unit.id, msg, scope="unit",
-                                files=len(unit.files),
-                                reason=f"s4_batch_member_{verdict}")
-                    console.write(f"  [s4] unit {unit.id}: {verdict.upper()} — "
-                                  f"no findings recorded")
-                    results[unit.id] = []
-                    if tracker is not None:
-                        tracker.scanned(unit, outcome=verdict, n_findings=0)
+                if verdict in _MEMBER_LOSS_MSG:
+                    _lose_member(unit, verdict, batch)
                     continue
                 results[unit.id] = findings
+                unit_dropped[unit.id] = dropped_by_unit.get(unit.id, [])
                 outcomes[unit.id] = "completed"
                 if tracker is not None:
                     tracker.scanned(unit, outcome="completed", n_findings=len(findings))
@@ -279,10 +333,10 @@ def run(units: list[InvestigationUnit], ctx: ContextPackage, cfg
                 console.write(f"  [s4] unit {unit.id}: {len(findings)} findings{suffix}")
 
         # A halt-class error fails every resubmit identically too; nothing left to wait on.
-        for fut in (as_completed(retry_futs) if not halted else ()):
+        for fut in (_drain_retries() if not halted else ()):
             batch = retry_futs[fut]
             try:
-                found, merged_by_unit, verdict_by_unit = fut.result()
+                found, merged_by_unit, verdict_by_unit, dropped_by_unit = fut.result()
             except GuardrailBlocked as e:
                 guardrail_hits, gate_label = guardrail_gate_hit(e, guardrail_hits, guardrail_gate)
                 for unit in batch:
@@ -314,19 +368,18 @@ def run(units: list[InvestigationUnit], ctx: ContextPackage, cfg
                     ex.shutdown(wait=False, cancel_futures=True)
                     halted = True
                     break
-                for unit in batch:
-                    console.write(f"  [s4] unit {unit.id} ERROR: {redact(str(e))}")
-                    _errlog.log("s4", unit.id, e, scope="unit",
-                                files=len(unit.files))
-                    results[unit.id] = []
-                    outcomes[unit.id] = "error"
-                    if tracker is not None:
-                        tracker.scanned(unit, outcome="error", n_findings=0)
+                _fail_or_split(batch, e)
                 continue
             successes += 1
             for unit in batch:
                 findings = found.get(unit.id, [])
+                verdict = verdict_by_unit.get(unit.id)
+                if verdict in _MEMBER_LOSS_MSG:
+                    # Only a half is a shared session here; its lost members run alone, last level
+                    _lose_member(unit, verdict, batch)
+                    continue
                 results[unit.id] = findings
+                unit_dropped[unit.id] = dropped_by_unit.get(unit.id, [])
                 outcomes[unit.id] = "completed"
                 COUNTERS.bump("s4_batch_member_recovered")
                 if tracker is not None:
@@ -347,6 +400,7 @@ def run(units: list[InvestigationUnit], ctx: ContextPackage, cfg
     all_findings: list[Finding] = []
     for unit in units:
         all_findings.extend(results.get(unit.id, []))
+        dropped.extend(unit_dropped.get(unit.id, []))
     completed_count = sum(1 for v in outcomes.values() if v == "completed")
     error_count = sum(1 for v in outcomes.values() if v == "error")
     guardrail_count = sum(1 for v in outcomes.values() if v == "guardrail")
@@ -362,40 +416,40 @@ def run(units: list[InvestigationUnit], ctx: ContextPackage, cfg
     return all_findings, outcomes
 
 
-def _batch_size(cfg) -> int:
-    """Units per shared session."""
-    return _cap_int(cfg.step4, "batch_size", 1)
-
-
 def _submit_batch(ex: ThreadPoolExecutor, batch: list[InvestigationUnit],
                   investigate, ctx: ContextPackage, repo_root: Path, cfg):
-    """Submit one work item, returning a future that resolves to
-    ``(findings_by_unit, merged_by_unit, verdict_by_unit)`` — *verdict_by_unit* carries
-    "uninvestigated"/"failed" for a batch member the shared reply omitted or that didn't
-    parse, so the caller never mistakes that member for a clean "completed" unit."""
+    """Submit one work item; the future yields findings, merge counts, verdicts and drop rows per unit, marking omitted or unparsed members uninvestigated/failed."""
     if len(batch) == 1:
         unit = batch[0]
         def _run_one():
             stats: dict = {}
             findings = investigate(unit, ctx, repo_root, cfg, stats=stats)
-            return {unit.id: findings}, {unit.id: stats.get("merged", 0)}, {}
+            return ({unit.id: findings}, {unit.id: stats.get("merged", 0)}, {},
+                    {unit.id: stats.get("dropped", [])})
         return ex.submit(_run_one)
-    # investigate_batch caps and dedups per member like the single-unit path, and
-    # reports its merge counts through stats["merged_by_unit"]
+    # investigate_batch dedups and caps per member like the single-unit path, and
+    # reports its merge counts and drop rows through stats
     from vvaharness.pipeline.stages.s4.session import investigate_batch
     def _run_batch():
         stats: dict = {}
         out, verdict_by_unit = investigate_batch(batch, ctx, repo_root, cfg, stats=stats)
-        return out, stats.get("merged_by_unit", {}), verdict_by_unit
+        return (out, stats.get("merged_by_unit", {}), verdict_by_unit,
+                stats.get("dropped_by_unit", {}))
     return ex.submit(_run_batch)
 
 
-# Sized so the shared prefix clears Anthropic's 1024-token cache minimum even on a small repo
+# Sized so the shared prefix clears a 1024-token prompt-cache minimum even on a small repo
 _SHARED_CTX_MAX_SYSTEM_CHARS = 4000   # threat-model system_context
+#: Investigation units per shared deep-dive session.
+_BATCH_SIZE = 4
 _SHARED_CTX_MAX_THREATS      = 25
 _SHARED_CTX_MAX_BOUNDARIES   = 15
 _SHARED_CTX_MAX_ASSETS       = 10
 _SHARED_CTX_MAX_EPS          = 60    # entry points included in inventory
+_MEMBER_LOSS_MSG = {
+    "uninvestigated": "model omitted this unit from the shared batch reply",
+    "failed": "this unit's entry in the shared batch reply did not parse",
+}
 
 
 def _build_shared_context_block(ctx: ContextPackage) -> str:
@@ -520,7 +574,7 @@ def _load_files_full(files: list[str], repo_root: Path, *, stage: str = "s4") ->
             continue
         text = _redact_source(text, rel, stage=stage)
         numbered = "\n".join(f"{i+1:5d}| {ln[:MAX_LINE_CHARS]}"
-                             for i, ln in enumerate(text.splitlines()))
+                             for i, ln in enumerate(split_lines(text)))
         parts.append(f"=== {rel} ===\n{numbered}\n")
     return "\n".join(parts)
 

@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -45,7 +45,6 @@ from vvaharness.util import console
 # Duplicated, not imported from .facts, to break a cycle; pinned equal by test_claude_fact_mcp
 FACT_SERVER_NAME = "facts"
 FACT_TOOL_PREFIX = f"mcp__{FACT_SERVER_NAME}__"
-SUBAGENT_DISPATCH_TOOLS = ("Agent", "Task")
 
 _SdkEffort = Literal["low", "medium", "high", "xhigh", "max"]
 
@@ -89,19 +88,12 @@ def _to_agent_definition(subagent: SubagentDefinition, *,
                          bridged_tools: Sequence[str] = ()) -> AgentDefinition:
     """Convert a SubagentDefinition to the SDK AgentDefinition shape."""
     from vvaharness.backends.harness.claude.facts import (  # noqa: PLC0415 — avoid an import cycle
-        SUBMIT_TOOL,
-        mcp_name,
         rewrite_tool_names,
     )
 
     tools = rewrite_tool_names(
         list(subagent.tools) if subagent.tools is not None else None,
         bridged_tools)
-    if tools is not None and SUBMIT_TOOL in bridged_tools:
-        submit_name = mcp_name(SUBMIT_TOOL)
-        if submit_name not in tools:
-            tools = [*tools, submit_name]
-
     return AgentDefinition(
         description=subagent.description,
         prompt=subagent.prompt,
@@ -120,46 +112,8 @@ def _append_pre_tool_use(opts: ClaudeAgentOptions, matcher: str, hook: Any) -> N
     opts.hooks = hooks
 
 
-def _foreground_subagent_hook(agent_names: Collection[str]) -> Any:
-    """PreToolUse hook that runs dispatches of the named subagents in the foreground."""
-    names = frozenset(agent_names)
-
-    async def hook(input_data: Any, _tool_use_id: str | None,
-                   _context: Any) -> dict[str, Any]:
-        tool_input = (input_data or {}).get("tool_input") or {}
-        if ((input_data or {}).get("tool_name") not in SUBAGENT_DISPATCH_TOOLS
-                or tool_input.get("subagent_type") not in names
-                or tool_input.get("run_in_background") is False):
-            return {}
-        return {"hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "permissionDecision": "allow",
-            "updatedInput": {**tool_input, "run_in_background": False},
-        }}
-
-    return hook
-
-
-def _apply_foreground_subagents(opts: ClaudeAgentOptions, options: StreamingOptions,
-                                fact_tool_names: Sequence[str]) -> None:
-    """Keep persona dispatches blocking when personas report through the submit tool."""
-    from vvaharness.backends.harness.claude.facts import (  # noqa: PLC0415
-        SUBMIT_TOOL,
-        mcp_name,
-    )
-
-    if not options.agents or mcp_name(SUBMIT_TOOL) not in fact_tool_names:
-        return
-    _append_pre_tool_use(opts, "|".join(SUBAGENT_DISPATCH_TOOLS),
-                         _foreground_subagent_hook(options.agents))
-
-
 def _apply_read_jail(opts: ClaudeAgentOptions, options: StreamingOptions) -> None:
-    """Attach the post-scan read jail (S11: `.git`/`.hg`/`.svn`/scan/case output) to *opts*.
-
-    S11 never restricts tool availability, and its own `can_use_tool` allows a read with no
-    path check (permissions.py), so this is the only confinement a streaming session's reads get.
-    """
+    """Attach S11's post-scan read jail to *opts*; S11's `can_use_tool` never path-checks a read."""
     from vvaharness.backends.llm import agent_sdk  # noqa: PLC0415
 
     root = Path(options.cwd).resolve()
@@ -259,10 +213,7 @@ def build_streaming_sdk_options(
     fact_server: object | None = None,
     fact_tool_names: Sequence[str] = (),
 ) -> ClaudeAgentOptions:
-    """Translate StreamingOptions into ClaudeAgentOptions for a streaming session.
-
-    Every streaming session gets a read jail rooted at its cwd.
-    """
+    """Translate StreamingOptions into ClaudeAgentOptions, rooting every session in a read jail."""
     opts = _base_opts(options)
     if options.max_turns is not None:
         opts.max_turns = options.max_turns
@@ -280,6 +231,5 @@ def build_streaming_sdk_options(
     _apply_agents(opts, options, bridged_tools=[
         name.removeprefix(FACT_TOOL_PREFIX) for name in fact_tool_names
     ])
-    _apply_foreground_subagents(opts, options, fact_tool_names)
     _apply_read_jail(opts, options)
     return opts

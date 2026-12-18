@@ -384,22 +384,6 @@ def test_is_fresh_unknown_for_opaque_token():
     assert CredentialProvider(a, _p_opts()).is_fresh(skew=60) is None
 
 
-# ── single-flight refresh ────────────────────────────────────────────────────
-
-def test_refresh_is_single_flight(monkeypatch):
-    calls = _fake_send(monkeypatch, lambda c: _resp(200, json.dumps({"access_token": "AT"})))
-    a = AuthConfig(strategy=AuthStrategy.OAUTH2_CLIENT_CREDENTIALS,
-                   token_url="http://127.0.0.1:5000/t", client_id="c")
-    p = CredentialProvider(a, _p_opts())
-    p.acquire()                                    # version 1, one fetch
-    assert len(calls) == 1
-    # two workers both saw version 1 and ask to refresh; only the first re-fetches
-    v_a = p.refresh(seen_version=1)
-    v_b = p.refresh(seen_version=1)
-    assert v_a == 2 and v_b == 2
-    assert len(calls) == 2                         # NOT 3 — the second adopted the first
-
-
 # ── ensure_fresh: status matrix ──────────────────────────────────────────────
 
 def test_ensure_fresh_no_auth():

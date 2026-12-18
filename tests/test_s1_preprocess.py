@@ -376,26 +376,6 @@ def test_rep_score_larger_file_preferred_within_same_env():
     assert big < small  # -size makes larger sort first
 
 
-def test_q_join_and_split_roundtrip():
-    q = s1.q_join("a/b/File.java", "method")
-    assert q == "a/b/File.java::method"
-    assert s1.q_split(q) == ("a/b/File.java", "method")
-    assert s1.q_file(q) == "a/b/File.java"
-    assert s1.q_name(q) == "method"
-
-
-def test_q_split_unqualified_name():
-    assert s1.q_split("bareName") == ("", "bareName")
-    assert s1.q_file("bareName") == ""
-    assert s1.q_name("bareName") == "bareName"
-
-
-def test_q_split_uses_rpartition_last_sep():
-    # File path itself contains no QSEP, but ensure rpartition picks last sep.
-    q = "pkg::sub::fn"
-    assert s1.q_split(q) == ("pkg::sub", "fn")
-
-
 def test_walk_repo_drops_offroot_symlink_keeps_intree(tmp_path):
     """A symlinked file whose target resolves OUTSIDE the repo is dropped
     (and recorded), while an in-tree symlink (e.g. a monorepo link) is kept —
@@ -423,7 +403,7 @@ def test_walk_repo_drops_offroot_symlink_keeps_intree(tmp_path):
 
 def test_walk_repo_offroot_symlink_dropped_even_with_follow_symlinks_true(tmp_path):
     """The off-root containment guard is UNCONDITIONAL: setting
-    step1.follow_symlinks: true (e.g. via a shared/CI config) must NOT re-open
+    a follow-symlinks setting (e.g. via a shared/CI config) must NOT re-open
     host-file reads through a committed off-repo symlink. In-tree links are still
     followed. Regression guard for the disclosure path."""
     from pathlib import Path
@@ -542,7 +522,6 @@ def test_s1_seed_framework_entry_points_not_double_appended(tmp_path):
     seed = types.SimpleNamespace(
         entry_points=seed_eps,
         unsafe_sinks=[Sink(file="src/app.py", line=1, function="eval", snippet="eval(x)")],
-        taint_paths=[],
         taint_evidence=[],
         call_graph={},
         call_graph_files={},

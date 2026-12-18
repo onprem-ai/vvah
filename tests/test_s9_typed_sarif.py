@@ -34,10 +34,12 @@ from vvaharness.models import (
     Severity,
     Threat,
     ThreatModel,
+    VulnClass,
 )
 from vvaharness.pipeline.stages import s9_sarif
 from vvaharness.pipeline.stages.s9.health import scan_health
 from vvaharness.pipeline.stages.s9.typed_sarif import (
+    CONTENT_FINGERPRINT_KEY,
     FINGERPRINT_KEY,
     build_sarif,
     write_sarif,
@@ -160,7 +162,7 @@ def test_widened_cwe_vocabulary_names_a_previously_bare_ruleid():
     `CWE-88: <name>`, closing any open alert keyed on the old bare ruleId."""
     assert cwe_name("CWE-88") == (
         "Improper Neutralization of Argument Delimiters in a Command "
-        "(Argument Injection)"
+        "('Argument Injection')"
     )
     doc = build_sarif(_report([
         (_bare_finding(cwe="CWE-88", vuln_class="injection"), Severity.HIGH),
@@ -305,6 +307,16 @@ def test_case_id_is_stamped_inline_under_the_stable_key():
         FINGERPRINT_KEY: "vvaf1_0123456789abcdef0123456789abcdef"}
 
 
+def test_the_content_id_is_a_second_fingerprint():
+    assert CONTENT_FINGERPRINT_KEY == "vvaContentId/v1"
+    content_id = "vvac1_" + "c" * 32
+    finding = _full_finding().model_copy(update={"content_id": content_id})
+    doc = build_sarif(_report([(finding, Severity.CRITICAL)]), None, None)
+    assert _result(doc)["partialFingerprints"] == {
+        FINGERPRINT_KEY: "vvaf1_0123456789abcdef0123456789abcdef",
+        CONTENT_FINGERPRINT_KEY: content_id}
+
+
 def test_refs_become_a_role_annotated_code_flow():
     result = _result(build_sarif(_report([(_full_finding(), Severity.CRITICAL)]),
                                  None, None))
@@ -320,6 +332,13 @@ def test_refs_become_a_role_annotated_code_flow():
     related = result["relatedLocations"]
     assert related[0]["physicalLocation"]["artifactLocation"]["uri"] == "app/admin.py"
     assert not [rl for rl in related if (rl.get("properties") or {}).get("role")]
+
+
+def test_a_related_location_that_ends_above_its_start_has_no_end_line():
+    finding = _bare_finding(duplicates=[DupLocation(file="app/log.py", line_start=60, line_end=55,
+                                                    vuln_class=VulnClass.OTHER)])
+    doc = build_sarif(_report([(finding, Severity.LOW)]), None, None)
+    assert _result(doc)["relatedLocations"][0]["physicalLocation"]["region"] == {"startLine": 60}
 
 
 def test_duplicate_locations_carry_their_metadata():
@@ -387,7 +406,7 @@ def test_degraded_run_health_block_carries_the_actual_reason():
         [(_full_finding(), Severity.CRITICAL)],
         degraded=True,
         enrichment_unavailable=True,
-        degraded_reason="chain/narrative enrichment unavailable: provider down",
+        degraded_reason="chain building unavailable: provider down",
         metrics=ScanMetrics(total_files_in_scope=12, chunks_failed=2,
                             errors_by_stage={"s4": 3, "s2": 1}),
     )
@@ -398,7 +417,7 @@ def test_degraded_run_health_block_carries_the_actual_reason():
         "s2: 1 non-fatal error(s) logged",
         "s4: 3 non-fatal error(s) logged",
         "2 deep-dive unit(s) failed or timed out; their findings are absent",
-        "chain/narrative enrichment unavailable: provider down",
+        "chain building unavailable: provider down",
     ]
     # Degradation means enrichment was unavailable — NOT execution failure:
     # a report that reached S9 executed successfully unless scope was empty.
@@ -922,16 +941,19 @@ def test_coverage_degraded_on_s6_undetermined_drops():
                                             analyzed_files_unique=10))
     assert guardrail.coverage_degraded() == ("s6_undetermined",)
 
+    held = _report([], dropped=[_dropped("UNCONFIRMED")],
+                   metrics=ScanMetrics(total_files_in_scope=10, analyzed_files_unique=10))
+    assert held.coverage_degraded() == ("s6_undetermined",)
+
     # a confirmed false positive is NOT an undetermined verdict
     clean_drop = _report([], dropped=[_dropped("FALSE_POSITIVE")],
                          metrics=ScanMetrics(total_files_in_scope=10,
                                              analyzed_files_unique=10))
     assert clean_drop.coverage_degraded() == ()
 
-    # neither is a resolved duplicate, an operator exclusion, or a finding
-    # left deliberately unconfirmed by design (none of these are a lost
-    # verdict — the pipeline made a definite call in every case)
-    for reason in ("DUPLICATE", "UNCONFIRMED", "EXCLUDED"):
+    # neither is a resolved duplicate or an operator exclusion (the pipeline
+    # made a definite call in both cases)
+    for reason in ("DUPLICATE", "EXCLUDED"):
         other_drop = _report([], dropped=[_dropped(reason)],
                              metrics=ScanMetrics(total_files_in_scope=10,
                                                  analyzed_files_unique=10))
@@ -968,6 +990,17 @@ def test_coverage_degraded_on_turn_cap_exhausted():
     assert report.coverage_degraded() == ("llm_turn_cap_exhausted",)
     assert scan_health(report)["coverage_degraded_reasons"] == [
         "llm_turn_cap_exhausted"]
+
+
+def test_coverage_degraded_on_failed_s4_units():
+    report = _report([(_bare_finding(), Severity.INFO)],
+                     metrics=ScanMetrics(total_files_in_scope=10,
+                                         analyzed_files_unique=10,
+                                         chunks_failed=1))
+    assert report.coverage_degraded() == ("s4_units_failed",)
+    run = build_sarif(report, None, None)["runs"][0]
+    assert run["properties"]["coverageDegraded"] is True
+    assert run["properties"]["coverageDegradedReasons"] == ["s4_units_failed"]
 
 
 def test_coverage_degraded_is_machine_readable_in_the_sarif():
@@ -1137,7 +1170,7 @@ def test_a_truncated_run_warns_even_when_nothing_else_warned():
     run = build_sarif(rep, None, None)["runs"][0]
     texts = [n["message"]["text"]
              for n in run["invocations"][0].get("toolExecutionNotifications", [])]
-    assert any("exceeded the step2.max_threats cap" in t for t in texts), texts
+    assert any("exceeded the S2 threat cap" in t for t in texts), texts
 
 
 def test_an_uncapped_run_emits_the_keys_at_zero_and_no_warning():
@@ -1148,7 +1181,7 @@ def test_an_uncapped_run_emits_the_keys_at_zero_and_no_warning():
     assert run["properties"]["threatsTruncated"] == 0
     texts = [n["message"]["text"]
              for n in run["invocations"][0].get("toolExecutionNotifications", [])]
-    assert not any("max_threats cap" in t for t in texts)
+    assert not any("threat cap" in t for t in texts)
 
 
 def test_the_evicted_threat_ids_are_recorded_rather_than_only_counted():
@@ -1162,3 +1195,35 @@ def test_the_evicted_threat_ids_are_recorded_rather_than_only_counted():
     evicted = [t.id for t in tm.threats if t.id not in kept]
     assert evicted, "the cap must have dropped something for this to be meaningful"
     assert COUNTERS.snapshot()["s2_threats_evicted_ids"] == ",".join(evicted)
+
+
+def test_markdown_and_sarif_agree_on_an_unusual_cwe_spelling():
+    from vvaharness.models.scan._finding_section import finding_section_lines
+    from vvaharness.report.cwe import cwe_label
+    f = _bare_finding(cwe="cwe_089", vuln_class="injection")
+    doc = build_sarif(_report([(f, Severity.HIGH)]), None, None)
+    md = "\n".join(finding_section_lines(1, RankedFinding(finding=f, severity=Severity.HIGH,
+                                                           exploitability_notes="")))
+    label = cwe_label("CWE-89")
+    assert _result(doc)["ruleId"] == label
+    assert f"**Class:** {label}" in md
+    assert "https://cwe.mitre.org/data/definitions/89.html" in md
+
+
+def test_a_finding_with_two_tags_publishes_three_taxa_main_first_and_its_alias_ids():
+    from vvaharness.pipeline.stages.s9.typed_sarif import ALIAS_KEY, build_sarif
+    removed = "vvaf1_" + "a" * 32
+    f = _bare_finding(cwe="CWE-1004", tags=["CWE-614", "CWE-1275"], alias_finding_ids=[removed])
+    for guard in (True, False):
+        doc = build_sarif(_report([(f, Severity.HIGH)]), None, None, cfg=_cfg(guard))
+        assert [t["id"] for t in _result(doc)["taxa"]] == ["CWE-1004", "CWE-614", "CWE-1275"]
+        assert _result(doc)["properties"][ALIAS_KEY] == [removed]
+        run_taxa = {t["id"] for t in doc["runs"][0]["taxonomies"][0]["taxa"]}
+        assert {"CWE-1004", "CWE-614", "CWE-1275"} <= run_taxa
+    # A twin that the guard suppresses passes its own alias ids to the result that stays
+    report = _twin_report()
+    report.findings[1].finding.alias_finding_ids = [removed]
+    report.findings[1].finding.tags = ["CWE-1275"]
+    doc = build_sarif(report, None, None, cfg=_cfg_guard(True))
+    assert doc["runs"][0]["results"][0]["properties"][ALIAS_KEY] == ["case-beta", removed]
+    assert [t["id"] for t in doc["runs"][0]["results"][0]["taxa"]] == ["CWE-79", "CWE-1275"]

@@ -18,29 +18,26 @@ Covers the full chain: profile models role -> _apply_model_env (ValidateOverride
 load_config (AgentConfig) -> _persona_overrides -> load_agents override ->
 SubagentDefinition.model -> SDK AgentDefinition.model. Unset persona -> inherit.
 """
-import os
 from types import SimpleNamespace
 
 from vvaharness.backends.harness import SubagentDefinition
 from vvaharness.backends.harness.claude.options import _to_agent_definition
-from vvaharness.backends.harness.deepagents.model_call_budget import ModelCallBudget
 from vvaharness.backends.harness.deepagents.options.response_format import (
     _tool_name_for,
 )
-from vvaharness.validation.cli._model import _apply_model_env
 from vvaharness.validation.config import load_config
 from vvaharness.validation.constants.artifacts import (
-    DEFAULT_ORCHESTRATOR_MAX_MODEL_CALLS,
     DEFAULT_PERSONA_MAX_MODEL_CALLS,
     ENV_CROSS_REPO_ANALYZER_MODEL,
     ENV_PENETRATION_TESTER_MODEL,
     ENV_SECURITY_ARCHITECT_MODEL,
 )
+from vvaharness.validation.models import PersonaReport
 from vvaharness.validation.session.launcher import (
     _persona_overrides,
-    build_validation_options,
+    _personas,
+    build_persona_options,
 )
-from vvaharness.validation.session.setup import ValidationOutput
 from vvaharness.validation.subagents import load_agents
 
 # load_agents override / inherit
@@ -122,27 +119,8 @@ def test_absent_persona_role_not_in_overrides(tmp_path) -> None:
     assert "penetration_tester_model" not in overrides
 
 
-# step_validate.max_model_calls -> each persona's SubagentDefinition
-
-
-def test_persona_model_call_cap_flows_from_profile_to_every_persona(tmp_path) -> None:
-    cfg_path = tmp_path / "p.yaml"
-    cfg_path.write_text(
-        "models:\n  validate:\n    orchestrator: {id: claude-opus-5, via: deepagents}\n"
-        "step_validate:\n  enabled: true\n  max_model_calls: 7\n",
-        encoding="utf-8",
-    )
-    rc, overrides = _apply_model_env(str(cfg_path))
-    assert rc == 0
-    assert overrides["max_model_calls"] == 7
-    cfg = load_config(tmp_path, overrides=overrides)
-    assert cfg.agent.max_model_calls == 7
-
-    manifest = SimpleNamespace(case_id="c1", session_id="s1")
-    options = build_validation_options(cfg, manifest, tmp_path, tmp_path / "out", None)  # type: ignore[arg-type]
-    personas = {"security-architect", "penetration-tester", "cross-repo-analyzer"}
-    assert personas <= set(options.agents)
-    assert {options.agents[p].max_model_calls for p in personas} == {7}
+# step_validate's model-call caps are hardcoded constants now, not config-forwarded;
+# only the defaults-and-zero-leaves-it-unmetered behavior below is still real.
 
 
 def test_persona_model_call_cap_defaults_on_and_zero_leaves_personas_unmetered() -> None:
@@ -152,43 +130,18 @@ def test_persona_model_call_cap_defaults_on_and_zero_leaves_personas_unmetered()
     assert {a.max_model_calls for a in load_agents(max_model_calls=0).values()} == {None}
 
 
-# step_validate.orchestrator_max_model_calls -> the orchestrator's own ModelCallBudget
-
-
-def test_orchestrator_model_call_cap_flows_from_profile_to_the_session(tmp_path) -> None:
-    cfg_path = tmp_path / "p.yaml"
-    cfg_path.write_text(
-        "models:\n  validate:\n    orchestrator: {id: claude-opus-5, via: deepagents}\n"
-        "step_validate:\n  enabled: true\n  orchestrator_max_model_calls: 9\n",
-        encoding="utf-8",
-    )
-    rc, overrides = _apply_model_env(str(cfg_path))
-    assert rc == 0
-    assert overrides["orchestrator_max_model_calls"] == 9
-    cfg = load_config(tmp_path, overrides=overrides)
-    assert cfg.agent.orchestrator_max_model_calls == 9
-
+def test_persona_session_budget_follows_the_cap_and_zero_leaves_it_unmetered(tmp_path) -> None:
     manifest = SimpleNamespace(case_id="c1", session_id="s1")
-    options = build_validation_options(cfg, manifest, tmp_path, tmp_path / "out", None)  # type: ignore[arg-type]
-    assert options.force_verdict_only is True
-    (budget,) = options.parent_middleware
-    assert isinstance(budget, ModelCallBudget)
-    assert budget._limit == 9
-    assert budget._outcome == frozenset({"ValidationOutput"})
+    for limit, budgets in ((DEFAULT_PERSONA_MAX_MODEL_CALLS, 1), (0, 0)):
+        cfg = load_config(tmp_path, overrides={"max_model_calls": limit})
+        options = build_persona_options(cfg, manifest, tmp_path, tmp_path / "out",  # type: ignore[arg-type]
+                                        _personas(cfg)[0])
+        assert len(options.parent_middleware) == budgets
 
 
-def test_orchestrator_cap_defaults_on_and_zero_leaves_it_unmetered(tmp_path) -> None:
-    assert load_config().agent.orchestrator_max_model_calls == (
-        DEFAULT_ORCHESTRATOR_MAX_MODEL_CALLS) > 0
-    cfg = load_config(tmp_path, overrides={"orchestrator_max_model_calls": 0})
-    manifest = SimpleNamespace(case_id="c1", session_id="s1")
-    options = build_validation_options(cfg, manifest, tmp_path, tmp_path / "out", None)  # type: ignore[arg-type]
-    assert options.parent_middleware == ()
-
-
-def test_orchestrator_budget_names_the_tool_toolstrategy_binds() -> None:
+def test_persona_budget_names_the_tool_toolstrategy_binds() -> None:
     """The final turn keeps only the outcome tool; a name mismatch would withdraw it too."""
-    assert _tool_name_for(ValidationOutput) == ValidationOutput.__name__
+    assert _tool_name_for(PersonaReport) == PersonaReport.__name__
 
 
 # model carried through to the SDK shape

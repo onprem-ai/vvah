@@ -28,11 +28,7 @@ from vvaharness.validation.constants.artifacts import (
 
 
 class _EnvScalars(BaseSettings):
-    """The flat ``VVAHARNESS_*`` environment surface for credential/host-local settings.
-
-    Tunables (model, effort, turns, budget, provider, etc.) come from ``--config`` or a
-    hardcoded default instead — see ``load_config()``.
-    """
+    """``VVAHARNESS_*`` env surface: credentials and host-local settings; tunables use --config."""
 
     model_config = SettingsConfigDict(extra="ignore", populate_by_name=True)
 

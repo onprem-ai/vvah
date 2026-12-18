@@ -20,7 +20,7 @@ per-finding loop to the SAME ``runner.process_targets`` the standalone
 ``remediate`` command uses — one loop, not two. These tests lock:
 
   * the delegation contract — top-N cap, TYPED ``Finding`` hand-off, fix mode,
-    resume threading, shared ckpt_dir/run_id via Layout, binding the EXACT scan
+    resume threading, shared ckpt_dir/scan_id via Layout, binding the EXACT scan
     report for augmentation, and returning the runner's exit code;
   * the canonical loop's invariants in ``runner.remediate_one`` — resume-skip and
     per-finding failure-isolation — which now serve BOTH entry points.
@@ -60,10 +60,10 @@ def _remediated() -> Remediation:
 
 
 def _ranked(title: str, score: float, *,
-            severity: Severity = Severity.HIGH) -> RankedFinding:
+            severity: Severity = Severity.HIGH, file: str = "app/db.py") -> RankedFinding:
     """A real pipeline RankedFinding, carrying the evidence the old adapter lost."""
     finding = Finding(
-        title=title, file="app/db.py", line_start=10, line_end=10,
+        title=title, file=file, line_start=10, line_end=10,
         vuln_class="injection", severity=severity, cwe="CWE-89",
         description="desc", source_ref="app/web.py:4", sink_ref="app/db.py:10",
         code_snippet="cur.execute(q)", cvss_score=score,
@@ -90,9 +90,10 @@ def _capture_process_targets(monkeypatch):
     contract can be asserted without running the real agent loop."""
     calls: dict = {}
 
-    def fake(targets, *, layout, cfg, repo_path, opts, report=None):
+    def fake(targets, *, layout, cfg, repo_path, opts, report=None, policy_ctx=None):
         calls.update(targets=targets, findings=[t.finding for t in targets],
-                     layout=layout, cfg=cfg, repo_path=repo_path, opts=opts, report=report)
+                     layout=layout, cfg=cfg, repo_path=repo_path, opts=opts, report=report,
+                     policy_ctx=policy_ctx)
         return 0
 
     monkeypatch.setattr(
@@ -126,13 +127,42 @@ def test_run_remediation_delegates_to_process_targets(tmp_path, cfg, monkeypatch
     # Fix mode is forced (the in-pipeline path always auto-edits).
     assert calls["opts"].mode == "fix"
     assert calls["opts"].resume is False
-    # Scan's ckpt_dir/run_id threaded through Layout → shared resume state.
+    # Scan's ckpt_dir/scan_id threaded through Layout → shared resume state.
     assert calls["layout"].ckpt_dir == ckpt
-    assert calls["layout"].run_id == "run-1"
+    assert calls["layout"].scan_id == "run-1"
     assert calls["layout"].rem_dir == tmp_path / "security-remediation"
     # The EXACT scan report is bound for augmentation, not a glob.
     assert calls["report"] == tmp_path / "report.md"
     assert calls["repo_path"] == tmp_path
+
+
+def test_run_remediation_selects_from_actionable_findings_not_report_findings(
+        tmp_path, cfg, monkeypatch):
+    """A carried-forward finding must never reach remediation -- scan.py computes
+    `actionable_findings` (report.findings minus carried-forward ones) and passes it
+    through explicitly; `_run_remediation` must select FROM that, not from
+    report.findings directly, even though both are present on the report object."""
+    calls = _capture_process_targets(monkeypatch)
+    kept = _ranked("SQLi", 9.0)
+    carried = _ranked("XSS", 9.5)  # higher score -- would win the top-N cap if considered
+    report = SimpleNamespace(findings=[kept, carried])
+
+    scan._run_remediation(report, tmp_path, cfg, tmp_path / "ck", "run-1",
+                          actionable_findings=[kept])
+
+    assert [f.title for f in calls["findings"]] == ["SQLi"]
+
+
+def test_run_remediation_falls_back_to_report_findings_without_the_param(tmp_path, cfg,
+                                                                           monkeypatch):
+    """Backward compatibility: a caller (e.g. an older test) that never passes
+    actionable_findings still gets the old behavior -- select from report.findings."""
+    calls = _capture_process_targets(monkeypatch)
+    report = SimpleNamespace(findings=[_ranked("SQLi", 9.0)])
+
+    scan._run_remediation(report, tmp_path, cfg, tmp_path / "ck", "run-1")
+
+    assert [f.title for f in calls["findings"]] == ["SQLi"]
 
 
 def test_run_remediation_applies_top_n_cap(tmp_path, cfg, monkeypatch):
@@ -183,7 +213,7 @@ def _target(idx: int = 1) -> RemediationTarget:
 
 def _layout(tmp_path) -> Layout:
     return Layout(rem_dir=tmp_path / "rem", ckpt_dir=tmp_path / "ck",
-                  run_id="run-1")
+                  scan_id="run-1")
 
 
 def test_process_targets_takes_typed_targets(tmp_path, monkeypatch):
@@ -248,6 +278,97 @@ def test_process_targets_reports_unapplied_fix_distinctly(tmp_path, monkeypatch,
     assert "○ [2/2]" in err and "— not fixed" in err
     assert "2/2 findings processed — 1/2 fixed, 1 not fixed" in err
     assert progress == {"attempted": 2, "fixed": 1, "not_fixed": 1}
+
+
+def test_run_remediation_keeps_forbidden_findings_out_of_the_top_n_cap(
+        tmp_path, cfg, monkeypatch, capsys):
+    """A finding in a path the shipped policy forbids patching never takes a top-N slot."""
+    calls = _capture_process_targets(monkeypatch)
+    report = SimpleNamespace(findings=[
+        _ranked("ci", 9.8, file=".github/workflows/ci.yml"),
+        _ranked("db", 8.1, file="app/db.py"),
+        _ranked("web", 6.0, file="app/web.py"),
+    ])
+
+    rc = scan._run_remediation(report, tmp_path, cfg, tmp_path / "ck", "run-1", top=1)
+
+    assert rc == 0
+    assert [f.title for f in calls["findings"]] == ["db"]
+    err = capsys.readouterr().err
+    assert ("skipping 1 finding(s) the patch policy never allows S10 to fix "
+            "(forbidden_path:**/.github/** ×1)") in err
+    assert calls["policy_ctx"].enabled
+
+
+def test_run_remediation_returns_early_when_policy_skips_every_finding(
+        tmp_path, cfg, monkeypatch, capsys):
+    calls = _capture_process_targets(monkeypatch)
+    report = SimpleNamespace(findings=[_ranked("ci", 9.8, file=".github/workflows/ci.yml")])
+
+    rc = scan._run_remediation(report, tmp_path, cfg, tmp_path / "ck", "run-1", top=1)
+
+    assert rc == 0
+    assert calls == {}
+    err = capsys.readouterr().err
+    assert "skipping 1 finding(s)" in err
+    assert "FIX MODE" not in err
+
+
+def test_not_fixed_line_names_the_disposition(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(runner, "load_ckpt", lambda *a, **k: None)
+    monkeypatch.setattr(runner, "save_ckpt", lambda *a, **k: None)
+    monkeypatch.setattr(runner, "apply_plugin", lambda *a, **k: Remediation(
+        kind=RemediationKind.NO_ACTION, summary="forbidden path\nsecond line",
+        disposition=Disposition.POLICY_DENIED))
+    monkeypatch.setattr(runner._policy, "build_context",
+                        lambda cfg, repo: SimpleNamespace(enabled=False))
+    monkeypatch.setattr("vvaharness.remediation_agent.report_augment.augment_reports",
+                        lambda *a, **k: None)
+
+    runner.process_targets(
+        [_target(1)], layout=_layout(tmp_path), cfg=object(), repo_path=tmp_path,
+        opts=RemediateOptions(resume=False, mode="fix"))
+
+    err = capsys.readouterr().err
+    assert "— not fixed: policy_denied (forbidden path)" in err
+    assert "second line" not in err
+
+
+def test_resumed_not_fixed_line_names_the_checkpointed_disposition(
+        tmp_path, monkeypatch, capsys):
+    target = _target(1)
+    monkeypatch.setattr(runner, "load_ckpt", lambda *a, **k: {
+        "finding_id": target.case_id, "kind": "no_action",
+        "disposition": "false_positive", "diff_captured": False})
+    monkeypatch.setattr(runner._policy, "build_context",
+                        lambda cfg, repo: SimpleNamespace(enabled=False))
+    monkeypatch.setattr("vvaharness.remediation_agent.report_augment.augment_reports",
+                        lambda *a, **k: None)
+
+    runner.process_targets(
+        [target], layout=_layout(tmp_path), cfg=SimpleNamespace(
+            models=SimpleNamespace(remediate=SimpleNamespace(id="m", via="cli"))),
+        repo_path=tmp_path, opts=RemediateOptions(resume=True, mode="fix"))
+
+    assert "— not fixed: false_positive" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("kind", "disposition", "summary", "expected"), [
+    (RemediationKind.NO_ACTION, Disposition.POLICY_DENIED, "", "not fixed: policy_denied"),
+    (RemediationKind.NO_ACTION, Disposition.ACCEPTED_RISK, "", "not fixed: accepted_risk"),
+    (RemediationKind.DIFF_PROPOSED, None, "", "not fixed: diff_proposed"),
+    (RemediationKind.EDITS_APPLIED, None, "", "not fixed: no diff captured"),
+    (RemediationKind.ALREADY_RESOLVED, None, "x", "already resolved"),
+    ("no_action", "not_applicable", "", "not fixed: not_applicable"),
+])
+def test_incomplete_label_names_why(kind, disposition, summary, expected):
+    assert runner._incomplete_label(kind, disposition, summary) == expected
+
+
+def test_incomplete_label_cuts_the_summary_to_one_short_line():
+    label = runner._incomplete_label(RemediationKind.NO_ACTION, Disposition.NOT_APPLICABLE,
+                                     "\n  " + "x" * 300 + "\nmore")
+    assert label == "not fixed: not_applicable (" + "x" * 120 + ")"
 
 
 def test_process_targets_counts_failed_attempt_as_not_fixed(tmp_path, monkeypatch):
@@ -422,7 +543,7 @@ def test_interactive_remediation_preserves_the_shared_tty_gate(
 
     ok = loop._remediate_one(
         _target(), report_path=tmp_path / "report.md",
-        rem_dir=tmp_path / "rem", ckpt_dir=tmp_path / "ck", run_id="run-1",
+        rem_dir=tmp_path / "rem", ckpt_dir=tmp_path / "ck", scan_id="run-1",
         cfg=object(), mode="fix", verbose=verbose,
     )
 
@@ -466,6 +587,28 @@ def test_preflight_blocks_when_credential_missing(tmp_path, monkeypatch):
     monkeypatch.setattr(scan, "_head_sha", lambda _repo: "a" * 40)
     err = scan._remediate_preflight(cfg, args, tmp_path, _report(git_sha="a" * 40))
     assert err and "via:cli" in err and "not on PATH" in err
+
+
+def test_preflight_names_no_egress_as_the_cause(tmp_path, monkeypatch):
+    """Regression guard: under `sandbox.egress: none` the S10 DISABLED line names egress, not only
+    a missing key; a missing `claude` binary keeps its own text."""
+    import vvaharness.orchestrator.scan.remediation as rem_mod
+    from vvaharness.backends.sandbox.models import SANDBOX_EGRESS_ENV
+
+    cfg = SimpleNamespace(models=SimpleNamespace(remediate="x"))
+    args = SimpleNamespace(force=False)
+    _credential(monkeypatch, ready=False, detail="ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN not set")
+    monkeypatch.setattr(scan, "_head_sha", lambda _repo: "a" * 40)
+    monkeypatch.setattr(rem_mod, "resolve_model", lambda _m: ("m", "deepagents", None))
+    monkeypatch.delenv(SANDBOX_EGRESS_ENV, raising=False)
+    err = scan._remediate_preflight(cfg, args, tmp_path, _report(git_sha="a" * 40))
+    assert err and "egress" not in err
+    monkeypatch.setenv(SANDBOX_EGRESS_ENV, "none")
+    err = scan._remediate_preflight(cfg, args, tmp_path, _report(git_sha="a" * 40))
+    assert err and "sandbox.egress: none gives the run no network" in err
+    monkeypatch.setattr(rem_mod, "resolve_model", lambda _m: ("m", "cli", None))
+    err = scan._remediate_preflight(cfg, args, tmp_path, _report(git_sha="a" * 40))
+    assert err and "egress" not in err
 
 
 def test_preflight_blocks_when_head_moved(tmp_path, monkeypatch):

@@ -23,7 +23,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
-from vvaharness.models import ContextPackage, Finding, InvestigationUnit
+from vvaharness.models import ContextPackage, Finding, InvestigationUnit, Severity
 from vvaharness.pipeline.stages import s4_deepdive as s4
 from vvaharness.pipeline.stages.s4 import session as s4_session
 from vvaharness.util import errlog
@@ -135,6 +135,27 @@ def test_investigate_unit_counts_and_reports_same_key_collapse(monkeypatch):
     assert len(out) == 1                       # only one survivor per key
     assert stats["merged"] == 1                # the second row folded in
     assert COUNTERS.get("s4_unit_key_deduped") == 1
+
+
+def test_investigate_unit_writes_an_audit_row_for_each_same_site_merge(monkeypatch):
+    monkeypatch.setattr(
+        s4_session, "_investigate_unit_once",
+        lambda *_a, **_k: [_dupe_finding("dupe A"), _dupe_finding("dupe B")])
+    stats: dict = {}
+
+    s4_session.investigate_unit(_unit(), _ctx(), Path("/nonexistent-repo"), _cfg(), stats=stats)
+
+    assert [(r.reason, r.merge_rule, r.title, r.survivor_site_key, r.survivor_line,
+             r.survivor_cwe) for r in stats["dropped"]] == [
+        ("DUPLICATE", "investigation_same_site", "dupe B", "a.py:10:CWE-89", 10, "CWE-89")]
+
+
+def test_the_kept_finding_of_one_site_takes_the_most_severe_label():
+    critical = _dupe_finding("dupe B")
+    critical.severity = Severity.CRITICAL
+    out, merged = s4_session._dedup_by_key([_dupe_finding("dupe A"), critical], 5)
+    assert [(f.title, f.severity) for f in out] == [("dupe A", Severity.CRITICAL)]
+    assert merged == COUNTERS.get("s4_unit_key_severity_inherited") == 1
 
 
 def test_investigate_unit_no_collapse_leaves_counter_untouched(monkeypatch):

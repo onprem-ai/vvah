@@ -295,6 +295,39 @@ def test_no_template_yields_empty_plan():
     plan = build_attack_plan(_finding(), "not_a_subtype", _match())
     assert plan.specs == [] and plan.markers is not None
 
+
+# ── time-based payloads: repeated, against several baselines ──────────────────
+
+def test_a_timed_payload_is_sent_twice_with_extra_baselines():
+    from vvaharness.exploit_verification.payloads.builder import TIMED_REPEATS
+    plan = build_attack_plan(_finding(), "cmd", _match(param="host", query={"host": "a"}))
+    labels = _labels(plan)
+    assert labels.count("time_based_sleep_5s") == TIMED_REPEATS
+    assert labels.count("__baseline__") == 3                  # first, plus two after the payloads
+    timed = [s for s in plan.specs if s.payload_label == "time_based_sleep_5s"]
+    assert timed[0] is not timed[1] and timed[0] == timed[1]   # copies, not one shared object
+
+
+def test_a_plan_without_a_timed_payload_keeps_one_baseline():
+    plan = build_attack_plan(_finding(), "xss", _match(param="name", query={"name": "x"}))
+    assert _labels(plan).count("__baseline__") == 1
+
+
+def test_the_cap_never_splits_a_timed_set():
+    # Cap lands exactly on the timed payload: it is left out whole, never sent once
+    plan = build_attack_plan(_finding(), "cmd", _match(param="host", query={"host": "a"}),
+                             max_specs=6)
+    assert _labels(plan).count("time_based_sleep_5s") in (0, 2)
+
+
+def test_the_cmd_callback_carries_the_shell_arithmetic():
+    plan = build_attack_plan(_finding(), "cmd", _match(param="host", query={"host": "a"}),
+                             oob_available=True)
+    spec = next(s for s in plan.specs if s.payload_label == "oob_curl_callback")
+    sent = spec.query["host"]
+    assert f"$(({plan.markers.cmd_calc_expr}))" in sent and "{{OOB_URL}}" in sent
+    assert "{{CMD_CALC}}" not in sent
+
 # ── {{BASE}}: prepend the legitimate value where the payload needs it ─────────
 
 def _sent(plan, label, param):

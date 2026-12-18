@@ -12,59 +12,31 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Prefix-cache classification by route, and S4's agentic dispatch seam."""
+"""S4's agentic dispatch seam."""
 
 from __future__ import annotations
 
 from types import SimpleNamespace
 
-import pytest
 
-from vvaharness.backends.llm.cache import (
-    PREFIX_CACHE_BREAKPOINT,
-    PREFIX_CACHE_IMPLICIT,
-    PREFIX_CACHE_NONE,
-    prefix_cache_class,
-)
-from vvaharness.pipeline.stages import s4_deepdive as s4
-from vvaharness.codegraph.tools import GRAPH_TOOL_NAMES
+from vvaharness.codegraph.tools import GRAPH_EVIDENCE_TOOL_NAMES
 from vvaharness.pipeline.stages.s4 import session as s4_session
 from vvaharness.util.counters import COUNTERS
-
-def test_prefix_cache_class_by_via():
-    assert prefix_cache_class("sdk") == PREFIX_CACHE_BREAKPOINT
-    assert prefix_cache_class("openai") == PREFIX_CACHE_IMPLICIT
-    assert prefix_cache_class("cli") == PREFIX_CACHE_NONE
-
-
-def test_prefix_cache_class_deepagents_follows_model_routing():
-    assert prefix_cache_class(
-        "deepagents", model_id="claude-opus-4-7") == PREFIX_CACHE_BREAKPOINT
-    assert prefix_cache_class(
-        "deepagents", model_id="claude-x", provider="anthropic",
-    ) == PREFIX_CACHE_BREAKPOINT
-    assert prefix_cache_class(
-        "deepagents", model_id="gpt-5.5", provider="openai",
-    ) == PREFIX_CACHE_IMPLICIT
-    assert prefix_cache_class(
-        "deepagents", model_id="glm-5.2") == PREFIX_CACHE_IMPLICIT
-
 
 # ── require_graph degenerate-graph stand-down ──────
 #
 # `step4.require_graph` used to always demand `GRAPH_TOOL_NAMES` from `_gate`,
 # even with `ctx.graph_handle is None` — a set of tools `graph_tools.py`'s
 # `_graph_tools` then builds as `[]`, making the requirement unsatisfiable and
-# rejecting every verdict up to `evidence_gate_refusals` times before
+# rejecting every verdict up to `_EVIDENCE_GATE_REFUSALS` times before
 # relenting, on every unit of every scan with no usable graph. These pin the
 # fix: a `None` or degenerate handle must stand the GRAPH half of the gate
 # down (never the todo-list half) instead of demanding tools that cannot exist.
 
 def _s4_cfg(**kw):
-    return SimpleNamespace(**{
-        "planning": True, "evidence_gate": True, "require_graph": True,
-        "evidence_gate_refusals": 3, **kw,
-    })
+    return SimpleNamespace(step4=SimpleNamespace(**{
+        "planning": True, "evidence_gate": True, "require_graph": True, **kw,
+    }))
 
 
 def test_gate_stands_down_when_ctx_has_no_graph_handle():
@@ -92,7 +64,7 @@ def test_gate_keeps_the_requirement_on_a_healthy_graph():
     handle = SimpleNamespace(node_count=50, edge_count=100)
     ctx = SimpleNamespace(graph_handle=handle)
     gate = s4_session._gate(_s4_cfg(), ctx)
-    assert gate.required_tools == frozenset(GRAPH_TOOL_NAMES)
+    assert gate.required_tools == frozenset(GRAPH_EVIDENCE_TOOL_NAMES)
 
 
 def test_gate_ignores_graph_shape_when_require_graph_is_off():
@@ -119,7 +91,7 @@ def test_gate_stand_down_warns_once_and_bumps_the_counter(capsys):
 
 def test_gate_stand_down_never_rejects_a_call_for_a_tool_that_cannot_exist():
     """The concrete symptom this bug caused: `_premature`'s nudge to "call one
-    of GraphImporters/..." must not appear once required_tools is empty — the
+    TraceReach(file, symbol)..." must not appear once required_tools is empty — the
     session is never told to call a tool `graph_tools.py` will not build.
     Confirms the OTHER half of the gate — the todo-list check — still fires,
     so the stand-down narrows the requirement rather than disabling the gate.

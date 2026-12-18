@@ -12,9 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The deny-by-default permission gate is ALWAYS wired into a validation session.
+"""The deny-by-default permission gate is ALWAYS wired into every persona session.
 
-`build_validation_options` must unconditionally attach a PermissionsPolicy bound to the
+`build_persona_options` must unconditionally attach a PermissionsPolicy bound to the
 staged workspace, and `build_streaming_sdk_options` must turn that into the SDK
 `can_use_tool` callback. A regression that dropped `permissions` would silently run the
 agent ungated against an untrusted repo, so this invariant is locked down here."""
@@ -30,20 +30,21 @@ from vvaharness.backends.llm import tools as llm_tools
 from vvaharness.util.counters import COUNTERS
 from vvaharness.validation.config import load_config
 from vvaharness.validation.models import Manifest
-from vvaharness.validation.session.launcher import build_validation_options
+from vvaharness.validation.session.launcher import _personas, build_persona_options
 
 
 def _options(workspace: Path):
-    return build_validation_options(
-        config=load_config(),
-        manifest=Manifest(jira_key="TEST-1", session_id="s1"),
-        workspace=workspace,
-        output_dir=workspace / "out",
-        system_prompt=None,
+    config = load_config()
+    return build_persona_options(
+        config,
+        Manifest(jira_key="TEST-1", session_id="s1"),
+        workspace,
+        workspace / "out",
+        _personas(config)[0],
     )
 
 
-def test_build_validation_options_always_sets_permissions(tmp_path: Path) -> None:
+def test_build_persona_options_always_sets_permissions(tmp_path: Path) -> None:
     options = _options(tmp_path)
     assert isinstance(options.permissions, PermissionsPolicy)
     # The gate confines writes/reads to the staged workspace, not some other dir.

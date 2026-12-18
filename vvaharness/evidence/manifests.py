@@ -20,10 +20,11 @@ import tomllib
 from pathlib import Path
 
 from vvaharness.evidence._grouping import _round_robin_select
-from vvaharness.evidence.read import _cap_text, _contained, _read_capped
+from vvaharness.evidence.read import _cap_text, _read_capped
 from vvaharness.scope import _DEFAULT_EXCLUDE_DIRS, _is_source_dir
 from vvaharness.util import logs
 from vvaharness.util.git_paths import fold_name
+from vvaharness.util.paths import within_repo
 
 log = logs.get_logger(__name__)
 
@@ -122,16 +123,13 @@ def _dir_manifest_hits(root: Path, d: Path) -> dict[str, list[Path]]:
             # A manifest-named link can target any in-root file (.git/config, a key); S2 is unredacted
             if p.is_symlink():
                 continue
-            if p.is_file() and _contained(root, p) is not None:
+            if p.is_file() and within_repo(root, p) is not None:
                 hits.setdefault(name, []).append(p)
     return hits
 
 
 def _walkable_children(d: Path) -> list[Path]:
-    """Subdirectories eligible for the manifest walk: not excluded, not a symlink.
-
-    Uses the scope walk's build-output check (``_is_source_dir``) so the two walks agree.
-    """
+    """Manifest-walk subdirectories: unexcluded, non-symlink, with the scope walk's output rule."""
     try:
         children = sorted(c for c in d.iterdir() if c.is_dir())
     except OSError:

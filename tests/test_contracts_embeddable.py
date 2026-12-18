@@ -241,15 +241,17 @@ def test_remediate_is_callable_with_a_finding_and_a_repo(tmp_path, monkeypatch):
     from vvaharness import remediate
     from vvaharness.remediation_agent import plugin_runner
 
-    monkeypatch.setattr(
-        plugin_runner, "_invoke",
-        lambda finding, cfg, repo, mode, verbose=False, *, pre=None, ctx=None: json.dumps({
+    def engine(finding, cfg, repo, mode, verbose=False, *, pre=None, ctx=None):
+        (repo / "app" / "db.py").write_text("q = ?\n", encoding="utf-8")
+        return json.dumps({
             "verdict": "Fixed", "summary": "parameterised the query",
             "gates": {"source": "pass", "sink": "pass", "missing_control": "pass"},
             "changes": [{"file": "app/db.py", "summary": "bound the parameter"}],
-        }))
+        })
 
-    # The stub claims an edit to app/db.py, so the file must exist for the harness to verify it.
+    monkeypatch.setattr(plugin_runner, "_invoke", engine)
+
+    # The stub makes the edit it claims, so the harness can prove it against the pre-edit tree.
     (tmp_path / "app").mkdir(parents=True, exist_ok=True)
     (tmp_path / "app" / "db.py").write_text("q = 'x'\n", encoding="utf-8")
     rem = remediate(_finding(), repo=tmp_path)

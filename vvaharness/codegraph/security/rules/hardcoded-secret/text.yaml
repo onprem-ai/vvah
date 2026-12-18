@@ -1,0 +1,54 @@
+# Copyright 2026 Visa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+rules:
+- id: text.secret.env-assignment
+  kind: sink
+  family: hardcoded-secret
+  path_requires: (?i)(^|/)\.env(?!\.(example|sample|template|dist|defaults?)$)(\.[^/]+)?$|\.(properties|ini|cfg|conf|toml)$
+  pattern: (?im)^[ \t]*(export[ \t]+)?(?P<site>[A-Z0-9_.-]*(SECRET|PASSWORD|PASSWD|PWD|TOKEN|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|CREDENTIALS?|AUTH_?KEY)[A-Z0-9_.-]*)[ \t]*[=:][ \t]*['"]?[^\s'"#$]{4,}
+  unless: (?i)[=:][ \t]*['"]?(changeme_?in_?prod|your[-_]|<|\{\{|xxx|\*\*\*|example|placeholder|todo|none|null|true|false)
+  show: secret in a config file
+  says: a credential is stored in a configuration file committed with the code
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html
+  cwe: CWE-798
+- id: text.secret.config-password
+  kind: sink
+  family: hardcoded-secret
+  path_requires: (?i)\.(xml|json|ya?ml)$
+  pattern: (?i)(<(?P<site>password|passwd|secret|api_?key|client_?secret)>[^<\s]{3,}</|(?<![A-Za-z0-9@/.-])["']?(password|passwd|secret|api_?key|apiKey|client_?secret|token)["']?\s*:\s*["']?[^\s"',{}\[\]$<]{3,}["']?\s*(,|$))
+  unless: (?i)[:>]\s*["']?(true|false|null|none|\d+|password|secret|string|required|\*+|xxx+|<[^>]*>|\{\{)["']?\s*(,|$|</)
+  show: credential in a data or config file
+  says: a credential is stored in a data or configuration file committed with the code
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html
+  cwe: CWE-798
+- id: text.secret.private-key-block
+  kind: sink
+  family: hardcoded-secret
+  path_requires: (?i)\.(pem|key|p8|txt|js|ts|py|java|go|json|ya?ml|conf|cfg|ini|properties|xml)$|(^|/)\.env(?!\.(example|sample|template|dist|defaults?)$)(\.[^/]+)?$|(^|/)id_(rsa|dsa|ecdsa|ed25519)$
+  pattern: '-----BEGIN (RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----'
+  show: private key committed in the repository
+  says: a private key is stored in the repository
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/Key_Management_Cheat_Sheet.html
+  cwe: CWE-321
+- id: text.creds.userinfo-in-url
+  kind: sink
+  family: hardcoded-secret
+  path_requires: (?i)\.(py|js|ts|mjs|cjs|java|go|rb|php|json|ya?ml|toml|ini|cfg|conf|xml|properties)$|(^|/)\.env(?!\.(example|sample|template|dist|defaults?)$)(\.[^/]+)?$|(^|/)(Dockerfile|docker-compose[^/]*)$
+  pattern: (?i)\b[a-z][a-z0-9+.-]{1,15}://(?P<site>[^\s/:@'"`<>{}$]+):[^\s/@'"`<>{}$]{3,}@[a-z0-9.-]+
+  unless: (?i)://(user(name)?|<?user>?|\{\w+\}|\$\{?\w+\}?|%\(\w+\)s):|:(password|pass|\*+|x+|<?password>?|\{\w+\}|\$\{?\w+\}?|%\(\w+\)s|changeme)@|example\.(com|org)
+  show: credentials embedded in a URL
+  says: a URL carries a username and password inline
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html
+  cwe: CWE-798

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 from enum import StrEnum
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -48,10 +49,18 @@ def threat_unit_id(threat_id: str) -> str:
     return f"threat-{threat_id.lower()}"
 
 
+def _unit_threats(u: InvestigationUnit, known: set[str], tid_of: dict[str, str]) -> tuple[str, ...]:
+    """*u*'s own threat, then those folded into it; a legacy unit re-derives them from unit ids."""
+    if u.threat_id:
+        return tuple(t for t in (u.threat_id, *u.merged_threat_ids) if t in known)
+    return tuple(tid_of[x] for x in (u.id, *u.merged_threat_ids) if x in tid_of)
+
+
 class InvestigationUnit(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     id: str                          # "threat-t8"
+    threat_id: str = ""              # "T8", the s2 threat; "" in a checkpoint from an older version
     threat: str                      # the claim to confirm or refute
     surface: str                     # prose attack surface, from Threat.surface
     actor: str                       # who is attacking — Threat.actor's Literal, carried as str
@@ -61,15 +70,25 @@ class InvestigationUnit(BaseModel):
     controls: str = ""               # what already defends this — Threat.controls
     evidence: str = ""               # where s2 saw it — Threat.evidence
     files: list[str] = Field(default=[], alias="file_ids")  # this threat's whole validated surface, uncut
-    sinks: list[Sink] = []           # ctx.unsafe_sinks joined on `file in files` — file:line, snippet, cwe
+    sinks: list[Sink] = []           # the enriched sites in `files` this unit's one class owns
+    # True when `sinks` was drawn from the graph's reach-walk narrowed to this threat's own entry
+    # point (s3's _resolve_reach); False when it was drawn from the broad file-level join (no entry
+    # point resolved, or no graph available) -- lets downstream tell "reach-confirmed" apart from
+    # "every site of the class in the files this threat merely touches."
+    reach_resolved: bool = False
+    chain_resolved: bool = False
     entry_points: list[EntryPoint] = []  # ctx.entry_points joined on `file in files`
     related_cves: list[str] = []     # ctx.known_cves joined on affected_files ∩ files
-    cwes: list[str] = []             # derived: union of sinks[].cwe — the CweGuidance lookup keys
+    cwes: list[str] = []             # the threat's one CWE (empty when none) — lens/skill keys
+    categories: list[str] = []       # one site category for a threat; a sweep's group categories
     communities: list[str] = []      # call-graph community name(s) files fall in — a tool-arg annotation,
                                       # NOT a splitter; order-dependent on ctx.modules, cosmetic only
     risk_rank: int = 999             # 26 - impact*likelihood; 1 = highest risk, descending
     size: UnitSize = UnitSize.MEDIUM
     languages: list[str] = []        # detected from file extensions (s3)
+    # Threats of the same class folded into this unit, and their "{id}: {threat}" claims.
+    merged_threat_ids: list[str] = []
+    merged_claims: list[str] = []
 
     @field_validator("size", mode="before")
     @classmethod
@@ -81,15 +100,26 @@ class InvestigationUnit(BaseModel):
     def _v_rank(cls, v):
         return _coerce_int(v, 999)
 
-    @field_validator("files", "related_cves", "cwes", "communities", "languages",
+    @field_validator("files", "related_cves", "cwes", "categories", "communities", "languages",
+                     "merged_threat_ids", "merged_claims",
                      mode="before")
     @classmethod
     def _v_str_list(cls, v, info):
         return _coerce_str_list(v, f"InvestigationUnit.{info.field_name}")
 
 
+class SiteDisposition(BaseModel):
+    """The unit that lists one enriched site: a threat's (claimed), a sweep's (swept), or none."""
+    site_key: str
+    family: str = ""
+    owner_unit_id: str = ""
+    state: Literal["claimed", "swept", "unclaimed"] = "claimed"
+
+
 class TaskManifest(BaseModel):
     units: list[InvestigationUnit]
+    # Every enriched site in scope and the unit that lists it.
+    site_ledger: list[SiteDisposition] = []
     # Files dropped by the ctx.all_files check; the report appendix lists them so coverage is auditable.
     unreachable_files: list[str] = []
     # Threats with no validated surface file, so they never minted a unit; kept for audit.
@@ -108,14 +138,25 @@ class TaskManifest(BaseModel):
     def sorted_units(self) -> list[InvestigationUnit]:
         return sorted(self.units, key=lambda u: u.risk_rank)
 
+    def threats_by_unit(self, tm: ThreatModel | None) -> dict[str, tuple[str, ...]]:
+        """Each unit's own threat first, then the threats folded into it; empty without *tm*."""
+        if tm is None:
+            return {}
+        known = set(tm.threat_ids())
+        tid_of = {threat_unit_id(tid): tid for tid in tm.threat_ids()}
+        return {u.id: _unit_threats(u, known, tid_of) for u in self.units}
+
     def threats_without_unit_for(self, tm: ThreatModel | None) -> list[str]:
         """*tm*'s threats with no unit here; s3's recorded drops when there is no *tm*."""
         # Derived from the units, not read off s3's list: on --resume a re-run s2 can pair with a
         # cached manifest built from an older threat model, and absence must not read as minted
         if tm is None:
             return list(self.threats_without_unit)
-        minted = {u.id for u in self.units}
-        return [tid for tid in tm.threat_ids() if threat_unit_id(tid) not in minted]
+        # A threat folded into a host unit is investigated there, not orphaned
+        own = {t for u in self.units if u.threat_id for t in (u.threat_id, *u.merged_threat_ids)}
+        legacy = {x for u in self.units if not u.threat_id for x in (u.id, *u.merged_threat_ids)}
+        return [tid for tid in tm.threat_ids()
+                if tid not in own and threat_unit_id(tid) not in legacy]
 
 
 class DupLocation(BaseModel):

@@ -1,0 +1,63 @@
+# Copyright 2026 Visa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+rules:
+- id: js.secret.literal-assignment
+  kind: sink
+  family: hardcoded-secret
+  query: |
+    [(variable_declarator name: (identifier) @name value: (string) @arg)
+     (pair key: [(property_identifier) (string)] @name value: (string) @arg)
+     (assignment_expression left: [(identifier) @name (member_expression property: (property_identifier) @name)] right: (string) @arg)] @call
+  call_requires: (?i)\A[^=:]*?(passw|passwd|pwd\b|api_?key|apikey|access_?token|auth_?token|refresh_?token|bearer|client_?secret|credential|db_?pass|admin_?pass)[^=:]*[=:]\s*['"`][^'"`\s]{4,}['"`]\s*\Z
+  unless: (?i)(Url|_url|Uri|Path|_path|Field|_field|Name|_name|Type|_type|Label|Message|_msg|Header|Param|Template|Hint|Regex|Pattern|Endpoint|Length|Min|Max|File|Dir|Route|Column|Policy|Reset|Prompt|Placeholder|Error|Hash)['"]?\s*[=:]|[=:]\s*['"`](password|passwd|secret|token|api_key|bearer|basic|none|null|true|false|include|same-origin|omit|xxx+|\*+|<[^>]*>|\{\{?[^}]*\}?\}|\$\{?\w+\}?)['"`]
+  show: hardcoded credential literal
+  says: a credential-shaped literal, not read from config or environment
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html
+  cwe: CWE-798
+- id: js.secret.key-literal
+  kind: sink
+  family: hardcoded-secret
+  query: |
+    [(variable_declarator name: (identifier) @name value: (string) @arg)
+     (pair key: [(property_identifier) (string)] @name value: (string) @arg)
+     (assignment_expression left: [(identifier) @name (member_expression property: (property_identifier) @name)] right: (string) @arg)] @call
+  call_requires: (?i)\A[^=:]*?(secret_?key|secret\b|jwt_?secret|signing_?key|encryption_?key|private_?key|crypto_?key|cookie_?secret|session_?secret|hmac_?key|aes_?key|cryptoKey|cookieSecret|jwtSecret|secretOrKey)[^=:]*[=:]\s*['"`][^'"`]{6,}['"`]\s*\Z
+  unless: (?i)(Url|_url|Path|_path|File|_file|Name|_name|Header|Env|_env)['"]?\s*[=:]|[=:]\s*['"`](\$\{?\w+\}?|<[^>]*>|\{\{?[^}]*\}?\})['"`]
+  show: hardcoded cryptographic key
+  says: a signing or encryption key is a literal in source
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/Cryptographic_Storage_Cheat_Sheet.html#key-management
+  cwe: CWE-321
+- id: js.secret.jwt-literal-key
+  kind: sink
+  family: hardcoded-secret
+  query: |
+    (call_expression
+      function: (member_expression property: (property_identifier) @m (#match? @m "^(sign|verify)$"))
+      arguments: (arguments . (_) . (string) @arg)) @call
+  call_requires: (?i)jwt|jsonwebtoken|token
+  show: JWT signed with a literal key
+  says: tokens are signed or verified with a key written in the source
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/JSON_Web_Token_for_Java_Cheat_Sheet.html
+  cwe: CWE-321
+- id: js.secret.compared-to-literal
+  kind: sink
+  family: hardcoded-secret
+  query: |
+    (binary_expression left: (_) @l operator: ["===" "=="] right: (string) @r) @call
+  call_requires: (?i)\b(passw\w*|pwd|passwd|api_?key|apiKey|token|secret)\b\s*={2,3}\s*['"`][^'"`\s]{3,}['"`]
+  show: credential compared with a literal
+  says: a credential is checked against a value written in the source
+  cite: https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html
+  cwe: CWE-798

@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 from pathlib import Path
 
 from vvaharness.remediation_agent.policy_gate.action import (
@@ -27,6 +28,7 @@ from vvaharness.remediation_agent.policy_gate.loader import _norm_cwe, parse_pol
 from vvaharness.remediation_agent.policy_gate.matching import _first_match, _glob_match
 from vvaharness.remediation_agent.rule_paths import locate_rule
 from vvaharness.orchestrator.store import state_root
+from vvaharness.rules.cwe import tag_cwes
 from vvaharness.util import logs
 
 log = logs.get_logger(__name__)
@@ -43,12 +45,10 @@ _TRUE = ("1", "true", "yes", "on")
 
 
 def _kill_file_candidates(configured: Path | None, policy_dir: Path) -> tuple[Path, ...]:
-    """Where a relative kill-switch sentinel may live: two trusted dirs, never cwd.
-
-    cwd inside a sandbox is the scanned target, which could plant the sentinel and silently flip
-    every finding to guidance-only. The policy's own directory travels with the mounted config
-    dir, and the state dir is mounted writable, so an operator can still flip it mid-run.
-    """
+    """Where a relative kill-switch sentinel may live: two trusted dirs, never cwd."""
+    # cwd inside a sandbox is the scanned target, which could plant the sentinel and silently flip
+    # every finding to guidance-only. The policy's own directory travels with the mounted config
+    # dir, and the state dir is mounted writable, so an operator can still flip it mid-run.
     if configured is None:
         return ()
     if configured.is_absolute():
@@ -112,13 +112,32 @@ class RemediationGate:
                                 f"sensitive_path:{pat}",
                                 matched_rule=f"deny_path:{pat}")
 
-        # 3. allow-list — explicit patch eligibility.
+        # 3. forbidden-path guard — the post-gate reverts any edit to the finding's own file, so a
+        # session on it cannot produce a fix.
+        forbidden = self.patch_touches_forbidden([norm_path])
+        if forbidden:
+            return Decision(Action.GUIDANCE_ONLY,
+                            f"forbidden_path:{forbidden}",
+                            matched_rule=f"forbid_patch_path:{forbidden}")
+
+        # 4. allow-list — explicit patch eligibility.
         if cwe in d.allow:
             return Decision(Action.PATCH, "allow_list",
                             matched_rule=f"allow:{cwe}")
 
-        # 4. default.
+        # 5. default.
         return Decision(d.default, "default_action")
+
+    def decide_finding(self, cwe_id: str | None, tags: list[str], file_path: str) -> Decision:
+        """`decide` for the main CWE, unless the policy refuses a tag CWE: the fix is told to close every CWE of a merged finding, so each must be patchable."""
+        decision = self.decide(cwe_id, file_path)
+        if not decision.may_generate_patch:
+            return decision
+        for tag in tag_cwes(tags, cwe_id):
+            tagged = self.decide(tag, file_path)
+            if not tagged.may_generate_patch:
+                return replace(tagged, reason=f"also_cwe:{tag}:{tagged.reason}")
+        return decision
 
     # ----------------------------------------------------------- patch gates
     def patch_touches_forbidden(self, changed_files: list[str]) -> str | None:

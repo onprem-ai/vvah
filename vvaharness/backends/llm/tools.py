@@ -19,17 +19,19 @@ from __future__ import annotations
 
 import fnmatch
 import functools
-import os
 import re
 import threading
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 
 from vvaharness.report.redact import redact_counts
-from vvaharness.util import logs
+from vvaharness.util import console, logs
 from vvaharness.util.counters import COUNTERS
 from vvaharness.util.events import Event
 from vvaharness.util.git_paths import first_folded_part
+from vvaharness.util.paths import within_repo
+from vvaharness.util.scan_progress import is_stage_only
+from vvaharness.util.textlines import split_lines
 from vvaharness.util.warn_once import warn_once
 
 log = logs.get_logger(__name__)
@@ -41,8 +43,7 @@ _MAX_GLOB = 500
 _MAX_GREP_LINE = 50_000
 
 # Read-surface scoping: root containment alone allows .git/config; copies s1's excludes (layering)
-_ALWAYS_EXCLUDED_DIRS = frozenset({".git", ".hg", ".svn",
-                                   "checkpoints", "security-scan"})
+_ALWAYS_EXCLUDED_DIRS = frozenset({".git", ".hg", ".svn", "checkpoints", "security-scan"})
 
 #: S10/S11 read deny set: the scan set plus earlier remediation cases; checkpoints stays for
 #: 1.0.0 output and route parity (S11 staging and the cli rules drop it at any depth too)
@@ -116,10 +117,7 @@ _WARNED_POST_SCAN_READ: set[str] = set()
 
 
 def _note_post_scan(counter: str, label: str, n: int, message: str) -> None:
-    """Count *n* post-scan events under *counter* and say so once; a no-op at zero.
-
-    A diagnostic must never change a gate decision, so a failure here is logged, not raised.
-    """
+    """Count *n* post-scan events under *counter*, say so once; failures here never raise."""
     if n <= 0:
         return
     try:
@@ -201,21 +199,27 @@ def cap_tool_result(result: str) -> str:
               f"specific line range with Read offset/limit if you need more]")
 
 
-def _jail(root: Path, p: str) -> Path | None:
-    try:
-        cand = (root / p).resolve() if not os.path.isabs(p) else Path(p).resolve()
-    except (OSError, ValueError):
-        return None
-    try:
-        cand.relative_to(root)
-    except ValueError:
-        return None
-    return cand
+#: Marker on an evicted tool result, so a history shrink advances instead of re-picking.
+EVICTED_MARK = "[evicted to fit context]"
+#: Every provider's "prompt exceeds the input window" phrasing, matched against lowercased text.
+CTX_OVERFLOW_RX = re.compile(
+    r"context.?length|context length|exceed.*(?:token|limit)|too long", re.I)
+_EVICT_OVER_CHARS = 1200
+_EVICT_KEEP_CHARS = 800
+
+
+def evict_oversized(holder: dict) -> bool:
+    """Stub *holder*'s oversized, not-yet-evicted string ``content``, returning whether it did."""
+    c = holder.get("content")
+    if not isinstance(c, str) or len(c) <= _EVICT_OVER_CHARS or c.endswith(EVICTED_MARK):
+        return False
+    holder["content"] = c[:_EVICT_KEEP_CHARS] + "\n…" + EVICTED_MARK
+    return True
 
 
 def _read(root: Path, path: str, offset: int = 0, limit: int = 2000, *,
           dirs: frozenset[str] = _ALWAYS_EXCLUDED_DIRS) -> str:
-    fp = _jail(root, path)
+    fp = within_repo(root, path)
     if fp is None:
         return f"ERROR: path '{path}' is outside the repository root"
     # Scope check BEFORE the existence check, so an excluded path is not an existence oracle.
@@ -226,7 +230,7 @@ def _read(root: Path, path: str, offset: int = 0, limit: int = 2000, *,
         return f"ERROR: file not found: {path}"
     try:
         with open(fp, encoding="utf-8", errors="replace") as f:
-            lines = sanitize_packed_text(f.read(_MAX_BYTES * 4), rel).splitlines()
+            lines = split_lines(sanitize_packed_text(f.read(_MAX_BYTES * 4), rel))
     except OSError as e:
         return f"ERROR: cannot read {path}: {e}"
     start = max(0, int(offset))
@@ -251,7 +255,7 @@ def _glob(root: Path, pattern: str, *, dirs: frozenset[str] = _ALWAYS_EXCLUDED_D
             rel
             for p in root.glob(pat)
             if p.is_file()
-            and (fp := _jail(root, rel := str(p.relative_to(root)).replace("\\", "/")))
+            and (fp := within_repo(root, rel := str(p.relative_to(root)).replace("\\", "/")))
             is not None
             and not _excluded_rel(
                 str(fp.relative_to(root)).replace("\\", "/"), scope, dirs=dirs)
@@ -281,7 +285,7 @@ def _grep_skip_harness(rel: str, explicit_harness: bool) -> bool:
 def _grep_in_surface(root: Path, p: Path, excluded: Callable[[str], bool],
                       glob: str | None, explicit_harness: bool) -> bool:
     # Resolved target, not the link path (see _glob).
-    fp = _jail(root, str(p)) if p.is_file() else None
+    fp = within_repo(root, str(p)) if p.is_file() else None
     if fp is None:
         return False
     rel = str(fp.relative_to(root)).replace("\\", "/")
@@ -298,7 +302,7 @@ def _grep_files(root: Path, path: str | None, glob: str | None,
         # No explicit path: one recursive walk, glob (if any) filters it — never a no-op.
         return sorted(p for p in root.rglob("*")
                       if _grep_in_surface(root, p, excluded, glob, False))
-    target = _jail(root, path)
+    target = within_repo(root, path)
     if target is None:
         return f"ERROR: path '{path}' is outside the repository root"
     # Scope check BEFORE the is_file/is_dir split: no existence oracle; "." is the root, allowed
@@ -357,7 +361,7 @@ def _grep(root: Path, pattern: str, path: str | None = None,
         if _is_binary_text(text):
             continue
         text = _elide_data_uris(text)
-        lines = text.splitlines()
+        lines = split_lines(text)
         rel = str(fp.relative_to(root)).replace("\\", "/")
 
         for i, line in enumerate(lines):
@@ -478,6 +482,18 @@ def summarize_args(args: dict | None) -> str:
     return ", ".join(parts) or "..."
 
 
+def run_granted(name: str, args: dict, *, ok_tools: Sequence[str], cwd: str, route: str,
+                tag_sfx: str = "", dirs: frozenset[str] = _ALWAYS_EXCLUDED_DIRS) -> str:
+    """Execute, cap and log one localtool call, or refuse a name the session never granted."""
+    if name not in ok_tools:
+        return UNGRANTED_TOOL_ERROR.format(name=name)
+    out = cap_tool_result(execute(name, args, cwd=cwd, dirs=dirs))
+    if not is_stage_only():
+        console.write(f"      [{route}] tool {name}({summarize_args(args)}) -> "
+                      f"{len(out)} chars{tag_sfx}")
+    return out
+
+
 def execute(name: str, args: dict, *, cwd: str,
             dirs: frozenset[str] = _ALWAYS_EXCLUDED_DIRS) -> str:
     root = Path(cwd).resolve()
@@ -492,8 +508,3 @@ def execute(name: str, args: dict, *, cwd: str,
     if name in ("Read", "Grep") and not result.startswith("ERROR:"):
         result, _ = redact_counts(result)
     return result
-
-
-def execute_post_scan(name: str, args: dict, *, cwd: str) -> str:
-    """`execute` for S10, whose reads also refuse earlier remediation cases."""
-    return execute(name, args, cwd=cwd, dirs=_POST_SCAN_EXCLUDED_DIRS)

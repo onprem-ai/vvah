@@ -130,9 +130,9 @@ LABEL org.vvaharness.semgrep="${INSTALL_SEMGREP}"
 # is no later `WORKDIR /workspace`, so cwd is never the untrusted repo mount even outside
 # the backend's explicit working_dir= kwarg.
 WORKDIR /opt/vvaharness
-# LICENSE/NOTICE are required here: this is a second pip install, and Apache-2.0 4(a)/4(d)
+# The license-files are required here: this is a second pip install, and Apache-2.0 4(a)/4(d)
 # bind the copy inside the image too. setuptools silently skips them when absent.
-COPY pyproject.toml README.md LICENSE NOTICE docker/sandbox/constraints.txt ./
+COPY pyproject.toml README.md LICENSE NOTICE THIRD_PARTY_LICENSES.md docker/sandbox/constraints.txt ./
 COPY vvaharness/ ./vvaharness/
 # Every [tool.setuptools.data-files] entry must be here or install_data hard-errors mid-build.
 # Explicit names, never inputs/*.yaml: a glob would bake an operator's real cmdb/CVE inputs in.

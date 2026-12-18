@@ -29,34 +29,21 @@ from pydantic import (
     model_validator,
 )
 
-from vvaharness.models import (
-    Decision,
-    EvidenceAnchor,
-    GateAssessment,
-    GateStatus,
-    Provenance,
-    Verdict,
-)
+from vvaharness.models import EvidenceAnchor
 from vvaharness.report.redact import redact
 from vvaharness.util import logs
 
 log = logs.get_logger(__name__)
 
 __all__ = [
-    "FIX_STATUS_LABELS",
     "GateEntry",
     "OutputFinding",
     "SynthesizedGatesEntry",
     "ValidationOutput",
     "ValidationReport",
-    "decision_for",
-    "to_verdict",
 ]
 
-# The retired verdict vocabulary; values (not keys) are load-bearing as schema defaults below.
-_FIX_STATUS_FIXED: Final = "Fixed"
-_FIX_STATUS_PARTIALLY_FIXED: Final = "Partially Fixed"
-_FIX_STATUS_NOT_FIXED: Final = "Not Fixed"
+# Retired verdict label; its value is load-bearing as the schema default below.
 _FIX_STATUS_UNVERIFIABLE: Final = "UNVERIFIABLE"
 
 # Retired readiness label the model emits; readiness itself is a host policy call, never read back.
@@ -65,14 +52,6 @@ _MERGE_READINESS_NOT_READY: Final = "Not Ready"
 # 4 KiB fits hundreds of CSV paths and stops a malformed response ballooning JSON/Markdown/SARIF
 _CSV_MAX_CHARS: Final = 4096
 _TRUNCATION_MARKER: Final = "...[truncated]"
-
-#: Map from prompt verdict vocabulary to shared decision vocabulary; else closes to INCONCLUSIVE.
-FIX_STATUS_LABELS: Final[dict[str, Decision]] = {
-    _FIX_STATUS_FIXED: Decision.FIXED,
-    _FIX_STATUS_PARTIALLY_FIXED: Decision.PARTIALLY_FIXED,
-    _FIX_STATUS_NOT_FIXED: Decision.NOT_FIXED,
-    _FIX_STATUS_UNVERIFIABLE: Decision.INCONCLUSIVE,
-}
 
 
 class GateEntry(BaseModel):
@@ -112,7 +91,6 @@ class OutputFinding(BaseModel):
     raw_score: float = Field(ge=0.0, le=1.0, default=0.0)
     justification: str = ""
     merge_readiness: str = _MERGE_READINESS_NOT_READY
-    gate_scores: dict[str, object] = Field(default_factory=dict)
     conditions_for_full_fix: list[str] = Field(default_factory=list)
     recommendations: list[str] = Field(default_factory=list)
     files_needing_fixes: str = ""
@@ -156,14 +134,19 @@ class OutputFinding(BaseModel):
         return clamped
 
 
+_OUTPUT_SCHEMA_DESCRIPTION: Final = (
+    "Top-level structured response from any validation Harness backend.\n\n"
+    "The host (not the agent) writes ``validation_report.json`` and\n"
+    "``synthesized_gates.json`` from this payload."
+)
+
+
 class ValidationOutput(BaseModel):
-    """Top-level structured response from any validation Harness backend.
+    """Top-level response from any validation backend; the host writes the report and gate files."""
 
-    The host (not the agent) writes ``validation_report.json`` and
-    ``synthesized_gates.json`` from this payload.
-    """
-
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(
+        extra="ignore", json_schema_extra={"description": _OUTPUT_SCHEMA_DESCRIPTION}
+    )
 
     target_jira_status: str
     findings: list[OutputFinding]
@@ -210,43 +193,3 @@ def _read_json(path: Path) -> object:
     except json.JSONDecodeError as exc:
         msg = f"malformed JSON in validation report {path}: {exc}"
         raise ValueError(msg) from exc
-
-
-def decision_for(fix_status: str) -> Decision:
-    """Translate one retired verdict label into shared vocabulary; closes to INCONCLUSIVE."""
-    folded = fix_status.strip().casefold()
-    return next(
-        (d for label, d in FIX_STATUS_LABELS.items() if label.casefold() == folded),
-        Decision.INCONCLUSIVE,
-    )
-
-
-def _to_gate(entry: GateEntry) -> GateAssessment:
-    """Narrow one agent-emitted gate onto the shared gate contract."""
-    return GateAssessment(
-        name=entry.gate_name,
-        status=GateStatus(entry.status),
-        summary=entry.summary,
-        details=entry.details,
-        evidence=tuple(entry.evidence),
-    )
-
-
-def to_verdict(
-    output_finding: OutputFinding,
-    synthesized_gates: SynthesizedGatesEntry | None,
-    *,
-    provenance: Provenance,
-) -> Verdict:
-    """Adapt one agent finding onto :class:`Verdict`; score is None, not 0.0, when INCONCLUSIVE."""
-    decision = decision_for(output_finding.fix_status)
-    gates = synthesized_gates.gates if synthesized_gates is not None else []
-    return Verdict(
-        decision=decision,
-        rationale=output_finding.justification,
-        score=None if decision is Decision.INCONCLUSIVE else output_finding.raw_score,
-        gates=tuple(_to_gate(entry) for entry in gates),
-        conditions=tuple(output_finding.conditions_for_full_fix),
-        recommendations=tuple(output_finding.recommendations),
-        produced_by=provenance,
-    )

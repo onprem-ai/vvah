@@ -40,8 +40,10 @@ from vvaharness.backends.harness.repeat_guard import guard_repeats
 from vvaharness.backends.llm.cli import post_scan_read_deny_rules, stream_trace
 from vvaharness.backends.llm.deepagents import markers_on, raise_if_refused
 from vvaharness.backends.llm.models import (
+    ClockKind,
     ModelRefusal,
     call_timeout_error,
+    effort_scaled_seconds,
     model_refusal_from,
 )
 from vvaharness.backends.llm.registry import agentic, use_responses_api_of
@@ -66,7 +68,6 @@ from vvaharness.remediation_agent.plugin_runner.run import (
 )
 from vvaharness.remediation_agent.plugin_runner.trace import dump as _dump
 from vvaharness.remediation_agent.plugin_runner.trace import dump_policy as _dump_policy
-from vvaharness.remediation_agent.policy import describe_escapes, escaping_symlinks
 from vvaharness.remediation_agent.prompts import (
     FIXER_SYSTEM,
     ORCHESTRATOR_SYSTEM,
@@ -85,6 +86,13 @@ __all__ = [
 ]
 
 _T = TypeVar("_T")
+
+_MAX_TURNS = 40
+_MAX_BUDGET_USD = 10.0
+# Wall clock per finding, the backstop for a fix session that stops progressing; 0 is no limit
+_TIMEOUT = 3600
+# Forces a final verdict turn well before the LangGraph recursion limit on a non-converging session
+_MAX_MODEL_CALLS = 20
 
 def _run_sync(awaitable: Coroutine[Any, Any, _T]) -> _T:
     """Run a coroutine from synchronous code, including inside a live loop."""
@@ -110,23 +118,12 @@ def _run_sync(awaitable: Coroutine[Any, Any, _T]) -> _T:
     return result[0]
 
 
-def _timeout_of(sr: Any) -> int:
-    """`step_remediate.timeout`, defaulting to one hour when unset or falsy."""
-    return int(getattr(sr, "timeout", 3600) or 3600)
 
 
-def _max_model_calls_of(sr: Any) -> int:
-    """`step_remediate.max_model_calls`; <= 0 leaves the session and its fixer unmetered."""
-    return int(getattr(sr, "max_model_calls", 0) or 0)
-
-
-def _remediate_call_budget(sr: Any) -> ModelCallBudget | None:
-    """The fix session's model-call cap, or None when `step_remediate.max_model_calls` <= 0."""
-    limit = _max_model_calls_of(sr)
-    if limit <= 0:
-        return None
+def _remediate_call_budget() -> ModelCallBudget:
+    """The fix session's model-call cap, shared across its dispatches in a session."""
     return ModelCallBudget(
-        limit=limit,
+        limit=_MAX_MODEL_CALLS,
         outcome_tools=frozenset({RemediationVerdict.__name__}),
         counter="s10_model_call_budget_final_turn",
         stage="s10",
@@ -176,12 +173,12 @@ def _report_recursion_limit(terminal: HarnessResult, options: StreamingOptions) 
     limit = (options.max_turns or 50) + RECURSION_HEADROOM
     msg = (
         f"  [deepagents] {options.model} HIT THE LANGGRAPH RECURSION LIMIT "
-        f"(recursion_limit={limit} = step_remediate.max_turns({options.max_turns}) + "
+        f"(recursion_limit={limit} = max_turns({options.max_turns}) + "
         f"{RECURSION_HEADROOM}). The tool loop was truncated mid-flight after {n_calls} tool "
         f"call(s) / {n_msgs} message(s) (last={shape}), so the agent never reached a final turn "
-        f"and produced NO structured verdict. ACTION: set step_remediate.max_model_calls "
-        f"(e.g. 20) to force a final verdict turn well before this limit; raising max_turns "
-        f"only raises the limit and lengthens the loop."
+        f"and produced NO structured verdict despite the {_MAX_MODEL_CALLS}-call budget that "
+        f"should have forced one. A verdict extraction from the transcript "
+        f"runs next; if it finds none and this repeats, report it with this log."
     )
     console.write(msg)
     _debug_log("RECURSION_LIMIT_HIT", f"limit={limit} tool_calls={n_calls} messages={n_msgs} last={shape}")
@@ -303,10 +300,11 @@ async def _consume_deepagents(prompt: str, options: StreamingOptions,
 
 async def _consume_deepagents_bounded(prompt: str, options: StreamingOptions,
                                       *, verbose: bool, timeout: int) -> Any:
-    """Bound one DeepAgents remediation session by a wall clock; raises VVAH-E008 on expiry."""
+    """Bound one DeepAgents remediation session by a wall clock (0: none); raises VVAH-E008 on expiry."""
     # This coroutine runs inside _run_sync's own fresh asyncio.run() loop, so the cancellation
     # asyncio.timeout delivers on expiry reaches the in-flight LangGraph stream directly.
-    deadline = asyncio.timeout(timeout)
+    # No effort tier: the clock is unscaled, and a non-positive one reads as None, no clock
+    deadline = asyncio.timeout(effort_scaled_seconds(timeout, None, kind=ClockKind.SESSION))
     try:
         async with deadline:
             return await _consume_deepagents(prompt, options, verbose=verbose)
@@ -328,7 +326,7 @@ def _virtualize_deepagents_prompt(user: str) -> str:
 
 
 def _invoke_deepagents(user: str, *, model_id: str, repo: Path, mode: str,
-                       sr: Any, cfg: Any, verbose: bool,
+                       cfg: Any, verbose: bool,
                        provider: str | None = None,
                        use_responses_api: bool | None = None,
                        primary_file: str = "") -> Any:
@@ -345,6 +343,12 @@ def _invoke_deepagents(user: str, *, model_id: str, repo: Path, mode: str,
     # Orchestrator reads redacted, fixer unredacted: "Edit" makes get_subagent_specs skip redaction
     agents: dict[str, SubagentDefinition] = {}
     if fix_mode:
+        warn_once(
+            _WARNED_DEEPAGENTS_EGRESS, "deepagents-fix-egress",
+            "  [remediate] NOTE: via:deepagents fix mode sends the files its fixer reads to "
+            "the model provider UNREDACTED, secrets included: an editor needs the exact text "
+            "it changes, so only the orchestrator's reads are masked. Run fix mode only on "
+            "code whose contents may reach the provider; see docs/security.md.")
         fixer_tools = tuple(dict.fromkeys((*tools, "Edit")))
         agents = {
             "fixer": SubagentDefinition(
@@ -354,7 +358,7 @@ def _invoke_deepagents(user: str, *, model_id: str, repo: Path, mode: str,
                 tools=fixer_tools,
                 response_model=FixerResult,
                 # The parent's cap, shared by the session's dispatches: a looping fixer reports too
-                max_model_calls=_max_model_calls_of(sr),
+                max_model_calls=_MAX_MODEL_CALLS,
             ),
         }
     options = StreamingOptions(
@@ -363,8 +367,8 @@ def _invoke_deepagents(user: str, *, model_id: str, repo: Path, mode: str,
         use_responses_api=use_responses_api,
         cwd=repo,
         env=env,
-        max_turns=getattr(sr, "max_turns", 40),
-        max_budget_usd=getattr(sr, "max_budget_usd", 10.0),
+        max_turns=_MAX_TURNS,
+        max_budget_usd=_MAX_BUDGET_USD,
         system_prompt=ORCHESTRATOR_SYSTEM if fix_mode else SYSTEM,
         tool_policy=ToolPolicy(
             allowed_tools=tools,
@@ -380,48 +384,49 @@ def _invoke_deepagents(user: str, *, model_id: str, repo: Path, mode: str,
         parent_middleware=tuple(m for m in (
             FixerDispatchGuard(finding_context=user, primary_file=primary_file)
             if fix_mode else None,
-            _remediate_call_budget(sr),
+            _remediate_call_budget(),
         ) if m is not None),
         cache_markers=markers_on(getattr(cfg, "sdk", None)),
     )
     return _run_sync(_consume_deepagents_bounded(
-        user, options, verbose=verbose, timeout=_timeout_of(sr)))
+        user, options, verbose=verbose, timeout=_TIMEOUT))
 
 
 #: One-time notice per process for the degradation via:cli cannot close (see below).
 _WARNED_CLI_REDACTION: set[str] = set()
-#: One-time notice per process for a repo whose symlinks force report-only.
-_WARNED_SYMLINK_ESCAPE: set[str] = set()
+#: One-time notice per process that via:deepagents fix mode egresses the fixer's reads unmasked.
+_WARNED_DEEPAGENTS_EGRESS: set[str] = set()
 
 
-def _invoke_cli(user: str, *, cfg, repo: Path, mode: str, sr: Any,
+def _invoke_cli(user: str, *, cfg, repo: Path, mode: str,
                 verbose: bool, tag: str) -> Any:
     """S10 on `via: cli`, with the confinement the deepagents branch gets natively."""
-    # Permission-engine scoping, NOT a path jail: symlinks escape, keep run.py's git-status proof
+    # The CLI scopes by path, so symlinks escape it; write_root adds the write-time path jail
     fix_mode = mode == "fix"
     tools = [t for t in _tools(cfg) if t != "Bash"]
     if fix_mode:
         # Same two writers the deepagents fixer gets, and only in fix mode.
         tools = list(dict.fromkeys([*tools, "Edit", "Write"]))
+        # The CLI's native reads run outside the harness: nothing masks what they return
         warn_once(
             _WARNED_CLI_REDACTION, "cli-fix-redaction",
-            "  [remediate] NOTE: via:cli runs the fix in ONE context that reads "
-            "unredacted source. The orchestrator-reads-redacted / fixer-edits-"
-            "unredacted split (and its dispatch guard) is via:deepagents-only — the "
-            "CLI exposes no seam to rewrite a tool result the model already has. "
-            "Route models.remediate via: deepagents where that separation is "
-            "required; everything leaving this machine is still redacted.")
+            "  [remediate] NOTE: via:cli fix mode sends the repository source it reads to "
+            "the model provider UNREDACTED, secrets included: the fix runs in ONE context "
+            "whose native reads no hook masks. via:deepagents keeps the orchestrator's "
+            "reads masked (its fixer's are not), and the CLI exposes no seam to rewrite a "
+            "tool result the model already has. Run fix mode only on code whose contents "
+            "may reach the provider; see docs/security.md.")
     return agentic(
         user,
         model=cfg.models.remediate,
         system_prompt=SYSTEM,
         allowed_tools=tools,
         cwd=str(repo),
-        max_budget_usd=getattr(sr, "max_budget_usd", 10.0),
-        max_turns=getattr(sr, "max_turns", 40),
+        max_budget_usd=_MAX_BUDGET_USD,
+        max_turns=_MAX_TURNS,
         # --max-turns is never forwarded: max_turns is the backend's turn watchdog, this timeout
         # the outer bound
-        timeout=_timeout_of(sr),
+        timeout=_TIMEOUT,
         tag=tag,
         stream_cb=(stream_trace if verbose else None),
         json_schema=RemediationVerdict.model_json_schema(),
@@ -429,43 +434,17 @@ def _invoke_cli(user: str, *, cfg, repo: Path, mode: str, sr: Any,
         # acceptEdits only where edits are wanted; report mode ships no writer at all.
         permission_mode="acceptEdits" if fix_mode else "default",
         permission_prompts="none",
+        # Same refusal as the via:sdk gate: a write must resolve inside the repo
+        write_root=str(repo) if fix_mode else None,
     )
-
-
-def _symlink_safe_mode(repo: Path, mode: str) -> str:
-    """Return *mode*, downgraded to report-only when *repo* has escaping symlinks.
-
-    A symlink inside the repository that resolves outside it turns any write
-    through it into a host write that no post-hoc control can see: the link
-    object itself never changes, so ``git status`` and ``changed_files_whole_tree``
-    report nothing and ``revert_files`` has no baseline to restore. The hazard
-    is therefore unrecoverable once a write has happened, which makes refusing
-    the writer the only effective control (CWE-59).
-    """
-    if mode != "fix":
-        return mode
-    escapes = escaping_symlinks(repo)
-    if not escapes:
-        return mode
-    warn_once(
-        _WARNED_SYMLINK_ESCAPE, "fix-symlink-escape",
-        "  [remediate] REFUSING fix mode: the repository contains "
-        f"{len(escapes)} symlink(s) resolving outside the checkout "
-        f"({describe_escapes(escapes)}). A write through such a link lands on the host "
-        "and is invisible to the post-gate's git-status proof, so it could be "
-        "neither detected nor reverted. Running report-only instead — remove "
-        "the link(s) or scan a clean copy to enable fix mode.")
-    return "report"
 
 
 def _invoke(target: RemediationTarget, cfg, repo: Path, mode: str,
             verbose: bool = False, *, pre=None, ctx=None) -> Any:
     """Single model call through the configured backend, isolated so tests can monkeypatch one seam."""
-    sr = getattr(cfg, "step_remediate", None)
     user = _build_user(target, repo, mode, pre=pre, ctx=ctx)
     model_id, via, _ = resolve_model(cfg.models.remediate)
     provider = getattr(cfg.models.remediate, "provider", None)
-    mode = _symlink_safe_mode(repo, mode)
     if via == "deepagents":
         user = _virtualize_deepagents_prompt(user)
     if verbose:
@@ -474,12 +453,12 @@ def _invoke(target: RemediationTarget, cfg, repo: Path, mode: str,
         if via == "deepagents":
             raw = _invoke_deepagents(
                 user, model_id=model_id, repo=repo, mode=mode,
-                sr=sr, cfg=cfg, verbose=verbose, provider=provider,
+                cfg=cfg, verbose=verbose, provider=provider,
                 use_responses_api=use_responses_api_of(cfg.models.remediate),
                 primary_file=target.file)
         elif via == "cli":
             raw = _invoke_cli(
-                user, cfg=cfg, repo=repo, mode=mode, sr=sr, verbose=verbose,
+                user, cfg=cfg, repo=repo, mode=mode, verbose=verbose,
                 tag=f"Remediation Agent remediate #{target.index}")
         else:
             # sdk/openai has no permission_mode fallback: the tools list is the only gate.
@@ -493,9 +472,9 @@ def _invoke(target: RemediationTarget, cfg, repo: Path, mode: str,
                 system_prompt=SYSTEM,
                 allowed_tools=tools,
                 cwd=str(repo),
-                max_budget_usd=getattr(sr, "max_budget_usd", 10.0),
-                max_turns=getattr(sr, "max_turns", 40),
-                timeout=_timeout_of(sr),
+                max_budget_usd=_MAX_BUDGET_USD,
+                max_turns=_MAX_TURNS,
+                timeout=_TIMEOUT,
                 tag=f"Remediation Agent remediate #{target.index}",
                 stream_cb=(stream_trace if verbose else None),
                 post_scan=True,

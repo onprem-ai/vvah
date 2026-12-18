@@ -16,16 +16,16 @@
 
 from vvaharness.validation.session.config_inject import inject_claude_config
 from vvaharness.validation.session.errors import ValidationSessionError
-from vvaharness.validation.session.launch_prompt import build_launch_prompt
+from vvaharness.validation.session.launch_prompt import build_persona_prompt
 from vvaharness.validation.session.launcher import (
-    build_validation_options,
+    build_persona_options,
     launch_session,
 )
 
 __all__ = [
     "ValidationSessionError",
-    "build_launch_prompt",
-    "build_validation_options",
+    "build_persona_options",
+    "build_persona_prompt",
     "inject_claude_config",
     "launch_session",
 ]

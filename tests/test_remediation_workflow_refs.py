@@ -21,6 +21,7 @@ from vvaharness import config as config_mod
 from vvaharness.models import RemediationKind
 from vvaharness.orchestrator import _default_config
 from vvaharness.remediation_agent import plugin_runner
+from vvaharness.remediation_agent.artifacts import snapshot_files
 from vvaharness.remediation_agent.models import Change, Gates, RemediationVerdict
 from vvaharness.remediation_agent.playbook import Playbook
 from vvaharness.remediation_agent.policy import PolicyContext
@@ -28,7 +29,7 @@ from vvaharness.remediation_agent.policy.workflow_refs import (
     introduced_unsafe_workflow_refs,
     workflow_snapshot_paths,
 )
-from vvaharness.remediation_agent.policy_gate import RemediationGate
+from vvaharness.remediation_agent.policy_gate import DEFAULT_POLICY_PATH, RemediationGate
 from vvaharness.remediation_agent.report_parser import parse_findings
 
 _WORKFLOW = ".github/workflows/ci.yml"
@@ -95,6 +96,16 @@ def test_repository_established_sha_is_allowed(tmp_path):
     assert introduced_unsafe_workflow_refs(tmp_path, before) == {}
 
 
+def test_unchanged_refs_in_a_cr_workflow_are_not_read_as_introduced(tmp_path):
+    """The snapshot keeps a workflow's CR line endings; its pre-existing refs still count."""
+    two_jobs = (_workflow("develop") + f"  lint:\n    uses: {_CALLEE}@main\n").replace("\n", "\r")
+    (tmp_path / _WORKFLOW).parent.mkdir(parents=True)
+    (tmp_path / _WORKFLOW).write_bytes(two_jobs.encode("utf-8"))
+    before = snapshot_files(tmp_path, [_WORKFLOW])
+
+    assert introduced_unsafe_workflow_refs(tmp_path, before) == {}
+
+
 def test_unchanged_mutable_ref_does_not_block_unrelated_edit(tmp_path):
     before = {_WORKFLOW: _workflow("develop")}
     _write(tmp_path, _WORKFLOW, _workflow("develop", name="Renamed CI"))
@@ -111,6 +122,35 @@ def test_workflow_files_are_included_in_pre_edit_snapshot_scope(tmp_path):
         _WORKFLOW,
         ".github/workflows/secondary.yml",
     ]
+
+
+def _gate_allowing_workflow_edits(tmp_path) -> RemediationGate:
+    """The shipped policy minus ``**/.github/**``, whose pre-gate would otherwise deny the finding before the post-gate's workflow-reference check runs."""
+    shipped = DEFAULT_POLICY_PATH.read_text(encoding="utf-8")
+    assert '  - "**/.github/**"\n' in shipped
+    policy = tmp_path / "policy.yaml"
+    policy.write_text(shipped.replace('  - "**/.github/**"\n', ""), encoding="utf-8")
+    return RemediationGate(policy)
+
+
+def test_shipped_policy_denies_a_workflow_finding_before_the_agent_runs(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    _write(repo, _WORKFLOW, _workflow("develop"))
+    target = parse_findings(_REPORT)[0]
+    monkeypatch.setattr(plugin_runner, "_invoke", lambda *a, **k: (_ for _ in ()).throw(
+        AssertionError("the agent must not run for a forbidden-path finding")))
+    cfg = config_mod.load(str(_default_config()))
+    ctx = PolicyContext(
+        gate=RemediationGate(), playbook=Playbook(), frameworks=set(), enabled=True)
+    out = tmp_path / "out"
+
+    remediation = plugin_runner.apply_plugin(
+        target, out, cfg=cfg, repo=repo, mode="fix", policy_ctx=ctx)
+    triage = json.loads((out / "evidence" / "triage.json").read_text())
+
+    assert remediation.kind is RemediationKind.NO_ACTION
+    assert triage["verdict"] == "Denied"
+    assert triage["policy_reason"] == "forbidden_path:**/.github/**"
 
 
 def test_apply_plugin_reverts_placeholder_and_records_not_fixed(tmp_path, monkeypatch):
@@ -134,7 +174,8 @@ def test_apply_plugin_reverts_placeholder_and_records_not_fixed(tmp_path, monkey
     monkeypatch.setattr(plugin_runner, "_invoke", fake_invoke)
     cfg = config_mod.load(str(_default_config()))
     ctx = PolicyContext(
-        gate=RemediationGate(), playbook=Playbook(), frameworks=set(), enabled=True)
+        gate=_gate_allowing_workflow_edits(tmp_path), playbook=Playbook(), frameworks=set(),
+        enabled=True)
     out = tmp_path / "out"
 
     remediation = plugin_runner.apply_plugin(

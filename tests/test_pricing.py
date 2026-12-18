@@ -40,6 +40,11 @@ models:
 """
 
 
+@pytest.fixture(autouse=True)
+def _fresh_pricing_cache(monkeypatch):
+    monkeypatch.setattr(pr, "_PRICING_CACHE", {})
+
+
 def _write(tmp_path, name="pricing.yaml", body=_TABLE):
     p = tmp_path / name
     p.write_text(body, encoding="utf-8")
@@ -47,17 +52,17 @@ def _write(tmp_path, name="pricing.yaml", body=_TABLE):
 
 
 # ---------------------------------------------------------------------------
-# load_pricing — precedence and provenance
+# load_pricing_cached — precedence and provenance
 # ---------------------------------------------------------------------------
 
 def test_no_table_configured_returns_none(monkeypatch):
     monkeypatch.delenv(pr.PRICING_FILE_ENV, raising=False)
-    assert pr.load_pricing(None) is None
+    assert pr.load_pricing_cached(None) is None
 
 
 def test_config_key_is_used_when_env_unset(tmp_path, monkeypatch):
     monkeypatch.delenv(pr.PRICING_FILE_ENV, raising=False)
-    table = pr.load_pricing(str(_write(tmp_path)))
+    table = pr.load_pricing_cached(str(_write(tmp_path)))
     assert table is not None
     assert table.source == "config"
     assert set(table.models) == {"model-a", "model-b"}
@@ -70,7 +75,7 @@ def test_env_overrides_config_key(tmp_path, monkeypatch):
     cfg_file = _write(tmp_path, "cfg.yaml")
     monkeypatch.setenv(pr.PRICING_FILE_ENV, str(env_file))
 
-    table = pr.load_pricing(str(cfg_file))
+    table = pr.load_pricing_cached(str(cfg_file))
 
     assert table is not None
     assert table.source == "env"
@@ -80,39 +85,39 @@ def test_env_overrides_config_key(tmp_path, monkeypatch):
 
 def test_blank_env_value_falls_back_to_config(tmp_path, monkeypatch):
     monkeypatch.setenv(pr.PRICING_FILE_ENV, "   ")
-    table = pr.load_pricing(str(_write(tmp_path)))
+    table = pr.load_pricing_cached(str(_write(tmp_path)))
     assert table is not None and table.source == "config"
 
 
 def test_sha256_matches_file_bytes(tmp_path, monkeypatch):
     monkeypatch.delenv(pr.PRICING_FILE_ENV, raising=False)
     path = _write(tmp_path)
-    table = pr.load_pricing(str(path))
+    table = pr.load_pricing_cached(str(path))
     assert table is not None
     assert table.sha256 == hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 # ---------------------------------------------------------------------------
-# load_pricing — degradation (a bad table must never fail a scan)
+# load_pricing_cached — degradation (a bad table must never fail a scan)
 # ---------------------------------------------------------------------------
 
 def test_missing_file_warns_and_returns_none(tmp_path, monkeypatch, capsys):
     monkeypatch.delenv(pr.PRICING_FILE_ENV, raising=False)
-    assert pr.load_pricing(str(tmp_path / "absent.yaml")) is None
+    assert pr.load_pricing_cached(str(tmp_path / "absent.yaml")) is None
     assert "[pricing] WARNING" in capsys.readouterr().err
 
 
 def test_malformed_yaml_warns_and_returns_none(tmp_path, monkeypatch, capsys):
     monkeypatch.delenv(pr.PRICING_FILE_ENV, raising=False)
     bad = _write(tmp_path, "bad.yaml", "models: [unclosed\n")
-    assert pr.load_pricing(str(bad)) is None
+    assert pr.load_pricing_cached(str(bad)) is None
     assert "[pricing] WARNING" in capsys.readouterr().err
 
 
 def test_table_without_models_mapping_returns_none(tmp_path, monkeypatch, capsys):
     monkeypatch.delenv(pr.PRICING_FILE_ENV, raising=False)
     empty = _write(tmp_path, "empty.yaml", "other_key: 1\n")
-    assert pr.load_pricing(str(empty)) is None
+    assert pr.load_pricing_cached(str(empty)) is None
     assert "no usable model rates" in capsys.readouterr().err
 
 
@@ -125,7 +130,7 @@ def test_entries_missing_required_rates_are_dropped(tmp_path, monkeypatch):
         "  no-output:\n    input_per_mtok: 1\n"
         "  not-a-mapping: 7\n"
         "  bool-rate:\n    input_per_mtok: true\n    output_per_mtok: 2\n")
-    table = pr.load_pricing(str(partial))
+    table = pr.load_pricing_cached(str(partial))
     assert table is not None
     assert set(table.models) == {"good"}
 
@@ -194,7 +199,7 @@ def test_table_omitting_cache_rates_notes_derivation(tmp_path, monkeypatch,
     # The manifest never records per-model rates, so the load-time stderr
     # note is the only surface where the operator learns rates were derived.
     monkeypatch.delenv(pr.PRICING_FILE_ENV, raising=False)
-    table = pr.load_pricing(str(_write(tmp_path)))
+    table = pr.load_pricing_cached(str(_write(tmp_path)))
     assert table is not None
     err = capsys.readouterr().err
     assert "model-b omits cache_read_per_mtok, cache_creation_per_mtok" in err
@@ -251,7 +256,7 @@ models:
     input_per_mtok: 2.5
     output_per_mtok: 10.0
 """)))
-    table = pr.load_pricing(None)
+    table = pr.load_pricing_cached(None)
     assert table is not None
     assert table.cache_defaults.read_fraction == 0.5
     assert table.cache_defaults.write_multiplier == 0
@@ -271,7 +276,7 @@ models:
     input_per_mtok: 2.5
     output_per_mtok: 10.0
 """)))
-    table = pr.load_pricing(None)
+    table = pr.load_pricing_cached(None)
     rate = table.models["gpt-4o"]
     bucket = pr.TokenBucket(prompt=1_000_000, cache_write=1_000_000,
                             cache_read=1_000_000, completion=0)
@@ -293,7 +298,7 @@ models:
     input_per_mtok: 5.0
     output_per_mtok: 15.0
 """)))
-    table = pr.load_pricing(None)
+    table = pr.load_pricing_cached(None)
     assert table.cache_defaults.write_multiplier == 0
     assert table.cache_defaults.read_fraction == pr.FALLBACK_CACHE_READ_FRACTION
     assert table.cache_defaults.is_fallback is False
@@ -306,7 +311,7 @@ models:
     input_per_mtok: 3.0
     output_per_mtok: 15.0
 """)))
-    table = pr.load_pricing(None)
+    table = pr.load_pricing_cached(None)
     assert table.cache_defaults.is_fallback is True
     assert table.cache_defaults.read_fraction == pr.FALLBACK_CACHE_READ_FRACTION
     assert table.cache_defaults.write_multiplier == pr.FALLBACK_CACHE_WRITE_MULTIPLIER
@@ -324,7 +329,7 @@ models:
     cache_read_per_mtok: 1.25
     cache_creation_per_mtok: 0
 """)))
-    table = pr.load_pricing(None)
+    table = pr.load_pricing_cached(None)
     rate = table.models["gpt-4o"]
     bucket = pr.TokenBucket(prompt=0, cache_read=1_000_000)
     assert pr.bucket_cost_usd(bucket, rate, table.cache_defaults) \
@@ -339,7 +344,7 @@ models:
     input_per_mtok: 3.0
     output_per_mtok: 15.0
 """)))
-    pr.load_pricing(None)
+    pr.load_pricing_cached(None)
     err = capsys.readouterr().err
     assert "reads x0.1" in err and "writes x1.25" in err
     # The operator must be told the assumption is provider-shaped, not neutral.
@@ -362,7 +367,7 @@ def test_cached_load_does_not_reread_the_file_on_a_second_call(
     first = pr.load_pricing_cached(path)
     assert first is not None and "model-a" in first.models
 
-    # Mutate the file on disk; an uncached load_pricing() would see this.
+    # Mutate the file on disk; an uncached read would see this.
     _write(tmp_path, body="""
 models:
   model-c:
@@ -423,7 +428,7 @@ def test_pricing_note_warns_only_when_file_is_set_and_a_rate_is_missing(
     cfg = SimpleNamespace(
         pricing=SimpleNamespace(file=str(path)),
         models=SimpleNamespace(
-            deepdive="model-a", verify="model-missing-1", dedup="model-missing-2"),
+            deepdive="model-a", verify="model-missing-1", threatmodel="model-missing-2"),
     )
     note = _pricing_note(cfg)
     assert note is not None

@@ -17,8 +17,6 @@ content, not a setting) must survive the cli tool-bridge leg too."""
 
 from __future__ import annotations
 
-import asyncio
-import concurrent.futures
 from types import SimpleNamespace
 
 import pytest
@@ -201,3 +199,24 @@ def test_dispatch_prompt_deepagents_via_forwards_timeout_to_run_oneshot(
     assert seen["timeout"] == 1800
     assert "timeout" not in deep._ACCEPTED_UNUSED_KW
     assert "WARN [deepagents]: legacy kwarg" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("timeout", "forwarded"), [(0, False), (-1, False), (1800, True)])
+def test_dispatch_prompt_cli_via_drops_a_non_positive_timeout(monkeypatch, tmp_path, timeout, forwarded):
+    """0 means unbounded: the cli one-shot must fall back to its own default, not get timeout=0."""
+    seen: dict[str, object] = {}
+
+    class _Registry:
+        def prompt(self, *a, **kw):
+            seen.update(kw)
+            return "ok"
+
+    monkeypatch.setattr(deep, "registry", _Registry())
+
+    deep.dispatch_prompt(
+        "p", model=SimpleNamespace(id="m", via="cli"), cfg=_cfg_node(tmp_path),
+        cwd=str(tmp_path), timeout=timeout,
+    )
+
+    assert ("timeout" in seen) is forwarded
+    assert seen.get("timeout", timeout) == timeout

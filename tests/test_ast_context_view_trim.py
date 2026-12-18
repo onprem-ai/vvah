@@ -30,7 +30,7 @@ def _ctx() -> ContextPackage:
 
 
 def test_seed_files_dedup_and_inventory_fallback():
-    out = _ctx().ast_context_view(max_edges=120)
+    out = _ctx().ast_context_view()
     # Seeded files (entry a.py, sink c.py) come first in original order, then
     # the remaining inventory file b.py is appended by the fallback.
     assert out.all_files == ["a.py", "c.py", "b.py"]

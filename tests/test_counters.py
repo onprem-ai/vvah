@@ -28,20 +28,20 @@ from vvaharness.util.counters import COUNTERS, _Counters
 def test_bump_accumulates_and_defaults_to_zero():
     c = _Counters()
     assert c.get("never_touched") == 0
-    c.bump("s3_dropped_paths")
-    c.bump("s3_dropped_paths", 4)
-    assert c.get("s3_dropped_paths") == 5
-    assert c.snapshot()["s3_dropped_paths"] == 5
+    c.bump("s4_findings_truncated")
+    c.bump("s4_findings_truncated", 4)
+    assert c.get("s4_findings_truncated") == 5
+    assert c.snapshot()["s4_findings_truncated"] == 5
 
 
 def test_note_is_last_writer_wins_and_is_separate_from_ints():
     c = _Counters()
     c.note("s3_output_shape", "paths")
     c.note("s3_output_shape", "ids")
-    c.bump("s3_unknown_file_ids", 2)
+    c.bump("s2_threats_raw", 2)
     snap = c.snapshot()
     assert snap["s3_output_shape"] == "ids"
-    assert snap["s3_unknown_file_ids"] == 2
+    assert snap["s2_threats_raw"] == 2
 
 
 def test_reset_clears_both_ints_and_notes():
@@ -124,14 +124,14 @@ def test_batch_repo_loop_actually_clears_counters_between_repos():
     from vvaharness.util.counters import COUNTERS as GLOBAL
 
     GLOBAL.reset()
-    GLOBAL.bump("s3_dropped_paths", 7)
+    GLOBAL.bump("s4_findings_truncated", 7)
     GLOBAL.note("s3_output_shape", "paths")
-    assert GLOBAL.get("s3_dropped_paths") == 7
+    assert GLOBAL.get("s4_findings_truncated") == 7
 
     # What the per-repo boundary must do.
     GLOBAL.reset()
 
-    assert GLOBAL.get("s3_dropped_paths") == 0, (
+    assert GLOBAL.get("s4_findings_truncated") == 0, (
         "a second repository would start with the first repository's counts"
     )
     assert "s3_output_shape" not in GLOBAL.snapshot(), (
@@ -152,13 +152,13 @@ def test_metrics_build_reflects_a_reset_between_repos():
         asset="x", impact="low", likelihood="low", file_ids=["a.py"])])
 
     GLOBAL.reset()
-    GLOBAL.bump("s3_dropped_paths", 5)
+    GLOBAL.bump("s4_findings_truncated", 5)
     first = metrics_mod.build(ctx, manifest, repo_name="repo-one",
                               start_ts="2026-01-01T00:00:00Z",
                               end_ts="2026-01-01T00:01:00Z",
                               raw_findings=0, true_pos=0, false_pos=0,
                               duplicates=0)
-    assert first.s3_dropped_paths == 5
+    assert first.s4_findings_truncated == 5
 
     GLOBAL.reset()
     second = metrics_mod.build(ctx, manifest, repo_name="repo-two",
@@ -166,7 +166,7 @@ def test_metrics_build_reflects_a_reset_between_repos():
                                end_ts="2026-01-01T00:03:00Z",
                                raw_findings=0, true_pos=0, false_pos=0,
                                duplicates=0)
-    assert second.s3_dropped_paths == 0, (
+    assert second.s4_findings_truncated == 0, (
         "the second repository's metrics carried the first's counters"
     )
 

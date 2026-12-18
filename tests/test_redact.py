@@ -37,6 +37,293 @@ from vvaharness.report.redact import (
 
 # Low-level validators
 
+@pytest.mark.parametrize("text, expected", [
+    ("4111 1111 1111 1111 12", "[REDACTED-PAN] 12"),
+    ("12 4111 1111 1111 1111", "12 [REDACTED-PAN]"),
+])
+def test_pan_window_preserves_adjacent_group(text, expected):
+    assert redact(text, carry=False) == expected
+
+
+@pytest.mark.parametrize("kind", ["RSA PRIVATE KEY", "OPENSSH PRIVATE KEY", "PGP PRIVATE KEY BLOCK"])
+def test_complete_pem_variants(kind):
+    text = f"-----BEGIN {kind}-----\nABCDEFGHIJKLMNOP\n-----END {kind}-----\nordinary prose"
+    out, counts = redact_counts(text, carry=False)
+    assert "ABCDEFGHIJKLMNOP" not in out
+    assert out.endswith("\nordinary prose")
+    assert out.count("\n") == text.count("\n")
+    assert counts["PRIVATE-KEY"] == 1
+
+
+def test_endless_pem_large_body_has_bounded_regex_memory():
+    import tracemalloc
+
+    # Isolate the complete-block matcher: the truncated-block rule has a separate
+    # contract. Allocate input before tracing so only matcher working memory counts.
+    complete_pem = next(rx for label, rx, _ in R._PATTERNS if label == "PRIVATE-KEY")
+    text = "-----BEGIN RSA PRIVATE KEY-----\n" + "A" * (3 * 1024 * 1024)
+    # Do not disturb a tracer owned by the caller (whose peak may predate this test).
+    if tracemalloc.is_tracing():
+        pytest.skip("requires an independent allocation tracing session")
+    tracemalloc.start()
+    try:
+        assert complete_pem.search(text) is None
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 16 * 1024 * 1024, f"PEM matcher allocated {peak:,} bytes"
+
+
+@pytest.mark.parametrize("prose", [
+    "Impact: sensitive data exposure", "Severity: High", "File: a.py",
+    "sixteenletterword", "A" * 31,
+    "Comment: this is prose after the body",
+])
+def test_truncated_pem_stops_before_report_prose(prose):
+    body = "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345"
+    text = f"-----BEGIN RSA PRIVATE KEY-----\n{body}\n{prose}\ntail"
+    out, counts = redact_counts(text, carry=False)
+    assert body not in out
+    assert out.endswith(f"\n{prose}\ntail")
+    assert counts == {"PRIVATE-KEY": 1}
+
+
+@pytest.mark.parametrize("header", [
+    "Proc-Type", "DEK-Info", "Version", "Comment", "Charset", "Hash", "MessageID",
+])
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_truncated_pem_accepts_only_prebody_armour_headers(header, newline):
+    body = "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345"
+    text = newline.join([
+        "-----BEGIN PGP PRIVATE KEY BLOCK-----", f"{header}: synthetic metadata",
+        "", body, "=ABCD", "Impact: preserved prose",
+    ])
+    out, counts = redact_counts(text, carry=False)
+    assert body not in out
+    assert "synthetic metadata" not in out
+    assert "=ABCD" not in out
+    assert out.endswith(newline + "Impact: preserved prose")
+    assert out.count("\n") == text.count("\n")
+    assert counts == {"PRIVATE-KEY": 1}
+
+
+def test_truncated_pem_preserves_following_prose():
+    text = "-----BEGIN RSA PRIVATE KEY-----\nABCDEFGHIJKLMNOPQRSTUVWXYZ012345\nordinary prose continues here\ntail"
+    out, counts = redact_counts(text, carry=False)
+    assert "ABCDEFGHIJKLMNOP" not in out
+    assert out.endswith("ordinary prose continues here\ntail")
+    assert out.count("\n") == text.count("\n")
+    assert counts["PRIVATE-KEY"] == 1
+
+
+def test_tempered_pem_does_not_cross_another_begin():
+    text = ("-----BEGIN RSA PRIVATE KEY-----\nABCDEFGHIJKLMNOPQRSTUVWXYZ012345\n"
+            "ordinary prose between blocks\n"
+            "-----BEGIN EC PRIVATE KEY-----\nQRSTUVWXYZ012345\n"
+            "-----END EC PRIVATE KEY-----")
+    out, counts = redact_counts(text, carry=False)
+    assert "ordinary prose between blocks" in out
+    assert "ABCDEFGHIJKLMNOP" not in out
+    assert "QRSTUVWXYZ012345" not in out
+    assert counts["PRIVATE-KEY"] == 2
+
+
+@pytest.mark.parametrize("token", [
+    "glpat-" + "A" * 20, "npm_" + "B" * 36,
+    "pypi-AgEIcHlwaS5vcmc" + "C" * 50,
+    "SG." + "D" * 22 + "." + "E" * 43,
+    "sk-proj-" + "F" * 40, "sk-svcacct-" + "G" * 40,
+    "sk-admin-" + "H" * 40,
+    "hooks.slack.com/services/T123/B456/" + "J" * 24,
+    "AccountKey=" + "K" * 86 + "==",
+])
+def test_vendor_formats_masked_without_keyword(token):
+    out, counts = redact_counts(f"before {token} after", carry=False)
+    assert out == "before [REDACTED-VENDOR-TOKEN] after"
+    assert counts == {"VENDOR-TOKEN": 1}
+
+
+def test_closing_quote_after_password_label_does_not_hide_later_token(monkeypatch):
+    from collections import OrderedDict
+
+    monkeypatch.setattr(R, "_KNOWN_VALUES", OrderedDict())
+    text = 'logger.warning("password: ", user, token="Zq9XvLk2mRwT")'
+    out, counts = redact_counts(text)
+    assert out == 'logger.warning("password: ", user, token="[REDACTED-SECRET]")'
+    assert counts == {"SECRET": 1}
+    assert ", user, token=" in out
+
+
+def test_quoted_code_shaped_secret_not_exempted():
+    assert redact('password="params.get(value)"', carry=False) == 'password="[REDACTED-SECRET]"'
+
+
+@pytest.mark.parametrize("secret", [
+    "/Qk3xP9vLm2Zr8TnWd4Yb7Hc1AeUo5Gs=",
+    "correct horse battery staple 92",
+])
+def test_quoted_slash_secret_and_spaced_passphrase_carry(secret, monkeypatch):
+    from collections import OrderedDict
+
+    monkeypatch.setattr(R, "_KNOWN_VALUES", OrderedDict())
+    out, counts = redact_counts(f'secret_key = "{secret}"')
+    assert out == 'secret_key = "[REDACTED-SECRET]"'
+    assert counts == {"SECRET": 1}
+    out, counts = redact_counts(f"Leaked: {secret}")
+    assert out == "Leaked: [REDACTED-SECRET-RESTATED]"
+    assert counts == {"SECRET-RESTATED": 1}
+
+
+@pytest.mark.parametrize("route", [
+    "/api/private", "/tenant-name/v1/", "/users/~current/profile%20name",
+    "/admin/reset_password", "/api/v1/users/login",
+])
+def test_route_shaped_values_do_not_carry(route, monkeypatch):
+    from collections import OrderedDict
+
+    monkeypatch.setattr(R, "_KNOWN_VALUES", OrderedDict())
+    assert redact(f'password="{route}"') == 'password="[REDACTED-SECRET]"'
+    text = f"Visit {route} for details"
+    assert redact(text) == text
+    assert redact.last_counts == {}
+
+
+@pytest.mark.parametrize("secret, prefix, suffix", [
+    ("Ab1+cD2/eF3gH4==", "", "x"),
+    ("/Ab1+cD2eF3gH4", "x", ""),
+    ("/Ab1+cD2eF3gH4==", "x", "y"),
+])
+def test_carry_boundary_checks_only_word_shaped_value_edges(secret, prefix, suffix, monkeypatch):
+    from collections import OrderedDict
+
+    monkeypatch.setattr(R, "_KNOWN_VALUES", OrderedDict())
+    assert redact(f'secret_key="{secret}"') == 'secret_key="[REDACTED-SECRET]"'
+    text = f"copy {prefix}{secret}{suffix}"
+    out, counts = redact_counts(text)
+    assert out == f"copy {prefix}[REDACTED-SECRET-RESTATED]{suffix}"
+    assert counts == {"SECRET-RESTATED": 1}
+    assert redact(out) == out
+
+
+def test_distinctive_carried_secret_masks_inside_longer_token(monkeypatch):
+    from collections import OrderedDict
+
+    monkeypatch.setattr(R, "_KNOWN_VALUES", OrderedDict())
+    secret = "sk_test_abcdef1234567890"
+    assert secret not in redact(f"api_key = {secret}")
+    out, counts = redact_counts(f"cache key prefix_{secret}_suffix and {secret}")
+    assert out == "cache key prefix_[REDACTED-SECRET-RESTATED]_suffix and [REDACTED-SECRET-RESTATED]"
+    assert counts == {"SECRET-RESTATED": 2}
+
+
+@pytest.mark.parametrize("value", ["ShortKey92", "lowercasepassphrasevalue"])
+def test_short_or_low_diversity_carry_requires_token_boundaries(value, monkeypatch):
+    from collections import OrderedDict
+
+    monkeypatch.setattr(R, "_KNOWN_VALUES", OrderedDict())
+    assert value not in redact(f'password="{value}"')
+    text = f"prefix_{value}_suffix then {value} then {value}9"
+    out, counts = redact_counts(text)
+    assert out == f"prefix_{value}_suffix then [REDACTED-SECRET-RESTATED] then {value}9"
+    assert counts == {"SECRET-RESTATED": 1}
+
+
+def test_carry_opt_out_preserves_unanchored_literal():
+    R.reset_known_values()
+    try:
+        secret = "SyntheticCarryValue92"
+        assert secret not in redact(f'password="{secret}"')
+        prose = f"literal {secret} here"
+        assert redact(prose, carry=False) == prose
+        assert secret not in redact(prose)
+    finally:
+        R.reset_known_values()
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("384 49 1332\u00a03591\u00a06063", "[REDACTED-SSN]\u00a03591\u00a06063"),
+    ("9\u00a0123-45-6789\u00a0550\u00a0000\u00a0555\u00a0555\u00a0555\u00a09",
+     "9\u00a0[REDACTED-SSN]\u00a0550\u00a0000\u00a0555\u00a0555\u00a0555\u00a09"),
+])
+def test_pan_recovery_never_overlaps_valid_ssn(text, expected):
+    out, counts = redact_counts(text, carry=False)
+    assert out == expected
+    assert counts == {"SSN": 1}
+
+
+@pytest.mark.parametrize("text, expected", [
+    ('f("token: ") + g(password="Zq9XvLk2mRwT")',
+     'f("token: ") + g(password="[REDACTED-SECRET]")'),
+    ("password:'abc, token=='Zq9XvLk2mRwT'",
+     "password:'abc, token=='[REDACTED-SECRET]'"),
+])
+def test_spaced_quote_fallback_preserves_later_assignments(text, expected, monkeypatch):
+    from collections import OrderedDict
+
+    monkeypatch.setattr(R, "_KNOWN_VALUES", OrderedDict())
+    out = redact(text)
+    assert out == expected
+    assert redact(out) == out
+
+
+def test_mixed_case_slash_secret_without_padding_is_carried(monkeypatch):
+    from collections import OrderedDict
+
+    monkeypatch.setattr(R, "_KNOWN_VALUES", OrderedDict())
+    secret = "/aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5bC7d"
+    assert redact(f'secret_key = "{secret}"') == 'secret_key = "[REDACTED-SECRET]"'
+    text = f"The leaked secret {secret} must be rotated"
+    assert redact(text) == "The leaked secret [REDACTED-SECRET-RESTATED] must be rotated"
+
+
+def test_unterminated_headers_are_linear():
+    # Many END-less headers must not repeatedly scan the remaining report.
+    text = "-----BEGIN RSA PRIVATE KEY-----\n" * 20_000
+    start = time.perf_counter()
+    redact(text, carry=False)
+    assert time.perf_counter() - start < 5.0
+
+
+def test_pan_recovery_rejects_groups_wider_than_four_digits():
+    # Whole-run PAN recognition is unchanged; only recovery windows are restricted.
+    assert R._is_pan("4111111111111111")
+    assert R._pan_window("41111 111 1111 1111") is None
+    assert R._pan_window("4111 1111 1111 1111 12") == (0, 19)
+    assert redact("4111111111111111 123", carry=False) == "[REDACTED-PAN] 123"
+    assert redact("3782 822463 10005 1225", carry=False) == "[REDACTED-PAN] 1225"
+    assert redact("3614 890064 7913 1225", carry=False) == "[REDACTED-PAN] 1225"
+
+
+@pytest.mark.parametrize("prefix", ["token = ", "Authorization: Bearer ", "literal "])
+def test_routable_gitlab_pat_masks_complete_suffix(prefix):
+    token = "glpat-" + "aB3" * 9 + ".01.abcdefghi"
+    out, counts = redact_counts(prefix + token + " here", carry=False)
+    assert token not in out
+    assert ".01.abcdefghi" not in out
+    assert "[REDACTED-VENDOR-TOKEN]" in out
+    assert counts.get("VENDOR-TOKEN") == 1
+    assert redact(out, carry=False) == out
+
+
+def test_ssn_dense_pan_recovery_has_bounded_runtime():
+    # A quadratic all-spans scan is far slower at this size. A loose bound
+    # distinguishes the quadratic regression without requiring benchmark speed.
+    row = "123-45-6789 987-65-4320 234-56-7890 345-67-8901\n"
+    text = row * (160_000 // len(row))
+    start = time.perf_counter()
+    out, counts = redact_counts(text, carry=False)
+    elapsed = time.perf_counter() - start
+    assert counts == {"SSN": 4 * (160_000 // len(row))}
+    assert out.count("[REDACTED-SSN]") == counts["SSN"]
+    assert elapsed < 5.0, f"SSN-dense redaction took {elapsed:.2f}s"
+
+
+def test_pan_window_does_not_consume_ssn_prefix():
+    out, counts = redact_counts("384-49-1332 84106-3467", carry=False)
+    assert out == "[REDACTED-SSN] 84106-3467"
+    assert counts == {"SSN": 1}
+
+
 def test_luhn_accepts_valid_check_digit():
     assert _luhn("4111111111111111") is True
     assert _luhn("378282246310005") is True
@@ -725,9 +1012,17 @@ def test_strong_keyword_identifier_masks_locally_but_is_not_carried():
     assert redact_tree({"path": "db_password.py"}) == {"path": "db_password.py"}
 
 
+def test_mixed_case_identifier_masks_locally_but_is_not_carried():
+    # A class-name shape after a credential keyword is masked at its anchor
+    # only; the later source line that names the class stays readable.
+    assert "SessionStore" not in redact("password = SessionStore")
+    assert redact("class SessionStore: pass") == "class SessionStore: pass"
+
+
 def test_value_carry_still_remembers_real_key_shapes():
     # Digit-bearing unquoted values and quoted values are still carried; the
-    # identifier exemption only covers unquoted, digit-free snake_case.
+    # identifier exemption only covers unquoted, digit-free snake_case and
+    # mixed-case names.
     redact("API_KEY=sk_live_AbC123xyz")
     assert "sk_live_AbC123xyz" not in redact("the key sk_live_AbC123xyz leaked")
     redact('token = "ghp_abc_def_ghi"')
@@ -1120,9 +1415,9 @@ def test_placeholder_and_redacted_tag_regexes_are_reachable_and_match():
     assert R._PLACEHOLDER_RX.fullmatch("[REDACTED-SECRET]")
     assert not R._PLACEHOLDER_RX.fullmatch("hunter2xyz")
 
-    assert R._REDACTED_TAG_RX.match("[REDACTED-SECRET]tail")
-    assert R._REDACTED_TAG_RX.match("[redacted-secret]")
-    assert not R._REDACTED_TAG_RX.match("hunter2xyz")
+    assert R.REDACTED_TAG_RX.match("[REDACTED-SECRET]tail")
+    assert R.REDACTED_TAG_RX.match("[redacted-secret]")
+    assert not R.REDACTED_TAG_RX.match("hunter2xyz")
 
 
 # ── SECRET separator must not cross a newline; code-shape guard now also
@@ -1492,3 +1787,58 @@ def test_known_values_registry_is_lru_a_rehit_value_outlives_one_offs():
     assert real in R._KNOWN_VALUES
     assert "SECONDBURST00000000" not in R._KNOWN_VALUES
     assert len(R._KNOWN_VALUES) == cap
+
+
+# Public shapes the SECRET pattern must keep: .NET strong-name tokens and token counts.
+
+@pytest.mark.parametrize("text", [
+    "Culture=neutral, PublicKeyToken=null</TypeInfo>",
+    "Version=4.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a",
+    '<assemblyIdentity name="x" publicKeyToken="0123456789abcdef" culture="neutral" />',
+    '<add assembly="X, Version=4.0.0.0, Culture=neutral, PublicKeyToken=31BF3856AD364E35"/>',
+    'Type="Foo.Bar, Foo,PublicKeyToken=b77a5c561934e089"',
+    ('<Reference Include="Foo, Version=2.0.0.0, Culture=neutral, '
+     'PublicKeyToken=fedcba9876543210, processorArchitecture=MSIL">'),
+])
+def test_dotnet_public_key_token_is_not_a_secret(text):
+    assert redact(text, carry=False) == text
+
+
+@pytest.mark.parametrize("text", [
+    '{"cache_read_input_tokens": 12288}',
+    '{"input_tokens": 36, "output_tokens": 40960}',
+    "max_tokens=128000",
+    "max_tokens: 128000",
+    "MAX_TOKENS=128000",
+    "fn(max_tokens=128000)",
+    "limit max_tokens=128000.",
+    "val refresh_tokens = 123456789",
+])
+def test_token_counts_are_not_secrets(text):
+    assert redact(text, carry=False) == text
+
+
+_TAIL_SEPS = "-_=:.+/"
+
+
+@pytest.mark.parametrize("text, secret", [
+    ("MyPublicKeyToken=b77a5c561934e089", "b77a5c561934e089"),
+    ('String publicKeyToken = "b77a5c561934e089";', "b77a5c561934e089"),
+    ('"publicKeyToken": "b77a5c561934e089"', "b77a5c561934e089"),
+    ("PublicKeyToken=b77a5c561934e089b77a5c561934e089", "b77a5c561934e089b77a5c561934e089"),
+    ("PublicKeyToken=hunter2secret", "hunter2secret"),
+    ("PublicKeyPassword=hunter2secret", "hunter2secret"),
+    ("PublicKeyToken=0123456789abcdef:password=hunter2secret", "hunter2secret"),
+    ("token=1234567", "1234567"),
+    ("tokens=1234567", "1234567"),
+    ("api_token=123456789", "123456789"),
+    ("max_tokens=12345abc", "12345abc"),
+    ('"output_tokens": "abcdef12"', "abcdef12"),
+    ("max_tokens=128000:password=hunter2secret", "hunter2secret"),
+    *[(f"PublicKeyToken=0123456789abcdef{sep}Sup3rS3cretVal", "Sup3rS3cretVal") for sep in _TAIL_SEPS],
+    *[(f"session_tokens=123456{sep}Sup3rS3cretVal", "Sup3rS3cretVal") for sep in _TAIL_SEPS],
+])
+def test_exemption_lookalikes_stay_masked(text, secret):
+    out = redact(text, carry=False)
+    assert secret not in out
+    assert "[REDACTED-SECRET]" in out

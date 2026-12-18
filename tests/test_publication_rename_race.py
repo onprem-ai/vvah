@@ -19,7 +19,6 @@ from __future__ import annotations
 import os
 import tempfile
 import threading
-import time
 import types
 from pathlib import Path
 
