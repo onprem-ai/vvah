@@ -108,27 +108,45 @@ class ProgressNudge(AgentMiddleware):
         self._first_at = first_at
         self._every = every
         self._max = max_nudges
-        self._calls = 0
+        self._since = 0  # work turns since the last report (or the start)
         self._nudged = 0
         self._lock = threading.Lock()
         # Registered with the agent via langchain's AgentMiddleware.tools seam (VVAH's
         # _middleware_tool_names/_permitted_for_spec already account for middleware tools).
         self.tools = [_report_tool()]
 
+    def _just_reported(self, request: ModelRequest) -> bool:
+        """True if the agent's most recent turn already called report_progress.
+
+        After a report the message history ends with the AIMessage that made the call
+        and its ToolMessage result; if we nudged again now the model would be forced to
+        report with nothing new done and would emit a filler note. So never nudge twice
+        in a row: let the restored tool set carry it back to real work first.
+        """
+        for m in reversed(list(getattr(request, "messages", []) or [])[-4:]):
+            for tc in (getattr(m, "tool_calls", None) or []):
+                name = tc.get("name") if isinstance(tc, dict) else getattr(tc, "name", None)
+                if name == _TOOL_NAME:
+                    return True
+        return False
+
     def _should(self, request: ModelRequest) -> bool:
-        """True to nudge this turn: a working turn (has tools) at a cadence point."""
+        """True to nudge: a working turn, paced by real work since the last report."""
         if not getattr(request, "tools", None):
             return False
         with self._lock:
             if self._nudged >= self._max:
                 return False
-            self._calls += 1
-            due = (self._calls == self._first_at
-                   or (self._calls > self._first_at
-                       and (self._calls - self._first_at) % self._every == 0))
-            if due:
+            if self._just_reported(request):
+                self._since = 0  # a report just landed; pace from here, never back-to-back
+                return False
+            self._since += 1
+            interval = self._first_at if self._nudged == 0 else self._every
+            if self._since >= interval:
+                self._since = 0
                 self._nudged += 1
-            return due
+                return True
+            return False
 
     def _only_report(self, request: ModelRequest):
         """The report tool object from this request's tool set, if present."""

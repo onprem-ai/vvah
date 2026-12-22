@@ -36,9 +36,11 @@ Deltas vs upstream v1.7.0:
    keeps tool-calling, zero assistant text). It does reliably make TOOL CALLS. So progress
    reporting is a tool, not prose: the middleware registers a `report_progress(note)` tool
    (via langchain's `AgentMiddleware.tools` seam) that appends one `PROGRESS: <note>` line
-   to the VVAHARNESS_DEBUG_LOG the launcher relays from. Every few tool-bearing model
-   calls, the middleware offers ONLY that tool for one turn and asks the agent to call it
-   with a one-line own-words update; with no other tool that turn a tool-calling model
+   to the VVAHARNESS_DEBUG_LOG the launcher relays from. Paced by real work (it counts
+   tool-bearing turns since the last report and never nudges on the turn right after a
+   report, so a report never immediately follows a report with nothing new done), the
+   middleware offers ONLY that tool for one turn and asks the agent for an own-words
+   update sized to how much happened; with no other tool that turn a tool-calling model
    calls it, then the next turn restores the full tool set and work continues. The agent
    authors the words; the watcher sets the cadence; the relay transports it. No network
    for the agent (the tool writes a local line). Rides an existing model call (adds none),
