@@ -26,16 +26,20 @@ Deltas vs upstream v1.7.0:
    to 4000 chars, so a full PROGRESS line survives in the debug log the watcher relays
    from.
 
-5. `vvaharness/backends/harness/deepagents/progress_nudge.py` (new) + a two-line wiring
-   edit in `.../deepagents/options/subagents.py`.
-   A `ProgressNudge` middleware: a cadence watcher on each subagent (the fixer). The
-   fixer works in a long read/edit tool loop and emits no prose, so a ticket relaying
-   ASSISTANT_TEXT stays silent through the whole fix. Every few tool-bearing model
-   calls this injects ONE HumanMessage asking the agent to narrate, in its own words,
-   what it has done and will do next, prefixed `PROGRESS: `, then continue in the same
-   turn. The agent writes the words; the middleware only sets the cadence. It rides an
-   existing model call (adds none), skips the forced-outcome final turn (no tools), and
-   caps the nudges per session. This is the agentic shape: a watcher drives the cadence,
-   the agent authors the content, the lab's relay transports it. It uses VVAH's own
-   mid-run HumanMessage-injection pattern (cf. evidence_gate, model_call_budget,
-   force_verdict_only); no new seam.
+5. `vvaharness/backends/harness/deepagents/progress_nudge.py` (new), wired on the fixer
+   subagent in `.../deepagents/options/subagents.py` (`_spec_middleware`) and on the
+   orchestrator in `remediation_agent/plugin_runner/__init__.py` (`parent_middleware`).
+   A `ProgressNudge` middleware: a cadence watcher that makes a working agent report its
+   own progress to the ticket. The agent runs a long read/edit tool loop and emits no
+   prose, so a ticket relaying ASSISTANT_TEXT stays silent through the fix; and the lab's
+   gateway model IGNORES a request to write prose (verified: the nudge fires but the model
+   keeps tool-calling, zero assistant text). It does reliably make TOOL CALLS. So progress
+   reporting is a tool, not prose: the middleware registers a `report_progress(note)` tool
+   (via langchain's `AgentMiddleware.tools` seam) that appends one `PROGRESS: <note>` line
+   to the VVAHARNESS_DEBUG_LOG the launcher relays from. Every few tool-bearing model
+   calls, the middleware offers ONLY that tool for one turn and asks the agent to call it
+   with a one-line own-words update; with no other tool that turn a tool-calling model
+   calls it, then the next turn restores the full tool set and work continues. The agent
+   authors the words; the watcher sets the cadence; the relay transports it. No network
+   for the agent (the tool writes a local line). Rides an existing model call (adds none),
+   never fires on the forced-outcome final turn (no tools), caps per session.

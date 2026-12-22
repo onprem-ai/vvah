@@ -35,6 +35,7 @@ from vvaharness.backends.harness import (
 )
 from vvaharness.backends.harness.deepagents.limits import RECURSION_HEADROOM
 from vvaharness.backends.harness.deepagents.model_call_budget import ModelCallBudget
+from vvaharness.backends.harness.deepagents.progress_nudge import ProgressNudge
 from vvaharness.backends.harness.provider_routing import credential_env_overrides
 from vvaharness.backends.harness.repeat_guard import guard_repeats
 from vvaharness.backends.llm.cli import post_scan_read_deny_rules, stream_trace
@@ -385,6 +386,10 @@ def _invoke_deepagents(user: str, *, model_id: str, repo: Path, mode: str,
             FixerDispatchGuard(finding_context=user, primary_file=primary_file)
             if fix_mode else None,
             _remediate_call_budget(),
+            # onprem-ai lab delta: nudge the orchestrator to narrate PROGRESS during its long
+            # read phase (before it dispatches the fixer), the part that is otherwise silent.
+            # The fixer subagent gets its own ProgressNudge via get_subagent_specs.
+            ProgressNudge(),
         ) if m is not None),
         cache_markers=markers_on(getattr(cfg, "sdk", None)),
     )
