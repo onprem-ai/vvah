@@ -19,7 +19,23 @@ Deltas vs upstream v1.7.0:
 3. `vvaharness/remediation_agent/prompts.py`
    The fix orchestrator is asked to emit short `PROGRESS: <own words>` lines as it
    works. A watcher in the lab relays these to the ticket as the agent's own progress
-   report. Prompt text only; no tool, network, or sandbox change. Paired with a
-   one-number change in `remediation_agent/plugin_runner/__init__.py` raising the
-   VVAHARNESS_DEBUG_LOG ASSISTANT_TEXT capture from 200 to 4000 chars so a full
-   PROGRESS line survives in the debug log the watcher relays from.
+   report. Prompt text only; no tool, network, or sandbox change.
+
+4. `vvaharness/remediation_agent/plugin_runner/__init__.py`
+   One-number change raising the VVAHARNESS_DEBUG_LOG ASSISTANT_TEXT capture from 200
+   to 4000 chars, so a full PROGRESS line survives in the debug log the watcher relays
+   from.
+
+5. `vvaharness/backends/harness/deepagents/progress_nudge.py` (new) + a two-line wiring
+   edit in `.../deepagents/options/subagents.py`.
+   A `ProgressNudge` middleware: a cadence watcher on each subagent (the fixer). The
+   fixer works in a long read/edit tool loop and emits no prose, so a ticket relaying
+   ASSISTANT_TEXT stays silent through the whole fix. Every few tool-bearing model
+   calls this injects ONE HumanMessage asking the agent to narrate, in its own words,
+   what it has done and will do next, prefixed `PROGRESS: `, then continue in the same
+   turn. The agent writes the words; the middleware only sets the cadence. It rides an
+   existing model call (adds none), skips the forced-outcome final turn (no tools), and
+   caps the nudges per session. This is the agentic shape: a watcher drives the cadence,
+   the agent authors the content, the lab's relay transports it. It uses VVAH's own
+   mid-run HumanMessage-injection pattern (cf. evidence_gate, model_call_budget,
+   force_verdict_only); no new seam.

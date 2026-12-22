@@ -28,6 +28,7 @@ from langchain_core.tools import BaseTool
 from vvaharness.backends.harness.deepagents.exclude_tools import ExcludeTools
 from vvaharness.backends.harness.deepagents.force_verdict_only import ForceVerdictOnly
 from vvaharness.backends.harness.deepagents.model_call_budget import ModelCallBudget
+from vvaharness.backends.harness.deepagents.progress_nudge import ProgressNudge
 from vvaharness.backends.harness.deepagents.models import DELETE_TOOL_NAME, SubagentSpec
 from vvaharness.backends.harness.deepagents.options.filesystem import _skill_sources
 from vvaharness.backends.harness.deepagents.options.graph_builder import (
@@ -147,6 +148,10 @@ def _spec_middleware(
     elif has_outcome:
         verdict_only = ForceVerdictOnly(unforceable_only=True)
     middleware.extend(m for m in (budget, verdict_only) if m is not None)
+    # onprem-ai lab delta: cadence watcher that reminds a working subagent to narrate its
+    # progress, so a ticket relaying ASSISTANT_TEXT is not silent through a long tool loop.
+    # Inner to the budget/verdict pair, so it never fires on the tools-withdrawn final turn.
+    middleware.append(ProgressNudge())
     # Per-spec middleware merges into each sub-agent's stack, so every persona gets the markers
     middleware.append(
         BlockMarkerPromptCaching(enabled=bool(getattr(options, "cache_markers", True)))
