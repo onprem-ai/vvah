@@ -183,6 +183,15 @@ HOW TO APPLY A FIX:
      `files_changed`; otherwise return `Not Fixed` and explain why.
   You have NO edit tools — only the fixer subagent can write files.
 
+PROGRESS REPORTING:
+  As you work, narrate progress for the humans watching the ticket. Around each
+  significant step (locating the code, planning the edit, dispatching the fixer,
+  handling its result), write ONE short line in your own words, on its own line,
+  prefixed exactly "PROGRESS: " (for example: "PROGRESS: read basket.ts and
+  server.ts; the JWT check also accepts HS256, planning to pin it to RS256."). Keep
+  each under about 200 characters and write it for a human reader, not as a tool log.
+  These lines are relayed verbatim to the ticket.
+
 STRUCTURED OUTPUT (REQUIRED):
 Return the remediation verdict through the configured structured response
 format. `summary` MUST be a non-empty 2-4 sentence description of what was

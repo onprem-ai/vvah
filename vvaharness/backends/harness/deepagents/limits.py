@@ -35,7 +35,7 @@ RECURSION_HEADROOM: int = 900
 MODEL_TIMEOUT_SECONDS: float = float(DEFAULT_REQUEST_TIMEOUT_SECONDS)
 
 #: Output-token ceiling; explicit, since langchain's 128000 default 400s on lower-cap models.
-MODEL_MAX_OUTPUT_TOKENS: int = 64000
+MODEL_MAX_OUTPUT_TOKENS: int = 250000
 
 #: NOT 4: _TRANSIENT_ATTEMPTS=3 multiplies to 9 sends at 2, 15 at 4; each retry re-arms the timeout
 MODEL_MAX_RETRIES: int = SDK_MAX_RETRIES

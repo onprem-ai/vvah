@@ -190,12 +190,22 @@ def process_targets(targets: list[RemediationTarget], *, layout: Layout, cfg,
     for line in _policy.policy_banner(policy_ctx):
         console.write(line)
     results: list[_Result] = []
-    processed_ok = [
-        remediate_one(target, idx=i, total=total, layout=layout, cfg=cfg,
-                      repo_path=repo_path, opts=opts, policy_ctx=policy_ctx,
-                      _results=results)
-        for i, target in enumerate(targets, start=1)
-    ]
+    import os as _os
+    from concurrent.futures import ThreadPoolExecutor as _TPE
+    _workers = max(1, int(_os.environ.get("VVAH_WORKERS", "1")))
+
+    def _do(_it):
+        _i, _target = _it
+        return remediate_one(_target, idx=_i, total=total, layout=layout, cfg=cfg,
+                             repo_path=repo_path, opts=opts, policy_ctx=policy_ctx,
+                             _results=results)
+    _items = list(enumerate(targets, start=1))
+    if _workers > 1 and len(_items) > 1:
+        console.write(f"  [Remediation Agent] concurrency: {_workers} findings in parallel")
+        with _TPE(max_workers=_workers) as _ex:
+            processed_ok = list(_ex.map(_do, _items))
+    else:
+        processed_ok = [_do(_it) for _it in _items]
     fixed = results.count(_Result.FIXED)
     not_fixed = results.count(_Result.NOT_FIXED)
     failed = results.count(_Result.FAILED)
