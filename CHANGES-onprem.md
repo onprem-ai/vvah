@@ -19,4 +19,7 @@ Deltas vs upstream v1.7.0:
 3. `vvaharness/remediation_agent/prompts.py`
    The fix orchestrator is asked to emit short `PROGRESS: <own words>` lines as it
    works. A watcher in the lab relays these to the ticket as the agent's own progress
-   report. Prompt text only; no tool, network, or sandbox change.
+   report. Prompt text only; no tool, network, or sandbox change. Paired with a
+   one-number change in `remediation_agent/plugin_runner/__init__.py` raising the
+   VVAHARNESS_DEBUG_LOG ASSISTANT_TEXT capture from 200 to 4000 chars so a full
+   PROGRESS line survives in the debug log the watcher relays from.

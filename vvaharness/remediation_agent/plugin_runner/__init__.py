@@ -256,7 +256,7 @@ async def _consume_deepagents(prompt: str, options: StreamingOptions,
             if isinstance(message, HarnessResult):
                 terminal = message
             elif isinstance(message, HarnessAssistantText):
-                _debug_log("ASSISTANT_TEXT", message.text[:200])
+                _debug_log("ASSISTANT_TEXT", message.text[:4000])
                 if verbose:
                     _dump("ASSISTANT", message.text)
             elif isinstance(message, HarnessToolUse):
