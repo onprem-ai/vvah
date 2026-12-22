@@ -62,7 +62,7 @@ def _write_progress(note: str) -> str:
             # The model often echoes the "PROGRESS:" prefix into its note; strip any leading
             # copies so the relayed line carries exactly one prefix, then none in the ticket.
             clean = re.sub(r"^(?:\s*progress\s*:\s*)+", "", str(note), flags=re.IGNORECASE)
-            line = " ".join(clean.split())[:300]
+            line = " ".join(clean.split())[:1200]
             with open(path, "a") as fh:
                 fh.write("PROGRESS: %s\n" % line)
         except Exception:
@@ -76,10 +76,13 @@ def _report_tool() -> StructuredTool:
         func=_write_progress,
         name=_TOOL_NAME,
         description=(
-            "Post a ONE-LINE progress update, in your own words, to the human reviewer "
-            "watching this ticket. Use it when asked to report progress. The 'note' is a "
-            "short sentence (under ~200 characters) saying what you have examined so far "
-            "and what you will do next. No file contents, no lists."
+            "Post a progress update, in your own words, to the human reviewer watching "
+            "this ticket. Use it when asked to report progress. The 'note' should read "
+            "like a short status note to a colleague: vary its length with how much has "
+            "happened since your last update, a single sentence when little changed, or a "
+            "short paragraph of 2 to 5 sentences after real work, covering what you "
+            "examined, what you found, your reasoning, and what you will do next. Write "
+            "prose, not a list, and do not paste file contents."
         ),
     )
 
@@ -87,9 +90,12 @@ def _report_tool() -> StructuredTool:
 def _nudge() -> HumanMessage:
     """The reminder appended on a cadence turn so the agent reports before continuing."""
     return HumanMessage(content=(
-        "PROGRESS CHECK. Call the `report_progress` tool now with a one-line update, in "
-        "your own words, on what you have examined so far and what you will do next. It is "
-        "the only tool available this turn; after it you will continue your work normally."
+        "PROGRESS CHECK. Call the `report_progress` tool now with an update in your own "
+        "words. Vary the length with how much has happened since your last update: a "
+        "sentence if little changed, or a short paragraph (2 to 5 sentences) after real "
+        "work, covering what you examined, what you found, your reasoning, and what you "
+        "will do next. It is the only tool available this turn; after it you continue "
+        "your work normally."
     ))
 
 
